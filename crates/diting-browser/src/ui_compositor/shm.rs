@@ -21,9 +21,89 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
+
+/// Default safety timeout before reclaiming an un-released double-buffered
+/// slot when a synced host stops sending `frame_released` acknowledgements.
+pub(crate) const SLOT_RELEASE_SAFETY_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Per-slot host scanout synchronization tracker for double-buffered sinks
+/// (`ShmSurface`, `DmaBufFrameSink`, `VulkanDmaBufFrameSink`).
+///
+/// Starts in backwards-compatible legacy mode (`sync_enabled == false`) so
+/// hosts that never send `frame_released` are never delayed. Auto-activates on
+/// the first `frame_released` command from the host so in-flight slots are not
+/// overwritten while DRM/KMS is scanning them out (bounded by a safety timeout
+/// so a stalled host cannot deadlock rendering).
+#[derive(Clone, Debug)]
+pub(crate) struct SlotSyncState {
+    in_flight: [bool; 2],
+    in_flight_since: [Option<Instant>; 2],
+    sync_enabled: bool,
+    safety_timeout: Duration,
+}
+
+impl SlotSyncState {
+    pub(crate) fn new(safety_timeout: Duration) -> Self {
+        Self {
+            in_flight: [false; 2],
+            in_flight_since: [None; 2],
+            sync_enabled: false,
+            safety_timeout,
+        }
+    }
+
+    pub(crate) fn mark_published(&mut self, slot: u8, now: Instant) {
+        let idx = usize::from(slot);
+        if idx < 2 {
+            self.in_flight[idx] = true;
+            self.in_flight_since[idx] = Some(now);
+        }
+    }
+
+    /// Record a host `frame_released` acknowledgement for `slot`.
+    /// Auto-activates tear-free synchronization on the first valid call.
+    pub(crate) fn mark_released(&mut self, slot: u8) -> bool {
+        let idx = usize::from(slot);
+        if idx >= 2 {
+            return false;
+        }
+        self.sync_enabled = true;
+        self.in_flight[idx] = false;
+        self.in_flight_since[idx] = None;
+        true
+    }
+
+    /// Returns `Some(unblock_at)` when `slot` is currently blocked because the
+    /// synced host has not released it yet and the safety timeout has not
+    /// elapsed.
+    pub(crate) fn blocked_until(&self, slot: u8, now: Instant) -> Option<Instant> {
+        if !self.sync_enabled {
+            return None;
+        }
+        let idx = usize::from(slot);
+        if idx >= 2 || !self.in_flight[idx] {
+            return None;
+        }
+        let since = self.in_flight_since[idx]?;
+        let deadline = since + self.safety_timeout;
+        (now < deadline).then_some(deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_enabled(&self) -> bool {
+        self.sync_enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self, slot: u8) -> bool {
+        let idx = usize::from(slot);
+        idx < 2 && self.in_flight[idx]
+    }
+}
 
 /// Environment variable overriding the directory where compositor SHM files live.
 #[cfg(unix)]
@@ -86,6 +166,12 @@ pub trait FrameSink {
     fn stride(&self) -> u32;
     fn double_buffered(&self) -> bool;
 
+    /// Next buffer slot index (`Some(0)` or `Some(1)`) that will be written on
+    /// the next publish when double-buffered, or `None` when single-buffered.
+    fn next_slot_index(&self) -> Option<u8> {
+        None
+    }
+
     /// Diff a full-surface RGBA8888 frame against the last published pixels
     /// and write only changed rows. Returns `Ok(None)` when zero pixels changed.
     fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>>;
@@ -93,6 +179,25 @@ pub trait FrameSink {
     /// Unconditionally publish a full-surface RGBA8888 frame (used on initial
     /// `open` and `reload` so the host always observes a fresh `frame_ready`).
     fn write_full_rgba_force(&mut self, rgba: &[u8]) -> io::Result<FrameWrite>;
+
+    /// Unconditionally publish a full-surface RGBA8888 frame, allowing bounded
+    /// channel sinks to coalesce under backpressure (`Ok(None)`) instead of
+    /// failing the session.
+    fn write_full_rgba_force_coalescing(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
+        self.write_full_rgba_force(rgba).map(Some)
+    }
+
+    /// True when the sink dropped a previous patch due to bounded-channel
+    /// backpressure and needs to emit a coalesced full frame once space opens.
+    fn has_pending_backpressure_frame(&self) -> bool {
+        false
+    }
+
+    /// Attempt to flush a previously coalesced backpressure frame from the
+    /// sink's shadow buffer without re-rasterizing.
+    fn flush_pending_backpressure_frame(&mut self) -> io::Result<Option<FrameWrite>> {
+        Ok(None)
+    }
 
     /// Patch a sub-rectangle `(x, y, w, h)` from a tightly-packed RGBA8888
     /// slice of length `w * h * 4`. Returns `Ok(None)` if no pixels changed.
@@ -142,21 +247,20 @@ pub struct FramePatch {
 }
 
 /// Cross-platform in-memory RGBA8888 [`FrameSink`] that streams tightly-packed
-/// dirty [`FramePatch`] updates over a Tokio channel (used by HTTP/WS `/ui`).
+/// dirty [`FramePatch`] updates over a bounded Tokio channel (used by HTTP/WS
+/// `/ui`), coalescing into a full-frame catchup when a slow reader fills the
+/// channel.
 pub struct ChannelFrameSink {
     width: u32,
     height: u32,
     stride: u32,
     shadow_rgba: Vec<u8>,
-    patch_tx: mpsc::UnboundedSender<FramePatch>,
+    patch_tx: mpsc::Sender<FramePatch>,
+    needs_full_frame: bool,
 }
 
 impl ChannelFrameSink {
-    pub fn new(
-        width: u32,
-        height: u32,
-        patch_tx: mpsc::UnboundedSender<FramePatch>,
-    ) -> io::Result<Self> {
+    pub fn new(width: u32, height: u32, patch_tx: mpsc::Sender<FramePatch>) -> io::Result<Self> {
         let width = width.clamp(1, 8192);
         let height = height.clamp(1, 8192);
         let stride = width.checked_mul(4).ok_or_else(|| {
@@ -171,7 +275,17 @@ impl ChannelFrameSink {
             stride,
             shadow_rgba: vec![0u8; total_bytes],
             patch_tx,
+            needs_full_frame: false,
         })
+    }
+
+    fn full_dirty(&self) -> DirtyRect {
+        DirtyRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
     }
 
     fn extract_rect_rgba(&self, rect: DirtyRect) -> Vec<u8> {
@@ -195,24 +309,44 @@ impl ChannelFrameSink {
         out
     }
 
-    fn send_patch(&self, dirty: DirtyRect) -> io::Result<FrameWrite> {
-        self.send_patch_with_rects(dirty, vec![dirty])
+    fn send_patch_opt(&mut self, dirty: DirtyRect) -> io::Result<Option<FrameWrite>> {
+        self.send_patch_with_rects_opt(dirty, vec![dirty])
     }
 
-    fn send_patch_with_rects(
-        &self,
+    fn send_patch_with_rects_opt(
+        &mut self,
         dirty: DirtyRect,
         dirty_rects: Vec<DirtyRect>,
-    ) -> io::Result<FrameWrite> {
-        let rgba = self.extract_rect_rgba(dirty);
-        self.patch_tx
-            .send(FramePatch { dirty, rgba })
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "frame patch channel closed"))?;
-        Ok(FrameWrite {
-            dirty,
-            dirty_rects,
-            slot: None,
-        })
+    ) -> io::Result<Option<FrameWrite>> {
+        let (effective_dirty, effective_rects) = if self.needs_full_frame {
+            let full = self.full_dirty();
+            (full, vec![full])
+        } else {
+            (dirty, dirty_rects)
+        };
+        match self.patch_tx.try_reserve() {
+            Ok(permit) => {
+                let rgba = self.extract_rect_rgba(effective_dirty);
+                permit.send(FramePatch {
+                    dirty: effective_dirty,
+                    rgba,
+                });
+                self.needs_full_frame = false;
+                Ok(Some(FrameWrite {
+                    dirty: effective_dirty,
+                    dirty_rects: effective_rects,
+                    slot: None,
+                }))
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.needs_full_frame = true;
+                Ok(None)
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "frame patch channel closed",
+            )),
+        }
     }
 
     fn diff_and_update_full(&mut self, rgba: &[u8]) -> io::Result<Option<DirtyRect>> {
@@ -380,20 +514,38 @@ impl FrameSink for ChannelFrameSink {
 
     fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
         let Some(dirty) = self.diff_and_update_full(rgba)? else {
-            return Ok(None);
+            return self.flush_pending_backpressure_frame();
         };
-        self.send_patch(dirty).map(Some)
+        self.send_patch_opt(dirty)
     }
 
     fn write_full_rgba_force(&mut self, rgba: &[u8]) -> io::Result<FrameWrite> {
         let _ = self.diff_and_update_full(rgba)?;
-        let full = DirtyRect {
-            x: 0,
-            y: 0,
-            w: self.width,
-            h: self.height,
-        };
-        self.send_patch(full)
+        let full = self.full_dirty();
+        self.send_patch_opt(full)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "frame patch channel full; full-frame catchup deferred",
+            )
+        })
+    }
+
+    fn write_full_rgba_force_coalescing(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
+        let _ = self.diff_and_update_full(rgba)?;
+        let full = self.full_dirty();
+        self.send_patch_opt(full)
+    }
+
+    fn has_pending_backpressure_frame(&self) -> bool {
+        self.needs_full_frame
+    }
+
+    fn flush_pending_backpressure_frame(&mut self) -> io::Result<Option<FrameWrite>> {
+        if !self.needs_full_frame {
+            return Ok(None);
+        }
+        let full = self.full_dirty();
+        self.send_patch_opt(full)
     }
 
     fn write_subrect_rgba(
@@ -405,9 +557,9 @@ impl FrameSink for ChannelFrameSink {
         rgba: &[u8],
     ) -> io::Result<Option<FrameWrite>> {
         let Some(dirty) = self.patch_subrect_into_shadow(x, y, w, h, rgba)? else {
-            return Ok(None);
+            return self.flush_pending_backpressure_frame();
         };
-        self.send_patch(dirty).map(Some)
+        self.send_patch_opt(dirty)
     }
 
     fn write_subrects_rgba(
@@ -426,9 +578,9 @@ impl FrameSink for ChannelFrameSink {
             }
         }
         let Some(dirty) = union else {
-            return Ok(None);
+            return self.flush_pending_backpressure_frame();
         };
-        self.send_patch_with_rects(dirty, changed).map(Some)
+        self.send_patch_with_rects_opt(dirty, changed)
     }
 
     fn apply_scroll_shift_and_strips(
@@ -481,9 +633,9 @@ impl FrameSink for ChannelFrameSink {
         }
 
         let Some(rect) = dirty else {
-            return Ok(None);
+            return self.flush_pending_backpressure_frame();
         };
-        self.send_patch(rect).map(Some)
+        self.send_patch_opt(rect)
     }
 }
 
@@ -920,6 +1072,10 @@ impl FrameSink for ShmSurface {
 
     fn double_buffered(&self) -> bool {
         self.double_buffer
+    }
+
+    fn next_slot_index(&self) -> Option<u8> {
+        self.double_buffer.then_some(self.next_slot as u8)
     }
 
     fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {

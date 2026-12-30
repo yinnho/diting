@@ -14,7 +14,6 @@ use rustc_hash::FxHashMap;
 
 use crate::context::{GpuRenderer, UNIFORM_ALIGN};
 use crate::target::{TARGET_FORMAT, aligned_bytes_per_row};
-use crate::tex_cache::TexKey;
 use crate::types::{
     FLAG_ALLOW_ZERO_ALPHA, FLAG_HAS_XF, QUAD_KIND_BORDER, QUAD_KIND_SOLID, QuadInstance,
     TexturedUniform, ViewportUniform,
@@ -81,6 +80,7 @@ pub(crate) struct GpuCanvasEntry {
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
+    pub initialized: bool,
     pub last_used: u64,
 }
 
@@ -105,18 +105,34 @@ impl GpuCanvasPool {
         }
     }
 
-    pub(crate) fn get_bind_group(&mut self, id: u64) -> Option<&wgpu::BindGroup> {
+    pub(crate) fn get_bind_group(&mut self, id: u64) -> Option<wgpu::BindGroup> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let e = self.entries.get_mut(&id)?;
+        if !e.initialized {
+            return None;
+        }
         e.last_used = tick;
-        Some(&e.bind_group)
+        Some(e.bind_group.clone())
     }
 
     pub(crate) fn get(&self, id: u64) -> Option<&GpuCanvasEntry> {
         self.entries.get(&id)
     }
 
+    pub(crate) fn get_initialized(&self, id: u64) -> Option<&GpuCanvasEntry> {
+        self.entries.get(&id).filter(|e| e.initialized)
+    }
+
+    pub(crate) fn mark_initialized(&mut self, id: u64) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.initialized = true;
+            e.last_used = self.tick;
+        }
+    }
+
+    /// Ensure VRAM backing exists for `id`. Returns `(freshly_alloc, needs_init)`.
     pub(crate) fn ensure(
         &mut self,
         device: &wgpu::Device,
@@ -125,7 +141,7 @@ impl GpuCanvasPool {
         id: u64,
         width: u32,
         height: u32,
-    ) -> Option<(bool, &GpuCanvasEntry)> {
+    ) -> Option<(bool, bool)> {
         let max_dim = device.limits().max_texture_dimension_2d;
         if id == 0 || width == 0 || height == 0 || width > max_dim || height > max_dim {
             return None;
@@ -195,23 +211,26 @@ impl GpuCanvasPool {
                     width,
                     height,
                     bytes,
+                    initialized: false,
                     last_used: self.tick,
                 },
             );
-            return Some((true, self.entries.get(&id)?));
+            return Some((true, true));
         }
         self.tick = self.tick.wrapping_add(1);
-        if let Some(e) = self.entries.get_mut(&id) {
-            e.last_used = self.tick;
-        }
-        Some((false, self.entries.get(&id)?))
+        let entry = self.entries.get_mut(&id)?;
+        entry.last_used = self.tick;
+        Some((false, !entry.initialized))
     }
 }
 
 enum C2dDrawStep {
     Quads(Range<u32>),
     ClearQuad(u32),
-    Tile { key: TexKey, u_idx: usize },
+    Tile {
+        bind_group: wgpu::BindGroup,
+        u_idx: usize,
+    },
 }
 
 #[inline]
@@ -270,7 +289,7 @@ fn clamp_box(r: [f32; 4], cw: f32, ch: f32) -> Option<[f32; 4]> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_quad(
+pub(crate) fn make_quad(
     x: f32,
     y: f32,
     w: f32,
@@ -284,23 +303,59 @@ fn make_quad(
     cw: f32,
     ch: f32,
 ) -> Option<QuadInstance> {
+    if ![x, y, w, h, rx, ry, cw, ch].iter().all(|v| v.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+        || cw <= 0.0
+        || ch <= 0.0
+    {
+        return None;
+    }
+    let rx = rx.max(0.0);
+    let ry = ry.max(0.0);
     let (screen_rect, local_rect, inv_xf_0, inv_xf_1, flags) = if let Some(m) = xf {
+        if !m.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let (inv0, inv1) = mat_inv_32(m)?;
-        let sb = clamp_box(mapped_bbox(m, x, y, w, h), cw, ch)?;
+        if !inv0.iter().all(|v| v.is_finite()) || !inv1.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let bbox = mapped_bbox(m, x, y, w, h);
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let sb = clamp_box(bbox, cw, ch)?;
         (sb, [x, y, w, h], inv0, inv1, FLAG_HAS_XF)
     } else {
         let lx = x.round();
         let ly = y.round();
         let lw = w.round();
         let lh = h.round();
-        if lw <= 0.0 || lh <= 0.0 {
+        if !lx.is_finite()
+            || !ly.is_finite()
+            || !lw.is_finite()
+            || !lh.is_finite()
+            || lw <= 0.0
+            || lh <= 0.0
+        {
             return None;
         }
-        let sb = clamp_box([lx, ly, lx + lw, ly + lh], cw, ch)?;
+        let x1 = lx + lw;
+        let y1 = ly + lh;
+        if !x1.is_finite() || !y1.is_finite() {
+            return None;
+        }
+        let sb = clamp_box([lx, ly, x1, y1], cw, ch)?;
         (sb, [lx, ly, lw, lh], [1.0, 0.0, 0.0, 1.0], [0.0; 4], 0)
     };
-    let rx = rx.clamp(0.0, local_rect[2] * 0.5);
-    let ry = ry.clamp(0.0, local_rect[3] * 0.5);
+    let max_rx = (local_rect[2] * 0.5).max(0.0);
+    let max_ry = (local_rect[3] * 0.5).max(0.0);
+    if !max_rx.is_finite() || !max_ry.is_finite() {
+        return None;
+    }
+    let rx = rx.clamp(0.0, max_rx);
+    let ry = ry.clamp(0.0, max_ry);
     Some(QuadInstance {
         screen_rect,
         local_rect,
@@ -340,7 +395,7 @@ pub(crate) fn execute_canvas2d_gpu(
     height: u32,
     cmds: &[Canvas2dCmd],
 ) -> bool {
-    let Some((freshly_alloc, _)) = renderer.canvases.ensure(
+    let Some((freshly_alloc, needs_init)) = renderer.canvases.ensure(
         &renderer.device,
         &renderer.tex_sample_bgl,
         &renderer.nearest_sampler,
@@ -350,14 +405,34 @@ pub(crate) fn execute_canvas2d_gpu(
     ) else {
         return false;
     };
-    if cmds.is_empty() && !freshly_alloc {
+    if cmds.is_empty() && !needs_init {
         return true;
     }
 
+    renderer.tex_cache.begin_frame();
+    let ok = execute_canvas2d_gpu_inner(renderer, id, width, height, cmds, needs_init);
+    if ok {
+        renderer.canvases.mark_initialized(id);
+    } else if freshly_alloc {
+        // Never leave a freshly allocated uninitialized canvas entry behind
+        // for a later `LoadOp::Load` pass to composite garbage VRAM.
+        renderer.canvases.remove(id);
+    }
+    ok
+}
+
+fn execute_canvas2d_gpu_inner(
+    renderer: &mut GpuRenderer,
+    id: u64,
+    width: u32,
+    height: u32,
+    cmds: &[Canvas2dCmd],
+    needs_init: bool,
+) -> bool {
     let (cw, ch) = (width as f32, height as f32);
     // Find the last full-canvas clear so earlier overwritten commands are dropped.
     let mut start_idx = 0usize;
-    let mut clear_color: Option<wgpu::Color> = freshly_alloc.then_some(wgpu::Color::TRANSPARENT);
+    let mut clear_color: Option<wgpu::Color> = needs_init.then_some(wgpu::Color::TRANSPARENT);
     for (i, cmd) in cmds.iter().enumerate() {
         match cmd {
             Canvas2dCmd::ClearAll => {
@@ -365,7 +440,11 @@ pub(crate) fn execute_canvas2d_gpu(
                 clear_color = Some(wgpu::Color::TRANSPARENT);
             }
             Canvas2dCmd::ClearRect { x, y, w, h }
-                if *x <= 0.0 && *y <= 0.0 && *x + *w >= cw && *y + *h >= ch =>
+                if [x, y, w, h].iter().all(|v| v.is_finite())
+                    && *x <= 0.0
+                    && *y <= 0.0
+                    && *x + *w >= cw
+                    && *y + *h >= ch =>
             {
                 start_idx = i + 1;
                 clear_color = Some(wgpu::Color::TRANSPARENT);
@@ -377,7 +456,13 @@ pub(crate) fn execute_canvas2d_gpu(
                 h,
                 color,
                 xf: None,
-            } if color[3] == 255 && *x <= 0.0 && *y <= 0.0 && *x + *w >= cw && *y + *h >= ch => {
+            } if color[3] == 255
+                && [x, y, w, h].iter().all(|v| v.is_finite())
+                && *x <= 0.0
+                && *y <= 0.0
+                && *x + *w >= cw
+                && *y + *h >= ch =>
+            {
                 start_idx = i + 1;
                 clear_color = Some(wgpu::Color {
                     r: f64::from(color[0]) / 255.0,
@@ -498,7 +583,7 @@ pub(crate) fn execute_canvas2d_gpu(
                 color,
                 xf,
             } => {
-                if color[3] == 0 {
+                if color[3] == 0 || !line_width.is_finite() || *line_width <= 0.0 {
                     continue;
                 }
                 let rad = (line_width.max(1.0) * 0.5).round().max(1.0);
@@ -531,13 +616,24 @@ pub(crate) fn execute_canvas2d_gpu(
             } => {
                 if *w == 0
                     || *h == 0
+                    || !x.is_finite()
+                    || !y.is_finite()
+                    || !alpha.is_finite()
                     || *alpha <= 0.0
-                    || rgba.len() < (*w as usize) * (*h as usize) * 4
                 {
                     continue;
                 }
-                let tile_hash = hash_rgba_tile(*w, *h, rgba);
-                let Some(key) = renderer.tex_cache.ensure_tile(
+                let Some(need_bytes) = (*w as usize)
+                    .checked_mul(*h as usize)
+                    .and_then(|px| px.checked_mul(4))
+                else {
+                    return false;
+                };
+                if rgba.len() < need_bytes {
+                    continue;
+                }
+                let tile_hash = hash_rgba_tile(*w, *h, &rgba[..need_bytes]);
+                let Some(bind_group) = renderer.tex_cache.ensure_tile(
                     &renderer.device,
                     &renderer.queue,
                     &renderer.tex_sample_bgl,
@@ -545,7 +641,7 @@ pub(crate) fn execute_canvas2d_gpu(
                     tile_hash,
                     *w,
                     *h,
-                    rgba,
+                    &rgba[..need_bytes],
                 ) else {
                     return false;
                 };
@@ -568,7 +664,7 @@ pub(crate) fn execute_canvas2d_gpu(
                     inv_xf_0: [1.0, 0.0, 0.0, 1.0],
                     inv_xf_1: [0.0; 4],
                 });
-                steps.push(C2dDrawStep::Tile { key, u_idx });
+                steps.push(C2dDrawStep::Tile { bind_group, u_idx });
             }
         }
     }
@@ -584,13 +680,17 @@ pub(crate) fn execute_canvas2d_gpu(
         .write_buffer(&renderer.vp_buf, 0, bytemuck::bytes_of(&vp_u));
 
     if !quads.is_empty() {
-        renderer.ensure_quad_capacity(quads.len(), 1);
+        if !renderer.ensure_quad_capacity(quads.len(), 1) {
+            return false;
+        }
         renderer
             .queue
             .write_buffer(&renderer.quad_buf, 0, bytemuck::cast_slice(&quads));
     }
     if !tex_uniforms.is_empty() {
-        renderer.ensure_tex_u_capacity(tex_uniforms.len());
+        if !renderer.ensure_tex_u_capacity(tex_uniforms.len()) {
+            return false;
+        }
         let byte_len = tex_uniforms.len() * UNIFORM_ALIGN;
         renderer.scratch_u8.clear();
         renderer.scratch_u8.resize(byte_len, 0);
@@ -654,14 +754,11 @@ pub(crate) fn execute_canvas2d_gpu(
                         rpass.draw(0..6, *idx..(*idx + 1));
                     }
                 }
-                C2dDrawStep::Tile { key, u_idx } => {
-                    let Some(tex_bg) = renderer.tex_cache.get_bind_group(*key) else {
-                        return false;
-                    };
+                C2dDrawStep::Tile { bind_group, u_idx } => {
                     let dyn_off = (*u_idx * UNIFORM_ALIGN) as u32;
                     rpass.set_pipeline(&renderer.textured_pipeline);
                     rpass.set_bind_group(0, &renderer.tex_u_bg, &[dyn_off]);
-                    rpass.set_bind_group(1, tex_bg, &[]);
+                    rpass.set_bind_group(1, bind_group, &[]);
                     rpass.draw(0..6, 0..1);
                 }
             }
@@ -679,9 +776,12 @@ pub(crate) fn readback_canvas2d_gpu(
     id: u64,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height) = {
-        let e = renderer.canvases.get(id)?;
+        let e = renderer.canvases.get_initialized(id)?;
         (e.width, e.height)
     };
+    let out_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let padded_bpr = aligned_bytes_per_row(width);
     let total = u64::from(padded_bpr).checked_mul(u64::from(height))?;
     renderer
@@ -692,7 +792,7 @@ pub(crate) fn readback_canvas2d_gpu(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("diting_gpu.canvas2d_readback"),
         });
-    let entry = renderer.canvases.get(id)?;
+    let entry = renderer.canvases.get_initialized(id)?;
     if !renderer.targets.encode_copy_region_to_readback(
         &mut encoder,
         &entry.texture,
@@ -706,7 +806,7 @@ pub(crate) fn readback_canvas2d_gpu(
         return None;
     }
     renderer.queue.submit(Some(encoder.finish()));
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut out = vec![0u8; out_len];
     if !renderer
         .targets
         .finish_readback(&renderer.device, width, height, padded_bpr, &mut out)

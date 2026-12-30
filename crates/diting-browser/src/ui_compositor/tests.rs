@@ -1461,7 +1461,7 @@ fn input_map_derives_codes_vks_and_mouse_button_masks() {
 
 #[test]
 fn channel_frame_sink_emits_tight_rgba_patches_and_scroll_shifts() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let mut sink = ChannelFrameSink::new(4, 4, tx).unwrap();
 
     let mut rgba = vec![0u8; 4 * 4 * 4];
@@ -2694,6 +2694,781 @@ async fn ui_compositor_watchdog_soft_isolation_recovers_after_single_overrun() {
     let (fatal, _) = client.recv_until("error", Duration::from_secs(2)).await;
     assert_eq!(fatal["session"], "soft-iso");
     assert_eq!(fatal["code"], "js_timeout");
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[test]
+fn slot_sync_state_legacy_mode_and_frame_released_gating() {
+    use super::shm::SlotSyncState;
+
+    let timeout = Duration::from_millis(100);
+    let mut sync = SlotSyncState::new(timeout);
+    let t0 = Instant::now();
+
+    // Legacy host (never sends frame_released): never blocks slot reuse.
+    assert!(!sync.sync_enabled());
+    sync.mark_published(0, t0);
+    sync.mark_published(1, t0);
+    assert!(sync.is_in_flight(0));
+    assert!(sync.is_in_flight(1));
+    assert_eq!(sync.blocked_until(0, t0), None);
+    assert_eq!(sync.blocked_until(1, t0), None);
+
+    // Out-of-range slot is ignored cleanly.
+    assert!(!sync.mark_released(2));
+    assert!(!sync.sync_enabled());
+
+    // First valid frame_released auto-activates tear-free sync and frees slot 0.
+    assert!(sync.mark_released(0));
+    assert!(sync.sync_enabled());
+    assert!(!sync.is_in_flight(0));
+    assert!(sync.is_in_flight(1));
+    assert_eq!(sync.blocked_until(0, t0), None);
+    assert!(sync.blocked_until(1, t0).is_some());
+
+    // Re-publishing slot 0 puts both slots in flight; slot 1 stays blocked until
+    // released or safety timeout expires.
+    let t1 = t0 + Duration::from_millis(10);
+    sync.mark_published(0, t1);
+    assert!(sync.is_in_flight(0));
+    assert!(sync.is_in_flight(1));
+    assert!(sync.blocked_until(1, t1).is_some());
+    assert_eq!(sync.blocked_until(1, t0 + timeout), None);
+
+    // Explicit release unblocks slot 1 immediately.
+    assert!(sync.mark_released(1));
+    assert!(!sync.is_in_flight(1));
+    assert_eq!(sync.blocked_until(1, t1), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_double_buffer_frame_released_gates_slot_reuse_and_timeout_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("sync-app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 160px; height: 160px; background: #101010; }
+  #btn { position: fixed; left: 20px; top: 20px; width: 120px; height: 120px; background: #cc1122; border: 0; }
+</style>
+</head>
+<body>
+  <button id="btn"></button>
+  <script>
+    const colors = ['#11cc22', '#2244dd', '#ddaa11', '#cc33cc', '#11cccc'];
+    let idx = 0;
+    const btn = document.getElementById('btn');
+    btn.addEventListener('click', () => {
+      btn.style.background = colors[idx % colors.length];
+      idx++;
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("sync.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "sync-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 160,
+            "height": 160,
+            "sandbox": true,
+            "double_buffer": true
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    assert_eq!(opened["slots"], 2);
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+
+    // Frame 1 -> slot 0.
+    let frame1 = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(frame1["event"], "frame_ready");
+    assert_eq!(frame1["seq"], 1);
+    assert_eq!(frame1["slot"], 0);
+
+    // Frame 2 -> slot 1 (both slots are now in-flight).
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "down", "x": 80, "y": 80}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "up", "x": 80, "y": 80}))
+        .await;
+    let (frame2, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(frame2["seq"], 2);
+    assert_eq!(frame2["slot"], 1);
+
+    // Host sends first frame_released(0) -> auto-activates sync & frees slot 0.
+    client
+        .send(&json!({"op": "frame_released", "session": "sync-sess", "slot": 0}))
+        .await;
+
+    // Frame 3 -> lands on freed slot 0 (now both slot 0 and slot 1 are in-flight).
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "down", "x": 80, "y": 80}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "up", "x": 80, "y": 80}))
+        .await;
+    let (frame3, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(frame3["seq"], 3);
+    assert_eq!(frame3["slot"], 0);
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 160, 160, 640, 0, 80, 80),
+        0x0022_44DD
+    );
+
+    // Next tap wants slot 1, which is STILL in-flight -> must defer while unreleased.
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "down", "x": 80, "y": 80}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "up", "x": 80, "y": 80}))
+        .await;
+    client.expect_no_event(Duration::from_millis(60)).await;
+
+    // Release slot 1 -> Frame 4 publishes immediately onto slot 1 with updated pixels.
+    client
+        .send(&json!({"op": "frame_released", "session": "sync-sess", "slot": 1}))
+        .await;
+    let (frame4, _) = client
+        .recv_until("frame_ready", Duration::from_secs(2))
+        .await;
+    assert_eq!(frame4["seq"], 4);
+    assert_eq!(frame4["slot"], 1);
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 160, 160, 640, 1, 80, 80),
+        0x00DD_AA11
+    );
+
+    // Both slots 0 and 1 are in-flight again; without sending frame_released, the
+    // safety timeout (~150ms) must still allow Frame 5 to publish instead of hanging.
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "down", "x": 80, "y": 80}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "sync-sess", "phase": "up", "x": 80, "y": 80}))
+        .await;
+    let (frame5, _) = client
+        .recv_until("frame_ready", Duration::from_secs(2))
+        .await;
+    assert_eq!(frame5["seq"], 5);
+    assert_eq!(frame5["slot"], 0);
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 160, 160, 640, 0, 80, 80),
+        0x00CC_33CC
+    );
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn incremental_sink_failure_recovers_via_full_repaint_instead_of_killing_session() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::session::{CompositorEvent, OpenParams, SessionCmd, SurfaceHandle};
+    use super::shm::{DirtyRect, FrameSink, FrameWrite};
+
+    struct FailingIncrementalSink {
+        width: u32,
+        height: u32,
+        fail_full: Arc<AtomicBool>,
+        subrect_attempts: Arc<AtomicUsize>,
+        full_writes: Arc<AtomicUsize>,
+        last_full_rgba: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl FrameSink for FailingIncrementalSink {
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("")
+        }
+        fn width(&self) -> u32 {
+            self.width
+        }
+        fn height(&self) -> u32 {
+            self.height
+        }
+        fn stride(&self) -> u32 {
+            self.width * 4
+        }
+        fn double_buffered(&self) -> bool {
+            false
+        }
+        fn write_full_rgba(&mut self, rgba: &[u8]) -> std::io::Result<Option<FrameWrite>> {
+            self.write_full_rgba_force(rgba).map(Some)
+        }
+        fn write_full_rgba_force(&mut self, rgba: &[u8]) -> std::io::Result<FrameWrite> {
+            if self.fail_full.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("simulated fatal full-frame failure"));
+            }
+            self.full_writes.fetch_add(1, Ordering::SeqCst);
+            *self.last_full_rgba.lock().unwrap() = rgba.to_vec();
+            let dirty = DirtyRect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            };
+            Ok(FrameWrite {
+                dirty,
+                dirty_rects: vec![dirty],
+                slot: None,
+            })
+        }
+        fn write_subrect_rgba(
+            &mut self,
+            _x: u32,
+            _y: u32,
+            _w: u32,
+            _h: u32,
+            _rgba: &[u8],
+        ) -> std::io::Result<Option<FrameWrite>> {
+            self.subrect_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other(
+                "simulated Vulkan DMA-BUF surface evicted",
+            ))
+        }
+        fn write_subrects_rgba(
+            &mut self,
+            _rects: &[(u32, u32, u32, u32, &[u8])],
+        ) -> std::io::Result<Option<FrameWrite>> {
+            self.subrect_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other(
+                "simulated Vulkan DMA-BUF surface evicted",
+            ))
+        }
+        fn apply_scroll_shift_and_strips(
+            &mut self,
+            _shift_x: i32,
+            _shift_y: i32,
+            _strips: &[(u32, u32, u32, u32, &[u8])],
+        ) -> std::io::Result<Option<FrameWrite>> {
+            self.subrect_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other(
+                "simulated Vulkan DMA-BUF scroll surface evicted",
+            ))
+        }
+    }
+
+    use base64::Engine as _;
+    let html = r##"<!doctype html>
+<html>
+<head>
+<style>
+  html, body { margin: 0; width: 160px; height: 160px; background: #102030; }
+  #btn { position: fixed; left: 40px; top: 40px; width: 60px; height: 60px; background: #aa2211; border: 0; }
+</style>
+</head>
+<body>
+  <button id="btn"></button>
+  <script>
+    let n = 0;
+    const btn = document.getElementById('btn');
+    btn.addEventListener('click', () => {
+      n++;
+      btn.style.background = n === 1 ? '#11dd44' : '#3355ff';
+    });
+  </script>
+</body>
+</html>"##;
+    let data_url = format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(html.as_bytes())
+    );
+
+    let fail_full = Arc::new(AtomicBool::new(false));
+    let subrect_attempts = Arc::new(AtomicUsize::new(0));
+    let full_writes = Arc::new(AtomicUsize::new(0));
+    let last_full_rgba = Arc::new(Mutex::new(Vec::new()));
+
+    let sink = FailingIncrementalSink {
+        width: 160,
+        height: 160,
+        fail_full: Arc::clone(&fail_full),
+        subrect_attempts: Arc::clone(&subrect_attempts),
+        full_writes: Arc::clone(&full_writes),
+        last_full_rgba: Arc::clone(&last_full_rgba),
+    };
+
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel(super::EVENT_CHANNEL_CAP);
+    let params = OpenParams {
+        session: "p1-19-fallback".to_string(),
+        entry: data_url,
+        width: 160,
+        height: 160,
+        sandbox: true,
+        app_root: None,
+        media_roots: Vec::new(),
+        state_path: None,
+        theme: None,
+        preload_js: None,
+        double_buffer: false,
+        dmabuf: false,
+        load_timeout_ms: None,
+        interact_timeout_ms: None,
+        watchdog_load_ms: None,
+        watchdog_interact_ms: None,
+        watchdog_max_consecutive: None,
+        heap_cap_mb: 48,
+    };
+
+    let handle =
+        SurfaceHandle::spawn_with_sink(params, ev_tx, Box::new(sink)).expect("spawn with sink");
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(10), ev_rx.recv())
+        .await
+        .expect("opened timeout")
+        .expect("opened event");
+    assert!(matches!(ev1, CompositorEvent::Opened { .. }));
+    let ev2 = tokio::time::timeout(Duration::from_secs(10), ev_rx.recv())
+        .await
+        .expect("frame1 timeout")
+        .expect("frame1 event");
+    assert!(matches!(ev2, CompositorEvent::FrameReady { seq: 1, .. }));
+    assert_eq!(full_writes.load(Ordering::SeqCst), 1);
+
+    // Trigger incremental subrect update -> subrect sink fails, must recover via full repaint!
+    assert!(handle.send(SessionCmd::Touch {
+        phase: "down".to_string(),
+        x: 70.0,
+        y: 70.0,
+    }));
+    assert!(handle.send(SessionCmd::Touch {
+        phase: "up".to_string(),
+        x: 70.0,
+        y: 70.0,
+    }));
+
+    let ev3 = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+        .await
+        .expect("frame2 timeout")
+        .expect("frame2 event");
+    match ev3 {
+        CompositorEvent::FrameReady { seq, dirty, .. } => {
+            assert_eq!(seq, 2);
+            assert_eq!(
+                dirty,
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: 160,
+                    h: 160
+                }
+            );
+        }
+        other => panic!("expected graceful fallback FrameReady seq 2, got {other:?}"),
+    }
+    assert!(
+        subrect_attempts.load(Ordering::SeqCst) >= 1,
+        "incremental path must have been attempted before fallback"
+    );
+    assert_eq!(full_writes.load(Ordering::SeqCst), 2);
+    {
+        let rgba = last_full_rgba.lock().unwrap();
+        let off = (70 * 160 + 70) * 4;
+        assert_eq!(&rgba[off..off + 3], &[0x11, 0xdd, 0x44]);
+    }
+
+    // Now make full-frame presentation itself fail -> must emit fatal load_error.
+    fail_full.store(true, Ordering::SeqCst);
+    assert!(handle.send(SessionCmd::Touch {
+        phase: "down".to_string(),
+        x: 70.0,
+        y: 70.0,
+    }));
+    assert!(handle.send(SessionCmd::Touch {
+        phase: "up".to_string(),
+        x: 70.0,
+        y: 70.0,
+    }));
+    let ev4 = tokio::time::timeout(Duration::from_secs(5), ev_rx.recv())
+        .await
+        .expect("fatal error timeout")
+        .expect("fatal error event");
+    assert!(
+        matches!(
+            ev4,
+            CompositorEvent::Error {
+                code: "load_error",
+                ..
+            }
+        ),
+        "expected fatal load_error when full repaint fails, got {ev4:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn channel_frame_sink_backpressure_coalesces_into_full_frame() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let mut sink = ChannelFrameSink::new(4, 4, tx).unwrap();
+
+    // Fill capacity (2 slots).
+    let base = vec![0x10u8; 4 * 4 * 4];
+    assert!(sink.write_full_rgba_force(&base).is_ok());
+    assert!(
+        sink.write_subrect_rgba(0, 0, 1, 1, &[0x20, 0x30, 0x40, 0xff])
+            .unwrap()
+            .is_some()
+    );
+    assert!(!sink.has_pending_backpressure_frame());
+
+    // Channel is now full: 10 subrect writes drop cleanly and mark needs_full_frame.
+    for i in 0..10u8 {
+        let px = [i.wrapping_mul(20), 0xaa, 0xbb, 0xff];
+        let res = sink.write_subrect_rgba(2, 2, 1, 1, &px).unwrap();
+        assert!(res.is_none(), "write under full channel must coalesce");
+        assert!(sink.has_pending_backpressure_frame());
+    }
+
+    // Drain the 2 queued frames; channel has never exceeded its bounded cap of 2.
+    assert!(rx.try_recv().is_ok());
+    assert!(rx.try_recv().is_ok());
+    assert!(rx.try_recv().is_err());
+
+    // Flushing backpressure emits a single coalesced FULL frame with the latest pixel.
+    let fw = sink
+        .flush_pending_backpressure_frame()
+        .unwrap()
+        .expect("coalesced full catchup");
+    assert_eq!(
+        fw.dirty,
+        DirtyRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4
+        }
+    );
+    assert!(!sink.has_pending_backpressure_frame());
+    let patch = rx.try_recv().unwrap();
+    assert_eq!(patch.dirty, fw.dirty);
+    let off = (2 * 4 + 2) * 4;
+    assert_eq!(&patch.rgba[off..off + 4], &[9 * 20, 0xaa, 0xbb, 0xff]);
+}
+
+#[tokio::test]
+async fn preview_ws_enforces_per_session_concurrency_cap_429_and_releases_on_drop() {
+    use futures_util::StreamExt as _;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, preview_routes()).await;
+    });
+
+    let create_req = json!({
+        "html": "<!doctype html><html><body style='margin:0;width:120px;height:120px;background:#223344;'></body></html>",
+        "width": 120,
+        "height": 120
+    });
+    let create_resp = preview_routes()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/ui/session")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(create_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), axum::http::StatusCode::OK);
+    let created: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let ws_path = created["ws"].as_str().unwrap().to_string();
+    let ws_url = format!("ws://{addr}{ws_path}");
+
+    // Open MAX_WS_PER_SESSION (2) concurrent WebSockets.
+    let (mut ws1, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws1 connect");
+    let (mut ws2, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws2 connect");
+    let _ = tokio::time::timeout(Duration::from_secs(10), ws1.next()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), ws2.next()).await;
+
+    // 3rd concurrent request for the same session must be rejected with 429 Too Many Requests.
+    let third = preview_routes()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(&ws_path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+    // Close ws1 -> RAII guard drops and allows a new WebSocket connection.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reconnected = false;
+    while Instant::now() < deadline {
+        if let Ok((mut ws3, _)) = tokio_tungstenite::connect_async(&ws_url).await {
+            let _ = ws3.close(None).await;
+            reconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        reconnected,
+        "closing a WS must decrement concurrency guard and permit new connections"
+    );
+
+    let _ = ws2.close(None).await;
+    server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_rejects_oversized_line_and_bind_leaves_no_staging_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("bounded.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+
+    // P2-8: Verify 0o600 permissions and zero leftover `.d*` staging directories.
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let entries: Vec<String> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["bounded.sock".to_string()],
+        "staging dir must be cleaned up after atomic socket publish: {entries:?}"
+    );
+
+    // P1-24: Send >4 MiB without '\n' -> server rejects line & closes connection cleanly.
+    let stream = UnixStream::connect(&sock).await.expect("connect");
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let chunk = vec![b'a'; 64 * 1024];
+    let target_bytes = 4 * 1024 * 1024 + 128 * 1024;
+    let mut written = 0usize;
+    while written < target_bytes {
+        if w.write_all(&chunk).await.is_err() {
+            break;
+        }
+        written += chunk.len();
+    }
+    let _ = w.flush().await;
+
+    let mut resp = String::new();
+    let read_out = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp))
+        .await
+        .expect("server must respond or close on oversized UDS line")
+        .expect("read ok");
+    if read_out > 0 {
+        let ev: Value = serde_json::from_str(&resp).expect("valid error JSON");
+        assert_eq!(ev["event"], "error");
+        assert!(
+            ev["message"].as_str().unwrap_or("").contains("exceeds"),
+            "expected size limit error message, got {ev}"
+        );
+        // Subsequent read must hit EOF because the server closes the connection.
+        resp.clear();
+        let eof = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp))
+            .await
+            .expect("EOF timeout")
+            .expect("EOF ok");
+        assert_eq!(
+            eof, 0,
+            "server must close UDS connection after oversized line"
+        );
+    }
+
+    // Server remains healthy for normal clients after rejecting the oversized peer.
+    let mut client2 = TestClient::connect(&sock).await;
+    client2.send(&json!({"op": "close"})).await;
+    drop(client2);
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn media_loader_bounds_huge_data_urls_and_check_oom_counts_canvas_images() {
+    use std::collections::{HashMap, VecDeque};
+
+    use base64::Engine as _;
+    use diting::diting_dom::NodeId;
+    use diting::diting_layout::DecodedImage;
+
+    use super::media_loader::{
+        MAX_SESSION_CANVAS_IMAGE_BYTES, decode_data_url_within_budget,
+        insert_canvas_images_bounded, map_resident_bytes,
+    };
+
+    // 1. A 4096x4096 solid-color PNG compresses to a few KB in base64, yet expands
+    //    to 64 MiB RGBA (> 48 MiB budget) -> must be rejected BEFORE decoding.
+    let mut solid_4k_png = Vec::new();
+    {
+        let mut enc = diting_png::Encoder::new(std::io::Cursor::new(&mut solid_4k_png), 4096, 4096);
+        enc.set_color(diting_png::ColorType::Grayscale);
+        enc.set_depth(diting_png::BitDepth::One);
+        enc.set_compression(diting_png::Compression::Fastest);
+        let mut writer = enc.write_header().expect("4k png header");
+        let row_bytes = 4096 / 8;
+        let data = vec![0u8; row_bytes * 4096];
+        writer.write_image_data(&data).expect("4k png data");
+        writer.finish().expect("4k png finish");
+    }
+    assert!(
+        solid_4k_png.len() < 128 * 1024,
+        "solid 4096x4096 PNG should be tiny compressed, got {} bytes",
+        solid_4k_png.len()
+    );
+    let huge_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&solid_4k_png)
+    );
+    assert!(
+        decode_data_url_within_budget(&huge_url, MAX_SESSION_CANVAS_IMAGE_BYTES).is_none(),
+        "64 MiB decoded data:image/png must be rejected before decoding"
+    );
+
+    // 2. Per-session canvas_images injection enforces aggregate byte budget & entry cap
+    //    via oldest-entry eviction (20 x 4 MiB = 80 MiB stays <= 16 MiB cap).
+    let mut map: HashMap<NodeId, DecodedImage> = HashMap::new();
+    let mut order: VecDeque<NodeId> = VecDeque::new();
+    let cap_bytes = 16 * 1024 * 1024;
+    let four_mib = 1024 * 1024 * 4;
+    for i in 1..=20u32 {
+        let img = DecodedImage::new(1024, 1024, vec![i as u8; four_mib]);
+        let (changed, _evicted, refused) = insert_canvas_images_bounded(
+            &mut map,
+            &mut order,
+            vec![(NodeId::new(i), img)],
+            cap_bytes,
+            64,
+        );
+        assert!(changed);
+        assert!(refused.is_empty());
+        assert!(
+            map_resident_bytes(&map) <= cap_bytes,
+            "canvas_images resident bytes {} exceeded cap {cap_bytes}",
+            map_resident_bytes(&map)
+        );
+    }
+    assert_eq!(map.len(), 4);
+    assert_eq!(map_resident_bytes(&map), cap_bytes);
+    assert!(
+        !map.contains_key(&NodeId::new(1)),
+        "oldest entries must be evicted"
+    );
+    assert!(
+        map.contains_key(&NodeId::new(20)),
+        "newest entry must be retained"
+    );
+
+    // 3. SurfaceSession::check_oom() accounts for st.canvas_images resident bytes:
+    //    allocating huge <canvas> bitmaps (stored in st.canvas_images) past heap_cap_mb
+    //    must trigger fatal `error { code: "oom" }`.
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("canvas-oom");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 200px; height: 200px; background: #101010; }
+  #trigger { position: fixed; left: 10px; top: 10px; width: 180px; height: 180px; background: #334455; border: 0; }
+</style>
+</head>
+<body>
+  <button id="trigger"></button>
+  <script>
+    document.getElementById('trigger').addEventListener('click', () => {
+      for (let i = 0; i < 4; i++) {
+        const c = document.createElement('canvas');
+        c.width = 1600;
+        c.height = 1600;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(0, 0, 10, 10);
+        document.body.appendChild(c);
+      }
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("canvas-oom.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "canvas-oom-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 200,
+            "height": 200,
+            "sandbox": true,
+            "heap_cap_mb": 16,
+            "interact_timeout_ms": 1000
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _frame1 = client.next_event(Duration::from_secs(10)).await;
+
+    client
+        .send(&json!({"op": "touch", "session": "canvas-oom-sess", "phase": "down", "x": 100, "y": 100}))
+        .await;
+    client
+        .send(&json!({"op": "touch", "session": "canvas-oom-sess", "phase": "up", "x": 100, "y": 100}))
+        .await;
+    let (err_ev, _) = client.recv_until("error", Duration::from_secs(5)).await;
+    assert_eq!(
+        err_ev["code"], "oom",
+        "st.canvas_images exceeding heap_cap_mb must trigger oom, got {err_ev}"
+    );
     wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
 
     drop(client);

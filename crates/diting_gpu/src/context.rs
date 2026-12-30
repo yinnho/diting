@@ -16,6 +16,65 @@ use crate::vk_dmabuf_export::VkDmaBufPool;
 /// Minimum dynamic uniform buffer offset alignment guaranteed by WebGPU / GLES 3.1.
 pub(crate) const UNIFORM_ALIGN: usize = 256;
 
+const INITIAL_QUAD_CAP: usize = 256;
+const INITIAL_STOP_CAP: usize = 256;
+const INITIAL_TEX_U_CAP: usize = 64;
+const INITIAL_BLUR_U_CAP: usize = 16;
+const INITIAL_DOWNSAMPLE_U_CAP: usize = 16;
+
+pub(crate) fn build_required_limits(
+    adapter_limits: &wgpu::Limits,
+    adapter_name: &str,
+) -> Result<wgpu::Limits, String> {
+    if adapter_limits.max_storage_buffers_per_shader_stage < 2
+        || adapter_limits.max_storage_buffers_in_vertex_stage < 1
+        || adapter_limits.max_storage_buffers_in_fragment_stage < 2
+    {
+        return Err(format!(
+            "adapter '{}' lacks fragment/vertex storage buffers (per_stage={}, vertex={}, fragment={})",
+            adapter_name,
+            adapter_limits.max_storage_buffers_per_shader_stage,
+            adapter_limits.max_storage_buffers_in_vertex_stage,
+            adapter_limits.max_storage_buffers_in_fragment_stage,
+        ));
+    }
+
+    let mut required_limits =
+        wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+    required_limits.max_storage_buffers_per_shader_stage = adapter_limits
+        .max_storage_buffers_per_shader_stage
+        .clamp(2, 4);
+    required_limits.max_storage_buffers_in_vertex_stage = adapter_limits
+        .max_storage_buffers_in_vertex_stage
+        .clamp(1, required_limits.max_storage_buffers_per_shader_stage);
+    required_limits.max_storage_buffers_in_fragment_stage = adapter_limits
+        .max_storage_buffers_in_fragment_stage
+        .clamp(2, required_limits.max_storage_buffers_per_shader_stage);
+    Ok(required_limits)
+}
+
+pub(crate) fn checked_grow_capacity(
+    need: usize,
+    elem_size: usize,
+    max_bytes: u64,
+) -> Option<(usize, u64)> {
+    let elem_u64 = u64::try_from(elem_size).ok()?;
+    if elem_u64 == 0 {
+        return None;
+    }
+    let min_bytes = u64::try_from(need).ok()?.checked_mul(elem_u64)?;
+    if min_bytes > max_bytes {
+        return None;
+    }
+    let max_elems = usize::try_from(max_bytes / elem_u64).unwrap_or(usize::MAX);
+    let grown = need
+        .checked_next_power_of_two()
+        .map_or(max_elems, |p| p.min(max_elems))
+        .max(need);
+    let bytes = u64::try_from(grown).ok()?.checked_mul(elem_u64)?;
+    (bytes <= max_bytes).then_some((grown, bytes))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuMode {
     Auto,
@@ -199,18 +258,7 @@ impl GpuRenderer {
         let (adapter, ainfo) = selected.ok_or(last_err)?;
 
         let adapter_limits = adapter.limits();
-        if adapter_limits.max_storage_buffers_per_shader_stage < 2 {
-            return Err(format!(
-                "adapter '{}' lacks fragment/vertex storage buffers ({})",
-                ainfo.name, adapter_limits.max_storage_buffers_per_shader_stage
-            ));
-        }
-
-        let mut required_limits =
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
-        required_limits.max_storage_buffers_per_shader_stage = adapter_limits
-            .max_storage_buffers_per_shader_stage
-            .clamp(2, 4);
+        let required_limits = build_required_limits(&adapter_limits, &ainfo.name)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("diting_gpu.device"),
@@ -468,23 +516,26 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        let quad_cap = 256usize;
+        let quad_cap = INITIAL_QUAD_CAP;
         let quad_buf = create_storage_buf(
             &device,
             "diting_gpu.quads",
-            quad_cap * size_of::<QuadInstance>(),
+            (quad_cap * size_of::<QuadInstance>()) as u64,
         );
-        let stop_cap = 256usize;
+        let stop_cap = INITIAL_STOP_CAP;
         let stop_buf = create_storage_buf(
             &device,
             "diting_gpu.stops",
-            stop_cap * size_of::<GpuGradientStop>(),
+            (stop_cap * size_of::<GpuGradientStop>()) as u64,
         );
         let quad_bg = create_quad_bg(&device, &quad_bgl, &vp_buf, &quad_buf, &stop_buf);
 
-        let tex_u_cap = 64usize;
-        let tex_u_buf =
-            create_dyn_uniform_buf(&device, "diting_gpu.tex_u", tex_u_cap * UNIFORM_ALIGN);
+        let tex_u_cap = INITIAL_TEX_U_CAP;
+        let tex_u_buf = create_dyn_uniform_buf(
+            &device,
+            "diting_gpu.tex_u",
+            (tex_u_cap * UNIFORM_ALIGN) as u64,
+        );
         let tex_u_bg = create_dyn_uniform_bg(
             &device,
             &tex_u_bgl,
@@ -492,9 +543,12 @@ impl GpuRenderer {
             size_of::<TexturedUniform>() as u64,
         );
 
-        let blur_u_cap = 16usize;
-        let blur_u_buf =
-            create_dyn_uniform_buf(&device, "diting_gpu.blur_u", blur_u_cap * UNIFORM_ALIGN);
+        let blur_u_cap = INITIAL_BLUR_U_CAP;
+        let blur_u_buf = create_dyn_uniform_buf(
+            &device,
+            "diting_gpu.blur_u",
+            (blur_u_cap * UNIFORM_ALIGN) as u64,
+        );
         let blur_u_bg = create_dyn_uniform_bg(
             &device,
             &blur_u_bgl,
@@ -502,11 +556,11 @@ impl GpuRenderer {
             size_of::<BlurUniform>() as u64,
         );
 
-        let downsample_u_cap = 16usize;
+        let downsample_u_cap = INITIAL_DOWNSAMPLE_U_CAP;
         let downsample_u_buf = create_dyn_uniform_buf(
             &device,
             "diting_gpu.downsample_u",
-            downsample_u_cap * UNIFORM_ALIGN,
+            (downsample_u_cap * UNIFORM_ALIGN) as u64,
         );
         let downsample_u_bg = create_dyn_uniform_bg(
             &device,
@@ -557,26 +611,43 @@ impl GpuRenderer {
         })
     }
 
-    pub(crate) fn ensure_quad_capacity(&mut self, quads: usize, stops: usize) {
+    pub(crate) fn ensure_quad_capacity(&mut self, quads: usize, stops: usize) -> bool {
         let need_q = quads.max(1);
         let need_s = stops.max(1);
+        let limits = self.device.limits();
+        let max_storage = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+
+        let next_q = if need_q > self.quad_cap {
+            let Some(grown) = checked_grow_capacity(need_q, size_of::<QuadInstance>(), max_storage)
+            else {
+                return false;
+            };
+            Some(grown)
+        } else {
+            None
+        };
+        let next_s = if need_s > self.stop_cap {
+            let Some(grown) =
+                checked_grow_capacity(need_s, size_of::<GpuGradientStop>(), max_storage)
+            else {
+                return false;
+            };
+            Some(grown)
+        } else {
+            None
+        };
+
         let mut rebuilt = false;
-        if need_q > self.quad_cap {
-            self.quad_cap = need_q.next_power_of_two();
-            self.quad_buf = create_storage_buf(
-                &self.device,
-                "diting_gpu.quads",
-                self.quad_cap * size_of::<QuadInstance>(),
-            );
+        if let Some((cap, bytes)) = next_q {
+            self.quad_cap = cap;
+            self.quad_buf = create_storage_buf(&self.device, "diting_gpu.quads", bytes);
             rebuilt = true;
         }
-        if need_s > self.stop_cap {
-            self.stop_cap = need_s.next_power_of_two();
-            self.stop_buf = create_storage_buf(
-                &self.device,
-                "diting_gpu.stops",
-                self.stop_cap * size_of::<GpuGradientStop>(),
-            );
+        if let Some((cap, bytes)) = next_s {
+            self.stop_cap = cap;
+            self.stop_buf = create_storage_buf(&self.device, "diting_gpu.stops", bytes);
             rebuilt = true;
         }
         if rebuilt {
@@ -588,16 +659,114 @@ impl GpuRenderer {
                 &self.stop_buf,
             );
         }
+        true
     }
 
-    pub(crate) fn ensure_tex_u_capacity(&mut self, draws: usize) {
+    pub(crate) fn ensure_tex_u_capacity(&mut self, draws: usize) -> bool {
         let need = draws.max(1);
         if need > self.tex_u_cap {
-            self.tex_u_cap = need.next_power_of_two();
+            let max_bytes = self
+                .device
+                .limits()
+                .max_buffer_size
+                .min(u64::from(u32::MAX));
+            let Some((cap, bytes)) = checked_grow_capacity(need, UNIFORM_ALIGN, max_bytes) else {
+                return false;
+            };
+            self.tex_u_cap = cap;
+            self.tex_u_buf = create_dyn_uniform_buf(&self.device, "diting_gpu.tex_u", bytes);
+            self.tex_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.tex_u_bgl,
+                &self.tex_u_buf,
+                size_of::<TexturedUniform>() as u64,
+            );
+        }
+        true
+    }
+
+    pub(crate) fn ensure_blur_u_capacity(&mut self, draws: usize) -> bool {
+        let need = draws.max(1);
+        if need > self.blur_u_cap {
+            let max_bytes = self
+                .device
+                .limits()
+                .max_buffer_size
+                .min(u64::from(u32::MAX));
+            let Some((cap, bytes)) = checked_grow_capacity(need, UNIFORM_ALIGN, max_bytes) else {
+                return false;
+            };
+            self.blur_u_cap = cap;
+            self.blur_u_buf = create_dyn_uniform_buf(&self.device, "diting_gpu.blur_u", bytes);
+            self.blur_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.blur_u_bgl,
+                &self.blur_u_buf,
+                size_of::<BlurUniform>() as u64,
+            );
+        }
+        true
+    }
+
+    pub(crate) fn ensure_downsample_u_capacity(&mut self, draws: usize) -> bool {
+        let need = draws.max(1);
+        if need > self.downsample_u_cap {
+            let max_bytes = self
+                .device
+                .limits()
+                .max_buffer_size
+                .min(u64::from(u32::MAX));
+            let Some((cap, bytes)) = checked_grow_capacity(need, UNIFORM_ALIGN, max_bytes) else {
+                return false;
+            };
+            self.downsample_u_cap = cap;
+            self.downsample_u_buf =
+                create_dyn_uniform_buf(&self.device, "diting_gpu.downsample_u", bytes);
+            self.downsample_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.downsample_u_bgl,
+                &self.downsample_u_buf,
+                size_of::<DownsampleUniform>() as u64,
+            );
+        }
+        true
+    }
+
+    pub(crate) fn shrink_transient_buffers(&mut self) {
+        let mut rebuilt_quad_bg = false;
+        if self.quad_cap > INITIAL_QUAD_CAP {
+            self.quad_cap = INITIAL_QUAD_CAP;
+            self.quad_buf = create_storage_buf(
+                &self.device,
+                "diting_gpu.quads",
+                (self.quad_cap * size_of::<QuadInstance>()) as u64,
+            );
+            rebuilt_quad_bg = true;
+        }
+        if self.stop_cap > INITIAL_STOP_CAP {
+            self.stop_cap = INITIAL_STOP_CAP;
+            self.stop_buf = create_storage_buf(
+                &self.device,
+                "diting_gpu.stops",
+                (self.stop_cap * size_of::<GpuGradientStop>()) as u64,
+            );
+            rebuilt_quad_bg = true;
+        }
+        if rebuilt_quad_bg {
+            self.quad_bg = create_quad_bg(
+                &self.device,
+                &self.quad_bgl,
+                &self.vp_buf,
+                &self.quad_buf,
+                &self.stop_buf,
+            );
+        }
+        if self.tex_u_cap > INITIAL_TEX_U_CAP {
+            self.tex_u_cap = INITIAL_TEX_U_CAP;
             self.tex_u_buf = create_dyn_uniform_buf(
                 &self.device,
                 "diting_gpu.tex_u",
-                self.tex_u_cap * UNIFORM_ALIGN,
+                (self.tex_u_cap * UNIFORM_ALIGN) as u64,
             );
             self.tex_u_bg = create_dyn_uniform_bg(
                 &self.device,
@@ -606,16 +775,12 @@ impl GpuRenderer {
                 size_of::<TexturedUniform>() as u64,
             );
         }
-    }
-
-    pub(crate) fn ensure_blur_u_capacity(&mut self, draws: usize) {
-        let need = draws.max(1);
-        if need > self.blur_u_cap {
-            self.blur_u_cap = need.next_power_of_two();
+        if self.blur_u_cap > INITIAL_BLUR_U_CAP {
+            self.blur_u_cap = INITIAL_BLUR_U_CAP;
             self.blur_u_buf = create_dyn_uniform_buf(
                 &self.device,
                 "diting_gpu.blur_u",
-                self.blur_u_cap * UNIFORM_ALIGN,
+                (self.blur_u_cap * UNIFORM_ALIGN) as u64,
             );
             self.blur_u_bg = create_dyn_uniform_bg(
                 &self.device,
@@ -624,16 +789,12 @@ impl GpuRenderer {
                 size_of::<BlurUniform>() as u64,
             );
         }
-    }
-
-    pub(crate) fn ensure_downsample_u_capacity(&mut self, draws: usize) {
-        let need = draws.max(1);
-        if need > self.downsample_u_cap {
-            self.downsample_u_cap = need.next_power_of_two();
+        if self.downsample_u_cap > INITIAL_DOWNSAMPLE_U_CAP {
+            self.downsample_u_cap = INITIAL_DOWNSAMPLE_U_CAP;
             self.downsample_u_buf = create_dyn_uniform_buf(
                 &self.device,
                 "diting_gpu.downsample_u",
-                self.downsample_u_cap * UNIFORM_ALIGN,
+                (self.downsample_u_cap * UNIFORM_ALIGN) as u64,
             );
             self.downsample_u_bg = create_dyn_uniform_bg(
                 &self.device,
@@ -642,6 +803,8 @@ impl GpuRenderer {
                 size_of::<DownsampleUniform>() as u64,
             );
         }
+        self.scratch_u8.clear();
+        self.scratch_u8.shrink_to_fit();
     }
 }
 
@@ -726,19 +889,19 @@ fn create_pipeline_with_format(
     })
 }
 
-fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: usize) -> wgpu::Buffer {
+fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (bytes.max(64)) as u64,
+        size: bytes.max(64),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
 
-fn create_dyn_uniform_buf(device: &wgpu::Device, label: &str, bytes: usize) -> wgpu::Buffer {
+fn create_dyn_uniform_buf(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (bytes.max(UNIFORM_ALIGN)) as u64,
+        size: bytes.max(UNIFORM_ALIGN as u64),
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -925,10 +1088,12 @@ pub(crate) fn clear_caches() {
         && let Some(r) = guard.renderer.as_mut()
     {
         // Only evict stateless caches (uploaded texture cache & scratch render
-        // targets). Live `surfaces` and `canvases` are session-owned VRAM
-        // backing stores released via `destroy_gpu_surface` / `canvas2d_destroy`.
+        // targets) and shrink oversized transient upload buffers. Live `surfaces`
+        // and `canvases` are session-owned VRAM backing stores released via
+        // `destroy_gpu_surface` / `canvas2d_destroy`.
         r.tex_cache.clear();
         r.targets.clear();
+        r.shrink_transient_buffers();
     }
 }
 

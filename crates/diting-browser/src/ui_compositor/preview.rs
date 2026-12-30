@@ -61,6 +61,12 @@ const MAX_SESSION_DIM: u32 = 4096;
 #[cfg(feature = "screenshot")]
 const MAX_PREVIEW_SESSIONS: usize = 16;
 #[cfg(feature = "screenshot")]
+pub(crate) const MAX_WS_PER_SESSION: usize = 2;
+#[cfg(feature = "screenshot")]
+pub(crate) const MAX_TOTAL_PREVIEW_WS: usize = 32;
+#[cfg(feature = "screenshot")]
+const PREVIEW_PATCH_CHANNEL_CAP: usize = 4;
+#[cfg(feature = "screenshot")]
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(120);
 #[cfg(feature = "screenshot")]
 const BINARY_HEADER_BYTES: usize = 24;
@@ -400,8 +406,17 @@ mod enabled {
         active_conns: usize,
     }
 
-    static UI_SESSIONS: LazyLock<Mutex<HashMap<String, PendingUiSession>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    struct PreviewSessionStore {
+        sessions: HashMap<String, PendingUiSession>,
+        total_ws: usize,
+    }
+
+    static UI_SESSIONS: LazyLock<Mutex<PreviewSessionStore>> = LazyLock::new(|| {
+        Mutex::new(PreviewSessionStore {
+            sessions: HashMap::new(),
+            total_ws: 0,
+        })
+    });
 
     fn evict_expired(map: &mut HashMap<String, PendingUiSession>) {
         let now = Instant::now();
@@ -511,11 +526,11 @@ mod enabled {
         };
 
         {
-            let mut guard = UI_SESSIONS
+            let mut store = UI_SESSIONS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            evict_expired(&mut guard);
-            if guard.len() >= MAX_PREVIEW_SESSIONS {
+            evict_expired(&mut store.sessions);
+            if store.sessions.len() >= MAX_PREVIEW_SESSIONS {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(json!({
@@ -527,7 +542,7 @@ mod enabled {
                 )
                     .into_response();
             }
-            guard.insert(
+            store.sessions.insert(
                 id.clone(),
                 PendingUiSession {
                     params,
@@ -551,33 +566,71 @@ mod enabled {
         (StatusCode::OK, Json(body)).into_response()
     }
 
+    enum WsAcquireError {
+        NotFound,
+        PerSessionLimit,
+        GlobalLimit,
+    }
+
     struct ActiveConnGuard {
-        session_id: String,
+        session_id: Option<String>,
     }
 
     impl ActiveConnGuard {
-        fn enter(session_id: String) -> Self {
-            let mut guard = UI_SESSIONS
+        fn try_acquire(session_id: &str) -> Result<(OpenParams, Self), WsAcquireError> {
+            let mut store = UI_SESSIONS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(&session_id) {
-                entry.active_conns = entry.active_conns.saturating_add(1);
-                entry.last_used_at = Instant::now();
+            evict_expired(&mut store.sessions);
+            if store.total_ws >= MAX_TOTAL_PREVIEW_WS {
+                if !store.sessions.contains_key(session_id) {
+                    return Err(WsAcquireError::NotFound);
+                }
+                return Err(WsAcquireError::GlobalLimit);
             }
-            Self { session_id }
+            let Some(entry) = store.sessions.get_mut(session_id) else {
+                return Err(WsAcquireError::NotFound);
+            };
+            if entry.active_conns >= MAX_WS_PER_SESSION {
+                return Err(WsAcquireError::PerSessionLimit);
+            }
+            entry.active_conns = entry.active_conns.saturating_add(1);
+            entry.last_used_at = Instant::now();
+            let params = entry.params.clone();
+            store.total_ws = store.total_ws.saturating_add(1);
+            Ok((
+                params,
+                Self {
+                    session_id: Some(session_id.to_string()),
+                },
+            ))
+        }
+
+        fn try_acquire_cli() -> Option<Self> {
+            let mut store = UI_SESSIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.total_ws >= MAX_TOTAL_PREVIEW_WS {
+                return None;
+            }
+            store.total_ws = store.total_ws.saturating_add(1);
+            Some(Self { session_id: None })
         }
     }
 
     impl Drop for ActiveConnGuard {
         fn drop(&mut self) {
-            let mut guard = UI_SESSIONS
+            let mut store = UI_SESSIONS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.get_mut(&self.session_id) {
+            store.total_ws = store.total_ws.saturating_sub(1);
+            if let Some(ref sid) = self.session_id
+                && let Some(entry) = store.sessions.get_mut(sid)
+            {
                 entry.active_conns = entry.active_conns.saturating_sub(1);
                 entry.last_used_at = Instant::now();
             }
-            evict_expired(&mut guard);
+            evict_expired(&mut store.sessions);
         }
     }
 
@@ -585,23 +638,42 @@ mod enabled {
         AxumPath(id): AxumPath<String>,
         ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     ) -> Response {
-        let params = {
-            let mut guard = UI_SESSIONS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            evict_expired(&mut guard);
-            guard.get(&id).map(|entry| entry.params.clone())
-        };
-
-        let Some(params) = params else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "error": format!("unknown or expired UI session '{id}'"),
-                    "error_kind": "not_found",
-                })),
-            )
-                .into_response();
+        let (params, conn_guard) = match ActiveConnGuard::try_acquire(&id) {
+            Ok(acquired) => acquired,
+            Err(WsAcquireError::NotFound) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": format!("unknown or expired UI session '{id}'"),
+                        "error_kind": "not_found",
+                    })),
+                )
+                    .into_response();
+            }
+            Err(WsAcquireError::PerSessionLimit) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!(
+                            "too many concurrent WebSocket connections for UI session '{id}' (cap {MAX_WS_PER_SESSION})"
+                        ),
+                        "error_kind": "too_many_requests",
+                    })),
+                )
+                    .into_response();
+            }
+            Err(WsAcquireError::GlobalLimit) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": format!(
+                            "too many concurrent /ui preview WebSocket connections (cap {MAX_TOTAL_PREVIEW_WS})"
+                        ),
+                        "error_kind": "too_many_requests",
+                    })),
+                )
+                    .into_response();
+            }
         };
 
         let ws = match ws {
@@ -611,15 +683,16 @@ mod enabled {
 
         ws.max_message_size(4 * 1024 * 1024)
             .on_upgrade(move |socket| async move {
-                let _conn_guard = ActiveConnGuard::enter(id);
+                let _conn_guard = conn_guard;
                 run_preview_ws(socket, params).await;
             })
     }
 
     async fn run_preview_ws(mut socket: WebSocket, params: OpenParams) {
         let session_id = params.session.clone();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
-        let (patch_tx, mut patch_rx) = mpsc::unbounded_channel::<FramePatch>();
+        let (event_tx, mut event_rx) =
+            mpsc::channel::<CompositorEvent>(super::super::EVENT_CHANNEL_CAP);
+        let (patch_tx, mut patch_rx) = mpsc::channel::<FramePatch>(PREVIEW_PATCH_CHANNEL_CAP);
 
         let handle = match SurfaceHandle::spawn_channel(params, event_tx, patch_tx) {
             Ok(h) => h,
@@ -654,12 +727,17 @@ mod enabled {
                                 },
                             };
                             let encode_dirty = patch.dirty;
-                            match diting::diting_layout::image::encode_png_rgba_fastest(
-                                encode_dirty.w,
-                                encode_dirty.h,
-                                &patch.rgba,
-                            ) {
-                                Ok(png_bytes) => {
+                            let rgba = patch.rgba;
+                            let encoded = tokio::task::spawn_blocking(move || {
+                                diting::diting_layout::image::encode_png_rgba_fastest(
+                                    encode_dirty.w,
+                                    encode_dirty.h,
+                                    &rgba,
+                                )
+                            })
+                            .await;
+                            match encoded {
+                                Ok(Ok(png_bytes)) => {
                                     let frame = encode_binary_frame(
                                         seq,
                                         if encode_dirty.w > 0 && encode_dirty.h > 0 {
@@ -674,11 +752,21 @@ mod enabled {
                                         break;
                                     }
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     let err_ev = CompositorEvent::Error {
                                         session: session_id.clone(),
                                         code: "load_error",
                                         message: format!("PNG frame encode failed: {err}"),
+                                    };
+                                    if let Ok(text) = serde_json::to_string(&err_ev) {
+                                        let _ = socket.send(Message::Text(text.into())).await;
+                                    }
+                                }
+                                Err(join_err) => {
+                                    let err_ev = CompositorEvent::Error {
+                                        session: session_id.clone(),
+                                        code: "load_error",
+                                        message: format!("PNG frame encode task failed: {join_err}"),
                                     };
                                     if let Ok(text) = serde_json::to_string(&err_ev) {
                                         let _ = socket.send(Message::Text(text.into())).await;
@@ -889,6 +977,13 @@ mod enabled {
                     true
                 }
             }
+            ClientCommand::FrameReleased { session, slot } => {
+                if target_ok(&session) {
+                    handle.send(SessionCmd::FrameReleased { slot })
+                } else {
+                    true
+                }
+            }
         }
     }
 
@@ -911,11 +1006,30 @@ mod enabled {
 
     async fn cli_ws_handler(
         State(st): State<Arc<LocalPreviewState>>,
-        ws: WebSocketUpgrade,
+        ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     ) -> Response {
+        let Some(conn_guard) = ActiveConnGuard::try_acquire_cli() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!(
+                        "too many concurrent /ui preview WebSocket connections (cap {MAX_TOTAL_PREVIEW_WS})"
+                    ),
+                    "error_kind": "too_many_requests",
+                })),
+            )
+                .into_response();
+        };
+        let ws = match ws {
+            Ok(upgrade) => upgrade,
+            Err(rejection) => return rejection.into_response(),
+        };
         let params = st.params.clone();
         ws.max_message_size(4 * 1024 * 1024)
-            .on_upgrade(move |socket| run_preview_ws(socket, params))
+            .on_upgrade(move |socket| async move {
+                let _conn_guard = conn_guard;
+                run_preview_ws(socket, params).await;
+            })
     }
 
     fn open_in_os_browser(url: &str) {

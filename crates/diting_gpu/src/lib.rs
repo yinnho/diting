@@ -249,6 +249,17 @@ pub fn canvas2d_destroy(canvas_id: u64) {
     let _ = context::with_renderer_if_initialized(|r| r.canvases.remove(canvas_id));
 }
 
+/// Pin a persistent VRAM surface so it is never evicted by the LRU pool budget
+/// (used for active Vulkan DMA-BUF swapchain surfaces).
+pub fn pin_gpu_surface(surface_id: GpuSurfaceId) {
+    let _ = context::with_renderer_if_initialized(|r| r.surfaces.pin(surface_id));
+}
+
+/// Remove the LRU eviction pin from a persistent VRAM surface.
+pub fn unpin_gpu_surface(surface_id: GpuSurfaceId) {
+    let _ = context::with_renderer_if_initialized(|r| r.surfaces.unpin(surface_id));
+}
+
 /// Release a persistent VRAM surface owned by a closed compositor session.
 pub fn destroy_gpu_surface(surface_id: GpuSurfaceId) {
     let _ = context::with_renderer_if_initialized(|r| r.surfaces.remove(surface_id));
@@ -315,9 +326,15 @@ pub fn vk_dmabuf_scroll_shift_upload_and_present(
 }
 
 /// Destroy an exported Vulkan DMA-BUF swapchain (frees its linear `VkImage`s
-/// and dedicated `VkDeviceMemory`).
+/// and dedicated `VkDeviceMemory`) and unpins its bound VRAM surface.
 pub fn vk_dmabuf_destroy(vk_id: VkDmaBufId) {
-    let _ = context::with_renderer_if_initialized(|r| r.vk_dmabufs.remove(vk_id));
+    let _ = context::with_renderer_if_initialized(|r| {
+        if let Some(sid) = r.vk_dmabufs.remove(vk_id)
+            && !r.vk_dmabufs.is_surface_bound(sid)
+        {
+            r.surfaces.unpin(sid);
+        }
+    });
 }
 
 /// Release cached GPU textures, persistent surfaces, and offscreen render targets.

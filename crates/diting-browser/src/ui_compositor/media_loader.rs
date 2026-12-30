@@ -13,7 +13,7 @@
 //!   thread-safe LRU cache (default 48 MiB RGBA8).
 //! - Zero `unsafe` (R3).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,17 @@ pub(crate) const MAX_MEDIA_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Default decoded RGBA8 memory budget for a session's media LRU cache (48 MiB).
 pub(crate) const DEFAULT_MEDIA_LRU_BYTES: usize = 48 * 1024 * 1024;
+
+/// Maximum per-session aggregate RGBA8 bytes retained in `JsState::canvas_images`
+/// across predecoded images (48 MiB).
+pub(crate) const MAX_SESSION_CANVAS_IMAGE_BYTES: usize = 48 * 1024 * 1024;
+
+/// Maximum number of predecoded `<img>` entries retained in `JsState::canvas_images`.
+pub(crate) const MAX_SESSION_CANVAS_IMAGE_ENTRIES: usize = 256;
+
+/// Maximum decoded pixel count accepted for a single `data:` or unscaled image
+/// (16 MP = 64 MiB ceiling, further clamped by the session's byte budget).
+pub(crate) const MAX_DATA_URL_DECODE_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Maximum target resize side accepted from `?w=` / `?h=` query parameters.
 const MAX_RESIZE_DIM: u32 = 4096;
@@ -210,6 +221,8 @@ pub(crate) struct SessionMediaTestStats {
     pub cache_misses: u64,
     pub cached_entries: usize,
     pub cached_bytes: usize,
+    pub canvas_images_bytes: usize,
+    pub canvas_images_entries: usize,
     pub watchdog_fired_total: u64,
 }
 
@@ -253,6 +266,7 @@ enum DecodeJob {
 enum BoundNodeState {
     Pending(String),
     Applied(String),
+    Evicted(String),
 }
 
 /// Per-session coordinator for asynchronous background decoding of local
@@ -260,6 +274,9 @@ enum BoundNodeState {
 pub(crate) struct MediaLoader {
     allowed_roots: Arc<Vec<PathBuf>>,
     cache: Arc<Mutex<MediaLruCache>>,
+    canvas_image_budget_bytes: usize,
+    max_single_image_bytes: usize,
+    canvas_image_order: VecDeque<NodeId>,
     worker_sem: Arc<Semaphore>,
     ready_tx: mpsc::UnboundedSender<DecodedMediaItem>,
     ready_rx: mpsc::UnboundedReceiver<DecodedMediaItem>,
@@ -269,11 +286,21 @@ pub(crate) struct MediaLoader {
 }
 
 impl MediaLoader {
-    pub(crate) fn new(allowed_roots: Vec<PathBuf>, max_cache_bytes: usize) -> Self {
+    pub(crate) fn new(
+        allowed_roots: Vec<PathBuf>,
+        max_cache_bytes: usize,
+        max_canvas_bytes: usize,
+    ) -> Self {
+        let cache_cap = max_cache_bytes.min(DEFAULT_MEDIA_LRU_BYTES);
+        let canvas_cap = max_canvas_bytes.min(MAX_SESSION_CANVAS_IMAGE_BYTES);
+        let single_cap = cache_cap.min(canvas_cap);
         let (ready_tx, ready_rx) = mpsc::unbounded_channel();
         Self {
             allowed_roots: Arc::new(allowed_roots),
-            cache: Arc::new(Mutex::new(MediaLruCache::new(max_cache_bytes))),
+            cache: Arc::new(Mutex::new(MediaLruCache::new(cache_cap))),
+            canvas_image_budget_bytes: canvas_cap,
+            max_single_image_bytes: single_cap,
+            canvas_image_order: VecDeque::new(),
             worker_sem: Arc::new(Semaphore::new(MAX_BG_DECODE_WORKERS)),
             ready_tx,
             ready_rx,
@@ -293,6 +320,7 @@ impl MediaLoader {
         self.bound_nodes.clear();
         self.inflight.clear();
         self.failed_srcs.clear();
+        self.canvas_image_order.clear();
         while self.ready_rx.try_recv().is_ok() {}
     }
 
@@ -312,7 +340,9 @@ impl MediaLoader {
         let mut to_prune = Vec::new();
         self.bound_nodes.retain(|&nid, state| {
             let bound_src = match state {
-                BoundNodeState::Pending(s) | BoundNodeState::Applied(s) => s,
+                BoundNodeState::Pending(s)
+                | BoundNodeState::Applied(s)
+                | BoundNodeState::Evicted(s) => s,
             };
             let matches = current_map.get(&nid).is_some_and(|cur| cur == bound_src);
             if !matches {
@@ -330,6 +360,8 @@ impl MediaLoader {
         let pruned = if to_prune.is_empty() {
             false
         } else {
+            self.canvas_image_order
+                .retain(|id| !to_prune.contains(&id.0));
             prune_predecoded_images(page, &to_prune)
         };
 
@@ -373,9 +405,34 @@ impl MediaLoader {
         let injected = if immediate_injects.is_empty() {
             false
         } else {
-            inject_predecoded_images(page, immediate_injects)
+            self.inject_and_track(page, immediate_injects)
         };
         pruned || injected
+    }
+
+    fn inject_and_track(
+        &mut self,
+        page: &crate::page::Page,
+        entries: Vec<(u32, DecodedImage)>,
+    ) -> bool {
+        let (changed, evicted, refused) = inject_predecoded_images(
+            page,
+            entries,
+            &mut self.canvas_image_order,
+            self.canvas_image_budget_bytes,
+            MAX_SESSION_CANVAS_IMAGE_ENTRIES,
+        );
+        for nid in evicted {
+            if let Some(BoundNodeState::Applied(src)) = self.bound_nodes.remove(&nid.0) {
+                self.bound_nodes.insert(nid.0, BoundNodeState::Evicted(src));
+            }
+        }
+        for nid in refused {
+            if let Some(BoundNodeState::Applied(src)) = self.bound_nodes.remove(&nid.0) {
+                self.failed_srcs.insert(nid.0, src);
+            }
+        }
+        changed
     }
 
     /// Await the next completed background decode and coalesce any additional
@@ -430,27 +487,54 @@ impl MediaLoader {
         if to_inject.is_empty() {
             false
         } else {
-            inject_predecoded_images(page, to_inject)
+            self.inject_and_track(page, to_inject)
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn test_stats(&self, watchdog_fired_total: u64) -> SessionMediaTestStats {
+    pub(crate) fn test_stats(
+        &self,
+        page: &crate::page::Page,
+        watchdog_fired_total: u64,
+    ) -> SessionMediaTestStats {
         let guard = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (canvas_images_bytes, canvas_images_entries) = page
+            .inner
+            .with_js_state(|st| {
+                let map = st.canvas_images.borrow();
+                (map_resident_bytes(&map), map.len())
+            })
+            .unwrap_or((0, 0));
         SessionMediaTestStats {
             cache_hits: guard.hits(),
             cache_misses: guard.misses(),
             cached_entries: guard.len(),
             cached_bytes: guard.total_bytes(),
+            canvas_images_bytes,
+            canvas_images_entries,
             watchdog_fired_total,
         }
     }
 
     fn prepare_decode_job(&self, src: &str) -> Option<(MediaCacheKey, DecodeJob)> {
         if has_scheme_prefix(src, "data:") {
+            if let Some((w, h)) = diting::diting_layout::image::decode_data_url_dimensions(src) {
+                let pixels = u64::from(w).saturating_mul(u64::from(h));
+                let rgba_bytes = pixels.saturating_mul(4);
+                if pixels == 0
+                    || pixels > MAX_DATA_URL_DECODE_PIXELS
+                    || rgba_bytes > self.max_single_image_bytes as u64
+                {
+                    tracing::warn!(
+                        "ui_compositor: rejecting oversized data: image ({w}x{h} = {rgba_bytes} B > cap {} B)",
+                        self.max_single_image_bytes
+                    );
+                    return None;
+                }
+            }
             let key = data_url_cache_key(src);
             return Some((key, DecodeJob::DataUrl(src.to_string())));
         }
@@ -483,14 +567,16 @@ impl MediaLoader {
         let sem = Arc::clone(&self.worker_sem);
         let cache = Arc::clone(&self.cache);
         let tx = self.ready_tx.clone();
+        let max_image_bytes = self.max_single_image_bytes;
         tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
-            let decoded = tokio::task::spawn_blocking(move || decode_job_blocking(job))
-                .await
-                .ok()
-                .flatten();
+            let decoded =
+                tokio::task::spawn_blocking(move || decode_job_blocking(job, max_image_bytes))
+                    .await
+                    .ok()
+                    .flatten();
             if let Some(ref img) = decoded
                 && let Ok(mut guard) = cache.lock()
             {
@@ -729,7 +815,46 @@ pub(crate) fn resolve_sandboxed_media_path(
     Ok((canonical, mtime_nanos, len))
 }
 
-fn decode_job_blocking(job: DecodeJob) -> Option<DecodedImage> {
+/// Decode a `data:` image URL while enforcing both header-level pixel limits
+/// (before allocating RGBA memory) and post-decode RGBA byte limits.
+pub(crate) fn decode_data_url_within_budget(url: &str, max_bytes: usize) -> Option<DecodedImage> {
+    let cap_bytes = max_bytes.min(MAX_SESSION_CANVAS_IMAGE_BYTES);
+    if cap_bytes == 0 {
+        return None;
+    }
+    if let Some((w, h)) = diting::diting_layout::image::decode_data_url_dimensions(url) {
+        let pixels = u64::from(w).saturating_mul(u64::from(h));
+        let rgba_bytes = pixels.saturating_mul(4);
+        if pixels == 0 || pixels > MAX_DATA_URL_DECODE_PIXELS || rgba_bytes > cap_bytes as u64 {
+            tracing::warn!(
+                "ui_compositor: rejecting oversized data: image ({w}x{h} = {rgba_bytes} B > cap {cap_bytes} B)"
+            );
+            return None;
+        }
+    }
+    let img = diting::diting_layout::image::decode_data_url(url)?;
+    let pixels = u64::from(img.width).saturating_mul(u64::from(img.height));
+    if pixels == 0
+        || pixels > MAX_DATA_URL_DECODE_PIXELS
+        || img.rgba.is_empty()
+        || img.rgba.len() > cap_bytes
+    {
+        tracing::warn!(
+            "ui_compositor: rejecting oversized decoded data: image ({}x{}, {} B > cap {cap_bytes} B)",
+            img.width,
+            img.height,
+            img.rgba.len()
+        );
+        return None;
+    }
+    Some(img)
+}
+
+fn decode_job_blocking(job: DecodeJob, max_image_bytes: usize) -> Option<DecodedImage> {
+    let cap_bytes = max_image_bytes.min(MAX_SESSION_CANVAS_IMAGE_BYTES);
+    if cap_bytes == 0 {
+        return None;
+    }
     match job {
         DecodeJob::LocalFile {
             canonical_path,
@@ -748,10 +873,29 @@ fn decode_job_blocking(job: DecodeJob) -> Option<DecodedImage> {
             if bytes.is_empty() || (bytes.len() as u64) > MAX_MEDIA_FILE_BYTES {
                 return None;
             }
+            if let Some((w, h)) = diting::diting_layout::image::decode_image_dimensions(&bytes) {
+                let pixels = u64::from(w).saturating_mul(u64::from(h));
+                let limit_px = if width.is_some() || height.is_some() {
+                    MAX_RESIZE_PIXELS
+                } else {
+                    MAX_DATA_URL_DECODE_PIXELS.min((cap_bytes / 4) as u64)
+                };
+                if pixels == 0 || pixels > limit_px {
+                    tracing::warn!(
+                        "ui_compositor: rejecting oversized local image '{}' ({w}x{h})",
+                        canonical_path.display()
+                    );
+                    return None;
+                }
+            }
             let decoded = diting::diting_layout::image::decode_bytes(&bytes)?;
-            Some(resize_and_crop_rgba(decoded, width, height, fit))
+            let out = resize_and_crop_rgba(decoded, width, height, fit);
+            if out.rgba.is_empty() || out.rgba.len() > cap_bytes {
+                return None;
+            }
+            Some(out)
         }
-        DecodeJob::DataUrl(url) => diting::diting_layout::image::decode_data_url(&url),
+        DecodeJob::DataUrl(url) => decode_data_url_within_budget(&url, cap_bytes),
     }
 }
 
@@ -1020,37 +1164,155 @@ fn walk_img_sources(
     }
 }
 
-fn inject_predecoded_images(page: &crate::page::Page, entries: Vec<(u32, DecodedImage)>) -> bool {
+/// Compute unique resident RGBA8 bytes currently stored in a `canvas_images`
+/// map (deduplicating shared `Arc<Vec<u8>>` pixel buffers).
+pub(crate) fn map_resident_bytes(map: &HashMap<NodeId, DecodedImage>) -> usize {
+    let mut seen: HashSet<*const Vec<u8>> = HashSet::with_capacity(map.len());
+    let mut total = 0usize;
+    for img in map.values() {
+        let len = img.rgba.len();
+        if len == 0 {
+            continue;
+        }
+        if seen.insert(Arc::as_ptr(&img.rgba)) {
+            total = total.saturating_add(len);
+        }
+    }
+    total
+}
+
+/// Unique resident RGBA8 pixel bytes currently held in `JsState::canvas_images`
+/// for `page` (used by `SurfaceSession::check_oom()`).
+pub(crate) fn canvas_images_resident_bytes(page: &crate::page::Page) -> usize {
+    page.inner
+        .with_js_state(|st| map_resident_bytes(&st.canvas_images.borrow()))
+        .unwrap_or(0)
+}
+
+fn projected_bytes_with(
+    map: &HashMap<NodeId, DecodedImage>,
+    replacing: NodeId,
+    incoming: &DecodedImage,
+) -> usize {
+    let mut seen: HashSet<*const Vec<u8>> = HashSet::with_capacity(map.len() + 1);
+    let mut total = 0usize;
+    for (&k, v) in map {
+        if k == replacing {
+            continue;
+        }
+        let len = v.rgba.len();
+        if len > 0 && seen.insert(Arc::as_ptr(&v.rgba)) {
+            total = total.saturating_add(len);
+        }
+    }
+    let inc_len = incoming.rgba.len();
+    if inc_len > 0 && seen.insert(Arc::as_ptr(&incoming.rgba)) {
+        total = total.saturating_add(inc_len);
+    }
+    total
+}
+
+/// Insert predecoded images into `map` while strictly enforcing `max_bytes` and
+/// `max_entries`, evicting oldest `MediaLoader`-managed entries in FIFO/LRU
+/// `order` first and refusing entries that still cannot fit.
+pub(crate) fn insert_canvas_images_bounded(
+    map: &mut HashMap<NodeId, DecodedImage>,
+    order: &mut VecDeque<NodeId>,
+    entries: Vec<(NodeId, DecodedImage)>,
+    max_bytes: usize,
+    max_entries: usize,
+) -> (bool, Vec<NodeId>, Vec<NodeId>) {
+    order.retain(|id| map.contains_key(id));
+    let mut changed = false;
+    let mut evicted = Vec::new();
+    let mut refused = Vec::new();
+
+    for (nid, img) in entries {
+        if img.rgba.len() > max_bytes || max_entries == 0 {
+            refused.push(nid);
+            continue;
+        }
+        if map
+            .get(&nid)
+            .is_some_and(|prev| prev.content_id() == img.content_id())
+        {
+            if let Some(pos) = order.iter().position(|&id| id == nid) {
+                order.remove(pos);
+            }
+            order.push_back(nid);
+            continue;
+        }
+        if let Some(pos) = order.iter().position(|&id| id == nid) {
+            order.remove(pos);
+        }
+
+        loop {
+            let proj_entries = if map.contains_key(&nid) {
+                map.len()
+            } else {
+                map.len().saturating_add(1)
+            };
+            let proj_bytes = projected_bytes_with(map, nid, &img);
+            if proj_entries <= max_entries && proj_bytes <= max_bytes {
+                break;
+            }
+            let Some(old_nid) = order.pop_front() else {
+                break;
+            };
+            if old_nid != nid && map.remove(&old_nid).is_some() {
+                evicted.push(old_nid);
+                changed = true;
+            }
+        }
+
+        let proj_entries = if map.contains_key(&nid) {
+            map.len()
+        } else {
+            map.len().saturating_add(1)
+        };
+        let proj_bytes = projected_bytes_with(map, nid, &img);
+        if proj_entries <= max_entries && proj_bytes <= max_bytes {
+            map.insert(nid, img);
+            order.push_back(nid);
+            changed = true;
+        } else {
+            refused.push(nid);
+        }
+    }
+    (changed, evicted, refused)
+}
+
+fn inject_predecoded_images(
+    page: &crate::page::Page,
+    entries: Vec<(u32, DecodedImage)>,
+    order: &mut VecDeque<NodeId>,
+    max_bytes: usize,
+    max_entries: usize,
+) -> (bool, Vec<NodeId>, Vec<NodeId>) {
     page.inner
         .with_js_state(|st| {
-            let mut changed = false;
-            {
-                let mut map = st.canvas_images.borrow_mut();
-                for (raw_nid, img) in entries {
+            let live_entries: Vec<(NodeId, DecodedImage)> = entries
+                .into_iter()
+                .filter_map(|(raw_nid, img)| {
                     let nid = NodeId::new(raw_nid);
                     let live = st
                         .dom
                         .as_ref()
                         .is_none_or(|dom| dom.with_node(nid, |_| ()).is_some());
-                    if !live {
-                        continue;
-                    }
-                    let same = map
-                        .get(&nid)
-                        .is_some_and(|prev| prev.content_id() == img.content_id());
-                    if !same {
-                        map.insert(nid, img);
-                        changed = true;
-                    }
-                }
-            }
+                    live.then_some((nid, img))
+                })
+                .collect();
+            let (changed, evicted, refused) = {
+                let mut map = st.canvas_images.borrow_mut();
+                insert_canvas_images_bounded(&mut map, order, live_entries, max_bytes, max_entries)
+            };
             if changed {
                 st.release_layout_run_quiet();
                 st.layout_rev.set(st.layout_rev.get().wrapping_add(1));
             }
-            changed
+            (changed, evicted, refused)
         })
-        .unwrap_or(false)
+        .unwrap_or((false, Vec::new(), Vec::new()))
 }
 
 fn prune_predecoded_images(page: &crate::page::Page, nids: &[u32]) -> bool {

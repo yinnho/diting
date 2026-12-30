@@ -588,6 +588,40 @@ pub(crate) fn try_defer_path_op(
     false
 }
 
+fn map_rect_f32(
+    m: [f64; 6],
+    x: f64,
+    y: f64,
+    rw: f64,
+    rh: f64,
+) -> Option<([f32; 4], Option<[f32; 6]>)> {
+    let (r, xf) = if m[1] == 0.0 && m[2] == 0.0 {
+        let (x0, x1) = (m[0] * x + m[4], m[0] * (x + rw) + m[4]);
+        let (y0, y1) = (m[3] * y + m[5], m[3] * (y + rh) + m[5]);
+        (
+            [
+                x0.min(x1) as f32,
+                y0.min(y1) as f32,
+                (x1 - x0).abs() as f32,
+                (y1 - y0).abs() as f32,
+            ],
+            None,
+        )
+    } else {
+        let (rx, rw) = if rw < 0.0 { (x + rw, -rw) } else { (x, rw) };
+        let (ry, rh) = if rh < 0.0 { (y + rh, -rh) } else { (y, rh) };
+        (
+            [rx as f32, ry as f32, rw as f32, rh as f32],
+            mat_to_opt_f32(m),
+        )
+    };
+    let ok = r.iter().all(|v| v.is_finite())
+        && r[2] > 0.0
+        && r[3] > 0.0
+        && xf.is_none_or(|a| a.iter().all(|v| v.is_finite()));
+    ok.then_some((r, xf))
+}
+
 fn push_op_and_maybe_flush(id: u64, op: Canvas2dGpuOp, re_activate_full_overwrite: bool) -> bool {
     let Some(host) = gpu_host() else {
         return false;
@@ -672,28 +706,8 @@ pub(crate) fn try_gpu_fill_rect(
     }
     let w = prop_i32(scope, st, "w").unwrap_or(0) as f64;
     let h = prop_i32(scope, st, "h").unwrap_or(0) as f64;
-    let (fx, fy, fw, fh, xf) = if m[1] == 0.0 && m[2] == 0.0 {
-        let x0 = m[0] * x + m[4];
-        let x1 = m[0] * (x + rw) + m[4];
-        let y0 = m[3] * y + m[5];
-        let y1 = m[3] * (y + rh) + m[5];
-        (
-            x0.min(x1) as f32,
-            y0.min(y1) as f32,
-            (x1 - x0).abs() as f32,
-            (y1 - y0).abs() as f32,
-            None,
-        )
-    } else {
-        let (rx, rw) = if rw < 0.0 { (x + rw, -rw) } else { (x, rw) };
-        let (ry, rh) = if rh < 0.0 { (y + rh, -rh) } else { (y, rh) };
-        (
-            rx as f32,
-            ry as f32,
-            rw as f32,
-            rh as f32,
-            mat_to_opt_f32(m),
-        )
+    let Some(([fx, fy, fw, fh], xf)) = map_rect_f32(m, x, y, rw, rh) else {
+        return false;
     };
     let full_opaque = xf.is_none()
         && color[3] == 255
@@ -742,14 +756,9 @@ pub(crate) fn try_gpu_clear_rect(
     }
     let w = prop_i32(scope, st, "w").unwrap_or(0) as f64;
     let h = prop_i32(scope, st, "h").unwrap_or(0) as f64;
-    let x0 = m[0] * x + m[4];
-    let x1 = m[0] * (x + rw) + m[4];
-    let y0 = m[3] * y + m[5];
-    let y1 = m[3] * (y + rh) + m[5];
-    let fx = x0.min(x1) as f32;
-    let fy = y0.min(y1) as f32;
-    let fw = (x1 - x0).abs() as f32;
-    let fh = (y1 - y0).abs() as f32;
+    let Some(([fx, fy, fw, fh], _)) = map_rect_f32(m, x, y, rw, rh) else {
+        return false;
+    };
     let full_clear = fx <= 0.0 && fy <= 0.0 && f64::from(fx + fw) >= w && f64::from(fy + fh) >= h;
     let op = if full_clear {
         Canvas2dGpuOp::ClearAll
@@ -798,19 +807,21 @@ pub(crate) fn try_gpu_stroke_rect(
     if color[3] == 0 {
         return true;
     }
-    let x0 = m[0] * x + m[4];
-    let x1 = m[0] * (x + rw) + m[4];
-    let y0 = m[3] * y + m[5];
-    let y1 = m[3] * (y + rh) + m[5];
-    let scale = ((m[0].abs() + m[3].abs()) * 0.5).max(1e-3);
+    let Some(([fx, fy, fw, fh], _)) = map_rect_f32(m, x, y, rw, rh) else {
+        return false;
+    };
+    let flw = (lw * ((m[0].abs() + m[3].abs()) * 0.5).max(1e-3)) as f32;
+    if !flw.is_finite() || flw <= 0.0 {
+        return false;
+    }
     if push_op_and_maybe_flush(
         id,
         Canvas2dGpuOp::StrokeRect {
-            x: x0.min(x1) as f32,
-            y: y0.min(y1) as f32,
-            w: (x1 - x0).abs() as f32,
-            h: (y1 - y0).abs() as f32,
-            line_width: (lw * scale) as f32,
+            x: fx,
+            y: fy,
+            w: fw,
+            h: fh,
+            line_width: flw,
             color,
             xf: None,
         },
@@ -857,57 +868,50 @@ pub(crate) fn try_gpu_fill_fast_path(
     let op = match shape {
         FastPathShape::Empty => return true,
         FastPathShape::Ellipse { cx, cy, rx, ry } => {
-            if m[1] == 0.0 && m[2] == 0.0 {
-                let srx = (rx * m[0].abs()) as f32;
-                let sry = (ry * m[3].abs()) as f32;
-                let scx = (m[0] * cx + m[4]) as f32;
-                let scy = (m[3] * cy + m[5]) as f32;
-                Canvas2dGpuOp::FillRounded {
-                    x: scx - srx,
-                    y: scy - sry,
-                    w: srx * 2.0,
-                    h: sry * 2.0,
-                    rx: srx,
-                    ry: sry,
-                    color,
-                    xf: None,
-                }
+            let (fx, fy, fw, fh, erx, ery, xf) = if m[1] == 0.0 && m[2] == 0.0 {
+                let (srx, sry) = ((rx * m[0].abs()) as f32, (ry * m[3].abs()) as f32);
+                let (scx, scy) = ((m[0] * cx + m[4]) as f32, (m[3] * cy + m[5]) as f32);
+                (scx - srx, scy - sry, srx * 2.0, sry * 2.0, srx, sry, None)
             } else {
-                Canvas2dGpuOp::FillRounded {
-                    x: (cx - rx) as f32,
-                    y: (cy - ry) as f32,
-                    w: (rx * 2.0) as f32,
-                    h: (ry * 2.0) as f32,
-                    rx: rx as f32,
-                    ry: ry as f32,
-                    color,
-                    xf: mat_to_opt_f32(m),
-                }
+                (
+                    (cx - rx) as f32,
+                    (cy - ry) as f32,
+                    (rx * 2.0) as f32,
+                    (ry * 2.0) as f32,
+                    rx as f32,
+                    ry as f32,
+                    mat_to_opt_f32(m),
+                )
+            };
+            if ![fx, fy, fw, fh, erx, ery].iter().all(|v| v.is_finite())
+                || fw <= 0.0
+                || fh <= 0.0
+                || xf.is_some_and(|a| !a.iter().all(|v| v.is_finite()))
+            {
+                return false;
+            }
+            Canvas2dGpuOp::FillRounded {
+                x: fx,
+                y: fy,
+                w: fw,
+                h: fh,
+                rx: erx,
+                ry: ery,
+                color,
+                xf,
             }
         }
         FastPathShape::Rect { x, y, w, h } => {
-            if m[1] == 0.0 && m[2] == 0.0 {
-                let x0 = m[0] * x + m[4];
-                let x1 = m[0] * (x + w) + m[4];
-                let y0 = m[3] * y + m[5];
-                let y1 = m[3] * (y + h) + m[5];
-                Canvas2dGpuOp::FillRect {
-                    x: x0.min(x1) as f32,
-                    y: y0.min(y1) as f32,
-                    w: (x1 - x0).abs() as f32,
-                    h: (y1 - y0).abs() as f32,
-                    color,
-                    xf: None,
-                }
-            } else {
-                Canvas2dGpuOp::FillRect {
-                    x: x as f32,
-                    y: y as f32,
-                    w: w as f32,
-                    h: h as f32,
-                    color,
-                    xf: mat_to_opt_f32(m),
-                }
+            let Some(([fx, fy, fw, fh], xf)) = map_rect_f32(m, x, y, w, h) else {
+                return false;
+            };
+            Canvas2dGpuOp::FillRect {
+                x: fx,
+                y: fy,
+                w: fw,
+                h: fh,
+                color,
+                xf,
             }
         }
     };

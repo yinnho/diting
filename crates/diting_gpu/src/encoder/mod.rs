@@ -35,11 +35,11 @@ const HALF_RES_BLUR_MIN_SIGMA: f32 = 8.0;
 pub(super) enum DrawOp {
     Quads(Range<u32>),
     Textured {
-        key: TexKey,
+        bind_group: wgpu::BindGroup,
         u_idx: usize,
     },
     GpuCanvas {
-        canvas_id: u64,
+        bind_group: wgpu::BindGroup,
         u_idx: usize,
     },
     BackdropBlur {
@@ -369,13 +369,19 @@ pub(super) fn compile_band_into(
                 }
             }
             PaintItem::BackdropFilter { rect, radii, blur } => {
-                if cur_xf.is_some()
-                    || !blur.is_finite()
+                if !blur.is_finite()
                     || *blur <= 0.0
+                    || !rect.x.is_finite()
+                    || !rect.y.is_finite()
+                    || !rect.width.is_finite()
+                    || !rect.height.is_finite()
                     || rect.width <= 0.0
                     || rect.height <= 0.0
                 {
                     continue;
+                }
+                if cur_xf.is_some() {
+                    return None;
                 }
                 let sigma = blur.min(MAX_SHADOW_BLUR);
                 let pad = (sigma * 3.0).ceil();
@@ -516,8 +522,9 @@ pub(super) fn compile_band_into(
                     ])
                 };
                 if let Some(gpu_cid) = image.gpu_canvas_id() {
-                    // Zero-copy VRAM canvas binding: verify texture exists before queuing draw.
-                    renderer.canvases.get(gpu_cid)?;
+                    // Zero-copy VRAM canvas binding: clone the initialized
+                    // BindGroup now so subsequent evictions never break draws.
+                    let bind_group = renderer.canvases.get_bind_group(gpu_cid)?;
                     if let Some(u) = build_textured_uniform(
                         paint_rect,
                         alpha.clamp(0.0, 1.0),
@@ -532,14 +539,11 @@ pub(super) fn compile_band_into(
                     ) {
                         let u_idx = arena.tex_uniforms.len();
                         arena.tex_uniforms.push(u);
-                        ops.push(DrawOp::GpuCanvas {
-                            canvas_id: gpu_cid,
-                            u_idx,
-                        });
+                        ops.push(DrawOp::GpuCanvas { bind_group, u_idx });
                     }
                     continue;
                 }
-                let key = renderer.tex_cache.ensure_decoded_image(
+                let bind_group = renderer.tex_cache.ensure_decoded_image(
                     &renderer.device,
                     &renderer.queue,
                     &renderer.tex_sample_bgl,
@@ -560,7 +564,7 @@ pub(super) fn compile_band_into(
                 ) {
                     let u_idx = arena.tex_uniforms.len();
                     arena.tex_uniforms.push(u);
-                    ops.push(DrawOp::Textured { key, u_idx });
+                    ops.push(DrawOp::Textured { bind_group, u_idx });
                 }
             }
             PaintItem::Svg {
@@ -590,7 +594,9 @@ pub(super) fn compile_band_into(
                     width: tw,
                     height: th,
                 };
-                if !renderer.tex_cache.contains(key) {
+                let bind_group = if let Some(bg) = renderer.tex_cache.get_bind_group(key) {
+                    bg
+                } else {
                     let mut tile = Canvas::new_transparent(tw as usize, th as usize);
                     let local_r = Rect {
                         x: 0.0,
@@ -610,8 +616,8 @@ pub(super) fn compile_band_into(
                         tw,
                         th,
                         &tile.data,
-                    )?;
-                }
+                    )?
+                };
                 let draw_rect = Rect {
                     x: rect.x,
                     y: rect.y,
@@ -632,7 +638,7 @@ pub(super) fn compile_band_into(
                 ) {
                     let u_idx = arena.tex_uniforms.len();
                     arena.tex_uniforms.push(u);
-                    ops.push(DrawOp::Textured { key, u_idx });
+                    ops.push(DrawOp::Textured { bind_group, u_idx });
                 }
             }
             PaintItem::Text {
@@ -680,7 +686,9 @@ pub(super) fn compile_band_into(
                     width: tw,
                     height: th,
                 };
-                if !renderer.tex_cache.contains(key) {
+                let bind_group = if let Some(bg) = renderer.tex_cache.get_bind_group(key) {
+                    bg
+                } else {
                     let mut tile = Canvas::new_transparent(tw as usize, th as usize);
                     execute_band(std::slice::from_ref(item), fonts, &mut tile, b[0], b[1]);
                     renderer.tex_cache.ensure_tile(
@@ -692,8 +700,8 @@ pub(super) fn compile_band_into(
                         tw,
                         th,
                         &tile.data,
-                    )?;
-                }
+                    )?
+                };
                 let draw_rect = Rect {
                     x: b[0],
                     y: b[1],
@@ -714,7 +722,7 @@ pub(super) fn compile_band_into(
                 ) {
                     let u_idx = arena.tex_uniforms.len();
                     arena.tex_uniforms.push(u);
-                    ops.push(DrawOp::Textured { key, u_idx });
+                    ops.push(DrawOp::Textured { bind_group, u_idx });
                 }
             }
             PaintItem::Replaced { rect, .. } => {
@@ -750,7 +758,9 @@ pub(super) fn compile_band_into(
                     width: tw,
                     height: th,
                 };
-                if !renderer.tex_cache.contains(key) {
+                let bind_group = if let Some(bg) = renderer.tex_cache.get_bind_group(key) {
+                    bg
+                } else {
                     let mut tile = Canvas::new_transparent(tw as usize, th as usize);
                     execute_band(std::slice::from_ref(item), fonts, &mut tile, b[0], b[1]);
                     renderer.tex_cache.ensure_tile(
@@ -762,8 +772,8 @@ pub(super) fn compile_band_into(
                         tw,
                         th,
                         &tile.data,
-                    )?;
-                }
+                    )?
+                };
                 let draw_rect = Rect {
                     x: b[0],
                     y: b[1],
@@ -784,7 +794,7 @@ pub(super) fn compile_band_into(
                 ) {
                     let u_idx = arena.tex_uniforms.len();
                     arena.tex_uniforms.push(u);
-                    ops.push(DrawOp::Textured { key, u_idx });
+                    ops.push(DrawOp::Textured { bind_group, u_idx });
                 }
             }
         }
@@ -839,7 +849,9 @@ pub(super) fn upload_arena(
         .queue
         .write_buffer(&renderer.vp_buf, 0, bytemuck::bytes_of(&vp_u));
 
-    renderer.ensure_quad_capacity(arena.quads.len(), arena.stops.len());
+    if !renderer.ensure_quad_capacity(arena.quads.len(), arena.stops.len()) {
+        return false;
+    }
     if !arena.quads.is_empty() {
         renderer
             .queue
@@ -852,7 +864,9 @@ pub(super) fn upload_arena(
     }
 
     if !arena.tex_uniforms.is_empty() {
-        renderer.ensure_tex_u_capacity(arena.tex_uniforms.len());
+        if !renderer.ensure_tex_u_capacity(arena.tex_uniforms.len()) {
+            return false;
+        }
         let byte_len = arena.tex_uniforms.len() * UNIFORM_ALIGN;
         renderer.scratch_u8.clear();
         renderer.scratch_u8.resize(byte_len, 0);
@@ -872,7 +886,9 @@ pub(super) fn upload_arena(
         let Some((bw, bh)) = blur_tex_dims else {
             return false;
         };
-        renderer.ensure_downsample_u_capacity(arena.downsample_uniforms.len());
+        if !renderer.ensure_downsample_u_capacity(arena.downsample_uniforms.len()) {
+            return false;
+        }
         let byte_len = arena.downsample_uniforms.len() * UNIFORM_ALIGN;
         renderer.scratch_u8.clear();
         renderer.scratch_u8.resize(byte_len, 0);
@@ -896,7 +912,9 @@ pub(super) fn upload_arena(
         let Some((bw, bh)) = blur_tex_dims else {
             return false;
         };
-        renderer.ensure_blur_u_capacity(arena.blur_uniforms.len());
+        if !renderer.ensure_blur_u_capacity(arena.blur_uniforms.len()) {
+            return false;
+        }
         let byte_len = arena.blur_uniforms.len() * UNIFORM_ALIGN;
         renderer.scratch_u8.clear();
         renderer.scratch_u8.resize(byte_len, 0);
@@ -975,25 +993,12 @@ pub(super) fn encode_compiled_band(
                         rpass.draw(0..6, range.clone());
                         op_idx += 1;
                     }
-                    DrawOp::Textured { key, u_idx } => {
-                        let Some(tex_bg) = renderer.tex_cache.get_bind_group(*key) else {
-                            return false;
-                        };
+                    DrawOp::Textured { bind_group, u_idx }
+                    | DrawOp::GpuCanvas { bind_group, u_idx } => {
                         let dyn_off = (*u_idx * UNIFORM_ALIGN) as u32;
                         rpass.set_pipeline(&renderer.textured_pipeline);
                         rpass.set_bind_group(0, &renderer.tex_u_bg, &[dyn_off]);
-                        rpass.set_bind_group(1, tex_bg, &[]);
-                        rpass.draw(0..6, 0..1);
-                        op_idx += 1;
-                    }
-                    DrawOp::GpuCanvas { canvas_id, u_idx } => {
-                        let Some(tex_bg) = renderer.canvases.get_bind_group(*canvas_id) else {
-                            return false;
-                        };
-                        let dyn_off = (*u_idx * UNIFORM_ALIGN) as u32;
-                        rpass.set_pipeline(&renderer.textured_pipeline);
-                        rpass.set_bind_group(0, &renderer.tex_u_bg, &[dyn_off]);
-                        rpass.set_bind_group(1, tex_bg, &[]);
+                        rpass.set_bind_group(1, bind_group, &[]);
                         rpass.draw(0..6, 0..1);
                         op_idx += 1;
                     }
@@ -1162,9 +1167,16 @@ pub(crate) fn render_band_gpu(
     dy: f32,
 ) -> bool {
     let (w, h) = (out.width as u32, out.height as u32);
-    if w == 0 || h == 0 || out.data.len() < (w as usize) * (h as usize) * 4 {
+    let Some(min_bytes) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if w == 0 || h == 0 || out.data.len() < min_bytes {
         return false;
     }
+    renderer.tex_cache.begin_frame();
     let bg_u8 = [out.data[0], out.data[1], out.data[2], out.data[3]];
     let mut arena = BatchArena::default();
     let Some(band) = compile_band_into(renderer, &mut arena, items, fonts, bg_u8, w, h, dx, dy)

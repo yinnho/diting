@@ -75,8 +75,9 @@ impl DmaBufFrameSink {
 
     fn next_slot(&mut self) -> (usize, Option<u8>) {
         if self.double_buffer {
+            let s = self.active_slot;
             self.active_slot = 1 - self.active_slot;
-            (self.active_slot, Some(self.active_slot as u8))
+            (s, Some(s as u8))
         } else {
             (0, None)
         }
@@ -118,6 +119,10 @@ impl FrameSink for DmaBufFrameSink {
 
     fn double_buffered(&self) -> bool {
         self.double_buffer
+    }
+
+    fn next_slot_index(&self) -> Option<u8> {
+        self.double_buffer.then_some(self.active_slot as u8)
     }
 
     fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
@@ -330,10 +335,19 @@ impl VulkanDmaBufFrameSink {
         Ok((sink, surface_id, info, fds))
     }
 
+    fn peek_slot(&self) -> (usize, Option<u8>) {
+        if self.double_buffer {
+            (self.active_slot, Some(self.active_slot as u8))
+        } else {
+            (0, None)
+        }
+    }
+
     fn next_slot(&mut self) -> (usize, Option<u8>) {
         if self.double_buffer {
+            let s = self.active_slot;
             self.active_slot = 1 - self.active_slot;
-            (self.active_slot, Some(self.active_slot as u8))
+            (s, Some(s as u8))
         } else {
             (0, None)
         }
@@ -377,6 +391,10 @@ impl FrameSink for VulkanDmaBufFrameSink {
         self.double_buffer
     }
 
+    fn next_slot_index(&self) -> Option<u8> {
+        self.double_buffer.then_some(self.active_slot as u8)
+    }
+
     fn present_gpu_resident(&mut self, dirty_rects: &[[u32; 4]]) -> io::Result<Option<FrameWrite>> {
         let rects: Vec<DirtyRect> = dirty_rects
             .iter()
@@ -396,10 +414,11 @@ impl FrameSink for VulkanDmaBufFrameSink {
         if rects.is_empty() {
             return Ok(None);
         }
-        let (slot, slot_out) = self.next_slot();
+        let (slot, _) = self.peek_slot();
         if !vk_dmabuf_present(self.vk_id, self.surface_id, slot) {
             return Err(io::Error::other("Vulkan DMA-BUF GPU present failed"));
         }
+        let (_, slot_out) = self.next_slot();
         let mut dirty = rects[0];
         for r in &rects[1..] {
             dirty = dirty.union(*r);
@@ -425,7 +444,7 @@ impl FrameSink for VulkanDmaBufFrameSink {
                 "RGBA length mismatch",
             ));
         }
-        let (slot, slot_out) = self.next_slot();
+        let (slot, _) = self.peek_slot();
         if !vk_dmabuf_upload_subrects_and_present(
             self.vk_id,
             self.surface_id,
@@ -436,6 +455,7 @@ impl FrameSink for VulkanDmaBufFrameSink {
                 "Vulkan DMA-BUF CPU-fallback upload failed",
             ));
         }
+        let (_, slot_out) = self.next_slot();
         let dirty = self.full_dirty();
         Ok(FrameWrite {
             dirty,
@@ -472,10 +492,11 @@ impl FrameSink for VulkanDmaBufFrameSink {
         if out_rects.is_empty() {
             return Ok(None);
         }
-        let (slot, slot_out) = self.next_slot();
+        let (slot, _) = self.peek_slot();
         if !vk_dmabuf_upload_subrects_and_present(self.vk_id, self.surface_id, slot, rects) {
             return Err(io::Error::other("Vulkan DMA-BUF subrect upload failed"));
         }
+        let (_, slot_out) = self.next_slot();
         let mut dirty = out_rects[0];
         for r in &out_rects[1..] {
             dirty = dirty.union(*r);
@@ -493,7 +514,7 @@ impl FrameSink for VulkanDmaBufFrameSink {
         shift_y: i32,
         strips: &[(u32, u32, u32, u32, &[u8])],
     ) -> io::Result<Option<FrameWrite>> {
-        let (slot, slot_out) = self.next_slot();
+        let (slot, _) = self.peek_slot();
         if !vk_dmabuf_scroll_shift_upload_and_present(
             self.vk_id,
             self.surface_id,
@@ -504,6 +525,7 @@ impl FrameSink for VulkanDmaBufFrameSink {
         ) {
             return Err(io::Error::other("Vulkan DMA-BUF scroll upload failed"));
         }
+        let (_, slot_out) = self.next_slot();
         let dirty = self.full_dirty();
         Ok(Some(FrameWrite {
             dirty,

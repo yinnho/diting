@@ -38,14 +38,20 @@ pub(crate) struct CachedTex {
     pub height: u32,
     pub bytes: usize,
     last_used: u64,
+    last_used_epoch: u64,
 }
 
 pub(crate) struct GpuTextureCache {
     entries: FxHashMap<TexKey, CachedTex>,
     order: VecDeque<TexKey>,
     free_pool: Vec<CachedTex>,
+    /// Total VRAM bytes held across both live `entries` AND `free_pool`.
     total_bytes: usize,
     tick: u64,
+    /// Monotonic frame/submission epoch; textures used in the current uncommitted
+    /// epoch are never recycled through `free_pool` so `queue.write_texture`
+    /// cannot overwrite a tile already bound by an earlier draw in the same frame.
+    epoch: u64,
 }
 
 impl GpuTextureCache {
@@ -56,6 +62,7 @@ impl GpuTextureCache {
             free_pool: Vec::new(),
             total_bytes: 0,
             tick: 0,
+            epoch: 1,
         }
     }
 
@@ -66,17 +73,31 @@ impl GpuTextureCache {
         self.total_bytes = 0;
     }
 
-    #[inline]
-    pub(crate) fn contains(&self, key: TexKey) -> bool {
-        self.entries.contains_key(&key)
+    /// Advance the frame/submission epoch so previously submitted textures
+    /// become eligible for dimension-matched `free_pool` reuse on eviction.
+    pub(crate) fn begin_frame(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
-    pub(crate) fn get_bind_group(&mut self, key: TexKey) -> Option<&wgpu::BindGroup> {
+    #[cfg(test)]
+    pub(crate) fn total_vram_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_vram_bytes(&self) -> usize {
+        self.entries.values().map(|e| e.bytes).sum::<usize>()
+            + self.free_pool.iter().map(|e| e.bytes).sum::<usize>()
+    }
+
+    pub(crate) fn get_bind_group(&mut self, key: TexKey) -> Option<wgpu::BindGroup> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        let epoch = self.epoch;
         let entry = self.entries.get_mut(&key)?;
         entry.last_used = tick;
-        Some(&entry.bind_group)
+        entry.last_used_epoch = epoch;
+        Some(entry.bind_group.clone())
     }
 
     pub(crate) fn ensure_decoded_image(
@@ -86,18 +107,14 @@ impl GpuTextureCache {
         tex_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         img: &DecodedImage,
-    ) -> Option<TexKey> {
+    ) -> Option<wgpu::BindGroup> {
         let key = TexKey::Image {
             content_id: img.content_id(),
             width: img.width,
             height: img.height,
         };
-        if self.entries.contains_key(&key) {
-            self.tick = self.tick.wrapping_add(1);
-            if let Some(e) = self.entries.get_mut(&key) {
-                e.last_used = self.tick;
-            }
-            return Some(key);
+        if let Some(bg) = self.get_bind_group(key) {
+            return Some(bg);
         }
         self.upload(
             device, queue, tex_bgl, sampler, key, img.width, img.height, &img.rgba,
@@ -115,18 +132,14 @@ impl GpuTextureCache {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<TexKey> {
+    ) -> Option<wgpu::BindGroup> {
         let key = TexKey::Tile {
             hash,
             width,
             height,
         };
-        if self.entries.contains_key(&key) {
-            self.tick = self.tick.wrapping_add(1);
-            if let Some(e) = self.entries.get_mut(&key) {
-                e.last_used = self.tick;
-            }
-            return Some(key);
+        if let Some(bg) = self.get_bind_group(key) {
+            return Some(bg);
         }
         self.upload(device, queue, tex_bgl, sampler, key, width, height, rgba)
     }
@@ -142,7 +155,7 @@ impl GpuTextureCache {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<TexKey> {
+    ) -> Option<wgpu::BindGroup> {
         let max_dim = device.limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return None;
@@ -154,24 +167,57 @@ impl GpuTextureCache {
             return None;
         }
 
-        // Evict oldest entries before allocating so VRAM stays strictly bounded.
-        while self.entries.len() >= MAX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(bytes) > MAX_CACHE_VRAM_BYTES
-        {
-            if !self.evict_one() {
-                break;
-            }
-        }
-
-        // Reuse an exact-size evicted texture if available (zero VRAM alloc
-        // for animating `<canvas>` frames!).
-        let mut slot = if let Some(idx) = self
+        // First evict by entry count; when reusing an exact-size `free_pool`
+        // slot, VRAM bytes stay unchanged so live entries are preserved.
+        let mut reused_from_pool = self
             .free_pool
             .iter()
             .position(|t| t.width == width && t.height == height)
-        {
-            self.free_pool.swap_remove(idx)
+            .map(|idx| self.free_pool.swap_remove(idx));
+
+        if reused_from_pool.is_some() {
+            while self.entries.len() >= MAX_CACHE_ENTRIES {
+                let allow_pool = self.total_bytes <= MAX_CACHE_VRAM_BYTES;
+                if !self.evict_one(allow_pool) {
+                    break;
+                }
+            }
         } else {
+            // Evict free-pool textures before live entries when reclaiming VRAM
+            // so total VRAM (entries + free_pool) never exceeds 64 MiB.
+            while self.entries.len() >= MAX_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(bytes) > MAX_CACHE_VRAM_BYTES
+            {
+                if self.total_bytes.saturating_add(bytes) > MAX_CACHE_VRAM_BYTES
+                    && let Some(dropped) = self.free_pool.pop()
+                {
+                    self.total_bytes = self.total_bytes.saturating_sub(dropped.bytes);
+                    continue;
+                }
+                let allow_pool = self.total_bytes.saturating_add(bytes) <= MAX_CACHE_VRAM_BYTES;
+                if !self.evict_one(allow_pool) {
+                    break;
+                }
+            }
+            // Check again if eviction parked a matching-size texture in `free_pool`.
+            if let Some(idx) = self
+                .free_pool
+                .iter()
+                .position(|t| t.width == width && t.height == height)
+            {
+                reused_from_pool = Some(self.free_pool.swap_remove(idx));
+            }
+        }
+
+        let mut slot = if let Some(slot) = reused_from_pool {
+            // Bytes for `slot` are already counted in `self.total_bytes`.
+            slot
+        } else {
+            if self.entries.len() >= MAX_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(bytes) > MAX_CACHE_VRAM_BYTES
+            {
+                return None;
+            }
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("diting_gpu.cached_tex"),
                 size: wgpu::Extent3d {
@@ -202,6 +248,7 @@ impl GpuTextureCache {
                     },
                 ],
             });
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
             CachedTex {
                 texture,
                 bind_group,
@@ -209,6 +256,7 @@ impl GpuTextureCache {
                 height,
                 bytes,
                 last_used: 0,
+                last_used_epoch: self.epoch,
             }
         };
 
@@ -234,13 +282,14 @@ impl GpuTextureCache {
 
         self.tick = self.tick.wrapping_add(1);
         slot.last_used = self.tick;
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        slot.last_used_epoch = self.epoch;
+        let bg = slot.bind_group.clone();
         self.entries.insert(key, slot);
         self.order.push_back(key);
-        Some(key)
+        Some(bg)
     }
 
-    fn evict_one(&mut self) -> bool {
+    fn evict_one(&mut self, allow_free_pool: bool) -> bool {
         // Pick the truly least-recently-used key among a small FIFO prefix.
         let sample = self.order.len().min(16);
         if sample == 0 {
@@ -259,9 +308,19 @@ impl GpuTextureCache {
             return false;
         };
         if let Some(removed) = self.entries.remove(&evict_key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            if self.free_pool.len() < MAX_FREE_POOL && removed.bytes <= 8 * 1024 * 1024 {
+            // Only park previously-submitted textures in `free_pool` (and keep
+            // their bytes counted in `self.total_bytes`). Textures referenced in
+            // the current uncommitted epoch are dropped from the cache while
+            // cloned `BindGroup` handles keep their backing GPU texture intact
+            // until the command buffer finishes.
+            if allow_free_pool
+                && removed.last_used_epoch != self.epoch
+                && self.free_pool.len() < MAX_FREE_POOL
+                && removed.bytes <= 8 * 1024 * 1024
+            {
                 self.free_pool.push(removed);
+            } else {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
             }
         }
         true

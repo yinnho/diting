@@ -88,6 +88,7 @@ pub(crate) fn encode_rgba_to_bgra_blit(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux_export {
+    use std::ffi::CStr;
     use std::os::fd::FromRawFd;
 
     use ash::vk;
@@ -96,10 +97,15 @@ mod linux_export {
     use super::*;
 
     const MAX_SWAPCHAINS: usize = 8;
+    const EXT_QUEUE_FAMILY_FOREIGN: &CStr = c"VK_EXT_queue_family_foreign";
 
     struct ExportSlot {
         texture: wgpu::Texture,
+        raw_image: vk::Image,
         view: Option<wgpu::TextureView>,
+        /// True once this slot has been transitioned to `VK_IMAGE_LAYOUT_GENERAL`
+        /// and ownership-released to `FOREIGN_EXT`/`EXTERNAL` for DRM/KMS scanout.
+        released_to_foreign: bool,
     }
 
     struct VkDmaBufSwapchain {
@@ -107,6 +113,9 @@ mod linux_export {
         height: u32,
         format: wgpu::TextureFormat,
         linear_renderable: bool,
+        graphics_queue_family: u32,
+        external_queue_family: u32,
+        bound_surface: Option<GpuSurfaceId>,
         slots: Vec<ExportSlot>,
         /// Optimal-tiling `Bgra8Unorm` staging texture used when the driver
         /// supports linear `TRANSFER_DST` export but not direct linear
@@ -125,12 +134,22 @@ mod linux_export {
             }
         }
 
-        pub(crate) fn remove(&mut self, id: VkDmaBufId) {
-            self.entries.remove(&id);
+        pub(crate) fn remove(&mut self, id: VkDmaBufId) -> Option<GpuSurfaceId> {
+            self.entries.remove(&id).and_then(|s| s.bound_surface)
+        }
+
+        pub(crate) fn is_surface_bound(&self, surface_id: GpuSurfaceId) -> bool {
+            self.entries
+                .values()
+                .any(|s| s.bound_surface == Some(surface_id))
         }
 
         fn get(&self, id: VkDmaBufId) -> Option<&VkDmaBufSwapchain> {
             self.entries.get(&id)
+        }
+
+        fn get_mut(&mut self, id: VkDmaBufId) -> Option<&mut VkDmaBufSwapchain> {
+            self.entries.get_mut(&id)
         }
     }
 
@@ -200,13 +219,31 @@ mod linux_export {
             ));
         }
 
+        let (graphics_queue_family, external_queue_family) = {
+            // SAFETY: read-only HAL inspection on the active Vulkan device.
+            let hal_dev = unsafe { renderer.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "Vulkan HAL device unavailable")
+                })?;
+            let qf = hal_dev.queue_family_index();
+            let ext_qf = if hal_dev
+                .enabled_device_extensions()
+                .contains(&EXT_QUEUE_FAMILY_FOREIGN)
+            {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            };
+            (qf, ext_qf)
+        };
+
         let slot_count = if double_buffer { 2usize } else { 1usize };
         let mut slots = Vec::with_capacity(slot_count);
         let mut fds = Vec::with_capacity(slot_count);
         let mut stride = 0u32;
 
         for _ in 0..slot_count {
-            let (tex, fd, row_pitch) = allocate_export_slot(
+            let (tex, raw_image, fd, row_pitch) = allocate_export_slot(
                 &renderer.device,
                 width,
                 height,
@@ -223,7 +260,12 @@ mod linux_export {
             }
             let view =
                 use_linear_render.then(|| tex.create_view(&wgpu::TextureViewDescriptor::default()));
-            slots.push(ExportSlot { texture: tex, view });
+            slots.push(ExportSlot {
+                texture: tex,
+                raw_image,
+                view,
+                released_to_foreign: false,
+            });
             fds.push(fd);
         }
 
@@ -257,6 +299,9 @@ mod linux_export {
                 height,
                 format: wgpu_fmt,
                 linear_renderable: use_linear_render,
+                graphics_queue_family,
+                external_queue_family,
+                bound_surface: None,
                 slots,
                 bgra_staging,
             },
@@ -279,7 +324,7 @@ mod linux_export {
         vk_fmt: vk::Format,
         wgpu_fmt: wgpu::TextureFormat,
         use_linear_render: bool,
-    ) -> io::Result<(wgpu::Texture, OwnedFd, u32)> {
+    ) -> io::Result<(wgpu::Texture, vk::Image, OwnedFd, u32)> {
         let vk_usage = if use_linear_render {
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC
         } else {
@@ -314,9 +359,9 @@ mod linux_export {
             view_formats: Vec::new(),
         };
 
-        // Scope `hal_dev` tightly so its device lock is dropped before calling
+        // Scope `hal_dev` tightly so its device guard is dropped before calling
         // `device.create_texture_from_hal`.
-        let (hal_tex, dmabuf_fd, row_pitch) = {
+        let (hal_tex, raw_image, dmabuf_fd, row_pitch) = {
             // SAFETY: inspects the active Vulkan HAL device; raw handles remain
             // valid for the duration of the guard and exported resources are
             // transferred to `TextureMemory::Dedicated` or cleaned up on error.
@@ -455,7 +500,7 @@ mod linux_export {
                     wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
                 )
             };
-            (hal_tex, dmabuf_fd, row_pitch)
+            (hal_tex, image, dmabuf_fd, row_pitch)
         };
 
         let wgpu_desc = wgpu::TextureDescriptor {
@@ -479,7 +524,7 @@ mod linux_export {
                 false,
             )
         };
-        Ok((wgpu_tex, dmabuf_fd, row_pitch))
+        Ok((wgpu_tex, raw_image, dmabuf_fd, row_pitch))
     }
 
     fn pick_memory_type(props: &vk::PhysicalDeviceMemoryProperties, type_bits: u32) -> Option<u32> {
@@ -503,6 +548,71 @@ mod linux_export {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_vk_image_barrier(
+        device: &wgpu::Device,
+        label: &'static str,
+        image: vk::Image,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_queue_family: u32,
+        dst_queue_family: u32,
+    ) -> Option<wgpu::CommandBuffer> {
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        let recorded = {
+            // SAFETY: read-only HAL handle lookup; raw Vulkan device and command
+            // buffer handles remain owned by `wgpu` and are never destroyed here.
+            let hal_dev = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            let raw_dev = hal_dev.raw_device();
+            let barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)
+                .src_queue_family_index(src_queue_family)
+                .dst_queue_family_index(dst_queue_family)
+                .image(image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .base_mip_level(0)
+                        .level_count(1)
+                        .base_array_layer(0)
+                        .layer_count(1),
+                );
+            // SAFETY: `enc` is freshly created (never used with wgpu encoding API)
+            // and `raw_handle()` is in the recording state; `enc.finish()` closes it.
+            unsafe {
+                enc.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_enc| {
+                    let Some(hal_enc) = hal_enc else {
+                        return false;
+                    };
+                    // SAFETY: `hal_enc.raw_handle()` is an open Vulkan command
+                    // buffer owned by `enc`, and `barrier` targets a live
+                    // `VkImage` on `raw_dev`.
+                    unsafe {
+                        raw_dev.cmd_pipeline_barrier(
+                            hal_enc.raw_handle(),
+                            src_stage,
+                            dst_stage,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[barrier],
+                        );
+                    }
+                    true
+                })
+            }
+        };
+        recorded.then(|| enc.finish())
+    }
+
     pub(crate) fn present_surface(
         renderer: &mut GpuRenderer,
         vk_id: VkDmaBufId,
@@ -521,6 +631,28 @@ mod linux_export {
         if !surf.initialized || surf.width != swap.width || surf.height != swap.height {
             return false;
         }
+        let raw_image = slot.raw_image;
+        let needs_acquire = slot.released_to_foreign;
+        let graphics_qf = swap.graphics_queue_family;
+        let external_qf = swap.external_queue_family;
+        // Match the exact layout `wgpu-hal`'s Vulkan tracker assigns to
+        // `slot.texture` during this pass (`COLOR_TARGET` -> `COLOR_ATTACHMENT_OPTIMAL`,
+        // `COPY_DST` -> `TRANSFER_DST_OPTIMAL`) so acquire/release barriers stay
+        // 100% consistent with `wgpu-core`'s internal resource tracker.
+        let (wgpu_layout, pass_stage, pass_access) = match swap.format {
+            wgpu::TextureFormat::Bgra8Unorm if swap.linear_renderable => (
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            ),
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => (
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+            ),
+            _ => return false,
+        };
+
         let extent = wgpu::Extent3d {
             width: swap.width,
             height: swap.height,
@@ -579,9 +711,80 @@ mod linux_export {
             }
             _ => return false,
         }
-        renderer.queue.submit(Some(encoder.finish()));
-        // Wait for GPU completion so linear DMA-BUF writes are globally visible
-        // to the DRM/KMS scanout engine before `frame_ready` crosses UDS.
+        let blit_cmd = encoder.finish();
+
+        // If this slot was previously released to `FOREIGN_EXT`/`EXTERNAL`,
+        // acquire ownership back into the graphics queue family and transition
+        // `GENERAL` -> `wgpu_layout` before `blit_cmd` executes so `wgpu-core`'s
+        // tracked layout matches the true `VkImage` layout.
+        let acquire_cmd = if needs_acquire {
+            let Some(cmd) = record_vk_image_barrier(
+                &renderer.device,
+                "diting_gpu.vk_dmabuf_acquire",
+                raw_image,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                pass_stage,
+                vk::AccessFlags::empty(),
+                pass_access,
+                vk::ImageLayout::GENERAL,
+                wgpu_layout,
+                external_qf,
+                graphics_qf,
+            ) else {
+                return false;
+            };
+            Some(cmd)
+        } else {
+            None
+        };
+
+        // Transition `wgpu_layout` -> `VK_IMAGE_LAYOUT_GENERAL` and release
+        // queue-family ownership to `FOREIGN_EXT`/`EXTERNAL` so DRM/KMS scanout
+        // observes flushed linear writes with zero tile/cache hazards.
+        let Some(release_cmd) = record_vk_image_barrier(
+            &renderer.device,
+            "diting_gpu.vk_dmabuf_release",
+            raw_image,
+            pass_stage,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            pass_access,
+            vk::AccessFlags::empty(),
+            wgpu_layout,
+            vk::ImageLayout::GENERAL,
+            graphics_qf,
+            external_qf,
+        ) else {
+            return false;
+        };
+
+        let mut cmds = Vec::with_capacity(3);
+        if let Some(acq) = acquire_cmd {
+            cmds.push(acq);
+        }
+        cmds.push(blit_cmd);
+        cmds.push(release_cmd);
+        renderer.queue.submit(cmds);
+
+        let prev_surface = if let Some(swap_mut) = renderer.vk_dmabufs.get_mut(vk_id) {
+            if let Some(slot_mut) = swap_mut.slots.get_mut(slot_idx) {
+                slot_mut.released_to_foreign = true;
+            }
+            swap_mut.bound_surface.replace(surface_id)
+        } else {
+            None
+        };
+        if prev_surface != Some(surface_id) {
+            if let Some(old_sid) = prev_surface
+                && !renderer.vk_dmabufs.is_surface_bound(old_sid)
+            {
+                renderer.surfaces.unpin(old_sid);
+            }
+            renderer.surfaces.pin(surface_id);
+        }
+
+        // Wait for GPU completion so linear DMA-BUF writes and the release
+        // barrier are globally visible to the DRM/KMS scanout engine before
+        // `frame_ready` crosses UDS.
         renderer
             .device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -599,13 +802,49 @@ mod linux_export {
         else {
             return false;
         };
-        if renderer
-            .surfaces
-            .ensure(&renderer.device, surface_id, width, height)
-            .is_none()
-        {
-            return false;
+        // Validate every non-empty in-bounds rect before mutating VRAM, and
+        // determine whether this upload overwrites the entire surface.
+        let mut covers_full = false;
+        for &(x, y, w, h, rgba) in rects {
+            if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height {
+                continue;
+            }
+            let Some(need_bytes) = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return false;
+            };
+            if rgba.len() < need_bytes {
+                return false;
+            }
+            if x == 0 && y == 0 && w == width && h == height {
+                covers_full = true;
+            }
         }
+
+        // Never synthesize or mark an uninitialized/evicted/resized surface as
+        // initialized for a *partial* subrect upload (which would scan out
+        // uninitialized black pixels). Return `false` so the compositor forces
+        // a clean full-frame repaint. Full-frame uploads (`covers_full`) may
+        // allocate and initialize every pixel of `surface_id`.
+        if covers_full {
+            if renderer
+                .surfaces
+                .ensure(&renderer.device, surface_id, width, height)
+                .is_none()
+            {
+                return false;
+            }
+        } else {
+            let Some(surf) = renderer.surfaces.get(surface_id) else {
+                return false;
+            };
+            if !surf.initialized || surf.width != width || surf.height != height {
+                return false;
+            }
+        }
+
         let Some(surf) = renderer.surfaces.get(surface_id) else {
             return false;
         };
@@ -613,10 +852,15 @@ mod linux_export {
             if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height {
                 continue;
             }
-            let row_bytes = (w as usize) * 4;
-            if rgba.len() < row_bytes.saturating_mul(h as usize) {
+            let Some(need_bytes) = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
                 return false;
-            }
+            };
+            let Some(bpr) = w.checked_mul(4) else {
+                return false;
+            };
             renderer.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &surf.texture,
@@ -624,10 +868,10 @@ mod linux_export {
                     origin: wgpu::Origin3d { x, y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &rgba[..row_bytes * (h as usize)],
+                &rgba[..need_bytes],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(w * 4),
+                    bytes_per_row: Some(bpr),
                     rows_per_image: Some(h),
                 },
                 wgpu::Extent3d {
@@ -762,7 +1006,13 @@ mod linux_export {
             Self
         }
 
-        pub(crate) fn remove(&mut self, _id: VkDmaBufId) {}
+        pub(crate) fn remove(&mut self, _id: VkDmaBufId) -> Option<GpuSurfaceId> {
+            None
+        }
+
+        pub(crate) fn is_surface_bound(&self, _surface_id: GpuSurfaceId) -> bool {
+            false
+        }
     }
 
     #[cfg(unix)]

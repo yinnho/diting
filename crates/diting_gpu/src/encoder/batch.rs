@@ -36,6 +36,7 @@ pub(crate) fn render_dirty_batch_gpu(
     if jobs.is_empty() {
         return Some(Vec::new());
     }
+    renderer.tex_cache.begin_frame();
 
     let mut arena = BatchArena::default();
     let mut compiled: Vec<(CompiledBand, DirtyRegionJob)> = Vec::with_capacity(jobs.len());
@@ -140,6 +141,7 @@ pub(crate) fn render_surface_full(
     dy: f32,
     readback: bool,
 ) -> Option<Vec<u8>> {
+    renderer.tex_cache.begin_frame();
     let mut arena = BatchArena::default();
     let band = compile_band_into(
         renderer, &mut arena, items, fonts, canvas_bg, width, height, dx, dy,
@@ -208,7 +210,10 @@ pub(crate) fn render_surface_full(
     renderer.surfaces.mark_initialized(surface_id);
 
     if readback {
-        let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+        let out_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut out = vec![0u8; out_len];
         if !renderer
             .targets
             .finish_readback(&renderer.device, width, height, padded_bpr, &mut out)
@@ -244,6 +249,7 @@ pub(crate) fn render_surface_dirty_batch(
     if !surf_ready || jobs.is_empty() {
         return None;
     }
+    renderer.tex_cache.begin_frame();
 
     let mut arena = BatchArena::default();
     let mut compiled: Vec<(CompiledBand, DirtyRegionJob)> = Vec::with_capacity(jobs.len());
@@ -398,6 +404,7 @@ pub(crate) fn render_surface_scroll_shift(
     if !surf_ready {
         return None;
     }
+    renderer.tex_cache.begin_frame();
 
     let (fw, fh) = (i64::from(width), i64::from(height));
     let (sx, sy) = (i64::from(shift_x), i64::from(shift_y));
@@ -581,6 +588,9 @@ pub(crate) fn readback_surface_full(
         }
         (s.width, s.height)
     };
+    let out_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let padded_bpr = aligned_bytes_per_row(width);
     let total = u64::from(padded_bpr).checked_mul(u64::from(height))?;
     renderer
@@ -605,7 +615,7 @@ pub(crate) fn readback_surface_full(
         return None;
     }
     renderer.queue.submit(Some(encoder.finish()));
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut out = vec![0u8; out_len];
     if !renderer
         .targets
         .finish_readback(&renderer.device, width, height, padded_bpr, &mut out)

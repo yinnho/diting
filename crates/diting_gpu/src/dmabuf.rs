@@ -24,6 +24,15 @@ pub struct DmaBufInfo {
     pub slots: u8,
 }
 
+#[cfg(unix)]
+fn zeroed_cmsg_buf(cmsg_space: usize) -> Vec<libc::cmsghdr> {
+    let hdr_size = std::mem::size_of::<libc::cmsghdr>().max(1);
+    let n_hdrs = cmsg_space.div_ceil(hdr_size).max(1);
+    // SAFETY: `libc::cmsghdr` is a plain C POD struct where all-zero bytes are
+    // valid, and `Vec<libc::cmsghdr>` guarantees `align_of::<libc::cmsghdr>()`.
+    vec![unsafe { std::mem::zeroed::<libc::cmsghdr>() }; n_hdrs]
+}
+
 /// Send `payload` together with ancillary file descriptors `fds` over a Unix
 /// domain stream socket using `SCM_RIGHTS`.
 #[cfg(unix)]
@@ -51,15 +60,15 @@ pub fn send_raw_fd_with_fds(sock_fd: RawFd, payload: &[u8], fds: &[RawFd]) -> io
         // SAFETY: `CMSG_SPACE` is a pure size calculation on integer byte len.
         unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize }
     };
-    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let mut ctrl = zeroed_cmsg_buf(cmsg_space);
     // SAFETY: zeroed `msghdr` has valid nullable pointers on Unix platforms.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     if !fds.is_empty() {
-        msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = ctrl.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = cmsg_space as _;
-        // SAFETY: `ctrl` is sized by `CMSG_SPACE(fds_bytes)` and `msg_control` points to it.
+        // SAFETY: `ctrl` is aligned to `cmsghdr` and holds >= `cmsg_space` bytes.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if cmsg.is_null() {
@@ -100,11 +109,16 @@ pub fn recv_raw_fd_with_fds(
             "empty receive buffer",
         ));
     }
-    let cap_fds = max_fds.clamp(1, 8);
-    let fds_bytes = cap_fds * std::mem::size_of::<RawFd>();
+    if max_fds == 0 || max_fds > 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "max_fds must be in 1..=8",
+        ));
+    }
+    let fds_bytes = max_fds * std::mem::size_of::<RawFd>();
     // SAFETY: `CMSG_SPACE` is a pure size calculation.
     let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as libc::c_uint) as usize };
-    let mut ctrl = vec![0u8; cmsg_space.max(1)];
+    let mut ctrl = zeroed_cmsg_buf(cmsg_space);
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
         iov_len: buf.len(),
@@ -113,7 +127,7 @@ pub fn recv_raw_fd_with_fds(
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = ctrl.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_control = ctrl.as_mut_ptr().cast::<libc::c_void>();
     msg.msg_controllen = cmsg_space as _;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -135,17 +149,24 @@ pub fn recv_raw_fd_with_fds(
     };
 
     let mut received = Vec::new();
-    // SAFETY: walks kernel-populated ancillary control headers bounded by `msg_controllen`.
+    let ctrl_end = (msg.msg_control as usize).saturating_add(msg.msg_controllen as usize);
+    // SAFETY: walks kernel-populated ancillary control headers strictly bounded
+    // by `msg_controllen` inside `ctrl` (properly aligned for `libc::cmsghdr`).
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
+            let cmsg_start = cmsg as usize;
+            let total_len = (*cmsg).cmsg_len as usize;
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let header_len = libc::CMSG_LEN(0) as usize;
-                let total_len = (*cmsg).cmsg_len as usize;
-                if total_len > header_len {
-                    let payload_bytes = total_len - header_len;
+                let data = libc::CMSG_DATA(cmsg);
+                let data_start = data as usize;
+                // Clamp `cmsg_len` to `ctrl_end`: on BSD/macOS XNU, `MSG_CTRUNC`
+                // preserves the untruncated `cmsg_len` even though the kernel
+                // only wrote up to `msg_control + msg_controllen`.
+                let cmsg_end = cmsg_start.saturating_add(total_len).min(ctrl_end);
+                if cmsg_end > data_start {
+                    let payload_bytes = cmsg_end - data_start;
                     let fd_count = payload_bytes / std::mem::size_of::<RawFd>();
-                    let data = libc::CMSG_DATA(cmsg);
                     for i in 0..fd_count {
                         let mut raw: RawFd = -1;
                         std::ptr::copy_nonoverlapping(
@@ -163,10 +184,46 @@ pub fn recv_raw_fd_with_fds(
                     }
                 }
             }
+            if cmsg_start.saturating_add(total_len) > ctrl_end {
+                break;
+            }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
+    // Check `MSG_CTRUNC` *after* wrapping received raw fds into `OwnedFd` so
+    // any partially delivered fds are closed cleanly on drop instead of leaking.
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        drop(received);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ancillary data truncated (MSG_CTRUNC)",
+        ));
+    }
     Ok((n, received))
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", test)),
+    allow(dead_code)
+)]
+pub(crate) fn build_drm_node_candidates(env_override: Option<&str>) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(env_node) = env_override {
+        let t = env_node.trim();
+        if !t.is_empty() {
+            candidates.push(t.to_string());
+        }
+    }
+    // `DRM_IOCTL_MODE_CREATE_DUMB` requires a primary KMS node (`card*`);
+    // render nodes (`renderD*`) return `EACCES` on mainline Linux drivers and
+    // are only tried last as a fallback.
+    for path in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/renderD128"] {
+        if !candidates.iter().any(|c| c == path) {
+            candidates.push(path.to_string());
+        }
+    }
+    candidates
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -180,11 +237,15 @@ mod linux_prime {
     const _IOC_READ: u32 = 2;
     const _IOC_WRITE: u32 = 1;
 
-    const fn iowr<T>(nr: u32) -> libc::Ioctl {
-        (((_IOC_READ | _IOC_WRITE) << 30)
+    const fn iowr_raw<T>(nr: u32) -> u32 {
+        ((_IOC_READ | _IOC_WRITE) << 30)
             | ((std::mem::size_of::<T>() as u32) << 16)
             | (DRM_IOCTL_BASE << 8)
-            | nr) as libc::Ioctl
+            | nr
+    }
+
+    const fn iowr<T>(nr: u32) -> libc::Ioctl {
+        iowr_raw::<T>(nr) as libc::Ioctl
     }
 
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::Ioctl = iowr::<DrmPrimeHandle>(0x2d);
@@ -219,8 +280,10 @@ mod linux_prime {
     #[derive(Default)]
     struct DrmModeDestroyDumb {
         handle: u32,
-        pad: u32,
     }
+
+    const _: () = assert!(std::mem::size_of::<DrmModeDestroyDumb>() == 4);
+    const _: () = assert!(iowr_raw::<DrmModeDestroyDumb>(0xb4) == 0xC004_64B4);
 
     #[repr(C)]
     #[derive(Default)]
@@ -253,11 +316,49 @@ mod linux_prime {
 
     impl DmaBufSurface {
         pub fn create(width: u32, height: u32, double_buffer: bool) -> io::Result<Self> {
-            let drm_file = open_drm_node()?;
+            if width == 0 || height == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DMA-BUF surface dimensions must be non-zero",
+                ));
+            }
+            let env_node = std::env::var("DITING_DRM_RENDER_NODE").ok();
+            let candidates = build_drm_node_candidates(env_node.as_deref());
+            let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no DRM node available");
+            for path in candidates {
+                let drm_file = match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_CLOEXEC)
+                    .open(&path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                };
+                match Self::create_on_node(drm_file, width, height, double_buffer) {
+                    Ok(surface) => return Ok(surface),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+
+        fn create_on_node(
+            drm_file: File,
+            width: u32,
+            height: u32,
+            double_buffer: bool,
+        ) -> io::Result<Self> {
             let drm_fd = drm_file.as_raw_fd();
             let slot_count = if double_buffer { 2usize } else { 1usize };
             let mut slots = Vec::with_capacity(slot_count);
             let mut stride = 0u32;
+            let min_row_bytes = width.checked_mul(4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "DMA-BUF width overflow")
+            })?;
 
             for _ in 0..slot_count {
                 let mut create = DrmModeCreateDumb {
@@ -274,7 +375,32 @@ mod linux_prime {
                 }
                 let handle = create.handle;
                 let pitch = create.pitch;
-                let size = create.size as usize;
+                let Ok(size) = usize::try_from(create.size) else {
+                    destroy_handle(drm_fd, handle);
+                    destroy_slots(drm_fd, slots);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "DRM dumb buffer size overflows usize",
+                    ));
+                };
+                if size == 0 || pitch < min_row_bytes {
+                    destroy_handle(drm_fd, handle);
+                    destroy_slots(drm_fd, slots);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid DRM dumb buffer geometry",
+                    ));
+                }
+                if stride == 0 {
+                    stride = pitch;
+                } else if stride != pitch {
+                    destroy_handle(drm_fd, handle);
+                    destroy_slots(drm_fd, slots);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "inconsistent DRM dumb buffer pitch across slots",
+                    ));
+                }
 
                 let mut prime = DrmPrimeHandle {
                     handle,
@@ -282,10 +408,17 @@ mod linux_prime {
                     fd: -1,
                 };
                 // SAFETY: exports valid dumb buffer `handle` as a `dmabuf` fd.
-                if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime) } != 0
-                    || prime.fd < 0
-                {
-                    let err = io::Error::last_os_error();
+                let prime_rc =
+                    unsafe { libc::ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime) };
+                if prime_rc != 0 || prime.fd < 0 {
+                    let err = if prime_rc != 0 {
+                        io::Error::last_os_error()
+                    } else {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "DRM_IOCTL_PRIME_HANDLE_TO_FD returned negative fd",
+                        )
+                    };
                     destroy_handle(drm_fd, handle);
                     destroy_slots(drm_fd, slots);
                     return Err(err);
@@ -324,7 +457,6 @@ mod linux_prime {
                     destroy_slots(drm_fd, slots);
                     return Err(err);
                 }
-                stride = pitch;
                 slots.push(PrimeSlot {
                     handle,
                     dmabuf_fd,
@@ -394,7 +526,7 @@ mod linux_prime {
     }
 
     fn destroy_handle(drm_fd: RawFd, handle: u32) {
-        let mut req = DrmModeDestroyDumb { handle, pad: 0 };
+        let mut req = DrmModeDestroyDumb { handle };
         // SAFETY: destroys an owned dumb buffer handle on `drm_fd`.
         let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut req) };
     }
@@ -406,31 +538,6 @@ mod linux_prime {
             drop(s.dmabuf_fd);
             destroy_handle(drm_fd, s.handle);
         }
-    }
-
-    fn open_drm_node() -> io::Result<File> {
-        let mut candidates = Vec::new();
-        if let Ok(env_node) = std::env::var("DITING_DRM_RENDER_NODE") {
-            let t = env_node.trim();
-            if !t.is_empty() {
-                candidates.push(t.to_string());
-            }
-        }
-        candidates.push("/dev/dri/renderD128".to_string());
-        candidates.push("/dev/dri/card0".to_string());
-        let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no DRM node available");
-        for path in candidates {
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC)
-                .open(&path)
-            {
-                Ok(f) => return Ok(f),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
     }
 }
 

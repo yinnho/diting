@@ -5,6 +5,43 @@
 use std::sync::mpsc;
 
 pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const MAX_TRANSIENT_COLOR_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TRANSIENT_BLUR_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TRANSIENT_READBACK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Decide whether to reuse, grow, or shrink a pooled transient 2D render target
+/// without allowing unbounded `max(w) × max(h)` pixel-area accumulation across
+/// alternating wide/tall bands.
+pub(crate) fn choose_pool_dims(
+    cur_w: u32,
+    cur_h: u32,
+    req_w: u32,
+    req_h: u32,
+    max_dim: u32,
+    cap_bytes: u64,
+) -> Option<(u32, u32, bool)> {
+    if req_w == 0 || req_h == 0 || req_w > max_dim || req_h > max_dim {
+        return None;
+    }
+    let req_px = u64::from(req_w).checked_mul(u64::from(req_h))?;
+    if cur_w > 0 && cur_h > 0 && req_w <= cur_w && req_h <= cur_h {
+        let cur_px = u64::from(cur_w) * u64::from(cur_h);
+        let cur_bytes = cur_px.saturating_mul(4);
+        if cur_bytes > cap_bytes && cur_px > req_px.saturating_mul(4) {
+            return Some((req_w, req_h, true));
+        }
+        return Some((cur_w, cur_h, false));
+    }
+    let grow_w = req_w.max(cur_w).min(max_dim);
+    let grow_h = req_h.max(cur_h).min(max_dim);
+    let grow_px = u64::from(grow_w) * u64::from(grow_h);
+    let grow_bytes = grow_px.saturating_mul(4);
+    if cur_w > 0 && cur_h > 0 && grow_px <= req_px.saturating_mul(4) && grow_bytes <= cap_bytes {
+        Some((grow_w, grow_h, true))
+    } else {
+        Some((req_w, req_h, true))
+    }
+}
 
 #[inline]
 pub(crate) fn aligned_bytes_per_row(width: u32) -> u32 {
@@ -69,12 +106,20 @@ impl RenderTargetPool {
         height: u32,
     ) -> Option<(&wgpu::Texture, &wgpu::TextureView)> {
         let max_dim = device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > max_dim || height > max_dim {
-            return None;
-        }
-        if self.color_tex.is_none() || width > self.cap_w || height > self.cap_h {
-            let alloc_w = width.max(self.cap_w).min(max_dim);
-            let alloc_h = height.max(self.cap_h).min(max_dim);
+        let (cur_w, cur_h) = if self.color_tex.is_some() {
+            (self.cap_w, self.cap_h)
+        } else {
+            (0, 0)
+        };
+        let (alloc_w, alloc_h, realloc) = choose_pool_dims(
+            cur_w,
+            cur_h,
+            width,
+            height,
+            max_dim,
+            MAX_TRANSIENT_COLOR_BYTES,
+        )?;
+        if realloc {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("diting_gpu.color_target"),
                 size: wgpu::Extent3d {
@@ -128,12 +173,20 @@ impl RenderTargetPool {
         height: u32,
     ) -> Option<(u32, u32)> {
         let max_dim = device.limits().max_texture_dimension_2d;
-        if width == 0 || height == 0 || width > max_dim || height > max_dim {
-            return None;
-        }
-        if self.blur_src_tex.is_none() || width > self.blur_cap_w || height > self.blur_cap_h {
-            let alloc_w = width.max(self.blur_cap_w).min(max_dim);
-            let alloc_h = height.max(self.blur_cap_h).min(max_dim);
+        let (cur_w, cur_h) = if self.blur_src_tex.is_some() {
+            (self.blur_cap_w, self.blur_cap_h)
+        } else {
+            (0, 0)
+        };
+        let (alloc_w, alloc_h, realloc) = choose_pool_dims(
+            cur_w,
+            cur_h,
+            width,
+            height,
+            max_dim,
+            MAX_TRANSIENT_BLUR_BYTES,
+        )?;
+        if realloc {
             let mk = |label: &'static str, bg_label: &'static str| {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -212,17 +265,25 @@ impl RenderTargetPool {
         ))
     }
 
-    /// Ensure the staging readback buffer holds at least `total_bytes`.
+    /// Ensure the staging readback buffer holds at least `total_bytes`,
+    /// bounded by `device.limits().max_buffer_size`.
     pub(crate) fn ensure_readback_bytes(
         &mut self,
         device: &wgpu::Device,
         total_bytes: u64,
     ) -> Option<&wgpu::Buffer> {
-        if total_bytes == 0 {
+        let max_buf = device.limits().max_buffer_size;
+        if total_bytes == 0 || total_bytes > max_buf {
             return None;
         }
-        if self.readback_buf.is_none() || total_bytes > self.readback_cap {
-            let cap = total_bytes.max(self.readback_cap);
+        let oversized = self.readback_cap > MAX_TRANSIENT_READBACK_BYTES
+            && self.readback_cap > total_bytes.saturating_mul(4);
+        if self.readback_buf.is_none() || total_bytes > self.readback_cap || oversized {
+            let cap = if oversized {
+                total_bytes
+            } else {
+                total_bytes.max(self.readback_cap)
+            };
             self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("diting_gpu.readback"),
                 size: cap,
@@ -340,16 +401,7 @@ impl RenderTargetPool {
     ) -> Option<u32> {
         let bpr = aligned_bytes_per_row(width);
         let needed = u64::from(bpr).checked_mul(u64::from(height))?;
-        if self.readback_buf.is_none() || needed > self.readback_cap {
-            let cap = needed.max(self.readback_cap);
-            self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("diting_gpu.readback"),
-                size: cap,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }));
-            self.readback_cap = cap;
-        }
+        self.ensure_readback_bytes(device, needed)?;
         let color_tex = self.color_tex.as_ref()?;
         let readback_buf = self.readback_buf.as_ref()?;
         encoder.copy_texture_to_buffer(

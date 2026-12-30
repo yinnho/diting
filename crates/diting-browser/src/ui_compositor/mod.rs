@@ -240,6 +240,13 @@ mod wire {
             #[serde(default)]
             payload: Value,
         },
+        /// Optional host acknowledgement that DRM/KMS scanout has finished
+        /// reading `slot` (`0` or `1`) on a double-buffered surface.
+        FrameReleased {
+            #[serde(default)]
+            session: String,
+            slot: u8,
+        },
         Close {
             #[serde(default)]
             session: String,
@@ -293,6 +300,9 @@ mod wire {
         HostEvent {
             event_type: String,
             payload: Value,
+        },
+        FrameReleased {
+            slot: u8,
         },
         Close,
     }
@@ -378,17 +388,27 @@ mod wire {
 #[cfg(feature = "screenshot")]
 pub use wire::{ClientCommand, CompositorEvent, DmaBufWireInfo, OpenParams, SessionCmd};
 
+#[cfg(feature = "screenshot")]
+pub(crate) const EVENT_CHANNEL_CAP: usize = 128;
+
 #[cfg(all(feature = "screenshot", unix))]
 mod unix_server {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{mpsc, watch};
 
+    use super::EVENT_CHANNEL_CAP;
     use super::session::{ClientCommand, CompositorEvent, SessionCmd, SurfaceHandle};
+
+    /// Maximum accepted byte length of one inbound NDJSON command line over UDS (4 MiB).
+    pub(crate) const MAX_UDS_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+    static NEXT_BIND_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     /// Running UI compositor UDS server handle. Call [`Self::shutdown`] on
     /// graceful daemon exit to stop accepting, close live surfaces, and unlink
@@ -422,20 +442,12 @@ mod unix_server {
     }
 
     /// Bind `socket_path` (removing any stale Unix socket first, setting mode
-    /// `0o600`) and spawn the background accept loop.
+    /// `0o600` inside a private `0o700` staging directory before atomically
+    /// publishing at `socket_path` to eliminate any bind-chmod TOCTOU window)
+    /// and spawn the background accept loop.
     pub async fn start(socket_path: PathBuf) -> Result<UiCompositorHandle, String> {
         prepare_socket_path(&socket_path)?;
-        let listener = UnixListener::bind(&socket_path)
-            .map_err(|e| format!("failed to bind UI socket {}: {e}", socket_path.display()))?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |e| {
-                cleanup_socket_file(&socket_path);
-                format!(
-                    "failed to set permissions on UI socket {}: {e}",
-                    socket_path.display()
-                )
-            },
-        )?;
+        let listener = bind_socket_0600_no_toctou(&socket_path)?;
 
         tracing::info!("ui-compositor listening on {}", socket_path.display());
 
@@ -452,17 +464,91 @@ mod unix_server {
         })
     }
 
+    fn bind_socket_0600_no_toctou(socket_path: &Path) -> Result<UnixListener, String> {
+        let parent = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // Create an exclusive `0o700` sibling staging directory so no other
+        // local user can traverse or connect to the socket before `chmod 0600`
+        // completes, then atomically `rename` the socket into place (zero `unsafe`, R3).
+        let mut stage_dir: Option<PathBuf> = None;
+        for _ in 0..64 {
+            let seq = NEXT_BIND_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tag = (u64::from(std::process::id())
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(seq))
+                & 0xFFFF;
+            let candidate = parent.join(format!(".d{tag:04x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    stage_dir = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create 0o700 staging directory for UI socket {}: {e}",
+                        socket_path.display()
+                    ));
+                }
+            }
+        }
+        let stage_dir = stage_dir.ok_or_else(|| {
+            format!(
+                "failed to allocate unique 0o700 staging directory for UI socket {}",
+                socket_path.display()
+            )
+        })?;
+        let staged_sock = stage_dir.join("s");
+
+        let bind_res = (|| -> Result<UnixListener, String> {
+            let listener = UnixListener::bind(&staged_sock).map_err(|e| {
+                format!(
+                    "failed to bind staged UI socket {} for {}: {e}",
+                    staged_sock.display(),
+                    socket_path.display()
+                )
+            })?;
+            std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "failed to set 0o600 permissions on UI socket {}: {e}",
+                        socket_path.display()
+                    )
+                })?;
+            std::fs::rename(&staged_sock, socket_path).map_err(|e| {
+                format!(
+                    "failed to atomically publish UI socket {}: {e}",
+                    socket_path.display()
+                )
+            })?;
+            Ok(listener)
+        })();
+
+        if bind_res.is_err() {
+            cleanup_socket_file(&staged_sock);
+        }
+        let _ = std::fs::remove_dir(&stage_dir);
+        bind_res
+    }
+
     fn prepare_socket_path(path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.exists()
         {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create parent directory for UI socket {}: {e}",
-                    path.display()
-                )
-            })?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| {
+                    format!(
+                        "failed to create parent directory for UI socket {}: {e}",
+                        path.display()
+                    )
+                })?;
         }
         match std::fs::symlink_metadata(path) {
             Ok(meta) => {
@@ -540,13 +626,60 @@ mod unix_server {
         cleanup_socket_file(&socket_path);
     }
 
+    enum BoundedLineRead {
+        Eof,
+        Line(String),
+        TooLong,
+    }
+
+    async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<BoundedLineRead> {
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(BoundedLineRead::Eof);
+                }
+                break;
+            }
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if buf.len().saturating_add(take) > max_bytes {
+                    buf.clear();
+                    return Ok(BoundedLineRead::TooLong);
+                }
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            let avail_len = available.len();
+            if buf.len().saturating_add(avail_len) > max_bytes {
+                buf.clear();
+                return Ok(BoundedLineRead::TooLong);
+            }
+            buf.extend_from_slice(available);
+            reader.consume(avail_len);
+        }
+        let raw = std::mem::take(buf);
+        match String::from_utf8(raw) {
+            Ok(s) => Ok(BoundedLineRead::Line(s)),
+            Err(e) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid UTF-8 on UI compositor UDS: {e}"),
+            )),
+        }
+    }
+
     async fn handle_connection(stream: UnixStream, mut stop_rx: watch::Receiver<bool>) {
         #[cfg(feature = "gpu")]
         use std::os::fd::AsRawFd;
 
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
+        let (event_tx, mut event_rx) = mpsc::channel::<CompositorEvent>(EVENT_CHANNEL_CAP);
 
         let writer_task = tokio::spawn(async move {
             while let Some(ev) = event_rx.recv().await {
@@ -572,11 +705,16 @@ mod unix_server {
                             break;
                         }
                         let attach: &[std::os::fd::RawFd] = if sent == 0 { &raw_fds } else { &[] };
-                        match diting::diting_gpu::dmabuf::send_raw_fd_with_fds(
-                            write_half.as_ref().as_raw_fd(),
-                            &bytes[sent..],
-                            attach,
-                        ) {
+                        let sock_fd = write_half.as_ref().as_raw_fd();
+                        match write_half
+                            .as_ref()
+                            .try_io(tokio::io::Interest::WRITABLE, || {
+                                diting::diting_gpu::dmabuf::send_raw_fd_with_fds(
+                                    sock_fd,
+                                    &bytes[sent..],
+                                    attach,
+                                )
+                            }) {
                             Ok(0) => {
                                 failed = true;
                                 break;
@@ -604,12 +742,11 @@ mod unix_server {
         });
 
         let mut active: Option<SurfaceHandle> = None;
-        let mut line = String::new();
+        let mut line_buf: Vec<u8> = Vec::new();
 
         loop {
-            line.clear();
             let read_res = tokio::select! {
-                r = reader.read_line(&mut line) => r,
+                r = read_line_bounded(&mut reader, &mut line_buf, MAX_UDS_LINE_BYTES) => r,
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
                         break;
@@ -617,14 +754,23 @@ mod unix_server {
                     continue;
                 }
             };
-            let n = match read_res {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
+            let line = match read_res {
+                Ok(BoundedLineRead::Eof) | Err(_) => break,
+                Ok(BoundedLineRead::TooLong) => {
+                    let _ = event_tx.try_send(CompositorEvent::Error {
+                        session: active
+                            .as_ref()
+                            .map(|h| h.session_id().to_string())
+                            .unwrap_or_default(),
+                        code: "load_error",
+                        message: format!(
+                            "NDJSON command line exceeds {MAX_UDS_LINE_BYTES} byte limit"
+                        ),
+                    });
+                    break;
+                }
+                Ok(BoundedLineRead::Line(s)) => s,
             };
-            if n == 0 {
-                break;
-            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -641,7 +787,7 @@ mod unix_server {
                                 .map(str::to_string)
                         })
                         .unwrap_or_default();
-                    let _ = event_tx.send(CompositorEvent::Error {
+                    let _ = event_tx.try_send(CompositorEvent::Error {
                         session: sess,
                         code: "load_error",
                         message: format!("invalid NDJSON command: {err}"),
@@ -659,7 +805,7 @@ mod unix_server {
                     match SurfaceHandle::spawn(params, event_tx.clone()) {
                         Ok(handle) => active = Some(handle),
                         Err(err) => {
-                            let _ = event_tx.send(CompositorEvent::Error {
+                            let _ = event_tx.try_send(CompositorEvent::Error {
                                 session: sess,
                                 code: "load_error",
                                 message: err,
@@ -787,6 +933,9 @@ mod unix_server {
                             payload,
                         },
                     );
+                }
+                ClientCommand::FrameReleased { session, slot } => {
+                    dispatch_to_active(&mut active, &session, SessionCmd::FrameReleased { slot });
                 }
             }
         }

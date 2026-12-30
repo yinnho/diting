@@ -24,11 +24,14 @@ use super::ime::{ImeTracker, ImeTransition};
 use super::input_map::{build_key_events, build_mouse_event, build_touch_op};
 pub(crate) use super::media_loader::resolve_entry_and_root;
 use super::media_loader::{
-    DEFAULT_MEDIA_LRU_BYTES, MediaLoader, canonicalize_media_roots, is_managed_media_url,
+    DEFAULT_MEDIA_LRU_BYTES, MAX_SESSION_CANVAS_IMAGE_BYTES, MediaLoader, canonicalize_media_roots,
+    canvas_images_resident_bytes, is_managed_media_url,
 };
 #[cfg(unix)]
 use super::shm::ShmSurface;
-use super::shm::{ChannelFrameSink, FramePatch, FrameSink};
+use super::shm::{
+    ChannelFrameSink, FramePatch, FrameSink, SLOT_RELEASE_SAFETY_TIMEOUT, SlotSyncState,
+};
 pub use super::{ClientCommand, CompositorEvent, DmaBufWireInfo, OpenParams, SessionCmd};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -46,7 +49,9 @@ pub struct SurfaceHandle {
 enum SinkKind {
     #[cfg(unix)]
     Shm,
-    Channel(mpsc::UnboundedSender<FramePatch>),
+    Channel(mpsc::Sender<FramePatch>),
+    #[cfg(test)]
+    Custom(Box<dyn FrameSink + Send>),
 }
 
 impl SurfaceHandle {
@@ -55,7 +60,7 @@ impl SurfaceHandle {
     #[cfg(unix)]
     pub fn spawn(
         params: OpenParams,
-        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        event_tx: mpsc::Sender<CompositorEvent>,
     ) -> Result<Self, String> {
         Self::spawn_inner(params, event_tx, SinkKind::Shm)
     }
@@ -65,15 +70,24 @@ impl SurfaceHandle {
     /// matching [`CompositorEvent::FrameReady`].
     pub fn spawn_channel(
         params: OpenParams,
-        event_tx: mpsc::UnboundedSender<CompositorEvent>,
-        patch_tx: mpsc::UnboundedSender<FramePatch>,
+        event_tx: mpsc::Sender<CompositorEvent>,
+        patch_tx: mpsc::Sender<FramePatch>,
     ) -> Result<Self, String> {
         Self::spawn_inner(params, event_tx, SinkKind::Channel(patch_tx))
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_with_sink(
+        params: OpenParams,
+        event_tx: mpsc::Sender<CompositorEvent>,
+        sink: Box<dyn FrameSink + Send>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(params, event_tx, SinkKind::Custom(sink))
+    }
+
     fn spawn_inner(
         params: OpenParams,
-        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        event_tx: mpsc::Sender<CompositorEvent>,
         sink_kind: SinkKind,
     ) -> Result<Self, String> {
         let session = params.session.clone();
@@ -90,7 +104,7 @@ impl SurfaceHandle {
                 {
                     Ok(rt) => rt,
                     Err(err) => {
-                        let _ = event_tx.send(CompositorEvent::Error {
+                        let _ = event_tx.try_send(CompositorEvent::Error {
                             session: params.session,
                             code: "load_error",
                             message: format!("failed to build surface runtime: {err}"),
@@ -181,30 +195,72 @@ struct SurfaceSession {
     page: crate::page::Page,
     sink: Box<dyn FrameSink>,
     band_diff: diting::diting_js::ops::BandDiffState,
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
+    zero_copy_gpu_surface: Option<diting::diting_gpu::GpuSurfaceId>,
     bridge: HostBridge,
     ime: ImeTracker,
     media_loader: MediaLoader,
-    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    event_tx: mpsc::Sender<CompositorEvent>,
+    event_closed: bool,
+    dropped_control_events: u32,
     frame_seq: u64,
     last_painted_sig: Option<FrameSig>,
     last_frame_at: Instant,
     pending_frame_flush: bool,
+    backpressure_retry_at: Option<Instant>,
+    slot_sync: SlotSyncState,
+    deferred_publish: Option<(bool, bool)>,
     mouse_buttons_mask: u64,
     consecutive_js_timeouts: u32,
     gesture_had_timeout: bool,
 }
 
 impl SurfaceSession {
-    fn emit(&self, ev: CompositorEvent) {
-        let _ = self.event_tx.send(ev);
+    fn emit(&mut self, ev: CompositorEvent) {
+        match self.event_tx.try_send(ev) {
+            Ok(()) => {
+                self.dropped_control_events = 0;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.event_closed = true;
+            }
+            Err(mpsc::error::TrySendError::Full(ev)) => {
+                if matches!(ev, CompositorEvent::FrameReady { .. }) {
+                    self.pending_frame_flush = true;
+                    self.backpressure_retry_at = Some(Instant::now() + FRAME_INTERVAL);
+                } else {
+                    self.dropped_control_events = self.dropped_control_events.saturating_add(1);
+                    tracing::warn!(
+                        session = %self.cfg.session,
+                        dropped = self.dropped_control_events,
+                        "ui-compositor: client event queue full; dropping control event"
+                    );
+                    if self.dropped_control_events >= 16
+                        || matches!(ev, CompositorEvent::Error { .. })
+                    {
+                        self.event_closed = true;
+                    }
+                }
+            }
+        }
     }
 
-    fn emit_error(&self, code: &'static str, message: impl Into<String>) {
+    fn emit_error(&mut self, code: &'static str, message: impl Into<String>) {
         self.emit(CompositorEvent::Error {
             session: self.cfg.session.clone(),
             code,
             message: message.into(),
         });
+    }
+
+    fn blocked_slot_unblock_at(&self, now: Instant) -> Option<Instant> {
+        let slot = self.sink.next_slot_index()?;
+        self.slot_sync.blocked_until(slot, now)
+    }
+
+    fn defer_publish(&mut self, force_raster: bool, force_emit: bool) {
+        let (pr, pe) = self.deferred_publish.unwrap_or((false, false));
+        self.deferred_publish = Some((pr || force_raster, pe || force_emit));
     }
 
     fn current_frame_sig(&self) -> FrameSig {
@@ -222,7 +278,8 @@ impl SurfaceSession {
     }
 
     /// Check OOM BEFORE `js_timeout` because a strict heap-cap termination sets
-    /// `heap_guard_strikes() > 0` while unwinding execution.
+    /// `heap_guard_strikes() > 0` while unwinding execution. Accounts for both
+    /// V8 heap/external bytes and resident `st.canvas_images` RGBA buffers.
     fn check_oom(&mut self) -> Option<String> {
         let strikes = self.page.inner.heap_guard_strikes();
         if strikes > 0 {
@@ -231,10 +288,12 @@ impl SurfaceSession {
                 self.cfg.heap_cap_mb
             ));
         }
-        let used = self.page.inner.heap_used_plus_external_bytes();
-        if used > self.cfg.heap_cap_bytes {
+        let v8_used = self.page.inner.heap_used_plus_external_bytes();
+        let canvas_bytes = canvas_images_resident_bytes(&self.page);
+        let total_used = v8_used.saturating_add(canvas_bytes);
+        if total_used > self.cfg.heap_cap_bytes {
             return Some(format!(
-                "V8 heap + external memory ({used} bytes) exceeded cap ({} bytes)",
+                "session memory (V8 {v8_used} B + images {canvas_bytes} B = {total_used} B) exceeded cap ({} bytes)",
                 self.cfg.heap_cap_bytes
             ));
         }
@@ -293,7 +352,7 @@ impl SurfaceSession {
         super::media_loader::record_test_session_stats(
             &self.cfg.session,
             self.media_loader
-                .test_stats(self.page.inner.watchdog_fired_total()),
+                .test_stats(&self.page, self.page.inner.watchdog_fired_total()),
         );
     }
 
@@ -354,9 +413,62 @@ impl SurfaceSession {
         force_raster: bool,
         force_emit: bool,
     ) -> Result<bool, String> {
+        if self.event_tx.is_closed() {
+            self.event_closed = true;
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if self.blocked_slot_unblock_at(now).is_some() {
+            self.defer_publish(force_raster, force_emit);
+            return Ok(false);
+        }
+        if self.event_tx.capacity() == 0 {
+            self.pending_frame_flush = true;
+            self.backpressure_retry_at = Some(now + FRAME_INTERVAL);
+            return Ok(false);
+        }
+
         self.page.inner.sync_canvas_bitmaps();
         let sig = self.current_frame_sig();
         if !force_raster && !force_emit && self.last_painted_sig == Some(sig) {
+            if self.sink.has_pending_backpressure_frame() {
+                let permit = match self.event_tx.try_reserve() {
+                    Ok(p) => p,
+                    Err(mpsc::error::TrySendError::Full(())) => {
+                        self.backpressure_retry_at = Some(Instant::now() + FRAME_INTERVAL);
+                        return Ok(false);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        self.event_closed = true;
+                        return Ok(false);
+                    }
+                };
+                let fw = self
+                    .sink
+                    .flush_pending_backpressure_frame()
+                    .map_err(|e| format!("frame write failed: {e}"))?;
+                if let Some(write) = fw {
+                    self.frame_seq += 1;
+                    let published_at = Instant::now();
+                    self.last_frame_at = published_at;
+                    self.backpressure_retry_at = None;
+                    if let Some(slot) = write.slot {
+                        self.slot_sync.mark_published(slot, published_at);
+                    }
+                    permit.send(CompositorEvent::FrameReady {
+                        session: self.cfg.session.clone(),
+                        seq: self.frame_seq,
+                        dirty: write.dirty,
+                        dirty_rects: write.dirty_rects,
+                        slot: write.slot,
+                        render_ms: 0,
+                    });
+                    return Ok(true);
+                }
+                if self.sink.has_pending_backpressure_frame() {
+                    self.backpressure_retry_at = Some(Instant::now() + FRAME_INTERVAL);
+                }
+            }
             return Ok(false);
         }
 
@@ -392,50 +504,87 @@ impl SurfaceSession {
             }
         }
 
-        let write_res = match &diff.kind {
-            diting::diting_js::ops::BandDirtyKind::Unchanged => Ok(None),
-            diting::diting_js::ops::BandDirtyKind::Full { rgba } => {
-                if force_emit {
-                    self.sink.write_full_rgba_force(rgba).map(Some)
-                } else {
-                    self.sink.write_full_rgba(rgba)
-                }
+        let permit = match self.event_tx.try_reserve() {
+            Ok(p) => p,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                self.band_diff.recycle_kind(diff.kind);
+                self.pending_frame_flush = true;
+                self.backpressure_retry_at = Some(Instant::now() + FRAME_INTERVAL);
+                return Ok(false);
             }
-            diting::diting_js::ops::BandDirtyKind::SubRect { x, y, w, h, rgba } => {
-                self.sink.write_subrect_rgba(*x, *y, *w, *h, rgba)
-            }
-            diting::diting_js::ops::BandDirtyKind::SubRects { rects } => {
-                let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
-                    .iter()
-                    .map(|r| (r.x, r.y, r.w, r.h, r.rgba.as_slice()))
-                    .collect();
-                self.sink.write_subrects_rgba(&refs)
-            }
-            diting::diting_js::ops::BandDirtyKind::ScrollShift {
-                shift_x,
-                shift_y,
-                strips,
-            } => {
-                let refs: Vec<(u32, u32, u32, u32, &[u8])> = strips
-                    .iter()
-                    .map(|s| (s.x, s.y, s.w, s.h, s.rgba.as_slice()))
-                    .collect();
-                self.sink
-                    .apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
-            }
-            diting::diting_js::ops::BandDirtyKind::GpuResident { dirty_rects } => {
-                self.sink.present_gpu_resident(dirty_rects)
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                self.band_diff.recycle_kind(diff.kind);
+                self.event_closed = true;
+                return Ok(false);
             }
         };
+
+        let is_incremental = !matches!(
+            diff.kind,
+            diting::diting_js::ops::BandDirtyKind::Unchanged
+                | diting::diting_js::ops::BandDirtyKind::Full { .. }
+        );
+        let mut write_res = write_band_kind(&mut *self.sink, &diff.kind, force_emit);
         self.band_diff.recycle_kind(diff.kind);
+        if let Err(ref partial_err) = write_res
+            && is_incremental
+        {
+            tracing::warn!(
+                session = %self.cfg.session,
+                "ui-compositor: incremental frame publish failed ({partial_err}); resetting band diff for full repaint"
+            );
+            self.band_diff.reset();
+            if let Some((full_diff, _)) =
+                self.page
+                    .inner
+                    .viewport_band_frame_diff(sx, sy, viewport, &mut self.band_diff)
+            {
+                write_res = match &full_diff.kind {
+                    diting::diting_js::ops::BandDirtyKind::Full { rgba } => {
+                        self.sink.write_full_rgba(rgba)
+                    }
+                    other => write_band_kind(&mut *self.sink, other, false),
+                };
+                #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
+                if write_res.is_err()
+                    && matches!(
+                        full_diff.kind,
+                        diting::diting_js::ops::BandDirtyKind::GpuResident { .. }
+                    )
+                {
+                    let saved_sid = self.zero_copy_gpu_surface;
+                    self.band_diff.set_zero_copy_gpu_surface(None);
+                    self.band_diff.reset();
+                    if let Some((cpu_diff, _)) = self.page.inner.viewport_band_frame_diff(
+                        sx,
+                        sy,
+                        viewport,
+                        &mut self.band_diff,
+                    ) {
+                        if let diting::diting_js::ops::BandDirtyKind::Full { rgba } = &cpu_diff.kind
+                        {
+                            write_res = self.sink.write_full_rgba(rgba);
+                        }
+                        self.band_diff.recycle_kind(cpu_diff.kind);
+                    }
+                    self.band_diff.set_zero_copy_gpu_surface(saved_sid);
+                }
+                self.band_diff.recycle_kind(full_diff.kind);
+            }
+        }
         let fw = write_res.map_err(|e| format!("SHM frame write failed: {e}"))?;
         let render_ms = t0.elapsed().as_millis() as u64;
         self.last_painted_sig = Some(sig);
 
         if let Some(write) = fw {
             self.frame_seq += 1;
-            self.last_frame_at = Instant::now();
-            self.emit(CompositorEvent::FrameReady {
+            let published_at = Instant::now();
+            self.last_frame_at = published_at;
+            self.backpressure_retry_at = None;
+            if let Some(slot) = write.slot {
+                self.slot_sync.mark_published(slot, published_at);
+            }
+            permit.send(CompositorEvent::FrameReady {
                 session: self.cfg.session.clone(),
                 seq: self.frame_seq,
                 dirty: write.dirty,
@@ -444,6 +593,9 @@ impl SurfaceSession {
                 render_ms,
             });
             return Ok(true);
+        }
+        if self.sink.has_pending_backpressure_frame() {
+            self.backpressure_retry_at = Some(Instant::now() + FRAME_INTERVAL);
         }
         Ok(false)
     }
@@ -480,6 +632,10 @@ impl SurfaceSession {
         self.drain_host_bridge();
         self.sync_ime();
         self.sync_media_images();
+        if let Some(oom_msg) = self.check_oom() {
+            self.emit_error("oom", oom_msg);
+            return false;
+        }
         let res = if throttled {
             self.render_throttled(force_raster).await
         } else {
@@ -492,7 +648,11 @@ impl SurfaceSession {
             self.emit_error("load_error", err);
             return false;
         }
-        true
+        if let Some(oom_msg) = self.check_oom() {
+            self.emit_error("oom", oom_msg);
+            return false;
+        }
+        !self.event_closed
     }
 
     async fn handle_command(&mut self, cmd: SessionCmd) -> bool {
@@ -717,8 +877,19 @@ impl SurfaceSession {
                 }
                 return self.finish_turn(false, false).await;
             }
+            SessionCmd::FrameReleased { slot } => {
+                self.slot_sync.mark_released(slot);
+                if let Some((fr, fe)) = self.deferred_publish.take() {
+                    self.pending_frame_flush = false;
+                    if let Err(err) = self.render_and_publish(fr, fe).await {
+                        self.emit_error("load_error", err);
+                        return false;
+                    }
+                }
+                return !self.event_closed;
+            }
         }
-        true
+        !self.event_closed
     }
 
     async fn run_privileged_bridge_eval(&mut self, task: &str, expr: &str) -> HealthOutcome {
@@ -743,19 +914,35 @@ impl SurfaceSession {
     }
 
     fn next_wake_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
         let mut wake: Option<Instant> = None;
-        if self.pending_frame_flush {
-            wake = Some(self.last_frame_at + FRAME_INTERVAL);
-        }
-        if self.page.inner.has_active_css_animations() {
-            let anim_at = self.last_frame_at + FRAME_INTERVAL;
-            wake = Some(match wake {
-                Some(prev) => prev.min(anim_at),
-                None => anim_at,
-            });
+        let slot_unblock = self.blocked_slot_unblock_at(now);
+        if let Some(unblock_at) = slot_unblock {
+            if self.deferred_publish.is_some()
+                || self.pending_frame_flush
+                || self.page.inner.has_active_css_animations()
+            {
+                wake = Some(unblock_at);
+            }
+        } else if let Some(retry_at) = self.backpressure_retry_at {
+            wake = Some(retry_at);
+        } else {
+            if self.deferred_publish.is_some()
+                || self.pending_frame_flush
+                || self.sink.has_pending_backpressure_frame()
+            {
+                wake = Some(self.last_frame_at + FRAME_INTERVAL);
+            }
+            if self.page.inner.has_active_css_animations() {
+                let anim_at = self.last_frame_at + FRAME_INTERVAL;
+                wake = Some(match wake {
+                    Some(prev) => prev.min(anim_at),
+                    None => anim_at,
+                });
+            }
         }
         if let Some(delay_ms) = self.page.inner.next_timer_delay_ms() {
-            let timer_at = Instant::now() + Duration::from_millis(delay_ms);
+            let timer_at = now + Duration::from_millis(delay_ms);
             wake = Some(match wake {
                 Some(prev) => prev.min(timer_at),
                 None => timer_at,
@@ -767,6 +954,9 @@ impl SurfaceSession {
     async fn run_loop(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>) {
         let mut buffered_cmd: Option<SessionCmd> = None;
         loop {
+            if self.event_closed {
+                break;
+            }
             if let Some(cmd) = buffered_cmd.take() {
                 if !self.handle_command(cmd).await {
                     break;
@@ -822,8 +1012,12 @@ impl SurfaceSession {
                         super::media_loader::record_test_session_stats(
                             &self.cfg.session,
                             self.media_loader
-                                .test_stats(self.page.inner.watchdog_fired_total()),
+                                .test_stats(&self.page, self.page.inner.watchdog_fired_total()),
                         );
+                        if let Some(oom_msg) = self.check_oom() {
+                            self.emit_error("oom", oom_msg);
+                            break;
+                        }
                         if updated && let Err(err) = self.render_throttled(false).await {
                             self.emit_error("load_error", err);
                             break;
@@ -839,7 +1033,9 @@ impl SurfaceSession {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
+                    self.backpressure_retry_at = None;
                     let mut force_raster = false;
+                    let mut force_emit = false;
                     if self.page.inner.has_active_css_animations()
                         && self.page.inner.sync_live_css_animations()
                     {
@@ -863,12 +1059,21 @@ impl SurfaceSession {
                     self.drain_host_bridge();
                     self.sync_ime();
                     self.sync_media_images();
-                    if self.pending_frame_flush
+                    let had_deferred = if let Some((dfr, dfe)) = self.deferred_publish.take() {
+                        force_raster |= dfr;
+                        force_emit |= dfe;
+                        true
+                    } else {
+                        false
+                    };
+                    if had_deferred
+                        || self.pending_frame_flush
+                        || self.sink.has_pending_backpressure_frame()
                         || force_raster
                         || self.last_frame_at.elapsed() >= FRAME_INTERVAL
                     {
                         self.pending_frame_flush = false;
-                        if let Err(err) = self.render_and_publish(force_raster, false).await {
+                        if let Err(err) = self.render_and_publish(force_raster, force_emit).await {
                             self.emit_error("load_error", err);
                             break;
                         }
@@ -914,12 +1119,12 @@ impl SurfaceSession {
 async fn run_surface_worker(
     params: OpenParams,
     cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
-    event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    event_tx: mpsc::Sender<CompositorEvent>,
     sink_kind: SinkKind,
 ) {
     let session_id = params.session.clone();
     let emit_err = |code: &'static str, message: String| {
-        let _ = event_tx.send(CompositorEvent::Error {
+        let _ = event_tx.try_send(CompositorEvent::Error {
             session: session_id.clone(),
             code,
             message,
@@ -1044,12 +1249,14 @@ async fn run_surface_worker(
         );
         return;
     }
-    let used = page.inner.heap_used_plus_external_bytes();
-    if used > cfg.heap_cap_bytes {
+    let v8_used = page.inner.heap_used_plus_external_bytes();
+    let canvas_bytes = canvas_images_resident_bytes(&page);
+    let total_used = v8_used.saturating_add(canvas_bytes);
+    if total_used > cfg.heap_cap_bytes {
         emit_err(
             "oom",
             format!(
-                "V8 heap + external memory ({used} bytes) exceeded cap ({} bytes) during load",
+                "session memory (V8 {v8_used} B + images {canvas_bytes} B = {total_used} B) exceeded cap ({} bytes) during load",
                 cfg.heap_cap_bytes
             ),
         );
@@ -1190,6 +1397,8 @@ async fn run_surface_worker(
                 return;
             }
         },
+        #[cfg(test)]
+        SinkKind::Custom(s) => (s, "xrgb8888"),
     };
 
     let opened = CompositorEvent::Opened {
@@ -1208,9 +1417,9 @@ async fn run_surface_worker(
         #[cfg(unix)]
         dmabuf_fds,
     };
-    let _ = event_tx.send(opened);
+    let _ = event_tx.try_send(opened);
     if let Some(msg) = initial_load_warning {
-        let _ = event_tx.send(CompositorEvent::JsWarning {
+        let _ = event_tx.try_send(CompositorEvent::JsWarning {
             session: cfg.session.clone(),
             code: "js_timeout",
             task: "load".to_string(),
@@ -1227,27 +1436,47 @@ async fn run_surface_worker(
         band_diff.set_zero_copy_gpu_surface(Some(sid));
     }
 
+    let media_cache_budget = DEFAULT_MEDIA_LRU_BYTES.min(cfg.heap_cap_bytes);
+    let canvas_img_budget = MAX_SESSION_CANVAS_IMAGE_BYTES
+        .min(cfg.heap_cap_bytes.saturating_mul(3) / 4)
+        .max(1024 * 1024);
+
     let mut session = SurfaceSession {
         cfg,
         page,
         sink,
         band_diff,
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "gpu"))]
+        zero_copy_gpu_surface,
         bridge,
         ime: ImeTracker::new(),
-        media_loader: MediaLoader::new(allowed_media_roots, DEFAULT_MEDIA_LRU_BYTES),
+        media_loader: MediaLoader::new(allowed_media_roots, media_cache_budget, canvas_img_budget),
         event_tx,
+        event_closed: false,
+        dropped_control_events: 0,
         frame_seq: 0,
         last_painted_sig: None,
         last_frame_at: Instant::now() - FRAME_INTERVAL,
         pending_frame_flush: false,
+        backpressure_retry_at: None,
+        slot_sync: SlotSyncState::new(SLOT_RELEASE_SAFETY_TIMEOUT),
+        deferred_publish: None,
         mouse_buttons_mask: 0,
         consecutive_js_timeouts: initial_consecutive_timeouts,
         gesture_had_timeout: false,
     };
 
     session.sync_media_images();
+    if let Some(oom_msg) = session.check_oom() {
+        session.emit_error("oom", oom_msg);
+        return;
+    }
     if let Err(err) = session.render_and_publish(true, true).await {
         session.emit_error("load_error", err);
+        return;
+    }
+    if let Some(oom_msg) = session.check_oom() {
+        session.emit_error("oom", oom_msg);
         return;
     }
     session.drain_host_bridge();
@@ -1259,8 +1488,48 @@ async fn run_surface_worker(
         &session.cfg.session,
         session
             .media_loader
-            .test_stats(session.page.inner.watchdog_fired_total()),
+            .test_stats(&session.page, session.page.inner.watchdog_fired_total()),
     );
+}
+
+fn write_band_kind(
+    sink: &mut dyn FrameSink,
+    kind: &diting::diting_js::ops::BandDirtyKind,
+    force_emit: bool,
+) -> std::io::Result<Option<super::shm::FrameWrite>> {
+    use diting::diting_js::ops::BandDirtyKind;
+    match kind {
+        BandDirtyKind::Unchanged => Ok(None),
+        BandDirtyKind::Full { rgba } => {
+            if force_emit {
+                sink.write_full_rgba_force_coalescing(rgba)
+            } else {
+                sink.write_full_rgba(rgba)
+            }
+        }
+        BandDirtyKind::SubRect { x, y, w, h, rgba } => {
+            sink.write_subrect_rgba(*x, *y, *w, *h, rgba)
+        }
+        BandDirtyKind::SubRects { rects } => {
+            let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
+                .iter()
+                .map(|r| (r.x, r.y, r.w, r.h, r.rgba.as_slice()))
+                .collect();
+            sink.write_subrects_rgba(&refs)
+        }
+        BandDirtyKind::ScrollShift {
+            shift_x,
+            shift_y,
+            strips,
+        } => {
+            let refs: Vec<(u32, u32, u32, u32, &[u8])> = strips
+                .iter()
+                .map(|s| (s.x, s.y, s.w, s.h, s.rgba.as_slice()))
+                .collect();
+            sink.apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
+        }
+        BandDirtyKind::GpuResident { dirty_rects } => sink.present_gpu_resident(dirty_rects),
+    }
 }
 
 fn is_touch_move(cmd: &SessionCmd) -> bool {

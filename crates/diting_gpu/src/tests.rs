@@ -937,3 +937,494 @@ fn gpu_present_blit_swizzles_rgba_to_opaque_xrgb8888() {
         );
     }
 }
+
+#[test]
+fn canvas2d_make_quad_rejects_nan_inf_and_negative_without_panicking() {
+    // Reproduces `ctx.scale(2, 1); fillRect(-1e308, 0, -1e308, 10)` where
+    // `x0 = -Inf`, `x1 = -Inf`, `fx = -Inf`, `fw = (x1 - x0).abs() = NaN`.
+    let q = crate::canvas2d::make_quad(
+        f32::NEG_INFINITY,
+        0.0,
+        f32::NAN,
+        10.0,
+        0.0,
+        0.0,
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0; 4],
+        crate::types::QUAD_KIND_SOLID,
+        None,
+        300.0,
+        200.0,
+    );
+    assert!(q.is_none());
+
+    // Negative width / height, Inf coords, NaN radii, NaN/overflowing xf.
+    assert!(
+        crate::canvas2d::make_quad(
+            10.0,
+            10.0,
+            -20.0,
+            10.0,
+            4.0,
+            4.0,
+            [1.0; 4],
+            [0.0; 4],
+            crate::types::QUAD_KIND_SOLID,
+            None,
+            300.0,
+            200.0,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::canvas2d::make_quad(
+            f32::INFINITY,
+            0.0,
+            10.0,
+            10.0,
+            0.0,
+            0.0,
+            [1.0; 4],
+            [0.0; 4],
+            crate::types::QUAD_KIND_SOLID,
+            None,
+            300.0,
+            200.0,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::canvas2d::make_quad(
+            0.0,
+            0.0,
+            20.0,
+            20.0,
+            f32::NAN,
+            0.0,
+            [1.0; 4],
+            [0.0; 4],
+            crate::types::QUAD_KIND_SOLID,
+            None,
+            300.0,
+            200.0,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::canvas2d::make_quad(
+            0.0,
+            0.0,
+            20.0,
+            20.0,
+            4.0,
+            4.0,
+            [1.0; 4],
+            [0.0; 4],
+            crate::types::QUAD_KIND_SOLID,
+            Some([f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            300.0,
+            200.0,
+        )
+        .is_none()
+    );
+    assert!(
+        crate::canvas2d::make_quad(
+            1e20,
+            0.0,
+            1e20,
+            10.0,
+            0.0,
+            0.0,
+            [1.0; 4],
+            [0.0; 4],
+            crate::types::QUAD_KIND_SOLID,
+            Some([1e25, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            300.0,
+            200.0,
+        )
+        .is_none()
+    );
+    // Negative radii are clamped safely to 0.0 without panicking.
+    let ok = crate::canvas2d::make_quad(
+        10.0,
+        10.0,
+        40.0,
+        30.0,
+        -5.0,
+        -3.0,
+        [1.0; 4],
+        [0.0; 4],
+        crate::types::QUAD_KIND_SOLID,
+        None,
+        300.0,
+        200.0,
+    )
+    .expect("valid quad with negative radii should sanitize");
+    assert_eq!(ok.radii_top, [0.0; 4]);
+
+    // End-to-end `canvas2d_execute` with hostile NaN/Inf/negative ops must not
+    // panic or poison `GLOBAL_GPU`, and subsequent valid draws must succeed.
+    let cid = 9055u64;
+    let hostile = vec![
+        Canvas2dCmd::ClearAll,
+        Canvas2dCmd::FillRect {
+            x: f32::NEG_INFINITY,
+            y: 0.0,
+            w: f32::NAN,
+            h: 10.0,
+            color: [255, 0, 0, 255],
+            xf: None,
+        },
+        Canvas2dCmd::FillRect {
+            x: 0.0,
+            y: 0.0,
+            w: -10.0,
+            h: 10.0,
+            color: [255, 0, 0, 255],
+            xf: Some([2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        },
+        Canvas2dCmd::StrokeRect {
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            line_width: f32::NAN,
+            color: [255, 255, 0, 255],
+            xf: None,
+        },
+        Canvas2dCmd::FillRect {
+            x: 4.0,
+            y: 4.0,
+            w: 16.0,
+            h: 16.0,
+            color: [0, 200, 80, 255],
+            xf: None,
+        },
+    ];
+    if !canvas2d_execute(cid, 32, 32, &hostile) {
+        return;
+    }
+    let Some((rw, rh, px)) = canvas2d_readback(cid) else {
+        panic!("canvas2d_readback failed after hostile NaN/Inf commands");
+    };
+    canvas2d_destroy(cid);
+    assert_eq!((rw, rh), (32, 32));
+    let i = (10 * 32 + 10) * 4;
+    assert_eq!(&px[i..i + 4], &[0, 200, 80, 255]);
+}
+
+#[cfg(unix)]
+#[test]
+fn dmabuf_scm_rights_rejects_invalid_max_fds_and_detects_ctrunc() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let (tx, rx) = UnixStream::pair().expect("socketpair");
+    let mut buf = [0u8; 32];
+    assert_eq!(
+        dmabuf::recv_raw_fd_with_fds(rx.as_raw_fd(), &mut buf, 0)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        dmabuf::recv_raw_fd_with_fds(rx.as_raw_fd(), &mut buf, 9)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // Send 4 fds; receiving with `max_fds = 1` must trigger `MSG_CTRUNC` and
+    // return `InvalidData` without leaking any partially received descriptors.
+    let (a1, a2) = UnixStream::pair().expect("pair 1");
+    let (b1, b2) = UnixStream::pair().expect("pair 2");
+    let send_fds = [
+        a1.as_raw_fd(),
+        a2.as_raw_fd(),
+        b1.as_raw_fd(),
+        b2.as_raw_fd(),
+    ];
+    dmabuf::send_raw_fd_with_fds(tx.as_raw_fd(), b"trunc", &send_fds).expect("send 4 fds");
+    let err = dmabuf::recv_raw_fd_with_fds(rx.as_raw_fd(), &mut buf, 1)
+        .expect_err("expected MSG_CTRUNC when receiving 4 fds with max_fds=1");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Sending 4 fds and receiving with `max_fds = 4` must succeed cleanly.
+    dmabuf::send_raw_fd_with_fds(tx.as_raw_fd(), b"ok4!", &send_fds).expect("send 4 fds ok");
+    let (n, fds) =
+        dmabuf::recv_raw_fd_with_fds(rx.as_raw_fd(), &mut buf, 4).expect("recv 4 fds ok");
+    assert_eq!(&buf[..n], b"ok4!");
+    assert_eq!(fds.len(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn dmabuf_drm_node_candidates_prefers_primary_nodes_over_render() {
+    assert_eq!(
+        dmabuf::build_drm_node_candidates(None),
+        vec![
+            "/dev/dri/card0".to_string(),
+            "/dev/dri/card1".to_string(),
+            "/dev/dri/renderD128".to_string(),
+        ]
+    );
+    assert_eq!(
+        dmabuf::build_drm_node_candidates(Some(" /dev/dri/card2 ")),
+        vec![
+            "/dev/dri/card2".to_string(),
+            "/dev/dri/card0".to_string(),
+            "/dev/dri/card1".to_string(),
+            "/dev/dri/renderD128".to_string(),
+        ]
+    );
+    assert_eq!(
+        dmabuf::build_drm_node_candidates(Some("/dev/dri/card0")),
+        vec![
+            "/dev/dri/card0".to_string(),
+            "/dev/dri/card1".to_string(),
+            "/dev/dri/renderD128".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn gpu_buffer_growth_and_storage_limits_guards() {
+    // P1-20: checked buffer growth respects limits and avoids overflow.
+    assert_eq!(
+        crate::context::checked_grow_capacity(300, 128, 1024 * 1024),
+        Some((512, 512 * 128))
+    );
+    // When power-of-two growth exceeds `max_bytes` but `need * elem` fits,
+    // clamps cleanly to `max_elems` instead of panicking or overflowing.
+    assert_eq!(
+        crate::context::checked_grow_capacity(700, 100, 80_000),
+        Some((800, 80_000))
+    );
+    assert_eq!(
+        crate::context::checked_grow_capacity(900, 100, 80_000),
+        None
+    );
+    assert_eq!(
+        crate::context::checked_grow_capacity(usize::MAX, 128, u64::MAX),
+        None
+    );
+
+    // P1-21: per-stage storage buffer clamping for GLES 3.1 / mobile GPUs.
+    let mut gles_limits = wgpu::Limits::downlevel_defaults();
+    gles_limits.max_storage_buffers_per_shader_stage = 4;
+    gles_limits.max_storage_buffers_in_vertex_stage = 1;
+    gles_limits.max_storage_buffers_in_fragment_stage = 2;
+    let req = crate::context::build_required_limits(&gles_limits, "Mali-G52")
+        .expect("GLES 3.1 adapter with vertex=1, fragment=2 must be accepted");
+    assert_eq!(req.max_storage_buffers_per_shader_stage, 4);
+    assert_eq!(req.max_storage_buffers_in_vertex_stage, 1);
+    assert_eq!(req.max_storage_buffers_in_fragment_stage, 2);
+
+    let mut no_vs = gles_limits.clone();
+    no_vs.max_storage_buffers_in_vertex_stage = 0;
+    assert!(crate::context::build_required_limits(&no_vs, "NoVS").is_err());
+
+    let mut low_fs = gles_limits.clone();
+    low_fs.max_storage_buffers_in_fragment_stage = 1;
+    assert!(crate::context::build_required_limits(&low_fs, "LowFS").is_err());
+
+    // Live device checks: readback buffer limit guard + clear_caches shrink.
+    let _ = crate::context::with_renderer(|r| {
+        let too_big = r.device.limits().max_buffer_size.saturating_add(1024);
+        assert!(
+            r.targets
+                .ensure_readback_bytes(&r.device, too_big)
+                .is_none()
+        );
+        assert!(r.ensure_quad_capacity(1024, 1));
+        assert!(r.quad_cap >= 1024);
+        r.shrink_transient_buffers();
+        assert_eq!(r.quad_cap, 256);
+    });
+}
+
+#[test]
+fn gpu_target_pool_avoids_unbounded_max_w_max_h_growth() {
+    let cap = 32 * 1024 * 1024u64;
+    // Wide 4000x64 then tall 64x4000 must NOT inflate to 4000x4000 (64 MiB).
+    assert_eq!(
+        crate::target::choose_pool_dims(4000, 64, 64, 4000, 8192, cap),
+        Some((64, 4000, true))
+    );
+    // Oversized 4096x4096 (64 MiB > 32 MiB cap) shrinks down for 512x512.
+    assert_eq!(
+        crate::target::choose_pool_dims(4096, 4096, 512, 512, 8192, cap),
+        Some((512, 512, true))
+    );
+    // Moderate 300x300 pool is reused without churn for 140x140.
+    assert_eq!(
+        crate::target::choose_pool_dims(300, 300, 140, 140, 8192, cap),
+        Some((300, 300, false))
+    );
+}
+
+#[test]
+fn gpu_surface_pool_pins_prevent_lru_eviction() {
+    let ran = crate::context::with_renderer(|r| {
+        let pinned_id = GpuSurfaceId::alloc();
+        r.surfaces.pin(pinned_id);
+        assert!(r.surfaces.is_pinned(pinned_id));
+        assert!(r.surfaces.ensure(&r.device, pinned_id, 64, 64).is_some());
+        r.surfaces.mark_initialized(pinned_id);
+
+        // Allocate 12 unpinned surfaces (> MAX_SURFACES = 8) to force LRU eviction.
+        let mut temp_ids = Vec::new();
+        for _ in 0..12 {
+            let tid = GpuSurfaceId::alloc();
+            assert!(r.surfaces.ensure(&r.device, tid, 64, 64).is_some());
+            temp_ids.push(tid);
+        }
+        assert!(
+            r.surfaces.get(pinned_id).is_some(),
+            "pinned surface must never be evicted by LRU budget"
+        );
+        // Resize preserves pin.
+        assert!(r.surfaces.ensure(&r.device, pinned_id, 128, 64).is_some());
+        assert!(r.surfaces.is_pinned(pinned_id));
+
+        for tid in temp_ids {
+            r.surfaces.remove(tid);
+        }
+        r.surfaces.unpin(pinned_id);
+        assert!(!r.surfaces.is_pinned(pinned_id));
+        r.surfaces.remove(pinned_id);
+    });
+    let _ = ran;
+}
+
+#[test]
+fn gpu_tex_cache_mid_frame_eviction_and_vram_budget() {
+    // 300 distinct 8x8 tiles (> MAX_CACHE_ENTRIES = 256) in a single frame:
+    // tile 0 is evicted from the cache mid-frame, yet must still render its
+    // original red color cleanly because its `BindGroup` is cloned into
+    // `DrawOp::Textured` and same-epoch evictions are never recycled into `free_pool`.
+    let mut items = Vec::with_capacity(300);
+    for idx in 0..300u32 {
+        let color = if idx == 0 {
+            [250, 10, 10, 255]
+        } else {
+            [
+                ((idx * 17) % 200) as u8,
+                ((idx * 31) % 200 + 30) as u8,
+                ((idx * 47) % 200 + 40) as u8,
+                255,
+            ]
+        };
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = color;
+        }
+        let col = (idx % 20) as f32 * 8.0;
+        let row = (idx / 20) as f32 * 8.0;
+        items.push(PaintItem::Image {
+            rect: Rect {
+                x: col,
+                y: row,
+                width: 8.0,
+                height: 8.0,
+            },
+            paint_rect: Rect {
+                x: col,
+                y: row,
+                width: 8.0,
+                height: 8.0,
+            },
+            image: DecodedImage::new(8, 8, rgba),
+            alpha: 1.0,
+        });
+    }
+    let fonts = diting_layout::diting_fonts::font_book();
+    let mut out = Canvas::new_filled(160, 120, [0, 0, 0, 255]);
+    if !execute_band_gpu_force(&items, &fonts, &mut out, 0.0, 0.0) {
+        return; // No hardware GPU in headless CI.
+    }
+    // Tile 0 sits at [0..8, 0..8] and must still be pure red [250, 10, 10, 255].
+    let i = (4 * 160 + 4) * 4;
+    assert_eq!(
+        &out.data[i..i + 4],
+        &[250, 10, 10, 255],
+        "tile 0 evicted mid-frame must keep its original pixels intact"
+    );
+
+    // Verify `total_bytes` accounts for both live entries and `free_pool`.
+    crate::context::with_renderer(|r| {
+        assert_eq!(
+            r.tex_cache.total_vram_bytes(),
+            r.tex_cache.tracked_vram_bytes(),
+            "GpuTextureCache::total_bytes must include free_pool VRAM"
+        );
+    });
+    clear_gpu_caches();
+}
+
+#[test]
+fn gpu_canvas2d_failed_first_exec_does_not_leak_uninitialized_entry() {
+    let cid = 9099u64;
+    // Huge BlitRgba overflows `checked_mul` and fails before submission.
+    let bad = vec![Canvas2dCmd::BlitRgba {
+        x: 0.0,
+        y: 0.0,
+        w: u32::MAX,
+        h: u32::MAX,
+        alpha: 1.0,
+        premul: false,
+        rgba: vec![255, 0, 0, 255],
+    }];
+    assert!(!canvas2d_execute(cid, 32, 32, &bad));
+    assert!(
+        canvas2d_readback(cid).is_none(),
+        "failed first execution must not leave an uninitialized canvas readable"
+    );
+
+    // Subsequent draw without ClearAll must still start from clean transparent VRAM.
+    let draw = vec![Canvas2dCmd::FillRect {
+        x: 0.0,
+        y: 0.0,
+        w: 8.0,
+        h: 8.0,
+        color: [10, 20, 240, 255],
+        xf: None,
+    }];
+    if !canvas2d_execute(cid, 32, 32, &draw) {
+        return;
+    }
+    let Some((_, _, px)) = canvas2d_readback(cid) else {
+        panic!("canvas2d_readback failed after valid execution");
+    };
+    canvas2d_destroy(cid);
+    // Drawn pixel is blue; untouched corner is guaranteed transparent black.
+    assert_eq!(&px[0..4], &[10, 20, 240, 255]);
+    let untouched = (24 * 32 + 24) * 4;
+    assert_eq!(&px[untouched..untouched + 4], &[0, 0, 0, 0]);
+}
+
+#[test]
+fn gpu_backdrop_filter_under_transform_falls_back_to_cpu() {
+    let items = vec![
+        PaintItem::SetXf {
+            xf: [1.0, 0.0, 0.0, 1.0, 10.0, 10.0],
+        },
+        PaintItem::BackdropFilter {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 60.0,
+                height: 60.0,
+            },
+            radii: [(8.0, 8.0); 4],
+            blur: 8.0,
+        },
+        PaintItem::ClearXf,
+    ];
+    let fonts = diting_layout::diting_fonts::font_book();
+    let mut out = Canvas::new_filled(100, 100, [0, 0, 0, 255]);
+    assert!(
+        !execute_band_gpu_force(&items, &fonts, &mut out, 0.0, 0.0),
+        "transformed BackdropFilter must return false for CPU fallback instead of being skipped"
+    );
+}

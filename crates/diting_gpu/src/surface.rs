@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::target::TARGET_FORMAT;
 
@@ -39,6 +39,7 @@ pub(crate) struct GpuSurfaceEntry {
 
 pub(crate) struct GpuSurfacePool {
     entries: FxHashMap<GpuSurfaceId, GpuSurfaceEntry>,
+    pinned: FxHashSet<GpuSurfaceId>,
     total_bytes: usize,
     tick: u64,
 }
@@ -47,15 +48,34 @@ impl GpuSurfacePool {
     pub(crate) fn new() -> Self {
         Self {
             entries: FxHashMap::default(),
+            pinned: FxHashSet::default(),
             total_bytes: 0,
             tick: 0,
         }
     }
 
-    pub(crate) fn remove(&mut self, id: GpuSurfaceId) {
+    pub(crate) fn pin(&mut self, id: GpuSurfaceId) {
+        self.pinned.insert(id);
+    }
+
+    pub(crate) fn unpin(&mut self, id: GpuSurfaceId) {
+        self.pinned.remove(&id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pinned(&self, id: GpuSurfaceId) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    fn evict_entry(&mut self, id: GpuSurfaceId) {
         if let Some(removed) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
         }
+    }
+
+    pub(crate) fn remove(&mut self, id: GpuSurfaceId) {
+        self.evict_entry(id);
+        self.pinned.remove(&id);
     }
 
     pub(crate) fn get(&self, id: GpuSurfaceId) -> Option<&GpuSurfaceEntry> {
@@ -92,15 +112,25 @@ impl GpuSurfacePool {
             None => true,
         };
         if needs_alloc {
-            self.remove(id);
+            // Preserve `id`'s pin across resize reallocations.
+            self.evict_entry(id);
             while self.entries.len() >= MAX_SURFACES
                 || self.total_bytes.saturating_add(bytes) > MAX_SURFACE_VRAM_BYTES
             {
-                let Some((&oldest_id, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used)
+                let Some((&oldest_id, _)) = self
+                    .entries
+                    .iter()
+                    .filter(|(eid, _)| !self.pinned.contains(eid))
+                    .min_by_key(|(_, e)| e.last_used)
                 else {
                     break;
                 };
-                self.remove(oldest_id);
+                self.evict_entry(oldest_id);
+            }
+            if self.entries.len() >= MAX_SURFACES
+                || self.total_bytes.saturating_add(bytes) > MAX_SURFACE_VRAM_BYTES
+            {
+                return None;
             }
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("diting_gpu.persistent_surface"),
