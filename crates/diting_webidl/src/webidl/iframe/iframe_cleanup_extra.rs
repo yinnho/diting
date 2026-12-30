@@ -1376,43 +1376,57 @@ pub(super) fn detached_shadow_root_count(scope: &v8::PinScope<'_, '_>) -> usize 
     .unwrap_or(0)
 }
 
-/// Run tiered V8 GC pressure + `DomTree::free_subtree` drain after an inner
-/// `HandleScope` holding disposed iframe objects has dropped. Always tries
-/// cheap non-GC pruning first and escalates `Moderate` -> `Critical` only when
-/// `used_heap + external_memory > CRIT_MEM` (160 MiB) or genuine unreclaimed
-/// detached nodes (`>= 1,500`) remain after `Moderate`.
+/// Tiered V8 GC + `DomTree::free_subtree` drain after an inner `HandleScope`
+/// drops. Normal DOM/shadow reclamation uses a non-reducing Mark-Compact
+/// (preserving V8's `CompilationCache` and JIT code); `Critical` /
+/// `low_memory_notification` run only on true high memory or severe DOM leaks.
 pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
+    use super::iframe_context::{
+        GC_CRITICAL, GC_MEM_DRIVEN, GC_NODE_CRIT, GC_NODE_DRIVEN, GC_SHADOW,
+    };
     const CRIT_MEM: usize = 160 * 1024 * 1024;
     const NODE_ESC: usize = 1_500;
+    const NODE_CRIT: usize = 25_000;
     let reg_opt = super::iframe_context::iframe_ctx_reg(scope);
-    let (critical, node_driven, mem_driven, shadow_cleanup, cur, base) = reg_opt
+    let (flags, cur, base) = reg_opt
         .as_ref()
         .map(|reg| {
             let mut b = reg.borrow_mut();
             (
-                std::mem::take(&mut b.pending_gc_critical),
-                std::mem::take(&mut b.pending_gc_node_driven),
-                std::mem::take(&mut b.pending_gc_mem_driven),
-                std::mem::take(&mut b.pending_gc_shadow_cleanup),
-                b.pending_gc_cur_nodes,
-                b.base_dom_len.unwrap_or(0),
+                std::mem::take(&mut b.gc.pending_flags),
+                b.gc.pending_cur_nodes,
+                b.gc.base_dom_len.unwrap_or(0),
             )
         })
-        .unwrap_or((false, false, false, false, 0, 0));
-    if critical {
-        scope.low_memory_notification();
-        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
+        .unwrap_or_default();
+    let drain = |scope: &mut v8::PinScope<'_, '_>| {
+        let ok = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
         crate::dom_wrapper::iframe_fast_prune_dead(scope);
+        ok
+    };
+    let finish_pressure = |scope: &mut v8::PinScope<'_, '_>| {
+        let _ = drain(scope);
         let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
         if let Some(ref reg) = reg_opt {
-            reg.borrow_mut().base_dom_len = Some(dom_tree_len(scope).saturating_sub(cur));
+            let (after_c, mut b) = (dom_tree_len(scope), reg.borrow_mut());
+            if b.contexts.is_empty() {
+                b.gc.base_dom_len = Some(after_c);
+            }
+            b.gc.disposed_dom_nodes = 0;
         }
-        return;
+    };
+    if flags & GC_CRITICAL != 0 {
+        scope.low_memory_notification();
+        return finish_pressure(scope);
     }
-    let pre_drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-    crate::dom_wrapper::iframe_fast_prune_dead(scope);
+    let (node_driven, mem_driven, shadow) = (
+        flags & GC_NODE_DRIVEN != 0,
+        flags & GC_MEM_DRIVEN != 0,
+        flags & GC_SHADOW != 0,
+    );
+    let pre_drained = drain(scope);
     if !mem_driven
-        && (!shadow_cleanup || detached_shadow_root_count(scope) == 0)
+        && (!shadow || detached_shadow_root_count(scope) == 0)
         && (!node_driven
             || (pre_drained
                 && dom_tree_len(scope).saturating_sub(base.saturating_add(cur)) < NODE_ESC))
@@ -1420,41 +1434,32 @@ pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
         return;
     }
     let before = dom_tree_len(scope);
-    scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
-    let drained = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-    crate::dom_wrapper::iframe_fast_prune_dead(scope);
-    let after = dom_tree_len(scope);
-    if shadow_cleanup && let Some(ref reg) = reg_opt {
-        let rem = detached_shadow_root_count(scope);
-        let mut b = reg.borrow_mut();
-        b.sticky_shadow_count = rem;
-        if rem > 0 {
-            b.shadow_cleanup_sticky_at = Some(std::time::Instant::now());
-        }
-    }
-    let need_crit = if node_driven {
-        (!drained || before.saturating_sub(after) < 256)
-            && after.saturating_sub(base.saturating_add(cur)) >= NODE_ESC
+    let before_sh = if shadow {
+        detached_shadow_root_count(scope)
     } else {
-        let hs = scope.get_heap_statistics();
-        hs.used_heap_size().saturating_add(hs.external_memory()) > CRIT_MEM
+        0
     };
-    if need_crit {
-        scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
-        let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
-        crate::dom_wrapper::iframe_fast_prune_dead(scope);
-        if !node_driven {
-            let _ =
-                crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
+    let ran_mc = super::iframe_context::trigger_normal_major_gc(scope);
+    let _ = drain(scope);
+    let after = dom_tree_len(scope);
+    if before.saturating_sub(after) >= 256 || mem_driven || before_sh > 0 {
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
+    }
+    if let Some(ref reg) = reg_opt {
+        let sh = shadow.then(|| (before_sh, detached_shadow_root_count(scope)));
+        reg.borrow_mut().note_gc_after(sh, before, after, cur);
+    }
+    let hs = scope.get_heap_statistics();
+    let live_after = hs.used_heap_size().saturating_add(hs.external_memory());
+    let severe_dom =
+        flags & GC_NODE_CRIT != 0 && after.saturating_sub(base.saturating_add(cur)) >= NODE_CRIT;
+    if (mem_driven && live_after > CRIT_MEM) || severe_dom || !ran_mc {
+        if severe_dom {
+            scope.low_memory_notification();
+        } else {
+            scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
         }
-        if let Some(ref reg) = reg_opt {
-            let after_c = dom_tree_len(scope);
-            let mut b = reg.borrow_mut();
-            if after_c.saturating_sub(base.saturating_add(cur)) >= NODE_ESC {
-                b.base_dom_len = Some(after_c.saturating_sub(cur));
-            }
-            b.disposed_dom_nodes = cur;
-        }
+        finish_pressure(scope);
     }
 }
 
@@ -2638,6 +2643,191 @@ mod tests {
             "second iframe load with same >=2KiB classic script must hit code cache (before={}, after={})",
             before.hits,
             after.hits
+        );
+    }
+
+    #[test]
+    fn iframe_gc_pressure_preserves_compilation_cache_and_bounds_dom_without_reduce_gc() {
+        #[derive(Default)]
+        struct GcAudit {
+            mc_count: usize,
+            all_avail_count: usize,
+        }
+
+        unsafe extern "C" fn gc_epilogue_audit(
+            _isolate: v8::UnsafeRawIsolatePtr,
+            gc_type: v8::GCType,
+            flags: v8::GCCallbackFlags,
+            data: *mut std::ffi::c_void,
+        ) {
+            let st = unsafe { &mut *(data as *mut GcAudit) };
+            if gc_type == v8::GCType::kGCTypeMarkSweepCompact {
+                st.mc_count += 1;
+            }
+            if (flags & v8::GCCallbackFlags::kGCCallbackFlagCollectAllAvailableGarbage).0 != 0 {
+                st.all_avail_count += 1;
+            }
+        }
+
+        let (mut vm, dom, _core) = boot_iframe_vm();
+        let baseline_nodes = dom.len();
+        let script_src =
+            "(() => { let sum = 0; for (let i = 0; i < 128; i++) sum += i; return sum; })()";
+
+        let compile_script_id = |vm: &mut Vm| -> i32 {
+            vm.with_scope(|scope| {
+                let src = v8::String::new(scope, script_src).unwrap();
+                let script = v8::Script::compile(scope, src, None).unwrap();
+                let id = script.get_unbound_script(scope).script_id();
+                let _ = script.run(scope);
+                id
+            })
+        };
+
+        let id_before = compile_script_id(&mut vm);
+        let ext_before = vm.with_scope(|scope| scope.get_heap_statistics().external_memory());
+
+        let mut audit = GcAudit::default();
+        let audit_ptr = (&mut audit as *mut GcAudit).cast::<std::ffi::c_void>();
+        vm.with_scope(|scope| {
+            scope.add_gc_epilogue_callback(
+                gc_epilogue_audit,
+                audit_ptr,
+                v8::GCType::kGCTypeMarkSweepCompact,
+            );
+        });
+
+        // 1. Plain-DOM iframe cycling (12 x 500 nodes, no shadows): must trigger normal
+        //    non-reducing Mark-Compact without Critical / low_memory_notification.
+        for iter in 0..12 {
+            let js = format!(
+                r#"
+                (() => {{
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    f.contentWindow.eval(`
+                        const wrap = document.createElement('div');
+                        document.body.appendChild(wrap);
+                        for (let i = 0; i < 500; i++) {{
+                            const d = document.createElement('div');
+                            d.id = 'n-{iter}-' + i;
+                            wrap.appendChild(d);
+                        }}
+                    `);
+                    f.remove();
+                    return 'ok';
+                }})()
+                "#
+            );
+            assert_eq!(vm.eval_string(&js).unwrap(), "ok");
+        }
+        let mc_after_plain = audit.mc_count;
+        assert!(
+            (1..=6).contains(&mc_after_plain),
+            "expected 1..=6 normal Mark-Compacts across 12x500-node cycles (no paired GCs), got {mc_after_plain}"
+        );
+        assert_eq!(
+            audit.all_avail_count, 0,
+            "normal iframe DOM reclamation must NEVER trigger Critical / low_memory_notification"
+        );
+        assert!(
+            dom.len() < baseline_nodes + 2_200,
+            "normal iframe GC must keep DomTree bounded: baseline={baseline_nodes}, live={}",
+            dom.len()
+        );
+
+        // 2. Shadow-root iframe teardown: must reclaim detached shadow roots via normal MC.
+        let shadow_js = r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            f.contentWindow.eval(`
+                for (let i = 0; i < 8; i++) {
+                    const host = document.createElement('div');
+                    const sr = host.attachShadow({ mode: 'open' });
+                    sr.appendChild(document.createElement('span'));
+                    document.body.appendChild(host);
+                }
+            `);
+            f.remove();
+            return 'ok';
+        })()
+        "#;
+        // 2. Shadow-root iframe teardown: a first cycle whose IIFE still holds
+        //    `f.contentWindow` on the JS stack during `f.remove()` leaves its own
+        //    8 shadows until return, then a subsequent plain iframe disposal MUST
+        //    reclaim all 8 detached shadow roots to 0 via a single normal MC!
+        assert_eq!(vm.eval_string(shadow_js).unwrap(), "ok");
+        let plain_followup = r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            f.contentWindow.eval('document.body.appendChild(document.createElement("div"));');
+            f.remove();
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(plain_followup).unwrap(), "ok");
+        assert_eq!(
+            dom.shadow_root_count(),
+            0,
+            "shadow_cleanup normal MC must reclaim detached iframe shadow roots to 0 once prior JS frame unwinds"
+        );
+        assert_eq!(
+            audit.all_avail_count, 0,
+            "shadow_cleanup must NEVER trigger Critical / low_memory_notification"
+        );
+
+        // 3. Grow main-document DOM by +2,000 live elements and dispose 2 small iframes:
+        //    base_dom_len accounting must NOT trigger spurious or paired GCs.
+        let mc_before_main_growth = audit.mc_count;
+        let main_grow_js = r#"
+        (() => {
+            const host = document.createElement('div');
+            for (let i = 0; i < 2000; i++) host.appendChild(document.createElement('span'));
+            document.body.appendChild(host);
+            for (let k = 0; k < 2; k++) {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                f.contentWindow.eval('for (let i = 0; i < 40; i++) document.body.appendChild(document.createElement("p"));');
+                f.remove();
+            }
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(main_grow_js).unwrap(), "ok");
+        assert_eq!(
+            audit.mc_count, mc_before_main_growth,
+            "main-document live DOM growth + 2 small iframe disposals must not trigger spurious GC"
+        );
+        assert_eq!(audit.all_avail_count, 0);
+
+        vm.with_scope(|scope| {
+            scope.remove_gc_epilogue_callback(gc_epilogue_audit, audit_ptr);
+        });
+
+        // 4. Verify external_memory probe restored cleanly to net-zero AND V8's
+        //    CompilationCache hit the exact same Script ID after all iframe GCs!
+        let ext_after = vm.with_scope(|scope| scope.get_heap_statistics().external_memory());
+        assert_eq!(
+            ext_after, ext_before,
+            "trigger_normal_major_gc external_memory probe must restore cleanly (before={ext_before}, after={ext_after})"
+        );
+        let id_after_iframe_gc = compile_script_id(&mut vm);
+        assert_eq!(
+            id_after_iframe_gc, id_before,
+            "V8 CompilationCache must survive normal iframe GC pressure (before={id_before}, after={id_after_iframe_gc})"
+        );
+
+        // 5. Positive control: verify MemoryPressureLevel::Moderate DOES wipe
+        //    CompilationCache (proving our script_id check genuinely detects eviction).
+        vm.with_scope(|scope| {
+            scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+        });
+        let id_after_pressure = compile_script_id(&mut vm);
+        assert_ne!(
+            id_after_pressure, id_before,
+            "sanity control: MemoryPressureLevel::Moderate should evict CompilationCache"
         );
     }
 }

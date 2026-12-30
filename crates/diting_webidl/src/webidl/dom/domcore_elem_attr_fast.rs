@@ -111,7 +111,7 @@ fn resolve_doc_realm_id_from_root(
 }
 
 #[inline]
-pub(super) fn elem_doc_realm_id_fast(
+pub(crate) fn elem_doc_realm_id_fast(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     nid: i32,
@@ -231,8 +231,8 @@ pub(super) fn write_plain_attr_with_realm(
 }
 
 /// Direct Rust implementation of `Element.prototype.setAttributeNS`, called by
-/// both `cb_el_set_attr_ns` and `cb_tt_set_attr_ns_wrap` (eliminating `orig.call`
-/// V8 trampoline bounce, `Vec` arg allocation, and `String` allocation).
+/// `cb_el_set_attr_ns`, `cb_tt_set_attr_ns_wrap`, and `FAST_EL_SET_ATTR_NS`'s
+/// slow fallback (eliminating `orig.call` V8 trampoline bounce and arg Vec allocs).
 pub(crate) fn set_element_attr_ns_direct(
     scope: &mut v8::PinScope<'_, '_>,
     args: &v8::FunctionCallbackArguments<'_>,
@@ -242,8 +242,26 @@ pub(crate) fn set_element_attr_ns_direct(
     if !check_min_args(scope, args.length(), 3, "Element", "setAttributeNS") {
         return None;
     }
-    let this = args.this();
-    let ns_arg = args.get(0);
+    set_element_attr_ns_vals(
+        scope,
+        args.this(),
+        args.get(0),
+        args.get(1),
+        args.get(2),
+        packed_hint,
+        tt_case_sensitive,
+    )
+}
+
+pub(crate) fn set_element_attr_ns_vals(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    ns_arg: Local<'_, v8::Value>,
+    name_arg: Local<'_, v8::Value>,
+    v_arg: Local<'_, v8::Value>,
+    packed_hint: Option<(i32, i32)>,
+    tt_case_sensitive: bool,
+) -> Option<()> {
     let ns_opt = if ns_arg.is_null_or_undefined() {
         None
     } else {
@@ -251,7 +269,7 @@ pub(crate) fn set_element_attr_ns_direct(
         let rs = s.to_rust_string_lossy(scope);
         (!rs.is_empty()).then_some(rs)
     };
-    let n_s = v8_arg_to_str(scope, args.get(1))?;
+    let n_s = v8_arg_to_str(scope, name_arg)?;
     let mut qn_ascii = [0u8; 128];
     let mut qn_buf = [MaybeUninit::<u8>::uninit(); 128];
     let qn_rust: Cow<'_, str> = if let Some(a) = v8_str_ascii_fast(scope, n_s, &mut qn_ascii) {
@@ -271,7 +289,6 @@ pub(crate) fn set_element_attr_ns_direct(
         && (matches!(local_lower.as_ref(), "src" | "srcdoc" | "href")
             || local_lower.starts_with("on"))
         && !trusted_types::is_skip_attr_tt_check();
-    let v_arg = args.get(2);
     let v_s = if !needs_tt {
         v8_arg_to_str(scope, v_arg)?
     } else {

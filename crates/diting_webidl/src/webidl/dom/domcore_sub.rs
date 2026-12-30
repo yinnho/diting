@@ -157,6 +157,39 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let deep = args.get(0).boolean_value(scope);
     let global = scope.get_current_context().global(scope);
+    let scan_ce = deep && super::domcore_scan::ce_ever_fast(scope, global);
+    let check_is = scan_ce && super::custom_elements_core::ce_extends_ever(scope, global);
+    if let Some((nid_i, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && let Some((cn_nid, ce_nids)) =
+            crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+                let cn = c.clone_node(dom, nid_i, deep);
+                if cn < 0 {
+                    return (-1, Vec::new());
+                }
+                let ce_nids = if scan_ce {
+                    super::custom_elements_core::ce_collect_candidate_nids_in_dom(
+                        dom,
+                        c,
+                        diting_dom::NodeId::new(cn as u32),
+                        false,
+                        check_is,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (cn, ce_nids)
+            })
+            .filter(|(n, _)| *n >= 0)
+    {
+        let c = wrap_nid_fast(scope, global, cn_nid);
+        if !ce_nids.is_empty() && c.boolean_value(scope) {
+            let known_main = !crate::dom_wrapper::has_child_iframes(scope)
+                && owner_doc_get(scope, this.into()).is_none();
+            super::custom_elements_core::upgrade_ce_nids_direct(scope, global, &ce_nids, known_main);
+        }
+        rv.set(c);
+        return None;
+    }
     let a1 = nid_val(scope, this);
     if !a1.is_null_or_undefined() {
         if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, a1) {
@@ -165,22 +198,22 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
         let nid_i = a1.int32_value(scope).unwrap_or(-1);
         if let Some(cn_nid) =
             crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))
-            && cn_nid >= 0 {
-                let c = wrap_nid_fast(scope, global, cn_nid);
-                if deep
-                    && c.boolean_value(scope)
-                    && super::domcore_scan::ce_ever_fast(scope, global)
-                    && super::custom_elements_core::subtree_may_have_custom_elements(
-                        scope, cn_nid, false,
-                    )
-                {
-                    let bf = v8::Boolean::new(scope, false);
-                    let _ =
-                        call_global(scope, global, "__upgradeCustomElementsIn", &[c, bf.into()]);
-                }
-                rv.set(c);
-                return None;
+            && cn_nid >= 0
+        {
+            let c = wrap_nid_fast(scope, global, cn_nid);
+            if deep
+                && c.boolean_value(scope)
+                && super::domcore_scan::ce_ever_fast(scope, global)
+                && super::custom_elements_core::subtree_may_have_custom_elements(
+                    scope, cn_nid, false,
+                )
+            {
+                let bf = v8::Boolean::new(scope, false);
+                let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bf.into()]);
             }
+            rv.set(c);
+            return None;
+        }
     }
     let doc = get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let frag = call_method(scope, doc, "createDocumentFragment", &[])
@@ -686,7 +719,9 @@ webidl_cb!(fn cb_sr_adopted_set(scope, args) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let _ = call_global(scope, global, "__adoptedSet", &[this.into(), val]);
+    let _ = crate::webidl::cssom::adopted_sheets::set_adopted_stylesheets_direct(
+        scope, global, this, val, false,
+    );
 });
 
 fn guard_sr(

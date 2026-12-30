@@ -98,6 +98,9 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
         let Some(po) = as_obj(p) else {
             break;
         };
+        if po.is_proxy() {
+            break;
+        }
         cur = po.get_prototype(scope);
     }
     let resolved = found.unwrap_or(base_entry);
@@ -117,7 +120,7 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
 }
 
 #[inline]
-fn read_nl_slot<'s>(
+pub(crate) fn read_nl_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     idx_val: Local<'_, v8::Value>,
@@ -346,6 +349,7 @@ fn nl_build_slot<'s>(
     fn_table: Local<'_, v8::Map>,
     np: Local<'_, v8::Object>,
     overflow_key: &str,
+    const_nt_map: Option<Local<'_, v8::Map>>,
 ) -> Option<Local<'s, v8::Value>> {
     let fast_cache = v8::Map::new(scope);
     let ov_key = v8::String::new_from_one_byte(
@@ -353,12 +357,15 @@ fn nl_build_slot<'s>(
         overflow_key.as_bytes(),
         v8::NewStringType::Internalized,
     )?;
-    let arr = v8::Array::new(scope, 5);
+    let arr = v8::Array::new(scope, if const_nt_map.is_some() { 6 } else { 5 });
     arr.set_index(scope, 0, base_entry);
     arr.set_index(scope, 1, fn_table.into());
     arr.set_index(scope, 2, fast_cache.into());
     arr.set_index(scope, 3, np.into());
     arr.set_index(scope, 4, ov_key.into());
+    if let Some(m) = const_nt_map {
+        arr.set_index(scope, 5, m.into());
+    }
     let slot = alloc_patch_slot(scope, global, arr.into());
     if base_entry.is_int32()
         && let (Some(tag), Some(slot_idx)) =
@@ -399,6 +406,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             None
         };
         let primary_field: &[u8] = if kind == 2 { b"value" } else { b"get" };
+        let const_nt_map = (name == "nodeType").then(|| v8::Map::new(scope));
         for &sub in NL_SUBCLASSES {
             let Some((_, sub_proto)) = get_proto(scope, global, sub) else {
                 continue;
@@ -406,6 +414,21 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             if let Some(d) = get_own_desc(scope, h, sub_proto, k) {
                 let pe = nl_extract_entry(scope, d, primary_field, false);
                 let _ = primary_table.set(scope, sub_proto.into(), pe);
+                if let Some(nt_map) = const_nt_map {
+                    let nt_const: i32 = match sub {
+                        "Attr" => 2,
+                        "Text" => 3,
+                        "CDATASection" => 4,
+                        "ProcessingInstruction" => 7,
+                        "Comment" => 8,
+                        "Document" => 9,
+                        _ => 0,
+                    };
+                    if nt_const != 0 {
+                        let iv: Local<v8::Value> = v8::Integer::new(scope, nt_const).into();
+                        let _ = nt_map.set(scope, sub_proto.into(), iv);
+                    }
+                }
                 if let Some(st) = setter_table {
                     let se = nl_extract_entry(scope, d, b"set", false);
                     let _ = st.set(scope, sub_proto.into(), se);
@@ -418,8 +441,15 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
         }
         let base_primary = nl_extract_entry(scope, base_desc, primary_field, true);
         let ov_prim = format!("diting#nl_ov_{name}_{kind}");
-        let Some(slot) = nl_build_slot(scope, global, base_primary, primary_table, np, &ov_prim)
-        else {
+        let Some(slot) = nl_build_slot(
+            scope,
+            global,
+            base_primary,
+            primary_table,
+            np,
+            &ov_prim,
+            const_nt_map,
+        ) else {
             continue;
         };
         let base_tag = base_primary
@@ -456,9 +486,28 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
         let get_cb = specialized_get.unwrap_or(cb_nodelevel_get);
         match kind {
             0 => {
-                if let Some(gf) =
+                let fast_cf = match (name, base_tag) {
+                    ("nodeType", Some(1)) => {
+                        Some(&crate::webidl::dom::domcore_elem_fast_api::FAST_NODE_TYPE_GET)
+                    }
+                    ("isConnected", Some(4)) => {
+                        Some(&crate::webidl::dom::domcore_elem_fast_api::FAST_NODE_IS_CONNECTED_GET)
+                    }
+                    _ => None,
+                };
+                let gf = if let Some(cf) = fast_cf {
+                    crate::webidl::finalize::finalize_window::make_native_fn_fast(
+                        scope,
+                        get_cb,
+                        cf.as_slice(),
+                        &format!("get {name}"),
+                        0,
+                        Some(slot),
+                    )
+                } else {
                     make_native_fn(scope, get_cb, &format!("get {name}"), 0, Some(slot))
-                {
+                };
+                if let Some(gf) = gf {
                     define_accessor(scope, h, np, k, Some(gf), None, true, true);
                 }
             }
@@ -466,7 +515,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
                 let base_set = nl_extract_entry(scope, base_desc, b"set", true);
                 let ov_set = format!("diting#nl_ov_set_{name}");
                 let Some(set_slot) = setter_table
-                    .and_then(|st| nl_build_slot(scope, global, base_set, st, np, &ov_set))
+                    .and_then(|st| nl_build_slot(scope, global, base_set, st, np, &ov_set, None))
                 else {
                     continue;
                 };

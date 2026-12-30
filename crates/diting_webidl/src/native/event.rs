@@ -22,7 +22,32 @@
 
 use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
+use crate::webidl::finalize::finalize_window::{
+    RawCb, SyncCFunction, SyncCFunctionInfo, push_fast_cfunc_refs,
+};
+
 type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
+
+pub(crate) fn push_event_fast_api_refs(refs: &mut Vec<RawCb>) {
+    for cf in [
+        &FAST_EV_PREVENT_DEFAULT,
+        &FAST_EV_STOP_PROPAGATION,
+        &FAST_EV_STOP_IMMEDIATE_PROPAGATION,
+        &FAST_EV_CANCEL_BUBBLE_SET,
+        &FAST_EV_RETURN_VALUE_SET,
+        &FAST_EV_BUBBLES_GET,
+        &FAST_EV_CANCELABLE_GET,
+        &FAST_EV_COMPOSED_GET,
+        &FAST_EV_DEFAULT_PREVENTED_GET,
+        &FAST_EV_RETURN_VALUE_GET,
+        &FAST_EV_CANCEL_BUBBLE_GET,
+        &FAST_EV_IS_TRUSTED_GET,
+        &FAST_EV_EVENT_PHASE_GET,
+    ] {
+        push_fast_cfunc_refs(refs, cf);
+    }
+    super::event_target::push_event_target_fast_api_refs(refs);
+}
 
 pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
     [
@@ -63,8 +88,28 @@ pub(crate) const S_WAS_DISPATCHED: u32 = 18;
 /// The private-slot key under which an object carries its event state.
 /// Presence of the slot IS the Event brand (unforgeable: page scripts can
 /// neither create for_api symbols nor see them).
+#[inline]
 pub(crate) fn state_key<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Private> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            let st = unsafe { &*rp };
+            if let Some(g) = st.ev_priv_cache.borrow()[0].as_ref() {
+                return Local::new(scope, g);
+            }
+        }
+    }
     crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state")
+}
+
+#[inline]
+fn state_of_val<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    recv: Local<'a, v8::Value>,
+) -> Option<Local<'a, v8::Array>> {
+    let obj = Local::<v8::Object>::try_from(recv).ok()?;
+    state_of(scope, obj)
 }
 
 /// An object's event state array, or None when the object is not branded.
@@ -608,7 +653,7 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
         let itg = FunctionTemplate::builder_raw(it_get)
             .length(0)
             .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope);
+            .build_fast(scope, FAST_EV_IS_TRUSTED_GET.as_slice());
         itg.remove_prototype();
         itg.set_class_name(s(scope, "get isTrusted"));
         let gf = itg.get_function(scope)?;
@@ -627,7 +672,7 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
     let itg = FunctionTemplate::builder_raw(it_get)
         .length(0)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(cscope);
+        .build_fast(cscope, FAST_EV_IS_TRUSTED_GET.as_slice());
     itg.remove_prototype();
     itg.set_class_name(s(cscope, "get isTrusted"));
     let gf = itg.get_function(cscope)?;
@@ -1016,6 +1061,239 @@ crate::webidl::core::v8_util::webidl_cb!(
     }
 });
 
+// ---- V8 158 Fast API callbacks (Event.prototype) -------------------------
+
+#[inline]
+fn fast_ev_bool_slot(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+    slot: u32,
+    invert: bool,
+) -> bool {
+    diting_runtime::op_reg::guard_v8_boundary(false, || {
+        // SAFETY: `options` is valid for the duration of this V8 Fast API call.
+        let opts = unsafe { &*options };
+        // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
+        v8::callback_scope!(unsafe scope, opts);
+        let Some(st) = state_of_val(scope, recv) else {
+            throw_type(scope, "Illegal invocation");
+            return false;
+        };
+        let v = flag(scope, st, slot);
+        if invert { !v } else { v }
+    })
+}
+
+#[inline]
+fn fast_ev_void(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+    f: impl for<'s> FnOnce(&mut v8::PinScope<'s, '_>, Local<'s, v8::Array>),
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let opts = unsafe { &*options };
+        v8::callback_scope!(unsafe scope, opts);
+        let Some(st) = state_of_val(scope, recv) else {
+            throw_type(scope, "Illegal invocation");
+            return;
+        };
+        f(scope, st);
+    });
+}
+
+unsafe extern "C" fn fast_ev_prevent_default(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    fast_ev_void(recv, options, |scope, st| {
+        if flag(scope, st, S_CANCELABLE) && !flag(scope, st, S_PASSIVE) {
+            let t = b(scope, true);
+            put(scope, st, S_PREVENTED, t);
+        }
+    });
+}
+
+unsafe extern "C" fn fast_ev_stop_propagation(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    fast_ev_void(recv, options, |scope, st| {
+        let t = b(scope, true);
+        put(scope, st, S_STOPPED, t);
+    });
+}
+
+unsafe extern "C" fn fast_ev_stop_immediate_propagation(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    fast_ev_void(recv, options, |scope, st| {
+        let t = b(scope, true);
+        put(scope, st, S_STOPPED, t);
+        put(scope, st, S_IMMEDIATE, t);
+    });
+}
+
+unsafe extern "C" fn fast_ev_cancel_bubble_set(
+    recv: Local<v8::Value>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    fast_ev_void(recv, options, |scope, st| {
+        if val.boolean_value(scope) {
+            let t = b(scope, true);
+            put(scope, st, S_STOPPED, t);
+        }
+    });
+}
+
+unsafe extern "C" fn fast_ev_return_value_set(
+    recv: Local<v8::Value>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    fast_ev_void(recv, options, |scope, st| {
+        if !val.boolean_value(scope) && flag(scope, st, S_CANCELABLE) && !flag(scope, st, S_PASSIVE)
+        {
+            let t = b(scope, true);
+            put(scope, st, S_PREVENTED, t);
+        }
+    });
+}
+
+unsafe extern "C" fn fast_ev_event_phase_get(
+    recv: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) -> i32 {
+    diting_runtime::op_reg::guard_v8_boundary(0, || {
+        let opts = unsafe { &*options };
+        v8::callback_scope!(unsafe scope, opts);
+        let Some(st) = state_of_val(scope, recv) else {
+            throw_type(scope, "Illegal invocation");
+            return 0;
+        };
+        idx(scope, st, S_PHASE).int32_value(scope).unwrap_or(0)
+    })
+}
+
+const fn ev_cfunc_info(
+    ret: v8::fast_api::Type,
+    args: &'static [v8::fast_api::CTypeInfo],
+) -> SyncCFunctionInfo {
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        ret.as_info(),
+        args,
+        v8::fast_api::Int64Representation::Number,
+    ))
+}
+
+const ARGS_0: &[v8::fast_api::CTypeInfo] = &[
+    v8::fast_api::Type::V8Value.as_info(),
+    v8::fast_api::Type::CallbackOptions.as_info(),
+];
+const ARGS_1VAL: &[v8::fast_api::CTypeInfo] = &[
+    v8::fast_api::Type::V8Value.as_info(),
+    v8::fast_api::Type::V8Value.as_info(),
+    v8::fast_api::Type::CallbackOptions.as_info(),
+];
+
+static INFO_EV_VOID_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Void, ARGS_0);
+static INFO_EV_VOID_1VAL: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Void, ARGS_1VAL);
+static INFO_EV_BOOL_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Bool, ARGS_0);
+static INFO_EV_I32_0: SyncCFunctionInfo = ev_cfunc_info(v8::fast_api::Type::Int32, ARGS_0);
+
+macro_rules! def_fast_ev_bool {
+    ($($fn_name:ident => $stat_name:ident ($slot:expr, $inv:expr)),* $(,)?) => {
+        $(
+            unsafe extern "C" fn $fn_name(
+                recv: Local<v8::Value>,
+                options: *mut v8::fast_api::FastApiCallbackOptions,
+            ) -> bool {
+                fast_ev_bool_slot(recv, options, $slot, $inv)
+            }
+            static $stat_name: SyncCFunction =
+                SyncCFunction::new($fn_name as *const std::ffi::c_void, &INFO_EV_BOOL_0);
+        )*
+    };
+}
+
+def_fast_ev_bool!(
+    fast_ev_bubbles_get => FAST_EV_BUBBLES_GET (S_BUBBLES, false),
+    fast_ev_cancelable_get => FAST_EV_CANCELABLE_GET (S_CANCELABLE, false),
+    fast_ev_composed_get => FAST_EV_COMPOSED_GET (S_COMPOSED, false),
+    fast_ev_default_prevented_get => FAST_EV_DEFAULT_PREVENTED_GET (S_PREVENTED, false),
+    fast_ev_return_value_get => FAST_EV_RETURN_VALUE_GET (S_PREVENTED, true),
+    fast_ev_cancel_bubble_get => FAST_EV_CANCEL_BUBBLE_GET (S_STOPPED, false),
+    fast_ev_is_trusted_get => FAST_EV_IS_TRUSTED_GET (S_TRUSTED, false),
+);
+
+static FAST_EV_PREVENT_DEFAULT: SyncCFunction = SyncCFunction::new(
+    fast_ev_prevent_default as *const std::ffi::c_void,
+    &INFO_EV_VOID_0,
+);
+static FAST_EV_STOP_PROPAGATION: SyncCFunction = SyncCFunction::new(
+    fast_ev_stop_propagation as *const std::ffi::c_void,
+    &INFO_EV_VOID_0,
+);
+static FAST_EV_STOP_IMMEDIATE_PROPAGATION: SyncCFunction = SyncCFunction::new(
+    fast_ev_stop_immediate_propagation as *const std::ffi::c_void,
+    &INFO_EV_VOID_0,
+);
+static FAST_EV_CANCEL_BUBBLE_SET: SyncCFunction = SyncCFunction::new(
+    fast_ev_cancel_bubble_set as *const std::ffi::c_void,
+    &INFO_EV_VOID_1VAL,
+);
+static FAST_EV_RETURN_VALUE_SET: SyncCFunction = SyncCFunction::new(
+    fast_ev_return_value_set as *const std::ffi::c_void,
+    &INFO_EV_VOID_1VAL,
+);
+static FAST_EV_EVENT_PHASE_GET: SyncCFunction = SyncCFunction::new(
+    fast_ev_event_phase_get as *const std::ffi::c_void,
+    &INFO_EV_I32_0,
+);
+
+#[inline]
+fn fast_event_getter_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
+    if ii != 0 {
+        return None;
+    }
+    match name {
+        "bubbles" => Some(&FAST_EV_BUBBLES_GET),
+        "cancelable" => Some(&FAST_EV_CANCELABLE_GET),
+        "composed" => Some(&FAST_EV_COMPOSED_GET),
+        "defaultPrevented" => Some(&FAST_EV_DEFAULT_PREVENTED_GET),
+        "eventPhase" => Some(&FAST_EV_EVENT_PHASE_GET),
+        "returnValue" => Some(&FAST_EV_RETURN_VALUE_GET),
+        "cancelBubble" => Some(&FAST_EV_CANCEL_BUBBLE_GET),
+        _ => None,
+    }
+}
+
+#[inline]
+fn fast_event_setter_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
+    if ii != 0 {
+        return None;
+    }
+    match name {
+        "cancelBubble" => Some(&FAST_EV_CANCEL_BUBBLE_SET),
+        "returnValue" => Some(&FAST_EV_RETURN_VALUE_SET),
+        _ => None,
+    }
+}
+
+#[inline]
+fn fast_event_method_cfunc(ii: usize, name: &str) -> Option<&'static SyncCFunction> {
+    if ii != 0 {
+        return None;
+    }
+    match name {
+        "preventDefault" => Some(&FAST_EV_PREVENT_DEFAULT),
+        "stopPropagation" => Some(&FAST_EV_STOP_PROPAGATION),
+        "stopImmediatePropagation" => Some(&FAST_EV_STOP_IMMEDIATE_PROPAGATION),
+        _ => None,
+    }
+}
+
 // ---- install -------------------------------------------------------------
 
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -1038,19 +1316,25 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
         );
         for (mi, m) in it.members.iter().enumerate() {
-            let g = FunctionTemplate::builder_raw(getter)
+            let gb = FunctionTemplate::builder_raw(getter)
                 .data(v8::Integer::new(scope, enc(ii, mi)).into())
                 .length(0)
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope);
+                .constructor_behavior(v8::ConstructorBehavior::Throw);
+            let g = match fast_event_getter_cfunc(ii, m.name) {
+                Some(cf) => gb.build_fast(scope, cf.as_slice()),
+                None => gb.build(scope),
+            };
             g.remove_prototype();
             g.set_class_name(s(scope, &format!("get {}", m.name)));
             let st = if m.set {
-                let f = FunctionTemplate::builder_raw(setter)
+                let fb = FunctionTemplate::builder_raw(setter)
                     .data(v8::Integer::new(scope, enc(ii, mi)).into())
                     .length(1)
-                    .constructor_behavior(v8::ConstructorBehavior::Throw)
-                    .build(scope);
+                    .constructor_behavior(v8::ConstructorBehavior::Throw);
+                let f = match fast_event_setter_cfunc(ii, m.name) {
+                    Some(cf) => fb.build_fast(scope, cf.as_slice()),
+                    None => fb.build(scope),
+                };
                 f.remove_prototype();
                 f.set_class_name(s(scope, &format!("set {}", m.name)));
                 Some(f)
@@ -1079,11 +1363,14 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             );
         }
         for (mi, m) in it.methods.iter().enumerate() {
-            let f = FunctionTemplate::builder_raw(method)
+            let fb = FunctionTemplate::builder_raw(method)
                 .data(v8::Integer::new(scope, enc(ii, mi)).into())
                 .length(m.len)
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope);
+                .constructor_behavior(v8::ConstructorBehavior::Throw);
+            let f = match fast_event_method_cfunc(ii, m.name) {
+                Some(cf) => fb.build_fast(scope, cf.as_slice()),
+                None => fb.build(scope),
+            };
             f.remove_prototype();
             f.set_class_name(s(scope, m.name));
             proto.set_with_attr(s(scope, m.name).into(), f.into(), PropertyAttribute::NONE);
@@ -1116,7 +1403,7 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let itg = FunctionTemplate::builder_raw(it_get)
         .length(0)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope);
+        .build_fast(scope, FAST_EV_IS_TRUSTED_GET.as_slice());
     itg.remove_prototype();
     itg.set_class_name(s(scope, "get isTrusted"));
     let itgf = itg
@@ -1176,4 +1463,244 @@ pub(crate) fn is_native_event<'a>(
 ) -> bool {
     let obj = Local::new(scope, obj);
     state_of(scope, obj).is_some()
+}
+
+#[cfg(test)]
+mod fast_api_tests {
+    #[test]
+    fn event_and_event_target_fast_api_turbofan_15k_and_deopt_safety() {
+        let mut vm = diting_runtime::Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            super::super::install(scope, global);
+        });
+
+        let res = vm
+            .eval_string(
+                r#"
+            (() => {
+                'use strict';
+
+                // 1) 15,000-iteration TurboFan hot loop on ALL Event Fast API getters, setters, methods
+                function hotEventLoop(n) {
+                    const ev1 = new Event('click', { bubbles: true, cancelable: true, composed: true });
+                    const ev2 = new Event('noop', { bubbles: false, cancelable: false, composed: false });
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) {
+                        acc += ev1.bubbles ? 1 : 0;
+                        acc += ev1.cancelable ? 1 : 0;
+                        acc += ev1.composed ? 1 : 0;
+                        acc += ev1.eventPhase;
+                        acc += ev1.isTrusted ? 10 : 0;
+                        ev1.preventDefault();
+                        acc += ev1.defaultPrevented ? 1 : 0;
+                        acc += ev1.returnValue ? 10 : 0;
+                        ev1.stopPropagation();
+                        acc += ev1.cancelBubble ? 1 : 0;
+                        ev1.stopImmediatePropagation();
+
+                        ev2.preventDefault();
+                        acc += ev2.defaultPrevented ? 100 : 0;
+                        acc += ev2.returnValue ? 1 : 0;
+                        ev2.returnValue = false;
+                        acc += ev2.defaultPrevented ? 100 : 0;
+                        ev2.cancelBubble = true;
+                        acc += ev2.cancelBubble ? 1 : 0;
+                    }
+                    return acc;
+                }
+                const evAcc = hotEventLoop(15000);
+                if (evAcc !== 15000 * 7) throw new Error('evAcc=' + evAcc);
+
+                // Verify subclass + CustomEvent + dispatchEvent phases & cancellation
+                class SubEv extends Event {}
+                const sub = new SubEv('sub', { bubbles: true, cancelable: true });
+                if (!sub.bubbles || !sub.cancelable || sub.defaultPrevented) {
+                    throw new Error('SubEv initial flags mismatch');
+                }
+                sub.preventDefault();
+                if (!sub.defaultPrevented || sub.returnValue !== false) {
+                    throw new Error('SubEv preventDefault mismatch');
+                }
+
+                // 2) Non-Void Fast API deopt safety: 15,000 valid iterations followed by
+                //    invalid / null / undefined / primitive / Proxy / revoked Proxy receivers
+                const gBubbles = Object.getOwnPropertyDescriptor(Event.prototype, 'bubbles').get;
+                const gCancel = Object.getOwnPropertyDescriptor(Event.prototype, 'cancelable').get;
+                const gComp = Object.getOwnPropertyDescriptor(Event.prototype, 'composed').get;
+                const gDefPrev = Object.getOwnPropertyDescriptor(Event.prototype, 'defaultPrevented').get;
+                const gPhase = Object.getOwnPropertyDescriptor(Event.prototype, 'eventPhase').get;
+                const gRetVal = Object.getOwnPropertyDescriptor(Event.prototype, 'returnValue').get;
+                const sRetVal = Object.getOwnPropertyDescriptor(Event.prototype, 'returnValue').set;
+                const gCanBub = Object.getOwnPropertyDescriptor(Event.prototype, 'cancelBubble').get;
+                const sCanBub = Object.getOwnPropertyDescriptor(Event.prototype, 'cancelBubble').set;
+                const mPrevDef = Event.prototype.preventDefault;
+                const mStop = Event.prototype.stopPropagation;
+                const mStopImm = Event.prototype.stopImmediatePropagation;
+
+                const validEv = new Event('x', { bubbles: true, cancelable: true, composed: true });
+                const gTrusted = Object.getOwnPropertyDescriptor(validEv, 'isTrusted').get;
+
+                function callAllGetters(recv) {
+                    let s = 0;
+                    s += gBubbles.call(recv) ? 1 : 0;
+                    s += gCancel.call(recv) ? 1 : 0;
+                    s += gComp.call(recv) ? 1 : 0;
+                    s += gDefPrev.call(recv) ? 1 : 0;
+                    s += gPhase.call(recv);
+                    s += gRetVal.call(recv) ? 1 : 0;
+                    s += gCanBub.call(recv) ? 1 : 0;
+                    s += gTrusted.call(recv) ? 1 : 0;
+                    return s;
+                }
+                let gSum = 0;
+                for (let i = 0; i < 15000; i++) gSum += callAllGetters(validEv);
+                if (gSum !== 15000 * 4) throw new Error('gSum=' + gSum);
+
+                let proxyTrapsHit = 0;
+                const trapProxy = new Proxy(validEv, {
+                    get() { proxyTrapsHit++; return undefined; },
+                    getPrototypeOf() { proxyTrapsHit++; return Event.prototype; },
+                });
+                const rev = Proxy.revocable(validEv, {});
+                rev.revoke();
+                const badReceivers = [
+                    {},
+                    Object.create(Event.prototype),
+                    null,
+                    undefined,
+                    42,
+                    'str',
+                    trapProxy,
+                    rev.proxy,
+                ];
+                const allFns = [
+                    gBubbles, gCancel, gComp, gDefPrev, gPhase, gRetVal, gCanBub, gTrusted,
+                    sRetVal, sCanBub, mPrevDef, mStop, mStopImm,
+                ];
+                for (let iter = 0; iter < 15000; iter++) {
+                    const bad = badReceivers[iter % badReceivers.length];
+                    const fn = allFns[iter % allFns.length];
+                    let threw = false;
+                    try {
+                        fn.call(bad, true);
+                    } catch (e) {
+                        threw = e instanceof TypeError;
+                    }
+                    if (!threw) throw new Error('expected TypeError for bad receiver idx=' + iter);
+                }
+                if (proxyTrapsHit !== 0) throw new Error('proxyTrapsHit=' + proxyTrapsHit);
+
+                // Mixed valid + invalid inside a single TurboFan loop
+                let mixedOk = 0;
+                let mixedErr = 0;
+                function mixedLoop(n) {
+                    for (let i = 0; i < n; i++) {
+                        const r = (i & 7) === 7 ? badReceivers[i % badReceivers.length] : validEv;
+                        try {
+                            if (gBubbles.call(r) && gPhase.call(r) === 0) mixedOk++;
+                        } catch (e) {
+                            if (e instanceof TypeError) mixedErr++;
+                        }
+                    }
+                }
+                mixedLoop(16000);
+                if (mixedOk !== 14000 || mixedErr !== 2000) {
+                    throw new Error('mixed=' + mixedOk + '/' + mixedErr);
+                }
+
+                // 3) 15,000-iteration TurboFan hot loop on EventTarget addEventListener/removeEventListener
+                const et = new EventTarget();
+                let count = 0;
+                const fnA = () => { count++; };
+                const fnB = () => { count += 10; };
+                function hotEtLoop(n) {
+                    for (let i = 0; i < n; i++) {
+                        et.addEventListener('click', fnA);
+                        et.addEventListener('click', fnA); // duplicate no-op
+                        et.addEventListener('click', fnB, true);
+                        et.addEventListener('click', fnB, { capture: false, once: false, passive: true });
+                        et.removeEventListener('click', fnB, true);
+                        et.removeEventListener('click', fnB, { capture: false });
+                        et.removeEventListener('click', fnA);
+                    }
+                }
+                hotEtLoop(15000);
+                et.dispatchEvent(new Event('click'));
+                if (count !== 0) throw new Error('leak after remove: ' + count);
+
+                // Verify dispatch + stopPropagation / stopImmediatePropagation / preventDefault / once / handleEvent / null listener
+                let optRead = 0;
+                et.addEventListener('opt', null, { get capture() { optRead++; return false; } });
+                et.addEventListener('opt', undefined, { get once() { optRead++; return true; } });
+                if (optRead !== 2) throw new Error('options getter must run for null/undefined listener: ' + optRead);
+
+                let log = [];
+                const objListener = { handleEvent(e) { log.push('obj:' + e.type + ':' + e.eventPhase); } };
+                et.addEventListener('ping', (e) => {
+                    log.push('f1:' + e.eventPhase);
+                    e.preventDefault();
+                }, { once: true });
+                et.addEventListener('ping', objListener);
+                const pingEv = new Event('ping', { cancelable: true });
+                const notCanceled = et.dispatchEvent(pingEv);
+                if (notCanceled !== false || !pingEv.defaultPrevented || pingEv.eventPhase !== 0) {
+                    throw new Error('ping dispatch mismatch');
+                }
+                et.dispatchEvent(new Event('ping'));
+                if (log.join(',') !== 'f1:2,obj:ping:2,obj:ping:2') {
+                    throw new Error('log=' + log.join(','));
+                }
+
+                // stopImmediatePropagation
+                let imm = 0;
+                et.addEventListener('imm', (e) => { imm += 1; e.stopImmediatePropagation(); });
+                et.addEventListener('imm', () => { imm += 100; });
+                et.dispatchEvent(new Event('imm'));
+                if (imm !== 1) throw new Error('imm=' + imm);
+
+                // Latin-1 (>0x7F), long (>64B), and UTF-16 event types
+                let extraHits = 0;
+                const longTy = 'ev-' + 'a'.repeat(80);
+                const inc = () => { extraHits++; };
+                et.addEventListener('café', inc);
+                et.addEventListener(longTy, inc);
+                et.addEventListener('点击', inc);
+                et.dispatchEvent(new Event('café'));
+                et.dispatchEvent(new Event(longTy));
+                et.dispatchEvent(new Event('点击'));
+                et.removeEventListener('café', inc);
+                et.removeEventListener(longTy, inc);
+                et.removeEventListener('点击', inc);
+                et.dispatchEvent(new Event('café'));
+                if (extraHits !== 3) throw new Error('extraHits=' + extraHits);
+
+                // Invalid EventTarget receivers & non-object callbacks after TurboFan warmup
+                const ael = EventTarget.prototype.addEventListener;
+                const rel = EventTarget.prototype.removeEventListener;
+                for (let i = 0; i < 100; i++) {
+                    let ok1 = false, ok2 = false, ok3 = false;
+                    try { ael.call({}, 'click', fnA); } catch (e) { ok1 = e instanceof TypeError; }
+                    try { et.addEventListener('click', 123); } catch (e) { ok2 = e instanceof TypeError; }
+                    try { rel.call({}, 'click', fnA); } catch (e) { ok3 = e instanceof TypeError; }
+                    if (!ok1 || !ok2 || !ok3) throw new Error('bad ET call did not throw TypeError');
+                }
+
+                // Bare addEventListener (this === undefined -> globalThis)
+                let bareHit = 0;
+                const bareFn = () => { bareHit++; };
+                const disp = EventTarget.prototype.dispatchEvent;
+                ael.call(undefined, 'bare-fast', bareFn);
+                disp.call(globalThis, new Event('bare-fast'));
+                rel.call(undefined, 'bare-fast', bareFn);
+                disp.call(globalThis, new Event('bare-fast'));
+                if (bareHit !== 1) throw new Error('bareHit=' + bareHit);
+
+                return 'OK';
+            })()
+            "#,
+            )
+            .unwrap();
+        assert_eq!(res, "OK");
+    }
 }

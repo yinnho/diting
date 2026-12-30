@@ -6,7 +6,9 @@
 #[path = "domcore_elem_attr_fast.rs"]
 mod fast;
 
-pub(crate) use fast::{FAST_EL_SET_ATTR, set_element_attr_ns_direct};
+pub(crate) use fast::{
+    FAST_EL_SET_ATTR, elem_doc_realm_id_fast, set_element_attr_ns_direct, set_element_attr_ns_vals,
+};
 use fast::{write_plain_attr_str_with_realm, write_plain_attr_with_realm};
 
 use crate::webidl::core::v8_util::{priv_call, priv_get, priv_get_obj, priv_set, webidl_cb};
@@ -333,7 +335,7 @@ pub(crate) fn handle_dom_attr_write(
 }
 
 #[inline]
-pub(super) fn schedule_anim_checks(
+pub(crate) fn schedule_anim_checks(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
@@ -593,7 +595,7 @@ pub(super) fn is_special_set_attr_checked(n: &str, has_upper: bool) -> bool {
 }
 
 #[inline]
-fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
+pub(crate) fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
     if v == 0 {
         return "0";
     }
@@ -1198,15 +1200,18 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr(scope, global, args) {
     remove_element_attr_native(scope, global, args.this(), args.get(0));
 });
 
-webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
-    let this = args.this();
-    let ns_arg = args.get(0);
+pub(crate) fn remove_element_attr_ns_vals(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    ns_arg: Local<'_, v8::Value>,
+    name_arg: Local<'_, v8::Value>,
+) -> Option<()> {
     let ns_rust = if ns_arg.is_null_or_undefined() {
         String::new()
     } else {
         ns_arg.to_string(scope)?.to_rust_string_lossy(scope)
     };
-    let n_rust = args.get(1).to_string(scope)?.to_rust_string_lossy(scope);
+    let n_rust = name_arg.to_string(scope)?.to_rust_string_lossy(scope);
     let global = scope.get_current_context().global(scope);
     let ln = n_rust.to_ascii_lowercase();
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
@@ -1241,6 +1246,11 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
     if is_null_ns && (ln == "class" || ln == "style") && w.conn {
         schedule_anim_checks(scope, global, this);
     }
+    Some(())
+}
+
+webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
+    remove_element_attr_ns_vals(scope, args.this(), args.get(0), args.get(1))?;
 });
 
 webidl_cb!(pub(crate) fn cb_el_get_attr_names(scope, args, mut rv) {
@@ -1338,28 +1348,40 @@ webidl_cb!(pub(crate) fn cb_el_toggle_attr(scope, args, mut rv) -> Option<()> {
 
 pub(crate) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<'_, v8::Object>) {
     svg_dmth(scope, ep, "getAttribute", 1, cb_el_get_attr, None);
-    if let Some(f) = make_native_fn_fast(
-        scope,
-        cb_el_set_attr,
-        FAST_EL_SET_ATTR.as_slice(),
-        "setAttribute",
-        2,
-        None,
-    ) {
-        let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
-        desc.set_enumerable(true);
-        desc.set_configurable(true);
-        let k: Local<v8::Name> = v8_str(scope, "setAttribute").into();
-        let _ = ep.define_property(scope, k, &desc);
-    }
-    for (name, len, cb) in [
+    for (name, len, cb, fast_cf) in [
+        (
+            "setAttribute",
+            2,
+            cb_el_set_attr as crate::webidl::finalize::finalize_window::RawCb,
+            &FAST_EL_SET_ATTR,
+        ),
         (
             "setAttributeNS",
             3,
             cb_el_set_attr_ns as crate::webidl::finalize::finalize_window::RawCb,
+            &super::domcore_elem_fast_api::FAST_EL_SET_ATTR_NS,
         ),
-        ("removeAttribute", 1, cb_el_rm_attr),
-        ("removeAttributeNS", 2, cb_el_rm_attr_ns),
+        (
+            "removeAttributeNS",
+            2,
+            cb_el_rm_attr_ns as crate::webidl::finalize::finalize_window::RawCb,
+            &super::domcore_elem_fast_api::FAST_EL_RM_ATTR_NS,
+        ),
+    ] {
+        if let Some(f) = make_native_fn_fast(scope, cb, fast_cf.as_slice(), name, len, None) {
+            let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let k: Local<v8::Name> = v8_str(scope, name).into();
+            let _ = ep.define_property(scope, k, &desc);
+        }
+    }
+    for (name, len, cb) in [
+        (
+            "removeAttribute",
+            1,
+            cb_el_rm_attr as crate::webidl::finalize::finalize_window::RawCb,
+        ),
         ("getAttributeNames", 0, cb_el_get_attr_names),
         ("hasAttribute", 1, cb_el_has_attr),
         ("hasAttributes", 0, cb_el_has_attrs),

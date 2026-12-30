@@ -1122,12 +1122,18 @@ pub(super) fn install_trusted_types_sinks_ext(
 
     if let Some(el_p) = get_proto_obj(scope, global, "Element") {
         wrap_accessor_getter(scope, global, el_p, "attributes", cb_tt_attrs_get_wrap);
-        wrap_method(
+        super::wrap_own_desc_fn(
             scope,
             global,
             el_p,
             "setAttributeNS",
+            "value",
+            &["writable", "enumerable", "configurable"],
+            "setAttributeNS",
+            None,
             cb_tt_set_attr_ns_wrap,
+            Some(&crate::webidl::dom::domcore_elem_fast_api::FAST_EL_SET_ATTR_NS),
+            None,
             |_, o| o.into(),
         );
         wrap_method(

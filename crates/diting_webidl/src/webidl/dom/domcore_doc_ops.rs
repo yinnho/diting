@@ -865,11 +865,22 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let src_nid_opt = crate::dom_wrapper::dom_node_nid(scope, no).filter(|&n| n >= 0);
-    let nt = if let Some(snid) = src_nid_opt {
-        crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_type(snid)).unwrap_or(0)
+    let fast_nb = crate::dom_wrapper::dom_node_nid_and_brand_fast(no);
+    let (src_nid_opt, nt, is_fast_non_sr_frag, is_fast_plain_leaf) = if let Some((snid, brand)) = fast_nb {
+        let t = crate::dom_wrapper::dom_brand_to_node_type(brand);
+        let non_sr_frag = t == 11 && (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0;
+        let plain_leaf = (t == 3 || t == 8) && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0;
+        (Some(snid), t, non_sr_frag, plain_leaf)
     } else {
-        prop_i32(scope, no, "nodeType").unwrap_or(0)
+        let sn = crate::dom_wrapper::dom_node_nid(scope, no).filter(|&n| n >= 0);
+        let t = if let Some(snid) = sn {
+            crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.node_type(snid)).unwrap_or(0)
+        } else {
+            prop_i32(scope, no, "nodeType").unwrap_or(0)
+        };
+        let non_sr_frag = t == 11
+            && !super::domcore_node::is_native_shadow_root(scope, global, no.into());
+        (sn, t, non_sr_frag, false)
     };
     if nt == 9 {
         svg_throw_dom(
@@ -916,27 +927,48 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
     }
     let deep = args.get(1).boolean_value(scope);
     let this_doc = args.this();
-    let target_rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc);
     let is_main_doc = super::dom_wrap_sel::is_main_document_fast(scope, global, this_doc);
+    let target_rid = if is_main_doc && !crate::dom_wrapper::has_child_iframes(scope) {
+        0
+    } else {
+        crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc)
+    };
     let win_opt = if is_main_doc {
         None
     } else {
         prop_obj(scope, this_doc, "_win")
     };
 
-    // Zero-eager-wrap fast path for native non-ShadowRoot DocumentFragments
-    // (e.g. `document.importNode(template.content, true)`): clone directly in
-    // Rust, stamp `target_rid` across the cloned NodeIds so lazy `wrap_nid_fast`
-    // picks the iframe prototype on demand, wrap ONLY the root fragment, and
-    // skip `__upgradeCustomElementsIn` unless a hyphenated tag or `is` attr exists.
-    if nt == 11
+    // Single-borrow zero-eager-wrap fast path for non-ShadowRoot DocumentFragments
+    // (e.g. `document.importNode(template.content, true)` in Lit & WebComponents)
+    // and plain Text/Comment leaves: clones in Rust, collects ONLY custom-element
+    // candidate NIDs in the same borrow, wraps ONLY the root, and upgrades directly.
+    let scan_ce =
+        is_fast_non_sr_frag && deep && super::domcore_scan::ce_ever_fast(scope, global);
+    let check_is = scan_ce && super::custom_elements_core::ce_extends_ever(scope, global);
+    if (is_fast_non_sr_frag || is_fast_plain_leaf)
         && (is_main_doc || target_rid != 0)
         && let Some(src_nid) = src_nid_opt
-        && !super::domcore_node::is_native_shadow_root(scope, global, no.into())
-        && let Some(cn_nid) = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
-            c.clone_node(dom, src_nid, deep)
-        })
-        .filter(|&n| n >= 0)
+        && let Some((cn_nid, ce_nids)) =
+            crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+                let cn = c.clone_node(dom, src_nid, deep && is_fast_non_sr_frag);
+                if cn < 0 {
+                    return (-1, Vec::new());
+                }
+                let ce_nids = if scan_ce {
+                    super::custom_elements_core::ce_collect_candidate_nids_in_dom(
+                        dom,
+                        c,
+                        diting_dom::NodeId::new(cn as u32),
+                        false,
+                        check_is,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (cn, ce_nids)
+            })
+            .filter(|(n, _)| *n >= 0)
     {
         if target_rid != 0 {
             crate::dom_wrapper::stamp_subtree_creation_realm(scope, cn_nid, target_rid, true);
@@ -962,17 +994,17 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                     scope, top_g, win, co,
                 );
             }
-            if deep
-                && super::domcore_scan::ce_ever_fast(scope, global)
+            if !ce_nids.is_empty()
                 && (is_main_doc
                     || get_prop(scope, this_doc, "_customElementRegistry")
                         .is_some_and(|v| v.is_object() && !v.is_null()))
-                && super::custom_elements_core::subtree_may_have_custom_elements(
-                    scope, cn_nid, false,
-                )
             {
-                let bt = v8::Boolean::new(scope, true);
-                let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bt.into()]);
+                super::custom_elements_core::upgrade_ce_nids_direct(
+                    scope,
+                    global,
+                    &ce_nids,
+                    is_main_doc,
+                );
             }
             rv.set(c);
             return;
@@ -985,7 +1017,7 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
     };
     if c.boolean_value(scope) {
         if let Some(co) = as_obj(c)
-            && let Some(c_nid) = crate::dom_wrapper::dom_node_nid(scope, co).filter(|&n| n >= 0)
+            && let Some(c_nid) = super::custom_elements_core::fast_nid(scope, co)
         {
             if target_rid != 0 {
                 crate::dom_wrapper::stamp_subtree_creation_realm(scope, c_nid, target_rid, true);
@@ -993,95 +1025,114 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
             let old_doc = get_prop(scope, co, "ownerDocument")
                 .filter(|v| v.is_object() && !v.is_null())
                 .or_else(|| get_prop(scope, global, "document"));
-            let live_wrappers = crate::dom_wrapper::collect_live_subtree_wrappers(scope, c_nid);
-            let need_owner_doc = !is_main_doc
-                || old_doc.is_some_and(|od| !od.strict_equals(this_doc.into()));
+            let same_doc = old_doc.is_some_and(|od| od.strict_equals(this_doc.into()));
+            let need_owner_doc = !is_main_doc || !same_doc;
             let need_reproto = target_rid != 0 || win_opt.is_some();
-            let top_g = if need_reproto {
-                Some(
-                    crate::webidl::iframe::iframe_context::top_global_for_child_global(
-                        scope, global,
+            if need_owner_doc || need_reproto || (!same_doc && super::domcore_scan::ce_ever_fast(scope, global)) {
+                let live_wrappers = crate::dom_wrapper::collect_live_subtree_wrappers(scope, c_nid);
+                let top_g = if need_reproto {
+                    Some(
+                        crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                            scope, global,
+                        )
+                        .unwrap_or(global),
                     )
-                    .unwrap_or(global),
-                )
-            } else {
-                None
-            };
-            let mut saw_root = false;
-            for cur in &live_wrappers {
-                if cur.strict_equals(co.into()) {
-                    saw_root = true;
-                }
-                if need_owner_doc {
-                    crate::webidl::core::v8_util::owner_doc_set(
-                        scope,
-                        global,
-                        (*cur).into(),
-                        this_doc.into(),
-                    );
-                }
-                if let Some(tg) = top_g {
-                    if let Some(win) = win_opt {
-                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
-                            scope, tg, win, *cur,
-                        );
-                    } else if target_rid != 0 {
-                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
-                            scope, tg, target_rid, *cur,
+                } else {
+                    None
+                };
+                let mut saw_root = false;
+                for cur in &live_wrappers {
+                    if cur.strict_equals(co.into()) {
+                        saw_root = true;
+                    }
+                    if need_owner_doc {
+                        crate::webidl::core::v8_util::owner_doc_set(
+                            scope,
+                            global,
+                            (*cur).into(),
+                            this_doc.into(),
                         );
                     }
-                }
-            }
-            if !saw_root {
-                if need_owner_doc {
-                    crate::webidl::core::v8_util::owner_doc_set(
-                        scope,
-                        global,
-                        co.into(),
-                        this_doc.into(),
-                    );
-                }
-                if let Some(tg) = top_g {
-                    if let Some(win) = win_opt {
-                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
-                            scope, tg, win, co,
-                        );
-                    } else if target_rid != 0 {
-                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
-                            scope, tg, target_rid, co,
-                        );
+                    if let Some(tg) = top_g {
+                        if let Some(win) = win_opt {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                                scope, tg, win, *cur,
+                            );
+                        } else if target_rid != 0 {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                                scope, tg, target_rid, *cur,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(old_d) = old_doc
-                && !old_d.strict_equals(this_doc.into())
-                && super::domcore_scan::ce_ever_fast(scope, global)
-            {
-                for el in &live_wrappers {
-                    let nid = crate::dom_wrapper::dom_node_nid(scope, *el)
-                        .map(i64::from)
-                        .unwrap_or(-1);
-                    if nid >= 0
-                        && super::custom_elements_core::ce_get(scope, global, nid).0
-                        && get_prop(scope, *el, "adoptedCallback")
-                            .is_some_and(|v| v.is_function())
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = call_method(tc, *el, "adoptedCallback", &[old_d, this_doc.into()]);
-                        if tc.has_caught() {
-                            diting_runtime::tc_reset_safe!(tc);
+                if !saw_root {
+                    if need_owner_doc {
+                        crate::webidl::core::v8_util::owner_doc_set(
+                            scope,
+                            global,
+                            co.into(),
+                            this_doc.into(),
+                        );
+                    }
+                    if let Some(tg) = top_g {
+                        if let Some(win) = win_opt {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                                scope, tg, win, co,
+                            );
+                        } else if target_rid != 0 {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                                scope, tg, target_rid, co,
+                            );
+                        }
+                    }
+                }
+                if let Some(old_d) = old_doc
+                    && !same_doc
+                    && super::domcore_scan::ce_ever_fast(scope, global)
+                {
+                    for el in &live_wrappers {
+                        let nid = super::custom_elements_core::fast_nid(scope, *el)
+                            .map(i64::from)
+                            .unwrap_or(-1);
+                        if nid >= 0
+                            && super::custom_elements_core::ce_get(scope, global, nid).0
+                            && get_prop(scope, *el, "adoptedCallback")
+                                .is_some_and(|v| v.is_function())
+                        {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, *el, "adoptedCallback", &[old_d, this_doc.into()]);
+                            if tc.has_caught() {
+                                diting_runtime::tc_reset_safe!(tc);
+                            }
                         }
                     }
                 }
             }
-            if super::domcore_scan::ce_ever_fast(scope, global)
+            if (!same_doc || nt != 1)
+                && super::domcore_scan::ce_ever_fast(scope, global)
                 && (is_main_doc
                     || get_prop(scope, this_doc, "_customElementRegistry")
                         .is_some_and(|v| v.is_object() && !v.is_null()))
-                && super::custom_elements_core::subtree_may_have_custom_elements(scope, c_nid, true)
             {
-                let bt = v8::Boolean::new(scope, true);
-                let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bt.into()]);
+                let check_is = super::custom_elements_core::ce_extends_ever(scope, global);
+                let ce_nids = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+                    super::custom_elements_core::ce_collect_candidate_nids_in_dom(
+                        dom,
+                        c,
+                        diting_dom::NodeId::new(c_nid as u32),
+                        true,
+                        check_is,
+                    )
+                })
+                .unwrap_or_default();
+                if !ce_nids.is_empty() {
+                    super::custom_elements_core::upgrade_ce_nids_direct(
+                        scope,
+                        global,
+                        &ce_nids,
+                        is_main_doc,
+                    );
+                }
             }
         } else {
             let _ = crate::webidl::window::face::adopt_node_impl(scope, global, this_doc, c);

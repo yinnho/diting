@@ -58,6 +58,8 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
     refs.extend(crate::webidl::dom::domcore_node::nodelevel_fast_external_refs());
     crate::webidl::dom::domcore_elem_fast_api::push_dom_fast_api_refs(&mut refs);
     crate::webidl::canvas::canvas2d_fast_api::push_canvas2d_fast_api_refs(&mut refs);
+    crate::webidl::cssom::css_decl::push_css_fast_api_refs(&mut refs);
+    crate::native::event::push_event_fast_api_refs(&mut refs);
     push_fast_cfunc_refs(
         &mut refs,
         &crate::webidl::dom::domcore_elem_attr::FAST_EL_SET_ATTR,

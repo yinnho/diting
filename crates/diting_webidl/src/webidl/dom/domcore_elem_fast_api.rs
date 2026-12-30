@@ -1,15 +1,78 @@
-//! V8 158 `Type::Void` Fast API callbacks for hot DOM mutators:
+//! V8 158 Fast API callbacks and declarative macro helpers for hot DOM, SVG,
+//! Node, CharacterData, and HTMLInputElement operations:
 //! - `Element.prototype.className` setter (`FAST_EL_CLASS_NAME_SET`)
 //! - `Element.prototype.id` setter (`FAST_EL_ID_SET`)
 //! - `Element.prototype.removeAttribute` (`FAST_EL_RM_ATTR`)
 //! - `Node.prototype.nodeValue` setter (`FAST_NODE_VALUE_SET`)
 //! - `DOMTokenList.prototype.add(token)` / `remove(token)` (`FAST_DTL_ADD` / `FAST_DTL_REMOVE`)
+//! - Plus Wave 11 Phase A Fast APIs in `dom_fast_api_extra.rs`:
+//!   `FAST_EL_SET_ATTR_NS`, `FAST_EL_RM_ATTR_NS`, `FAST_CHILD_NODE_REMOVE`,
+//!   `FAST_CD_DATA_SET`, `FAST_INPUT_CHECKED_SET`, `FAST_INPUT_VALUE_SET`,
+//!   `FAST_NODE_TYPE_GET`, `FAST_NODE_IS_CONNECTED_GET`.
 //!
 //! Safety contract (Blueprint §3.2):
-//! - Every `SyncCFunctionInfo` returns `Type::Void` (100% lazy-deopt safe in V8 158).
+//! - `Type::Void` Fast APIs are 100% lazy-deopt safe in V8 158 even when slow fallback runs JS.
+//! - Non-Void primitive Fast APIs (`Type::Int32` / `Type::Bool`) NEVER invoke user JS on any path.
 //! - Every `SeqOneByteString` slice is copied off the V8 GC heap before any V8 allocation.
 //! - Every `dom_node_nid_and_brand_fast` falls back to `*_slow` within 50 lines (`R-FAST-FALLBACK`).
 //! - All 3 external references per `SyncCFunction` are registered via `push_dom_fast_api_refs`.
+
+macro_rules! fast_api_type {
+    (Void) => {
+        v8::fast_api::Type::Void.as_info()
+    };
+    (Bool) => {
+        v8::fast_api::Type::Bool.as_info()
+    };
+    (Int32) => {
+        v8::fast_api::Type::Int32.as_info()
+    };
+    (Uint32) => {
+        v8::fast_api::Type::Uint32.as_info()
+    };
+    (Float64) => {
+        v8::fast_api::Type::Float64.as_info()
+    };
+    (V8Value) => {
+        v8::fast_api::Type::V8Value.as_info()
+    };
+    (SeqOneByteString) => {
+        v8::fast_api::Type::SeqOneByteString.as_info()
+    };
+    (CallbackOptions) => {
+        v8::fast_api::Type::CallbackOptions.as_info()
+    };
+}
+
+macro_rules! define_fast_cfunc {
+    (
+        $vis:vis static $name:ident : $info:ident = $cb:ident ( $($arg:ident),* $(,)? ) -> $ret:ident ;
+    ) => {
+        static $info: crate::webidl::finalize::finalize_window::SyncCFunctionInfo =
+            crate::webidl::finalize::finalize_window::SyncCFunctionInfo(
+                v8::fast_api::CFunctionInfo::new(
+                    fast_api_type!($ret),
+                    &[ $( fast_api_type!($arg) ),* ],
+                    v8::fast_api::Int64Representation::Number,
+                ),
+            );
+
+        $vis static $name: crate::webidl::finalize::finalize_window::SyncCFunction =
+            crate::webidl::finalize::finalize_window::SyncCFunction::new(
+                $cb as *const std::ffi::c_void,
+                &$info,
+            );
+    };
+}
+
+#[path = "dom_fast_api_extra.rs"]
+mod extra;
+
+pub(crate) use extra::{
+    FAST_CD_DATA_SET, FAST_CHILD_NODE_REMOVE, FAST_EL_RM_ATTR_NS, FAST_EL_SET_ATTR_NS,
+    FAST_INPUT_CHECKED_SET, FAST_INPUT_VALUE_SET, FAST_NODE_IS_CONNECTED_GET, FAST_NODE_TYPE_GET,
+    node_is_connected_pure_in_scope, remove_child_node_in_scope,
+};
 
 use v8::{Local, Name};
 
@@ -22,12 +85,11 @@ use crate::dom_wrapper::{
 use crate::webidl::core::v8_util::istr;
 use crate::webidl::fetch::blob_form::{call_global, call_method, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    RawCb, SyncCFunction, SyncCFunctionInfo, make_native_fn, make_native_fn_fast,
-    push_fast_cfunc_refs,
+    RawCb, make_native_fn, make_native_fn_fast, push_fast_cfunc_refs,
 };
 
 #[inline]
-fn copy_one_byte_off_heap<'a>(
+pub(super) fn copy_one_byte_off_heap<'a>(
     bytes: &[u8],
     stack: &'a mut [u8; 256],
     heap: &'a mut Vec<u8>,
@@ -42,18 +104,36 @@ fn copy_one_byte_off_heap<'a>(
     }
 }
 
+/// Check surrogate-attr & creation-realm flags for `nid` without opening a
+/// `PinScope`. Returns:
+/// - `None` when surrogate attributes are active in this realm (caller must
+///   fall back to slow path so UTF-16 sidecars stay in sync),
+/// - `Some(has_cr)` otherwise, where `has_cr` is true iff creation realms are
+///   active (e.g. inside an iframe such as Speedometer 3.1's `testFrame`).
 #[inline]
-fn fast_has_surrogate_or_creation_realms(isolate: &v8::Isolate, nid: i32) -> bool {
-    if let Some(fp) = fast_ptrs_from_iso(isolate) {
+pub(super) fn fast_attr_realm_state(isolate: &v8::Isolate, nid: i32) -> Option<bool> {
+    let any_surr = super::domcore_elem_attr::any_surrogate_attr_ever();
+    let has_surr_or_cr = if let Some(fp) = fast_ptrs_from_iso(isolate) {
         let w = fp.wrappers.get();
-        if !w.is_null() {
-            // SAFETY: `alive == true` guarantees `DomWrapperTable` is live.
-            return unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid);
+        if w.is_null() {
+            return None;
         }
+        // SAFETY: `alive == true` guarantees `DomWrapperTable` is live.
+        unsafe { &*w }.borrow().has_surrogate_or_creation_realm(nid)
+    } else {
+        let addr = diting_runtime::isolate_identity(isolate);
+        (any_surr && crate::dom_wrapper::has_surrogate_attrs_by_addr(addr))
+            || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+    };
+    if has_surr_or_cr
+        && any_surr
+        && crate::dom_wrapper::has_surrogate_attrs_by_addr(diting_runtime::isolate_identity(
+            isolate,
+        ))
+    {
+        return None;
     }
-    let addr = diting_runtime::isolate_identity(isolate);
-    crate::dom_wrapper::has_surrogate_attrs_by_addr(addr)
-        || crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+    Some(has_surr_or_cr)
 }
 
 // ---------------------------------------------------------------------------
@@ -90,17 +170,32 @@ unsafe extern "C" fn fast_el_class_name_set(
             let isolate = unsafe { opts.isolate_unchecked() };
             let mut buf = [0u8; 256];
             if let Some(val_str) = v8_str_ascii_fast(isolate, s, &mut buf)
-                && !fast_has_surrogate_or_creation_realms(isolate, nid)
-                && let Some(w) = with_fast_dom_core_tree(isolate, |c, dom, h| {
-                    c.set_attribute(dom, Some(h), nid, "class", val_str, "")
+                && let Some(has_cr) = fast_attr_realm_state(isolate, nid)
+                && let Some((existed, w)) = with_fast_dom_core_tree(isolate, |c, dom, h| {
+                    let existed = !has_cr
+                        || dom
+                            .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                                n.get_attribute("class").is_some()
+                            })
+                            .unwrap_or(false);
+                    (
+                        existed,
+                        c.set_attribute(dom, Some(h), nid, "class", val_str, ""),
+                    )
                 })
             {
-                if !w.has_reactions() && !w.conn && !w.sh {
+                if existed && !w.has_reactions() && !w.conn && !w.sh {
                     return;
                 }
                 // SAFETY: `opts` originates from this active Fast API callback.
                 v8::callback_scope!(unsafe scope, opts);
-                super::domcore_elem_attr::finish_class_name_write(scope, recv, &w);
+                if !existed {
+                    let rid = super::domcore_elem_attr::elem_doc_realm_id_fast(scope, recv, nid);
+                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "class", rid);
+                }
+                if w.has_reactions() || w.conn || w.sh {
+                    super::domcore_elem_attr::finish_class_name_write(scope, recv, &w);
+                }
                 return;
             }
         }
@@ -108,20 +203,9 @@ unsafe extern "C" fn fast_el_class_name_set(
     });
 }
 
-static FAST_EL_CLASS_NAME_SET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Void.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_EL_CLASS_NAME_SET: SyncCFunction = SyncCFunction::new(
-    fast_el_class_name_set as *const std::ffi::c_void,
-    &FAST_EL_CLASS_NAME_SET_INFO,
+define_fast_cfunc!(
+    pub(crate) static FAST_EL_CLASS_NAME_SET: FAST_EL_CLASS_NAME_SET_INFO =
+        fast_el_class_name_set(V8Value, V8Value, CallbackOptions) -> Void;
 );
 
 // ---------------------------------------------------------------------------
@@ -164,17 +248,30 @@ unsafe extern "C" fn fast_el_id_set(
             let isolate = unsafe { opts.isolate_unchecked() };
             let mut buf = [0u8; 256];
             if let Some(val_str) = v8_str_ascii_fast(isolate, s, &mut buf)
-                && !fast_has_surrogate_or_creation_realms(isolate, nid)
-                && let Some(w) = with_fast_dom_core_tree(isolate, |c, dom, h| {
-                    c.set_attribute(dom, Some(h), nid, "id", val_str, "")
+                && let Some(has_cr) = fast_attr_realm_state(isolate, nid)
+                && let Some((existed, w)) = with_fast_dom_core_tree(isolate, |c, dom, h| {
+                    let existed = !has_cr
+                        || dom
+                            .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                                n.get_attribute("id").is_some()
+                            })
+                            .unwrap_or(false);
+                    (
+                        existed,
+                        c.set_attribute(dom, Some(h), nid, "id", val_str, ""),
+                    )
                 })
             {
-                if !w.has_reactions() && !w.sh {
+                if existed && !w.has_reactions() && !w.sh {
                     return;
                 }
                 v8::callback_scope!(unsafe scope, opts);
-                let global = scope.get_current_context().global(scope);
+                if !existed {
+                    let rid = super::domcore_elem_attr::elem_doc_realm_id_fast(scope, recv, nid);
+                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "id", rid);
+                }
                 if w.has_reactions() {
+                    let global = scope.get_current_context().global(scope);
                     super::domcore_elem_attr::handle_dom_attr_write(scope, global, recv, &w, true);
                 }
                 return;
@@ -184,20 +281,9 @@ unsafe extern "C" fn fast_el_id_set(
     });
 }
 
-static FAST_EL_ID_SET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Void.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_EL_ID_SET: SyncCFunction = SyncCFunction::new(
-    fast_el_id_set as *const std::ffi::c_void,
-    &FAST_EL_ID_SET_INFO,
+define_fast_cfunc!(
+    pub(crate) static FAST_EL_ID_SET: FAST_EL_ID_SET_INFO =
+        fast_el_id_set(V8Value, V8Value, CallbackOptions) -> Void;
 );
 
 // ---------------------------------------------------------------------------
@@ -286,17 +372,33 @@ unsafe extern "C" fn fast_el_rm_attr(
             && nid >= 0
         {
             let isolate = unsafe { opts.isolate_unchecked() };
-            if !fast_has_surrogate_or_creation_realms(isolate, nid)
-                && let Some(w) = with_fast_dom_core_tree(isolate, |c, dom, h| {
-                    c.remove_attribute(dom, Some(h), nid, n_s, false, "")
+            if let Some(has_cr) = fast_attr_realm_state(isolate, nid)
+                && let Some((removed_cr, w)) = with_fast_dom_core_tree(isolate, |c, dom, h| {
+                    let had = if has_cr {
+                        dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                            n.get_attribute(n_s).is_some()
+                        })
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    (had, c.remove_attribute(dom, Some(h), nid, n_s, false, ""))
                 })
             {
-                if !w.has_reactions() {
+                if !removed_cr && !w.has_reactions() {
                     return;
                 }
+                let mut stack = [0u8; 256];
+                let mut heap = Vec::new();
+                let stable = copy_one_byte_off_heap(bytes, &mut stack, &mut heap);
                 v8::callback_scope!(unsafe scope, opts);
-                let global = scope.get_current_context().global(scope);
-                super::domcore_elem_attr::handle_dom_attr_write(scope, global, recv, &w, true);
+                if removed_cr && let Ok(local) = std::str::from_utf8(stable) {
+                    crate::dom_wrapper::remove_attr_creation_realm(scope, nid, "", local);
+                }
+                if w.has_reactions() {
+                    let global = scope.get_current_context().global(scope);
+                    super::domcore_elem_attr::handle_dom_attr_write(scope, global, recv, &w, true);
+                }
                 return;
             }
         }
@@ -304,20 +406,9 @@ unsafe extern "C" fn fast_el_rm_attr(
     });
 }
 
-static FAST_EL_RM_ATTR_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Void.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::SeqOneByteString.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_EL_RM_ATTR: SyncCFunction = SyncCFunction::new(
-    fast_el_rm_attr as *const std::ffi::c_void,
-    &FAST_EL_RM_ATTR_INFO,
+define_fast_cfunc!(
+    pub(crate) static FAST_EL_RM_ATTR: FAST_EL_RM_ATTR_INFO =
+        fast_el_rm_attr(V8Value, SeqOneByteString, CallbackOptions) -> Void;
 );
 
 // ---------------------------------------------------------------------------
@@ -334,38 +425,49 @@ fn fast_node_value_set_slow(
     super::dom_patches_api::nodelevel::nodelevel_set_from_data(scope, recv, opts.data, val);
 }
 
+/// Shared fast text-node/comment-node writer used by both `FAST_NODE_VALUE_SET`
+/// (`null | undefined -> ""`) and `FAST_CD_DATA_SET` (`null -> ""`,
+/// `undefined -> "undefined"`).
 #[inline]
-fn try_fast_text_node_value_set(
+pub(super) fn try_fast_text_node_set(
     recv: Local<v8::Object>,
     nid: i32,
     val: Local<v8::Value>,
     opts: &v8::fast_api::FastApiCallbackOptions,
+    undefined_is_empty: bool,
 ) -> bool {
     let isolate = unsafe { opts.isolate_unchecked() };
-    let mut buf = [0u8; 256];
-    let ascii_opt: Option<&str> = if val.is_null_or_undefined() {
+    let mut small = [0u8; 256];
+    let mut med = [0u8; 2048];
+    let mut ibuf = [0u8; 16];
+    let ascii_opt: Option<&str> = if val.is_null() {
         Some("")
+    } else if val.is_undefined() {
+        Some(if undefined_is_empty { "" } else { "undefined" })
     } else if let Ok(s) = Local::<v8::String>::try_from(val) {
-        v8_str_ascii_fast(isolate, s, &mut buf)
+        let len = s.length();
+        if len == 0 {
+            Some("")
+        } else if !s.is_onebyte() {
+            None
+        } else if len <= small.len() {
+            v8_str_ascii_fast(isolate, s, &mut small)
+        } else if len <= med.len() {
+            v8_str_ascii_fast(isolate, s, &mut med)
+        } else {
+            None
+        }
+    } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
+        Some(crate::dom_core::mutate::fmt_i32_ascii(
+            iv.value(),
+            &mut ibuf,
+        ))
     } else {
         None
     };
     let Some(new_str) = ascii_opt else {
         return false;
     };
-    let parent_is_script = crate::dom_wrapper::with_fast_dom_tree_iso(isolate, |h| {
-        let p = h.parent_node(nid);
-        p >= 0
-            && h.0
-                .with_node(diting_dom::NodeId::new(p as u32), |n| {
-                    matches!(&n.data, diting_dom::NodeData::Element { name, .. } if name.local.as_str() == "script")
-                })
-                .unwrap_or(false)
-    })
-    .unwrap_or(true);
-    if parent_is_script {
-        return false;
-    }
     v8::callback_scope!(unsafe scope, opts);
     let global = scope.get_current_context().global(scope);
     let top_g = if crate::dom_wrapper::has_child_iframes(scope) {
@@ -378,20 +480,49 @@ fn try_fast_text_node_value_set(
         .and_then(|arr| arr.get_index(scope, 6))
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())
         .is_none_or(|m| m.size() > 0);
-    let pk_u16 = {
-        let k = istr(scope, b"diting#cd-u16");
-        v8::Private::for_api(scope, Some(k))
-    };
-    let has_u16 = recv
-        .get_private(scope, pk_u16)
-        .is_some_and(|v| !v.is_undefined());
-    if has_ranges || has_u16 {
+    if has_ranges {
         return false;
     }
-    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, top_g);
-    if let Some(mo_armed) = with_fast_dom_core_tree(scope, |c, dom, h| {
-        c.set_text_content(dom, Some(h), nid, new_str)
-    }) {
+    if super::domcore_chardata::any_cd_u16_surrogate_ever() {
+        let k = istr(scope, b"diting#cd-u16");
+        let pk_u16 = v8::Private::for_api(scope, Some(k));
+        if recv
+            .get_private(scope, pk_u16)
+            .is_some_and(|v| !v.is_undefined())
+        {
+            return false;
+        }
+    }
+    let res = with_fast_dom_core_tree(scope, |c, dom, h| {
+        let node_id = diting_dom::NodeId::new(nid as u32);
+        let parent_is_script = dom
+            .with_node(node_id, |n| n.parent)
+            .flatten()
+            .and_then(|pid| {
+                dom.with_node(pid, |pn| {
+                    matches!(&pn.data, diting_dom::NodeData::Element { name, .. } if name.local.as_str() == "script")
+                })
+            })
+            .unwrap_or(false);
+        if parent_is_script {
+            return None;
+        }
+        if !c.has_mo.get() {
+            let same = dom
+                .with_node(node_id, |n| match &n.data {
+                    diting_dom::NodeData::Text { contents }
+                    | diting_dom::NodeData::Comment { contents } => contents == new_str,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if same {
+                return Some(false);
+            }
+        }
+        Some(c.set_text_content(dom, Some(h), nid, new_str))
+    })
+    .flatten();
+    if let Some(mo_armed) = res {
         if mo_armed {
             let _ = call_global(scope, top_g, "__moArm", &[]);
         }
@@ -421,7 +552,7 @@ unsafe extern "C" fn fast_node_value_set(
             if (brand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) != 0
                 && (brand & DOM_BRAND_CDATA) == 0
                 && nid >= 0
-                && try_fast_text_node_value_set(recv, nid, val, opts)
+                && try_fast_text_node_set(recv, nid, val, opts, true)
             {
                 return;
             }
@@ -430,20 +561,9 @@ unsafe extern "C" fn fast_node_value_set(
     });
 }
 
-static FAST_NODE_VALUE_SET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Void.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_NODE_VALUE_SET: SyncCFunction = SyncCFunction::new(
-    fast_node_value_set as *const std::ffi::c_void,
-    &FAST_NODE_VALUE_SET_INFO,
+define_fast_cfunc!(
+    pub(crate) static FAST_NODE_VALUE_SET: FAST_NODE_VALUE_SET_INFO =
+        fast_node_value_set(V8Value, V8Value, CallbackOptions) -> Void;
 );
 
 // ---------------------------------------------------------------------------
@@ -536,22 +656,14 @@ unsafe extern "C" fn fast_dtl_remove(
     });
 }
 
-static FAST_DTL_1STR_INFO: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-    v8::fast_api::Type::Void.as_info(),
-    &[
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::SeqOneByteString.as_info(),
-        v8::fast_api::Type::CallbackOptions.as_info(),
-    ],
-    v8::fast_api::Int64Representation::Number,
-));
+define_fast_cfunc!(
+    pub(crate) static FAST_DTL_ADD: FAST_DTL_ADD_INFO =
+        fast_dtl_add(V8Value, SeqOneByteString, CallbackOptions) -> Void;
+);
 
-pub(crate) static FAST_DTL_ADD: SyncCFunction =
-    SyncCFunction::new(fast_dtl_add as *const std::ffi::c_void, &FAST_DTL_1STR_INFO);
-
-pub(crate) static FAST_DTL_REMOVE: SyncCFunction = SyncCFunction::new(
-    fast_dtl_remove as *const std::ffi::c_void,
-    &FAST_DTL_1STR_INFO,
+define_fast_cfunc!(
+    pub(crate) static FAST_DTL_REMOVE: FAST_DTL_REMOVE_INFO =
+        fast_dtl_remove(V8Value, SeqOneByteString, CallbackOptions) -> Void;
 );
 
 // ---------------------------------------------------------------------------
@@ -627,4 +739,12 @@ pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
     push_fast_cfunc_refs(refs, &FAST_NODE_VALUE_SET);
     push_fast_cfunc_refs(refs, &FAST_DTL_ADD);
     push_fast_cfunc_refs(refs, &FAST_DTL_REMOVE);
+    push_fast_cfunc_refs(refs, &FAST_EL_SET_ATTR_NS);
+    push_fast_cfunc_refs(refs, &FAST_EL_RM_ATTR_NS);
+    push_fast_cfunc_refs(refs, &FAST_CHILD_NODE_REMOVE);
+    push_fast_cfunc_refs(refs, &FAST_CD_DATA_SET);
+    push_fast_cfunc_refs(refs, &FAST_INPUT_CHECKED_SET);
+    push_fast_cfunc_refs(refs, &FAST_INPUT_VALUE_SET);
+    push_fast_cfunc_refs(refs, &FAST_NODE_TYPE_GET);
+    push_fast_cfunc_refs(refs, &FAST_NODE_IS_CONNECTED_GET);
 }

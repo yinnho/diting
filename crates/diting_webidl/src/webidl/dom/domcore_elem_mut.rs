@@ -163,11 +163,17 @@ fn convert_nodes<'s>(
     Some(out)
 }
 
-webidl_cb!(pub(crate) fn cb_el_remove(scope, args) {
-    let this = args.this();
+pub(crate) fn cb_el_remove_slow_in_scope(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) {
     if let Some(p) = prop_obj(scope, this, "parentNode") {
         let _ = call_method(scope, p, "removeChild", &[this.into()]);
     }
+}
+
+webidl_cb!(pub(crate) fn cb_el_remove(scope, args) {
+    super::domcore_elem_fast_api::remove_child_node_in_scope(scope, args.this());
 });
 
 fn convert_nodes_into_node<'s>(
@@ -848,7 +854,20 @@ pub(crate) fn install_element_anim_and_mutators(
         crate::webidl::core::v8_util::cb_ret_empty_arr,
         None,
     );
-    svg_dmth(scope, ep, "remove", 0, cb_el_remove, None);
+    if let Some(rm_fn) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
+        scope,
+        cb_el_remove,
+        super::domcore_elem_fast_api::FAST_CHILD_NODE_REMOVE.as_slice(),
+        "remove",
+        0,
+        None,
+    ) {
+        let mut d = PropertyDescriptor::new_from_value_writable(rm_fn.into(), true);
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let mk: Local<Name> = v8_str(scope, "remove").into();
+        let _ = ep.define_property(scope, mk, &d);
+    }
     svg_dmth(scope, ep, "append", 0, cb_el_append, None);
     svg_dmth(scope, ep, "prepend", 0, cb_el_prepend, None);
     svg_dmth(

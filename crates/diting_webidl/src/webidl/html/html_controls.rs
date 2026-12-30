@@ -14,7 +14,7 @@ use crate::webidl::core::v8_util::{priv_call, priv_get};
 use crate::webidl::core::value_families::{call_method, is_instance_of_global};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::make_native_fn;
+use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -70,7 +70,7 @@ webidl_cb!(fn cb_select_px_set(scope, args, mut rv) -> Option<()> {
 });
 
 #[inline]
-fn normalize_valid_input_type_static(raw: &str) -> &'static str {
+pub(crate) fn normalize_valid_input_type_static(raw: &str) -> &'static str {
     let b = raw.as_bytes();
     if b.is_empty() || b.len() > 14 {
         return "text";
@@ -280,6 +280,210 @@ use super::html_input_sanitize::{
     set_checked_clean_after_reset, set_input_files_value,
 };
 
+pub(crate) fn set_input_value_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    v: Local<'_, v8::Value>,
+) -> Option<()> {
+    // HTMLInputElement set value ([LegacyNullToEmptyString])
+    let raw_v8_s: Option<Local<v8::String>> = if v.is_null() {
+        None
+    } else {
+        Some(v.to_string(scope)?)
+    };
+    let raw_s = raw_v8_s
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0);
+    let dom_snap = nid_opt.and_then(|nid_i| {
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let live = h.get_live_value(nid_i);
+            let rv = h.0.read_view();
+            let n = rv.get(diting_dom::NodeId::new(nid_i as u32))?;
+            let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                return None;
+            };
+            let ln = name.local.as_str();
+            let is_input = ln == "input";
+            let itype = if !is_input {
+                String::new()
+            } else {
+                n.get_attribute_ns("", "type")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "text".to_string())
+            };
+            let attr = live
+                .is_none()
+                .then(|| n.get_attribute("value").map(str::to_string));
+            Some((ln == "textarea", is_input, itype, live, attr))
+        })
+        .flatten()
+    });
+    let (is_ta, is_inp, itype, live_opt, attr_opt) = match dom_snap {
+        Some(x) => x,
+        None => {
+            let it = input_type(scope, this);
+            let lv = nid_opt.and_then(|nid_i| {
+                crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i)).flatten()
+            });
+            (false, !it.is_empty(), it, lv, None)
+        }
+    };
+    if itype == "file" {
+        if raw_s.is_empty() {
+            let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
+            if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
+                let _ = fi.delete(scope, nid);
+            }
+            clear_cached_file_list(scope, global, this);
+        } else {
+            throw_dom_exception(
+                scope,
+                "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.",
+                "InvalidStateError",
+            );
+        }
+        return None;
+    }
+    clear_user_edit(scope, global, this);
+    if matches!(
+        itype.as_str(),
+        "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"
+    ) {
+        let vk = v8_str(scope, "value");
+        let sv: Local<v8::Value> = raw_v8_s
+            .map(Into::into)
+            .unwrap_or_else(|| v8_str(scope, "").into());
+        let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv]);
+        return None;
+    }
+    if is_date_value_type(&itype) {
+        let raw_js = v8_str(scope, &raw_s);
+        let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
+        if clean_s.is_empty() {
+            crate::webidl::dom::dom_wrap_sel::date_draft_set(scope, this, raw_js.into());
+        } else {
+            crate::webidl::dom::dom_wrap_sel::date_draft_delete(scope, this);
+        }
+        bump_mutation_epoch(scope, global);
+        if let Some(nid_i) = nid_opt {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_value(nid_i, &clean_s)
+            });
+        }
+        let raw_len = raw_s.encode_utf16().count() as u32;
+        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, raw_len);
+        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, raw_len);
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+        return None;
+    }
+    let prev_raw = match live_opt {
+        Some(s) => s,
+        None => match attr_opt {
+            Some(a) => a.unwrap_or_default(),
+            None => {
+                let vk = v8_str(scope, "value");
+                call_method(scope, this, "getAttribute", &[vk.into()])
+                    .filter(|x| !x.is_null() && !x.is_undefined())
+                    .map(|x| x.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            }
+        },
+    };
+    let prev_val = sanitize_input_value_mode(scope, global, this, &itype, &prev_raw);
+    let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
+    let raw_live_surr: Option<Local<v8::String>> = raw_v8_s.and_then(|js_s| {
+        if js_s.contains_only_onebyte()
+            || !matches!(
+                itype.as_str(),
+                "text" | "search" | "tel" | "password" | "url"
+            )
+            || !crate::webidl::dom::domcore_elem_attr::v8_str_has_unpaired_surrogate(scope, js_s)
+        {
+            return None;
+        }
+        let len = js_s.length();
+        let mut u16s = vec![0u16; len];
+        js_s.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+        u16s.retain(|&c| c != b'\r' as u16 && c != b'\n' as u16);
+        v8::String::new_from_two_byte(scope, &u16s, v8::NewStringType::Normal)
+    });
+    if let Some(rs_v) = raw_live_surr {
+        crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", rs_v.into());
+    } else if crate::webidl::core::v8_util::priv_get(scope, this, b"diting#rawLiveVal").is_some() {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", undef);
+    }
+    bump_mutation_epoch(scope, global);
+    if let Some(nid_i) = nid_opt {
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_value(nid_i, &shown));
+    }
+    let is_te = is_ta
+        || (is_inp
+            && matches!(
+                normalize_valid_input_type_static(&itype),
+                "text" | "search" | "url" | "tel" | "password"
+            ));
+    if is_te && shown != prev_val {
+        let len = shown.encode_utf16().count() as u32;
+        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
+        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
+        crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+    }
+    Some(())
+}
+
+pub(crate) fn set_input_checked_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    checked: bool,
+) {
+    let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this);
+    bump_mutation_epoch(scope, global);
+    set_checked_clean_after_reset(scope, this, false);
+    if let Some(nid_i) = nid_opt {
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_checked(nid_i, checked));
+    }
+    if checked {
+        let is_radio = nid_opt
+            .filter(|&n| n >= 0)
+            .and_then(|nid_i| {
+                crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                    let rv = d.0.read_view();
+                    rv.get(diting_dom::NodeId::new(nid_i as u32))
+                        .is_some_and(|n| {
+                            n.get_attribute("type")
+                                .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                        })
+                })
+            })
+            .unwrap_or_else(|| {
+                let tk = v8_str(scope, "type");
+                call_method(scope, this, "getAttribute", &[tk.into()]).is_some_and(|v| {
+                    !v.is_null_or_undefined()
+                        && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
+                })
+            });
+        if is_radio {
+            let this_local = Local::new(scope, this);
+            for m in super::form_validation::radio_group_members(scope, this_local) {
+                if !m.strict_equals(this.into()) {
+                    set_checked_clean_after_reset(scope, m, false);
+                    if let Some(mnid) = crate::dom_wrapper::dom_node_nid(scope, m) {
+                        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                            d.set_live_checked(mnid, false)
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 webidl_cb!(fn cb_ctrl_form(scope, global, args, mut rv) {
     rv.set(resolve_control_form_owner(scope, global, args.this()));
 });
@@ -436,163 +640,7 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             rv.set(v8_str(scope, &clean).into());
         }
         3 => {
-            // HTMLInputElement set value ([LegacyNullToEmptyString])
-            let v = args.get(0);
-            let raw_v8_s: Option<Local<v8::String>> = if v.is_null() {
-                None
-            } else {
-                Some(v.to_string(scope)?)
-            };
-            let raw_s = raw_v8_s
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0);
-            let dom_snap = nid_opt.and_then(|nid_i| {
-                crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                    let live = h.get_live_value(nid_i);
-                    let rv = h.0.read_view();
-                    let n = rv.get(diting_dom::NodeId::new(nid_i as u32))?;
-                    let diting_dom::NodeData::Element { name, .. } = &n.data else {
-                        return None;
-                    };
-                    let ln = name.local.as_str();
-                    let is_input = ln == "input";
-                    let itype = if !is_input {
-                        String::new()
-                    } else {
-                        n.get_attribute_ns("", "type")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_ascii_lowercase)
-                            .unwrap_or_else(|| "text".to_string())
-                    };
-                    let attr = live
-                        .is_none()
-                        .then(|| n.get_attribute("value").map(str::to_string));
-                    Some((ln == "textarea", is_input, itype, live, attr))
-                })
-                .flatten()
-            });
-            let (is_ta, is_inp, itype, live_opt, attr_opt) = match dom_snap {
-                Some(x) => x,
-                None => {
-                    let it = input_type(scope, this);
-                    let lv = nid_opt.and_then(|nid_i| {
-                        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i))
-                            .flatten()
-                    });
-                    (false, !it.is_empty(), it, lv, None)
-                }
-            };
-            if itype == "file" {
-                if raw_s.is_empty() {
-                    let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-                    if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
-                        let _ = fi.delete(scope, nid);
-                    }
-                    clear_cached_file_list(scope, global, this);
-                } else {
-                    throw_dom_exception(
-                        scope,
-                        "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string.",
-                        "InvalidStateError",
-                    );
-                }
-                return None;
-            }
-            clear_user_edit(scope, global, this);
-            if matches!(
-                itype.as_str(),
-                "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"
-            ) {
-                let vk = v8_str(scope, "value");
-                let sv: Local<v8::Value> = raw_v8_s
-                    .map(Into::into)
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv]);
-                return None;
-            }
-            if is_date_value_type(&itype) {
-                let raw_js = v8_str(scope, &raw_s);
-                let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
-                if clean_s.is_empty() {
-                    crate::webidl::dom::dom_wrap_sel::date_draft_set(scope, this, raw_js.into());
-                } else {
-                    crate::webidl::dom::dom_wrap_sel::date_draft_delete(scope, this);
-                }
-                bump_mutation_epoch(scope, global);
-                if let Some(nid_i) = nid_opt {
-                    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                        d.set_live_value(nid_i, &clean_s)
-                    });
-                }
-                let raw_len = raw_s.encode_utf16().count() as u32;
-                crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, raw_len);
-                crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, raw_len);
-                let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
-                return None;
-            }
-            let prev_raw = match live_opt {
-                Some(s) => s,
-                None => match attr_opt {
-                    Some(a) => a.unwrap_or_default(),
-                    None => {
-                        let vk = v8_str(scope, "value");
-                        call_method(scope, this, "getAttribute", &[vk.into()])
-                            .filter(|x| !x.is_null() && !x.is_undefined())
-                            .map(|x| x.to_rust_string_lossy(scope))
-                            .unwrap_or_default()
-                    }
-                },
-            };
-            let prev_val = sanitize_input_value_mode(scope, global, this, &itype, &prev_raw);
-            let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
-            let raw_live_surr: Option<Local<v8::String>> = raw_v8_s.and_then(|js_s| {
-                if js_s.contains_only_onebyte()
-                    || !matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
-                    || !crate::webidl::dom::domcore_elem_attr::v8_str_has_unpaired_surrogate(
-                        scope, js_s,
-                    )
-                {
-                    return None;
-                }
-                let len = js_s.length();
-                let mut u16s = vec![0u16; len];
-                js_s.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
-                u16s.retain(|&c| c != b'\r' as u16 && c != b'\n' as u16);
-                v8::String::new_from_two_byte(scope, &u16s, v8::NewStringType::Normal)
-            });
-            if let Some(rs_v) = raw_live_surr {
-                crate::webidl::core::v8_util::priv_set(
-                    scope,
-                    this,
-                    b"diting#rawLiveVal",
-                    rs_v.into(),
-                );
-            } else if crate::webidl::core::v8_util::priv_get(scope, this, b"diting#rawLiveVal")
-                .is_some()
-            {
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", undef);
-            }
-            bump_mutation_epoch(scope, global);
-            if let Some(nid_i) = nid_opt {
-                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                    d.set_live_value(nid_i, &shown)
-                });
-            }
-            let is_te = is_ta
-                || (is_inp
-                    && matches!(
-                        normalize_valid_input_type_static(&itype),
-                        "text" | "search" | "url" | "tel" | "password"
-                    ));
-            if is_te && shown != prev_val {
-                let len = shown.encode_utf16().count() as u32;
-                crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
-                crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
-                crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
-                let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
-            }
+            set_input_value_impl(scope, global, this, args.get(0));
         }
         4 => {
             if input_type(scope, this) != "file" {
@@ -833,47 +881,8 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             rv.set_bool(has);
         }
         11 => {
-            let nid_opt = crate::dom_wrapper::dom_node_nid(scope, this);
-            bump_mutation_epoch(scope, global);
-            set_checked_clean_after_reset(scope, this, false);
             let checked = args.get(0).boolean_value(scope);
-            if let Some(nid_i) = nid_opt {
-                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                    d.set_live_checked(nid_i, checked)
-                });
-            }
-            if checked {
-                let is_radio = nid_opt
-                    .filter(|&n| n >= 0)
-                    .and_then(|nid_i| {
-                        crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
-                            let rv = d.0.read_view();
-                            rv.get(diting_dom::NodeId::new(nid_i as u32)).is_some_and(|n| {
-                                n.get_attribute("type")
-                                    .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                            })
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        let tk = v8_str(scope, "type");
-                        call_method(scope, this, "getAttribute", &[tk.into()]).is_some_and(|v| {
-                            !v.is_null_or_undefined()
-                                && v.to_rust_string_lossy(scope).eq_ignore_ascii_case("radio")
-                        })
-                    });
-                if is_radio {
-                    for m in super::form_validation::radio_group_members(scope, this) {
-                        if !m.strict_equals(this.into()) {
-                            set_checked_clean_after_reset(scope, m, false);
-                            if let Some(mnid) = crate::dom_wrapper::dom_node_nid(scope, m) {
-                                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                                    d.set_live_checked(mnid, false)
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+            set_input_checked_impl(scope, global, this, checked);
         }
         12 => {
             let ind = crate::dom_wrapper::dom_node_nid(scope, this)
@@ -1166,10 +1175,27 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         let sv = v8::Integer::new(scope, sop);
         let gn = format!("get {name}");
         let sn = format!("set {name}");
-        if let (Some(gf), Some(sf)) = (
-            make_native_fn(scope, cb_input_acc, &gn, 0, Some(gv.into())),
-            make_native_fn(scope, cb_input_acc, &sn, 1, Some(sv.into())),
-        ) {
+        let gf = make_native_fn(scope, cb_input_acc, &gn, 0, Some(gv.into()));
+        let sf = match sop {
+            3 => make_native_fn_fast(
+                scope,
+                cb_input_acc,
+                crate::webidl::dom::domcore_elem_fast_api::FAST_INPUT_VALUE_SET.as_slice(),
+                &sn,
+                1,
+                Some(sv.into()),
+            ),
+            11 => make_native_fn_fast(
+                scope,
+                cb_input_acc,
+                crate::webidl::dom::domcore_elem_fast_api::FAST_INPUT_CHECKED_SET.as_slice(),
+                &sn,
+                1,
+                Some(sv.into()),
+            ),
+            _ => make_native_fn(scope, cb_input_acc, &sn, 1, Some(sv.into())),
+        };
+        if let (Some(gf), Some(sf)) = (gf, sf) {
             def_acc(scope, oc, p_in, name, gf, Some(sf));
         }
     }

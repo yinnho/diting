@@ -181,6 +181,23 @@ fn check_is_child(
     child: Local<'_, v8::Object>,
     mth: &str,
 ) -> bool {
+    if let (Some((p_i, _)), Some((c_i, _))) = (
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(parent),
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(child),
+    ) && p_i >= 0
+        && c_i >= 0
+    {
+        if with_dom_tree_fast(scope, |h| h.parent_node(c_i)) == Some(p_i) {
+            return true;
+        }
+        throw_dom_in_node_realm(
+            scope,
+            parent,
+            &format!("Failed to execute '{mth}' on 'Node': The node is not a child of this node."),
+            "NotFoundError",
+        );
+        return false;
+    }
     let pnid = nid_val(scope, parent);
     let cnid = nid_val(scope, child);
     let same = if pnid.is_int32() && cnid.is_int32() {
@@ -709,8 +726,8 @@ pub(crate) fn node_append_child_direct<'s>(
         None => return,
     };
     let c_v: Local<v8::Value> = c.into();
-    let batch = args.get(1);
-    let p_nb = dom_node_nid_and_brand(scope, this);
+    let p_nb = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .or_else(|| dom_node_nid_and_brand(scope, this));
     let this_is_elem = match p_nb {
         Some((_, b)) => (b & DOM_BRAND_ELEMENT) != 0,
         None => ep.is_some_and(|p| has_proto_fast(scope, this, p)),
@@ -806,7 +823,7 @@ pub(crate) fn node_append_child_direct<'s>(
         rv.set(c_v);
         return;
     }
-    let is_batch = batch.boolean_value(scope);
+    let is_batch = args.length() >= 2 && args.get(1).boolean_value(scope);
     if !append_child_single(
         scope,
         global,
@@ -839,11 +856,8 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
             Some((n, b)) if n >= 0 => (Some(n), b),
             _ => (None, 0),
         };
-    let pnid: Local<v8::Value> = match this_nid_fast {
-        Some(n) => v8::Integer::new(scope, n).into(),
-        None => nid_val(scope, this),
-    };
-    if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
+    if this_nid_fast.is_none() && !nid_val(scope, this).is_number() && is_iframe_doc_obj(scope, this)
+    {
         if detach_iframe_doc_child(scope, this, c) {
             rv.set(c_v);
             return None;
@@ -863,30 +877,26 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
             Some((n, b)) if n >= 0 => (Some(n), b),
             _ => (None, 0),
         };
-    let cnid: Local<v8::Value> = match c_nid_fast {
-        Some(n) => v8::Integer::new(scope, n).into(),
-        None => nid_val(scope, c),
-    };
     let has_iters = priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .is_some_and(|a| a.length() > 0);
     let has_ranges = super::selection_text::has_live_ranges(scope, global);
-    let expected_parent: Local<v8::Value> =
-        if pnid.is_int32() && cnid.is_int32() && !has_iters && !has_ranges {
-            pnid
-        } else {
-            if !check_is_child(scope, global, this, c, "removeChild") {
-                return None;
-            }
-            if has_iters {
-                super::treewalker_api::pre_remove_node_iterators(scope, global, c);
-            }
-            if has_ranges {
-                super::selection_text::adjust_ranges_for_pre_remove(
-                    scope, global, this, c, None,
-                );
-            }
-            v8::Integer::new(scope, -1).into()
-        };
+    let expected_parent_i = if let (Some(p_i), Some(_)) = (this_nid_fast, c_nid_fast)
+        && !has_iters
+        && !has_ranges
+    {
+        p_i
+    } else {
+        if !check_is_child(scope, global, this, c, "removeChild") {
+            return None;
+        }
+        if has_iters {
+            super::treewalker_api::pre_remove_node_iterators(scope, global, c);
+        }
+        if has_ranges {
+            super::selection_text::adjust_ranges_for_pre_remove(scope, global, this, c, None);
+        }
+        -1
+    };
     let this_tag_id = if this_brand != 0 {
         crate::dom_wrapper::dom_brand_tag_id(this_brand)
     } else {
@@ -904,9 +914,8 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     if this_kind == ELEM_KIND_SCRIPT {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
-    let is_batch = args.get(1).boolean_value(scope);
-    let cnid_i = cnid.int32_value(scope)?;
-    let expected_parent_i = expected_parent.int32_value(scope).unwrap_or(-1);
+    let is_batch = args.length() >= 2 && args.get(1).boolean_value(scope);
+    let cnid_i = c_nid_fast.or_else(|| nid_i32(scope, c))?;
     let payload_opt = super::dom_tokens_life::run_scan_op_native(
         scope,
         global,
@@ -1460,7 +1469,7 @@ pub(crate) fn node_insert_before_direct<'s>(
     let (Some(nnid_i), Some(rnid_i)) = (nnid_i, rnid_i) else {
         return;
     };
-    let is_batch = batch.boolean_value(scope);
+    let is_batch = args.length() >= 3 && args.get(2).boolean_value(scope);
     let Some(Some(payload)) = super::dom_tokens_life::run_scan_op_native(
         scope,
         global,

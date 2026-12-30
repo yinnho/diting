@@ -41,6 +41,8 @@
 
 use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
+use crate::webidl::finalize::finalize_window::{RawCb, SyncCFunctionInfo};
+
 type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
 pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
@@ -120,9 +122,28 @@ pub(super) fn throw_dom(scope: &mut v8::PinScope<'_, '_>, msg: &str, name: &str)
     throw_type(scope, msg);
 }
 
+#[inline]
+fn ev_priv_fast<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    slot: usize,
+    name: &[u8],
+) -> Local<'a, v8::Private> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            let st = unsafe { &*rp };
+            if let Some(g) = st.ev_priv_cache.borrow()[slot].as_ref() {
+                return Local::new(scope, g);
+            }
+        }
+    }
+    crate::realm_state::cached_ev_priv(scope, slot, name)
+}
+
 pub(super) fn hooks<'a>(scope: &mut v8::PinScope<'a, '_>) -> Option<Local<'a, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let key = crate::realm_state::cached_ev_priv(scope, 2, b"diting#event-hooks");
+    let key = ev_priv_fast(scope, 2, b"diting#event-hooks");
     global
         .get_private(scope, key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -175,7 +196,7 @@ pub(super) fn receiver<'a>(
             crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win),
         );
     }
-    let key = crate::realm_state::cached_ev_priv(scope, 4, b"diting#et-proto");
+    let key = ev_priv_fast(scope, 4, b"diting#et-proto");
     let et_proto = global.get_private(scope, key)?;
     let mut cur = raw.get_prototype(scope);
     while let Some(p) = cur {
@@ -466,8 +487,11 @@ pub(super) fn current_iso_world(scope: &mut v8::PinScope<'_, '_>) -> i32 {
 }
 
 pub(super) fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Value> {
-    let global = scope.get_current_context().global(scope);
     let cont = scope.get_continuation_preserved_embedder_data();
+    if !crate::dom_wrapper::has_child_iframes(scope) && cont.is_null_or_undefined() {
+        return v8::undefined(scope).into();
+    }
+    let global = scope.get_current_context().global(scope);
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
         return cont;
     }
@@ -563,7 +587,7 @@ pub(super) fn store<'a>(
             target
         }
     };
-    let key = crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners");
+    let key = ev_priv_fast(scope, 1, b"diting#et-listeners");
     if let Some(o) = target
         .get_private(scope, key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -610,6 +634,7 @@ pub(super) fn flag<'a>(
 }
 
 /// Parsed addEventListener / removeEventListener options.
+#[derive(Default)]
 struct Opts<'a> {
     capture: bool,
     passive: Option<bool>,
@@ -632,6 +657,10 @@ fn parse_options<'a>(
         signal: None,
     };
     if v.is_undefined() || v.is_null() {
+        return Some(o);
+    }
+    if v.is_boolean() {
+        o.capture = v.is_true();
         return Some(o);
     }
     if let Ok(d) = Local::<v8::Object>::try_from(v) {
@@ -676,6 +705,23 @@ fn same_cb<'a>(
     flag(scope, e, E_CAPTURE) == capture && c.map(|c| c.strict_equals(cb)).unwrap_or(false)
 }
 
+#[inline]
+fn entry_matches_listener<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    e: Local<'a, v8::Array>,
+    cb: Local<'a, v8::Value>,
+    capture: bool,
+) -> bool {
+    let f = read_entry_flags(scope, e);
+    if f >= 0 {
+        ((f & F_CAPTURE) != 0) == capture
+            && e.get_index(scope, E_CB)
+                .is_some_and(|c| c.strict_equals(cb))
+    } else {
+        !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, capture)
+    }
+}
+
 fn add_entry<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     target: Local<'a, v8::Object>,
@@ -685,45 +731,48 @@ fn add_entry<'a>(
 ) -> Option<Local<'a, v8::Array>> {
     let st = store(scope, target, true)?;
     let l = list(scope, st, ty, true)?;
-    for i in 0..l.length() {
+    let len = l.length();
+    for i in 0..len {
         if let Some(e) = l
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            && !flag(scope, e, E_ON_PROP)
-            && same_cb(scope, e, cb, o.capture)
+            && entry_matches_listener(scope, e, cb, o.capture)
         {
             return None;
         }
     }
-    if let Some(om) = order_map(scope, target, true)
+    if len == 0
+        && let Some(om) = order_map(scope, target, true)
         && !om.has(scope, ty.into()).unwrap_or(false)
     {
         let tv = v8::Boolean::new(scope, true);
         let _ = om.set(scope, ty.into(), tv.into());
     }
-    let b = |scope: &mut v8::PinScope<'a, '_>, x: bool| -> Local<'a, v8::Value> {
-        v8::Boolean::new(scope, x).into()
-    };
     let iso_world = current_iso_world(scope);
     let world: Local<'a, v8::Value> = v8::Integer::new(scope, iso_world).into();
     let pas_b = o.passive.unwrap_or(false);
-    let (cap, pas, onc, rem, inc, on_p) = (
-        b(scope, o.capture),
-        b(scope, pas_b),
-        b(scope, o.once),
-        b(scope, false),
+    let f_false: Local<'a, v8::Value> = v8::Boolean::new(scope, false).into();
+    let f_true: Local<'a, v8::Value> = if o.capture || pas_b || o.once {
+        v8::Boolean::new(scope, true).into()
+    } else {
+        f_false
+    };
+    let (cap, pas, onc, inc) = (
+        if o.capture { f_true } else { f_false },
+        if pas_b { f_true } else { f_false },
+        if o.once { f_true } else { f_false },
         current_incumbent(scope),
-        b(scope, false),
     );
     let flags_i = i32::from(o.capture)
         | (i32::from(pas_b) << 1)
         | (i32::from(o.once) << 2)
         | (i32::from(!inc.is_undefined()) << 4);
     let flags_v: Local<'a, v8::Value> = v8::Integer::new(scope, flags_i).into();
-    let entry =
-        v8::Array::new_with_elements(scope, &[cb, cap, pas, onc, rem, inc, world, on_p, flags_v]);
-    let n = l.length();
-    l.set_index(scope, n, entry.into());
+    let entry = v8::Array::new_with_elements(
+        scope,
+        &[cb, cap, pas, onc, f_false, inc, world, f_false, flags_v],
+    );
+    l.set_index(scope, len, entry.into());
     Some(entry)
 }
 
@@ -740,14 +789,15 @@ pub(super) fn remove_entry<'a>(
     let Some(l) = list(scope, st, ty, false) else {
         return;
     };
-    for i in 0..l.length() {
+    let len = l.length();
+    for i in 0..len {
         let Some(e) = l
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         else {
             continue;
         };
-        if !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, capture) {
+        if entry_matches_listener(scope, e, cb, capture) {
             let t = v8::Boolean::new(scope, true);
             e.set_index(scope, E_REMOVED, t.into());
             let prev_f = read_entry_flags(scope, e);
@@ -755,25 +805,31 @@ pub(super) fn remove_entry<'a>(
                 let nf: Local<v8::Value> = v8::Integer::new(scope, prev_f | F_REMOVED).into();
                 e.set_index(scope, E_FLAGS, nf);
             }
-            // rebuild without the removed entry (in-flight dispatch iterates a snapshot)
-            let keep = v8::Array::new(scope, 0);
-            let mut n = 0;
-            for j in 0..l.length() {
-                if j == i {
-                    continue;
-                }
-                if let Some(x) = l.get_index(scope, j) {
-                    keep.set_index(scope, n, x);
-                    n += 1;
-                }
-            }
-            if n == 0 {
+            if len == 1 {
                 let _ = st.delete(scope, ty.into());
                 if let Some(om) = order_map(scope, target, false) {
                     let _ = om.delete(scope, ty.into());
                 }
             } else {
-                st.set(scope, ty.into(), keep.into());
+                // rebuild without the removed entry (in-flight dispatch iterates a snapshot)
+                let keep = v8::Array::new(scope, (len - 1) as i32);
+                let mut n = 0;
+                for j in 0..len {
+                    if j != i
+                        && let Some(x) = l.get_index(scope, j)
+                    {
+                        keep.set_index(scope, n, x);
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    let _ = st.delete(scope, ty.into());
+                    if let Some(om) = order_map(scope, target, false) {
+                        let _ = om.delete(scope, ty.into());
+                    }
+                } else {
+                    st.set(scope, ty.into(), keep.into());
+                }
             }
             // Host mirror of `registered` (M4 刀56): every removal path funnels
             // through here — explicit removeEventListener, once-drain during a
@@ -804,65 +860,21 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     }
 });
 
-crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
-    let prefix = "Failed to execute 'addEventListener' on 'EventTarget'";
-    let Some(target) = receiver(scope, args.this().into()) else {
-        throw_type(scope, "Illegal invocation");
-        return;
-    };
-    if args.length() < 2 {
-        throw_type(
-            scope,
-            &format!(
-                "{prefix}: 2 arguments required, but only {} present.",
-                args.length()
-            ),
-        );
-        return;
-    }
-    if args.get(0).is_symbol() {
-        throw_type(
-            scope,
-            &format!("{prefix}: Cannot convert a Symbol value to a string"),
-        );
-        return;
-    }
-    let Some(ty) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let cb = args.get(1);
-    if !(cb.is_object() || cb.is_null() || cb.is_undefined()) {
-        throw_type(
-            scope,
-            &format!("{prefix}: parameter 2 is not of type 'Object'."),
-        );
-        return;
-    }
-    let Some(mut o) = parse_options(scope, args.get(2), prefix, true) else {
-        return;
-    };
-    if cb.is_null() || cb.is_undefined() {
-        return;
-    } // EventListener? - inert registration
-    let mut ty_ascii_buf = [0u8; 48];
-    let ty_ascii = crate::dom_wrapper::v8_str_ascii_fast(scope, ty, &mut ty_ascii_buf);
-    let ty = if let Some(a) = ty_ascii {
-        v8::String::new_from_one_byte(scope, a.as_bytes(), v8::NewStringType::Internalized)
-            .unwrap_or(ty)
-    } else {
-        ty
-    };
-    if o.passive.is_none() {
-        let maybe_passive = match ty_ascii {
-            Some(a) => matches!(a, "touchstart" | "touchmove" | "wheel" | "mousewheel"),
-            None => false,
-        };
-        if maybe_passive
-            && let Some(a) = ty_ascii
-            && crate::webidl::dom::event_hooks::is_default_passive_target(scope, target, a)
-        {
-            o.passive = Some(true);
-        }
+#[inline]
+fn finish_add_listener<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    target: Local<'a, v8::Object>,
+    ty: Local<'a, v8::String>,
+    ty_ascii: Option<&str>,
+    cb: Local<'a, v8::Value>,
+    mut o: Opts<'a>,
+) {
+    if o.passive.is_none()
+        && let Some(a) = ty_ascii
+        && matches!(a, "touchstart" | "touchmove" | "wheel" | "mousewheel")
+        && crate::webidl::dom::event_hooks::is_default_passive_target(scope, target, a)
+    {
+        o.passive = Some(true);
     }
     // already-aborted signal: do not register
     if let Some(sig) = o.signal
@@ -937,70 +949,241 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
             }
         }
     }
-});
+}
 
-crate::webidl::core::v8_util::webidl_cb!(fn abort_remove(scope, args) {
-    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let (Some(t), Some(ty), Some(cb), Some(cap)) = (
-        d.get_index(scope, 0),
-        d.get_index(scope, 1),
-        d.get_index(scope, 2),
-        d.get_index(scope, 3),
-    ) else {
-        return;
-    };
-    if let (Ok(t), Ok(ty)) = (
-        Local::<v8::Object>::try_from(t),
-        Local::<v8::String>::try_from(ty),
-    ) {
-        remove_entry(scope, t, ty, cb, cap.is_true());
+#[inline]
+fn listener_prefix(is_add: bool) -> &'static str {
+    if is_add {
+        "Failed to execute 'addEventListener' on 'EventTarget'"
+    } else {
+        "Failed to execute 'removeEventListener' on 'EventTarget'"
     }
-});
+}
 
-crate::webidl::core::v8_util::webidl_cb!(fn remove(scope, args) {
-    let prefix = "Failed to execute 'removeEventListener' on 'EventTarget'";
+#[inline]
+fn check_cb_and_opts<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    cb: Local<'a, v8::Value>,
+    opts_arg: Option<Local<'a, v8::Value>>,
+    prefix: &str,
+    is_add: bool,
+) -> Option<Opts<'a>> {
+    if !(cb.is_object() || cb.is_null() || cb.is_undefined()) {
+        throw_type(
+            scope,
+            &format!("{prefix}: parameter 2 is not of type 'Object'."),
+        );
+        return None;
+    }
+    let o = match opts_arg {
+        None => Opts::default(),
+        Some(v) => parse_options(scope, v, prefix, is_add)?,
+    };
+    (!(cb.is_null() || cb.is_undefined())).then_some(o)
+}
+
+#[inline]
+fn exec_slow_add_or_remove<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: &v8::FunctionCallbackArguments<'a>,
+    is_add: bool,
+) {
+    let prefix = listener_prefix(is_add);
     let Some(target) = receiver(scope, args.this().into()) else {
-        throw_type(scope, "Illegal invocation");
-        return;
+        return throw_type(scope, "Illegal invocation");
     };
     if args.length() < 2 {
-        throw_type(
+        return throw_type(
             scope,
             &format!(
                 "{prefix}: 2 arguments required, but only {} present.",
                 args.length()
             ),
         );
-        return;
     }
-    if args.get(0).is_symbol() {
-        throw_type(
+    let a0 = args.get(0);
+    if a0.is_symbol() {
+        return throw_type(
             scope,
             &format!("{prefix}: Cannot convert a Symbol value to a string"),
         );
-        return;
     }
-    let Some(ty) = args.get(0).to_string(scope) else {
+    let Some(ty) = a0.to_string(scope) else {
         return;
     };
     let cb = args.get(1);
-    if !(cb.is_object() || cb.is_null() || cb.is_undefined()) {
-        throw_type(
-            scope,
-            &format!("{prefix}: parameter 2 is not of type 'Object'."),
-        );
-        return;
-    }
-    let Some(o) = parse_options(scope, args.get(2), prefix, false) else {
+    let Some(o) = check_cb_and_opts(scope, cb, Some(args.get(2)), prefix, is_add) else {
         return;
     };
-    if cb.is_null() || cb.is_undefined() {
-        return;
+    let mut ty_ascii_buf = [0u8; 48];
+    let ty_ascii = crate::dom_wrapper::v8_str_ascii_fast(scope, ty, &mut ty_ascii_buf);
+    let ty = ty_ascii
+        .and_then(|a| {
+            v8::String::new_from_one_byte(scope, a.as_bytes(), v8::NewStringType::Internalized)
+        })
+        .unwrap_or(ty);
+    if is_add {
+        finish_add_listener(scope, target, ty, ty_ascii, cb, o);
+    } else {
+        remove_entry(scope, target, ty, cb, o.capture);
     }
-    remove_entry(scope, target, ty, cb, o.capture);
+}
+
+crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
+    exec_slow_add_or_remove(scope, &args, true);
 });
+
+crate::webidl::core::v8_util::webidl_cb!(fn abort_remove(scope, args) {
+    let Ok(d) = Local::<v8::Array>::try_from(args.data()) else { return };
+    let (Some(t), Some(ty), Some(cb), Some(cap)) = (
+        d.get_index(scope, 0),
+        d.get_index(scope, 1),
+        d.get_index(scope, 2),
+        d.get_index(scope, 3),
+    ) else { return };
+    if let (Ok(t), Ok(ty)) = (Local::<v8::Object>::try_from(t), Local::<v8::String>::try_from(ty)) {
+        remove_entry(scope, t, ty, cb, cap.is_true());
+    }
+});
+
+crate::webidl::core::v8_util::webidl_cb!(fn remove(scope, args) {
+    exec_slow_add_or_remove(scope, &args, false);
+});
+
+// ---- V8 158 Fast API callbacks (addEventListener / removeEventListener) --
+
+use v8::fast_api::{
+    CFunction, CFunctionInfo, FastApiCallbackOptions, FastApiOneByteString, Int64Representation,
+    Type,
+};
+
+#[inline]
+fn exec_fast_add_or_remove(
+    recv: Local<v8::Value>,
+    ty_bytes: &[u8],
+    cb: Local<v8::Value>,
+    opts_arg: Option<Local<v8::Value>>,
+    options: &FastApiCallbackOptions,
+    is_add: bool,
+) {
+    let mut stack = [0u8; 64];
+    let mut heap = Vec::new();
+    let stable: &[u8] = if ty_bytes.len() <= stack.len() {
+        stack[..ty_bytes.len()].copy_from_slice(ty_bytes);
+        &stack[..ty_bytes.len()]
+    } else {
+        heap.extend_from_slice(ty_bytes);
+        heap.as_slice()
+    };
+    // SAFETY: `options` originates from an active V8 Fast API callback on this thread.
+    v8::callback_scope!(unsafe scope, options);
+    let prefix = listener_prefix(is_add);
+    let Some(target) = receiver(scope, recv) else {
+        return throw_type(scope, "Illegal invocation");
+    };
+    let Some(o) = check_cb_and_opts(scope, cb, opts_arg, prefix, is_add) else {
+        return;
+    };
+    let is_ascii = stable.is_ascii();
+    let kind = if stable.len() <= 48 && is_ascii {
+        v8::NewStringType::Internalized
+    } else {
+        v8::NewStringType::Normal
+    };
+    let Some(ty) = v8::String::new_from_one_byte(scope, stable, kind) else {
+        return;
+    };
+    if is_add {
+        let ty_ascii = is_ascii.then(|| std::str::from_utf8(stable).ok()).flatten();
+        finish_add_listener(scope, target, ty, ty_ascii, cb, o);
+    } else {
+        remove_entry(scope, target, ty, cb, o.capture);
+    }
+}
+
+macro_rules! def_fast_et_pair {
+    ($fn2:ident, $fn3:ident, $stat:ident, $is_add:expr) => {
+        unsafe extern "C" fn $fn2(
+            recv: Local<v8::Value>,
+            ty: *const FastApiOneByteString,
+            cb: Local<v8::Value>,
+            options: *mut FastApiCallbackOptions,
+        ) {
+            diting_runtime::op_reg::guard_v8_boundary((), || {
+                let (b, o) = unsafe { ((&*ty).as_bytes(), &*options) };
+                exec_fast_add_or_remove(recv, b, cb, None, o, $is_add);
+            });
+        }
+        unsafe extern "C" fn $fn3(
+            recv: Local<v8::Value>,
+            ty: *const FastApiOneByteString,
+            cb: Local<v8::Value>,
+            opts_arg: Local<v8::Value>,
+            options: *mut FastApiCallbackOptions,
+        ) {
+            diting_runtime::op_reg::guard_v8_boundary((), || {
+                let (b, o) = unsafe { ((&*ty).as_bytes(), &*options) };
+                exec_fast_add_or_remove(recv, b, cb, Some(opts_arg), o, $is_add);
+            });
+        }
+        static $stat: SyncCFunctionPair = SyncCFunctionPair([
+            CFunction::new($fn2 as *const std::ffi::c_void, &INFO_ET_2ARG.0),
+            CFunction::new($fn3 as *const std::ffi::c_void, &INFO_ET_3ARG.0),
+        ]);
+    };
+}
+
+static INFO_ET_2ARG: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Void.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::SeqOneByteString.as_info(),
+        Type::V8Value.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+static INFO_ET_3ARG: SyncCFunctionInfo = SyncCFunctionInfo(CFunctionInfo::new(
+    Type::Void.as_info(),
+    &[
+        Type::V8Value.as_info(),
+        Type::SeqOneByteString.as_info(),
+        Type::V8Value.as_info(),
+        Type::V8Value.as_info(),
+        Type::CallbackOptions.as_info(),
+    ],
+    Int64Representation::Number,
+));
+
+#[repr(transparent)]
+struct SyncCFunctionPair([CFunction; 2]);
+unsafe impl Sync for SyncCFunctionPair {}
+
+def_fast_et_pair!(fast_et_add_2, fast_et_add_3, FAST_ET_ADD_OVERLOADS, true);
+def_fast_et_pair!(
+    fast_et_remove_2,
+    fast_et_remove_3,
+    FAST_ET_REMOVE_OVERLOADS,
+    false
+);
+
+pub(crate) fn push_event_target_fast_api_refs(refs: &mut Vec<RawCb>) {
+    for pair in [&FAST_ET_ADD_OVERLOADS, &FAST_ET_REMOVE_OVERLOADS] {
+        for cf in &pair.0 {
+            // SAFETY: Identical to `push_fast_cfunc_refs`: registers `&CFunction`,
+            // `address()`, and `type_info()` for each overload in the static pair.
+            unsafe {
+                refs.push(std::mem::transmute::<*const CFunction, RawCb>(cf));
+                refs.push(std::mem::transmute::<*const std::ffi::c_void, RawCb>(
+                    cf.address(),
+                ));
+                refs.push(std::mem::transmute::<*const CFunctionInfo, RawCb>(
+                    cf.type_info(),
+                ));
+            }
+        }
+    }
+}
 
 // ---- when(type) ----------------------------------------------------------
 
@@ -1027,29 +1210,31 @@ crate::webidl::core::v8_util::webidl_cb!(
     }
 });
 
+fn mk_holder_cb<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    holder: Local<'a, v8::Array>,
+    cb: Cb,
+) -> Option<Local<'a, v8::Function>> {
+    let t = FunctionTemplate::builder_raw(cb)
+        .data(holder.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    t.remove_prototype();
+    t.get_function(scope)
+}
+
 crate::webidl::core::v8_util::webidl_cb!(fn when(scope, args, mut rv) {
     let prefix = "Failed to execute 'when' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
-        throw_type(scope, "Illegal invocation");
-        return;
+        return throw_type(scope, "Illegal invocation");
     };
     if args.length() < 1 {
-        throw_type(
-            scope,
-            &format!("{prefix}: 1 argument required, but only 0 present."),
-        );
-        return;
+        return throw_type(scope, &format!("{prefix}: 1 argument required, but only 0 present."));
     }
     if args.get(0).is_symbol() {
-        throw_type(
-            scope,
-            &format!("{prefix}: Cannot convert a Symbol value to a string"),
-        );
-        return;
+        return throw_type(scope, &format!("{prefix}: Cannot convert a Symbol value to a string"));
     }
-    let Some(ty) = args.get(0).to_string(scope) else {
-        return;
-    };
+    let Some(ty) = args.get(0).to_string(scope) else { return };
     // The intrinsic Promise captured at install (immune to page overwrites).
     let global = scope.get_current_context().global(scope);
     let pkey = private(scope, "diting#promise");
@@ -1060,31 +1245,16 @@ crate::webidl::core::v8_util::webidl_cb!(fn when(scope, args, mut rv) {
         return;
     };
     let holder = v8::Array::new(scope, 1);
-    let exec_t = FunctionTemplate::builder_raw(when_exec)
-        .data(holder.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope);
-    exec_t.remove_prototype();
-    let Some(exec) = exec_t.get_function(scope) else {
+    let (Some(exec), Some(f)) = (
+        mk_holder_cb(scope, holder, when_exec),
+        mk_holder_cb(scope, holder, when_resolve),
+    ) else {
         return;
     };
     let Some(promise) = pc.new_instance(scope, &[exec.into()]) else {
         return;
     };
-    let ft = FunctionTemplate::builder_raw(when_resolve)
-        .data(holder.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope);
-    ft.remove_prototype();
-    let Some(f) = ft.get_function(scope) else {
-        return;
-    };
-    let o = Opts {
-        capture: false,
-        passive: Some(false),
-        once: true,
-        signal: None,
-    };
+    let o = Opts { passive: Some(false), once: true, ..Opts::default() };
     add_entry(scope, target, ty, f.into(), &o);
     rv.set(promise.into());
 });
@@ -1244,16 +1414,29 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
     );
     // Chrome's order: addEventListener, dispatchEvent, removeEventListener, when
-    for (n, cb, len) in [
-        ("addEventListener", add as Cb, 2),
-        ("dispatchEvent", dispatch as Cb, 1),
-        ("removeEventListener", remove as Cb, 2),
-        ("when", when as Cb, 1),
+    for (n, cb, len, fast) in [
+        (
+            "addEventListener",
+            add as Cb,
+            2,
+            Some(&FAST_ET_ADD_OVERLOADS.0[..]),
+        ),
+        ("dispatchEvent", dispatch as Cb, 1, None),
+        (
+            "removeEventListener",
+            remove as Cb,
+            2,
+            Some(&FAST_ET_REMOVE_OVERLOADS.0[..]),
+        ),
+        ("when", when as Cb, 1, None),
     ] {
-        let f = FunctionTemplate::builder_raw(cb)
+        let fb = FunctionTemplate::builder_raw(cb)
             .length(len)
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope);
+            .constructor_behavior(v8::ConstructorBehavior::Throw);
+        let f = match fast {
+            Some(overloads) => fb.build_fast(scope, overloads),
+            None => fb.build(scope),
+        };
         f.remove_prototype();
         let fname = s(scope, n);
         f.set_class_name(fname);
@@ -1278,21 +1461,19 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         ctor_fn.into(),
         PropertyAttribute::DONT_ENUM,
     );
-    // one-shot hook registration function (event_hooks_d1j deletes it after use)
-    let hs = v8::Function::new_raw(scope, hooks_set as Cb).unwrap();
-    let hk = s(scope, "diting#g:event_hooks_set");
-    let hpk = v8::Private::for_api(scope, Some(hk));
-    global.set_private(scope, hpk, hs.into());
-    // internal CDP DOMDebugger.getEventListeners introspection helper
-    let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
-    let gk = s(scope, "diting#g:getEventListeners");
-    let gpk = v8::Private::for_api(scope, Some(gk));
-    global.set_private(scope, gpk, gl.into());
-    // internal passive-listener check for wheel/touchstart/touchmove cancelable
-    let hnp = v8::Function::new_raw(scope, has_non_passive_listener as Cb).unwrap();
-    let hnpk = s(scope, "diting#g:hasNonPassiveListener");
-    let hnp_pk = v8::Private::for_api(scope, Some(hnpk));
-    global.set_private(scope, hnp_pk, hnp.into());
+    // Internal host/CDP helpers stored on private slots of `global`.
+    for (slot, cb) in [
+        ("diting#g:event_hooks_set", hooks_set as Cb),
+        ("diting#g:getEventListeners", get_listeners as Cb),
+        (
+            "diting#g:hasNonPassiveListener",
+            has_non_passive_listener as Cb,
+        ),
+    ] {
+        let f = v8::Function::new_raw(scope, cb).unwrap();
+        let pk = private(scope, slot);
+        global.set_private(scope, pk, f.into());
+    }
 }
 
 /// Called by `install` after the other interfaces exist: remember the native

@@ -121,9 +121,30 @@ const CHILD_BOUND_METHODS: &[&str] = &[
 ];
 
 #[derive(Default)]
+pub(super) struct IframeGcState {
+    pub(super) disposed_since_gc: u32,
+    pub(super) disposed_tiny_since_gc: u32,
+    pub(super) disposed_dom_nodes: usize,
+    pub(super) last_disposed_nodes: usize,
+    pub(super) base_dom_len: Option<usize>,
+    pub(super) last_pressure_at: Option<std::time::Instant>,
+    pub(super) pending_flags: u8,
+    pub(super) shadow_sticky_at: Option<std::time::Instant>,
+    pub(super) sticky_shadow_count: usize,
+    pub(super) shadow_misses: u8,
+    pub(super) pending_cur_nodes: usize,
+}
+
+pub(super) const GC_CRITICAL: u8 = 1 << 0;
+pub(super) const GC_NODE_CRIT: u8 = 1 << 1;
+pub(super) const GC_NODE_DRIVEN: u8 = 1 << 2;
+pub(super) const GC_MEM_DRIVEN: u8 = 1 << 3;
+pub(super) const GC_SHADOW: u8 = 1 << 4;
+
+#[derive(Default)]
 pub(crate) struct IframeContextRegistry {
     next_id: u32,
-    contexts: HashMap<u32, v8::Global<v8::Context>>,
+    pub(super) contexts: HashMap<u32, v8::Global<v8::Context>>,
     pub(super) modules: HashMap<u32, super::iframe_module::IframeModuleRealm>,
     /// V8 script IDs compiled inside each live child iframe context so disposal
     /// can prune `ScriptCtxRegistry` entries for that iframe immediately.
@@ -132,19 +153,7 @@ pub(crate) struct IframeContextRegistry {
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
     pub(super) iso_owners: HashMap<i64, u32>,
-    pub(super) disposed_since_gc: u32,
-    pub(super) disposed_tiny_since_gc: u32,
-    pub(super) disposed_dom_nodes: usize,
-    pub(super) last_disposed_nodes: usize,
-    pub(super) base_dom_len: Option<usize>,
-    pub(super) last_pressure_at: Option<std::time::Instant>,
-    pub(super) pending_gc_critical: bool,
-    pub(super) pending_gc_node_driven: bool,
-    pub(super) pending_gc_mem_driven: bool,
-    pub(super) pending_gc_shadow_cleanup: bool,
-    pub(super) shadow_cleanup_sticky_at: Option<std::time::Instant>,
-    pub(super) sticky_shadow_count: usize,
-    pub(super) pending_gc_cur_nodes: usize,
+    pub(super) gc: IframeGcState,
     registered_frame_nids: Vec<i32>,
     registered_non_nid_frames: u32,
     any_iframe_domain_set: bool,
@@ -155,35 +164,53 @@ impl IframeContextRegistry {
         self.modules.clear();
         self.script_ids.clear();
         self.iso_owners.clear();
-        self.disposed_since_gc = 0;
-        self.disposed_tiny_since_gc = 0;
-        self.disposed_dom_nodes = 0;
-        self.last_disposed_nodes = 0;
-        self.base_dom_len = None;
-        self.last_pressure_at = None;
-        self.pending_gc_critical = false;
-        self.pending_gc_node_driven = false;
-        self.pending_gc_mem_driven = false;
-        self.pending_gc_shadow_cleanup = false;
-        self.shadow_cleanup_sticky_at = None;
-        self.sticky_shadow_count = 0;
-        self.pending_gc_cur_nodes = 0;
+        self.gc = IframeGcState::default();
         self.registered_frame_nids.clear();
         self.registered_non_nid_frames = 0;
         self.any_iframe_domain_set = false;
     }
 
+    pub(super) fn note_gc_after(
+        &mut self,
+        sh: Option<(usize, usize)>,
+        before: usize,
+        after: usize,
+        cur: usize,
+    ) {
+        let g = &mut self.gc;
+        if let Some((before_sh, rem_sh)) = sh {
+            if rem_sh == 0 {
+                (g.sticky_shadow_count, g.shadow_misses, g.shadow_sticky_at) = (0, 0, None);
+            } else if rem_sh < before_sh {
+                (g.sticky_shadow_count, g.shadow_misses) = (0, 1);
+            } else {
+                g.shadow_misses = g.shadow_misses.saturating_add(1);
+                if g.shadow_misses >= 2 {
+                    (g.sticky_shadow_count, g.shadow_sticky_at) =
+                        (rem_sh, Some(std::time::Instant::now()));
+                }
+            }
+        }
+        let cur_rem = if before.saturating_sub(after) < cur {
+            cur.min(after)
+        } else {
+            0
+        };
+        g.disposed_dom_nodes = cur_rem;
+        if self.contexts.is_empty() {
+            g.base_dom_len = Some(after.saturating_sub(cur_rem));
+        }
+    }
+
     pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
         self.clear_maps();
-        for ctx_g in self.contexts.drain().map(|(_, c)| c).collect::<Vec<_>>() {
-            Local::new(scope, &ctx_g).clear_all_slots();
-        }
-        for ctx_g in self
-            .iso_contexts
+        let all: Vec<_> = self
+            .contexts
             .drain()
             .map(|(_, c)| c)
-            .collect::<Vec<_>>()
-        {
+            .chain(self.iso_contexts.drain().map(|(_, c)| c))
+            .collect();
+        for ctx_g in all {
             Local::new(scope, &ctx_g).clear_all_slots();
         }
     }
@@ -195,16 +222,13 @@ impl IframeContextRegistry {
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
+        use std::time::Duration;
         const HIGH_MEM: usize = 256 * 1024 * 1024;
         const MID_MEM: usize = 128 * 1024 * 1024;
         const LOW_MEM: usize = 96 * 1024 * 1024;
-        const TINY_NODES: usize = 16;
         const NODE_MOD: usize = 1_500;
         const NODE_MOD_BIG: usize = 4_500;
         const NODE_CRIT: usize = 25_000;
-        const CTX_CD: std::time::Duration = std::time::Duration::from_millis(500);
-        const HIGH_CD: std::time::Duration = std::time::Duration::from_millis(1500);
-        const SHADOW_CD: std::time::Duration = std::time::Duration::from_millis(2000);
         self.modules.remove(&id);
         iframe_fast_dispose_child_ctx(scope, id);
         if let Some(sids) = self.script_ids.remove(&id)
@@ -220,67 +244,73 @@ impl IframeContextRegistry {
             }
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
-            // Always run cheap non-GC pruning without forcing V8 MarkCompact on tiny teardowns.
             let _ = crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, -1);
             crate::dom_wrapper::iframe_fast_prune_dead(scope);
-            let cur = std::mem::take(&mut self.last_disposed_nodes);
-            let is_tiny = cur <= TINY_NODES;
+            let g = &mut self.gc;
+            let cur = std::mem::take(&mut g.last_disposed_nodes);
+            let is_tiny = cur <= 16;
             if is_tiny {
-                self.disposed_tiny_since_gc = self.disposed_tiny_since_gc.saturating_add(1);
-                if self.disposed_tiny_since_gc >= 6 {
-                    self.disposed_tiny_since_gc = 0;
-                    self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+                g.disposed_tiny_since_gc = g.disposed_tiny_since_gc.saturating_add(1);
+                if g.disposed_tiny_since_gc >= 6 {
+                    g.disposed_tiny_since_gc = 0;
+                    g.disposed_since_gc = g.disposed_since_gc.saturating_add(1);
                 }
             } else {
-                self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+                g.disposed_since_gc = g.disposed_since_gc.saturating_add(1);
             }
             let dom_len = super::iframe_cleanup_extra::dom_tree_len(scope);
-            let base = self.base_dom_len.map_or(dom_len.saturating_sub(cur), |b| {
+            let base = g.base_dom_len.map_or(dom_len.saturating_sub(cur), |b| {
                 b.min(dom_len.saturating_sub(cur))
             });
-            self.base_dom_len = Some(base);
+            g.base_dom_len = Some(base);
             let growth = dom_len.saturating_sub(base.saturating_add(cur));
-            let prior = self.disposed_dom_nodes.saturating_sub(cur);
+            let prior = g.disposed_dom_nodes.saturating_sub(cur);
             let unreclaimed = growth.min(prior);
             if growth < prior {
-                self.disposed_dom_nodes = cur.saturating_add(growth);
+                g.disposed_dom_nodes = cur.saturating_add(growth);
             }
             let hs = scope.get_heap_statistics();
             let live_bytes = hs.used_heap_size().saturating_add(hs.external_memory());
-            let cd_ok = |cd| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
-            let critical = unreclaimed >= NODE_CRIT || (live_bytes > HIGH_MEM && cd_ok(HIGH_CD));
-            let node_mod = !critical
-                && !is_tiny
-                && ((unreclaimed >= NODE_MOD && self.disposed_since_gc >= 4)
-                    || (unreclaimed >= NODE_MOD_BIG && self.disposed_since_gc >= 2));
-            let mem_mod = !critical
+            let cd_ok = |ms| {
+                g.last_pressure_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(ms))
+            };
+            let mem_critical = live_bytes > HIGH_MEM && cd_ok(1500);
+            let node_crit = !mem_critical && unreclaimed >= NODE_CRIT;
+            let node_mod = !mem_critical
+                && (node_crit
+                    || (!is_tiny
+                        && ((unreclaimed >= NODE_MOD && g.disposed_since_gc >= 4)
+                            || (unreclaimed >= NODE_MOD_BIG && g.disposed_since_gc >= 2))));
+            let mem_mod = !mem_critical
                 && !node_mod
-                && cd_ok(CTX_CD)
-                && ((!is_tiny && self.disposed_since_gc >= 5 && live_bytes > LOW_MEM)
-                    || (self.disposed_since_gc >= 3 && live_bytes > MID_MEM));
-            let det_shadows = if !critical && self.contexts.is_empty() {
+                && cd_ok(500)
+                && ((!is_tiny && g.disposed_since_gc >= 5 && live_bytes > LOW_MEM)
+                    || (g.disposed_since_gc >= 3 && live_bytes > MID_MEM));
+            let det_shadows = if !mem_critical && self.contexts.is_empty() {
                 super::iframe_cleanup_extra::detached_shadow_root_count(scope)
             } else {
                 0
             };
             if det_shadows == 0 {
-                self.sticky_shadow_count = 0;
+                (g.sticky_shadow_count, g.shadow_misses) = (0, 0);
             }
             let shadow_cleanup = det_shadows > 0
-                && det_shadows > self.sticky_shadow_count
-                && self
-                    .shadow_cleanup_sticky_at
-                    .is_none_or(|t| t.elapsed() >= SHADOW_CD);
-            if critical || node_mod || mem_mod || shadow_cleanup {
-                self.disposed_since_gc = 0;
-                self.disposed_tiny_since_gc = 0;
-                self.disposed_dom_nodes = cur;
-                self.last_pressure_at = Some(std::time::Instant::now());
-                self.pending_gc_critical |= critical;
-                self.pending_gc_node_driven |= node_mod;
-                self.pending_gc_mem_driven |= mem_mod;
-                self.pending_gc_shadow_cleanup |= shadow_cleanup;
-                self.pending_gc_cur_nodes = cur;
+                && det_shadows > g.sticky_shadow_count
+                && g.shadow_sticky_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(2000));
+            let flags = (u8::from(mem_critical) * GC_CRITICAL)
+                | (u8::from(node_crit) * GC_NODE_CRIT)
+                | (u8::from(node_mod) * GC_NODE_DRIVEN)
+                | (u8::from(mem_mod) * GC_MEM_DRIVEN)
+                | (u8::from(shadow_cleanup) * GC_SHADOW);
+            if flags != 0 {
+                g.disposed_since_gc = 0;
+                g.disposed_tiny_since_gc = 0;
+                g.disposed_dom_nodes = cur;
+                g.last_pressure_at = Some(std::time::Instant::now());
+                g.pending_flags |= flags;
+                g.pending_cur_nodes = cur;
                 should_pressure = true;
             }
         }
@@ -1213,12 +1243,52 @@ pub(crate) fn snapshot_user_props_before_dispose(
 pub(super) fn note_disposed_iframe_dom_nodes(scope: &v8::PinScope<'_, '_>, count: usize) {
     if let Some(reg) = iframe_ctx_reg(scope) {
         let mut borrow = reg.borrow_mut();
-        borrow.disposed_dom_nodes = borrow.disposed_dom_nodes.saturating_add(count);
-        borrow.last_disposed_nodes = borrow.last_disposed_nodes.saturating_add(count);
+        borrow.gc.disposed_dom_nodes = borrow.gc.disposed_dom_nodes.saturating_add(count);
+        borrow.gc.last_disposed_nodes = borrow.gc.last_disposed_nodes.saturating_add(count);
     }
 }
 
 pub(crate) use super::iframe_cleanup_extra::run_iframe_gc_pressure;
+
+unsafe extern "C" fn normal_gc_prologue_cb(
+    mut iso: v8::UnsafeRawIsolatePtr,
+    _: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut std::ffi::c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` points to the live stack `(i64, bool)` on this isolate thread.
+    let (probe, ran) = unsafe { &mut *(data as *mut (i64, bool)) };
+    if !std::mem::replace(ran, true) {
+        unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut iso) }
+            .adjust_amount_of_external_allocated_memory(-*probe);
+    }
+}
+
+/// Trigger one normal (non-reducing) Mark-Compact GC via public V8 APIs without
+/// `--expose-gc`, `MemoryPressureLevel`, or `low_memory_notification`, preserving
+/// V8's `CompilationCache` and JIT code. The probe is undone inside the MC prologue.
+pub(super) fn trigger_normal_major_gc(scope: &mut v8::PinScope<'_, '_>) -> bool {
+    let probe = (scope.get_heap_statistics().heap_size_limit() as u64)
+        .saturating_mul(2)
+        .saturating_add(64 * 1024 * 1024)
+        .min(31 * 1024 * 1024 * 1024) as i64;
+    let mut st = (probe, false);
+    let data = (&mut st as *mut (i64, bool)).cast::<std::ffi::c_void>();
+    scope.add_gc_prologue_callback(
+        normal_gc_prologue_cb,
+        data,
+        v8::GCType::kGCTypeMarkSweepCompact,
+    );
+    scope.adjust_amount_of_external_allocated_memory(probe);
+    scope.remove_gc_prologue_callback(normal_gc_prologue_cb, data);
+    if !st.1 {
+        scope.adjust_amount_of_external_allocated_memory(-probe);
+    }
+    st.1
+}
 
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`
 /// owned by `_IframeWindow` `win` and any nested child iframes (called on

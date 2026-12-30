@@ -724,34 +724,8 @@ fn is_foreign_doc_connected_v2(
     global: Local<'_, v8::Object>,
     start: Local<'_, v8::Object>,
 ) -> bool {
-    // fast-path: pure-Rust DomTree + iframe_roots check, falling back to JS parent/host walk below.
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(start)
-        .map(|(n, _)| n)
-        .or_else(|| nid_i32(scope, start))
-        && let Some(conn) = crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid)
-    {
-        return conn;
-    }
-    let mut top = start;
-    for _ in 0..256 {
-        let next = get_prop(scope, top, "parentNode")
-            .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, top, "host")
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
-        match next {
-            Some(p) => top = p,
-            None => break,
-        }
-    }
-    if get_prop(scope, top, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9) {
-        return true;
-    }
-    if get_prop(scope, top, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope)) {
-        return true;
+    if nid_i32(scope, start).is_some() {
+        return super::domcore_elem_fast_api::node_is_connected_pure_in_scope(scope, start);
     }
     crate::webidl::window::face::is_foreign_doc_connected(scope, global, start)
 }
@@ -1310,7 +1284,20 @@ pub(crate) fn install_node_and_chardata<'s>(
         set_prop(scope, node_co, k, iv.into());
         set_prop(scope, np, k, iv.into());
     }
-    svg_dacc(scope, np, "nodeType", cb_node_type_get, None, None);
+    if let Some(gf) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
+        scope,
+        cb_node_type_get,
+        super::domcore_elem_fast_api::FAST_NODE_TYPE_GET.as_slice(),
+        "get nodeType",
+        0,
+        None,
+    ) {
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "nodeType").into();
+        let _ = np.define_property(scope, k, &d);
+    }
     svg_dacc(scope, np, "nodeName", cb_node_name_get, None, None);
     svg_dacc(
         scope,
@@ -1320,14 +1307,20 @@ pub(crate) fn install_node_and_chardata<'s>(
         None,
         None,
     );
-    svg_dacc(
+    if let Some(gf) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
         scope,
-        np,
-        "isConnected",
         cb_node_is_connected_get,
+        super::domcore_elem_fast_api::FAST_NODE_IS_CONNECTED_GET.as_slice(),
+        "get isConnected",
+        0,
         None,
-        None,
-    );
+    ) {
+        let mut d = PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into());
+        d.set_enumerable(true);
+        d.set_configurable(true);
+        let k: Local<Name> = v8_str(scope, "isConnected").into();
+        let _ = np.define_property(scope, k, &d);
+    }
     svg_dacc(scope, np, "baseURI", cb_node_base_uri_get, None, None);
     svg_dacc(
         scope,

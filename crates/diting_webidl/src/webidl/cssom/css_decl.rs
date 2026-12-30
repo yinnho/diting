@@ -6,16 +6,17 @@
 //! property-bag objects and V8 FFI round-trips during parsing, mutation, lookup,
 //! and CSSOM serialization.
 
+pub(crate) mod fast_api;
 pub(crate) mod helpers;
 pub(crate) mod serialize;
 
 use crate::webidl::core::v8_helpers::rv_str;
-use serialize::{join_bg_pos_layers, normalize_css_prop_name, serialize_css_props};
+use serialize::{join_bg_pos_layers, normalize_css_prop_name};
 
 use v8::{self, Local};
 
 use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
-use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
+use crate::realm_state::ensure_realm_from_scope;
 
 use super::css_rules_keyframes::{
     canonicalize_css_decl_value, canonicalize_flex_shorthand, canonicalize_overflow_shorthand,
@@ -23,15 +24,20 @@ use super::css_rules_keyframes::{
     reconstruct_box_shorthand, shorthand_longhands, split_bg_position_xy, split_css_important,
 };
 use crate::webidl::core::convert::throw_type_error;
-use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::mk_ctor;
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_css_decl_ctor, cb_css_decl_set_property, cb_css_decl_remove_property,
     cb_css_decl_get_property_value, cb_css_decl_get_property_priority, cb_css_decl_csstext_get,
     cb_css_decl_csstext_set, cb_css_decl_length_get, cb_css_decl_item,
 );
+
+pub(crate) fn push_css_fast_api_refs(
+    refs: &mut Vec<crate::webidl::finalize::finalize_window::RawCb>,
+) {
+    fast_api::push_css_fast_api_refs_inner(refs);
+}
 
 use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, webidl_cb};
 
@@ -46,6 +52,8 @@ use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, webidl_c
 pub(crate) struct CssDeclState {
     pub(crate) entries: Vec<(String, String, bool)>,
     pub(crate) url_bases: std::collections::HashMap<String, String>,
+    pub(super) last_attr: Option<String>,
+    pub(super) last_attr_dom_synced: bool,
 }
 
 pub(super) fn is_all_excluded_prop(k: &str) -> bool {
@@ -692,7 +700,10 @@ impl CssDeclState {
     }
 }
 
-fn decl_rule_kind(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> Option<String> {
+pub(super) fn decl_rule_kind(
+    scope: &mut v8::PinScope<'_, '_>,
+    raw: Local<'_, v8::Object>,
+) -> Option<String> {
     prop_str(scope, raw, "_ruleKind").filter(|s| !s.is_empty())
 }
 
@@ -700,15 +711,18 @@ fn decl_rule_kind(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) 
 // 2. Private slots & NativeArena handle helpers
 // ============================================================================
 
-const PRIV_DECL_HANDLE: &str = "diting:css_decl_handle";
+pub(super) const PRIV_DECL_HANDLE: &str = "diting:css_decl_handle";
 const PRIV_DECL_OWNER: &str = "diting:css_decl_owner";
-const PRIV_DECL_LAST: &str = "diting:css_decl_last";
+pub(super) const PRIV_DECL_LAST: &str = "diting:css_decl_last";
 const PRIV_DECL_PROTO: &str = "diting:css_decl_proto";
-const PRIV_DECL_CSSTEXT: &str = "diting:decl_csstext_cache";
+pub(super) const PRIV_DECL_CSSTEXT: &str = "diting:decl_csstext_cache";
 
-fn decl_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, name);
-    v8::Private::for_api(scope, Some(k))
+#[inline]
+pub(super) fn decl_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Local<'s, v8::Private> {
+    crate::webidl::core::v8_util::priv_key_bytes(scope, name.as_bytes())
 }
 
 fn attach_decl_state(
@@ -728,12 +742,14 @@ pub(crate) fn with_decl_state<R>(
     obj: Local<'_, v8::Object>,
     f: impl FnOnce(&CssDeclState) -> R,
 ) -> Option<R> {
-    let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)?;
+    let raw = if obj.is_proxy() {
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)?
+    } else {
+        obj
+    };
     let pk = decl_priv(scope, PRIV_DECL_HANDLE);
     let handle = get_arena_handle(scope, raw, pk)?;
-    let realm = realm_from_scope(scope)?;
-    let arena = realm.css_decls.borrow();
-    arena.get(handle).map(f)
+    fast_api::with_realm_fast(scope, |realm| realm.css_decls.borrow().get(handle).map(f)).flatten()
 }
 
 fn with_decl_state_mut<R>(
@@ -741,12 +757,17 @@ fn with_decl_state_mut<R>(
     obj: Local<'_, v8::Object>,
     f: impl FnOnce(&mut CssDeclState) -> R,
 ) -> Option<R> {
-    let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)?;
+    let raw = if obj.is_proxy() {
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)?
+    } else {
+        obj
+    };
     let pk = decl_priv(scope, PRIV_DECL_HANDLE);
     let handle = get_arena_handle(scope, raw, pk)?;
-    let realm = realm_from_scope(scope)?;
-    let mut arena = realm.css_decls.borrow_mut();
-    arena.get_mut(handle).map(f)
+    fast_api::with_realm_fast(scope, |realm| {
+        realm.css_decls.borrow_mut().get_mut(handle).map(f)
+    })
+    .flatten()
 }
 
 pub(crate) fn css_decl_proto<'s>(
@@ -768,7 +789,7 @@ pub(crate) fn decl_has_owner(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8
         .is_some_and(|v| v.is_object() && !v.is_null())
 }
 
-fn decl_owner_obj<'s>(
+pub(super) fn decl_owner_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     raw: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -783,73 +804,22 @@ fn decl_owner_obj<'s>(
 // ============================================================================
 
 pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
-    let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this) else {
-        return;
+    let raw = if this.is_proxy() {
+        let Some(r) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this) else {
+            return;
+        };
+        r
+    } else {
+        this
     };
     let Some(owner) = decl_owner_obj(scope, raw) else {
         return;
     };
-    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
-    let last_v = raw.get_private(scope, pk_last);
-    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner)
-        && nid >= 0
-        && let Some(attr_opt) =
-            crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute_ns(nid, "", "style"))
-    {
-        let unchanged = match (&attr_opt, last_v) {
-            (None, None) => true,
-            (None, Some(lv)) => lv.is_null_or_undefined(),
-            (Some(cur), Some(lv)) if lv.is_string() => {
-                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-                Local::<v8::String>::try_from(lv)
-                    .ok()
-                    .is_some_and(|ls| ls.to_rust_cow_lossy(scope, &mut buf) == cur.as_str())
-            }
-            _ => false,
-        };
-        if unchanged {
-            return;
-        }
-        let rk = decl_rule_kind(scope, raw);
-        let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
-        let _ = with_decl_state_mut(scope, raw, |st| {
-            st.parse_css_str(
-                attr_opt.as_deref().unwrap_or(""),
-                rk.as_deref(),
-                false,
-                base_url.as_deref(),
-            );
-        });
-        let next_last: Local<v8::Value> = match attr_opt {
-            Some(s) => v8_str(scope, &s).into(),
-            None => v8::null(scope).into(),
-        };
-        let _ = raw.set_private(scope, pk_last, next_last);
-        return;
-    }
-    let nl = v8::null(scope);
-    let sk = v8_str(scope, "style");
-    let Some(attr) = call_method(scope, owner, "getAttributeNS", &[nl.into(), sk.into()])
-        .or_else(|| call_method(scope, owner, "getAttribute", &[sk.into()]))
-    else {
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let Some(handle) = get_arena_handle(scope, raw, pk) else {
         return;
     };
-    if let Some(last) = last_v
-        && attr.strict_equals(last)
-    {
-        return;
-    }
-    let rk = decl_rule_kind(scope, raw);
-    let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
-    let text = if attr.is_null_or_undefined() || !attr.boolean_value(scope) {
-        String::new()
-    } else {
-        attr.to_rust_string_lossy(scope)
-    };
-    let _ = with_decl_state_mut(scope, raw, |st| {
-        st.parse_css_str(&text, rk.as_deref(), false, base_url.as_deref());
-    });
-    let _ = raw.set_private(scope, pk_last, attr);
+    fast_api::pull_style_attr_with_handle(scope, raw, handle, owner);
 }
 
 fn decl_csstext_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
@@ -857,37 +827,20 @@ fn decl_csstext_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Priv
 }
 
 fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) {
-    let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this) else {
+    let raw = if this.is_proxy() {
+        let Some(r) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this) else {
+            return;
+        };
+        r
+    } else {
+        this
+    };
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let Some(handle) = get_arena_handle(scope, raw, pk) else {
         return;
     };
-    let pk = decl_csstext_priv(scope);
-    let _ = raw.delete_private(scope, pk);
-    let Some(owner) = decl_owner_obj(scope, raw) else {
-        if let Some(rule) = get_prop(scope, raw, "_parentRule")
-            .filter(|v| !v.is_null_or_undefined())
-            .and_then(as_obj)
-            && let Some(sheet) = get_prop(scope, rule, "parentStyleSheet")
-                .filter(|v| !v.is_null_or_undefined())
-                .and_then(as_obj)
-        {
-            let tr = v8::Boolean::new(scope, true);
-            install_hidden_val(scope, sheet, "_cssomEdited", tr.into());
-            let _ = call_method(scope, sheet, "_cssomChanged", &[]);
-        }
-        return;
-    };
-    let Some(text) = with_decl_state(scope, raw, |st| serialize_css_props(&st.entries)) else {
-        return;
-    };
-    let tv = v8_str(scope, &text);
-    let pk_last = decl_priv(scope, PRIV_DECL_LAST);
-    let _ = raw.set_private(scope, pk_last, tv.into());
-    let sk = v8_str(scope, "style");
-    // CSSOM §6.7.2: updating the style attribute ALWAYS writes `setAttribute("style", text)`
-    // (including `""`), never removing the attribute.
-    // HTML §6.6.3 focus fixup for `display: none` is deferred to the rendering
-    // update (`layout_run.rs` + `cb_raf_frame`) rather than running synchronously here.
-    let _ = call_method(scope, owner, "setAttribute", &[sk.into(), tv.into()]);
+    let owner_opt = decl_owner_obj(scope, raw);
+    fast_api::push_style_attr_with_handle(scope, raw, handle, owner_opt);
 }
 
 // ============================================================================
@@ -966,14 +919,19 @@ pub(crate) fn create_decl_raw<'s>(
         .and_then(as_obj);
     let proto = iframe_proto.or_else(|| css_decl_proto(scope, global))?;
     let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
-    let _ = attach_decl_state(scope, raw, CssDeclState::default());
     let owner_v: Local<v8::Value> = match owner {
         Some(v) if !v.is_null_or_undefined() => v,
         _ => v8::null(scope).into(),
     };
+    let has_owner = !owner_v.is_null();
+    let state = CssDeclState {
+        last_attr_dom_synced: has_owner,
+        ..CssDeclState::default()
+    };
+    let _ = attach_decl_state(scope, raw, state);
     let pk_owner = decl_priv(scope, PRIV_DECL_OWNER);
     let _ = raw.set_private(scope, pk_owner, owner_v);
-    if !owner_v.is_null() {
+    if has_owner {
         let pk_last = decl_priv(scope, PRIV_DECL_LAST);
         let nl: Local<v8::Value> = v8::null(scope).into();
         let _ = raw.set_private(scope, pk_last, nl);
@@ -993,7 +951,7 @@ webidl_cb!(fn cb_css_decl_ctor(scope, _args) {
     );
 });
 
-fn require_css_decl<'s>(
+pub(super) fn require_css_decl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
@@ -1023,28 +981,36 @@ pub(crate) fn set_property_direct(
     name_raw: &str,
     val: Local<'_, v8::Value>,
 ) {
-    set_property_core(scope, raw, name_raw, val, None);
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let Some(handle) = get_arena_handle(scope, raw, pk) else {
+        return;
+    };
+    let owner_opt = decl_owner_obj(scope, raw);
+    set_property_resolved(scope, raw, handle, owner_opt, name_raw, val, Ok(false));
 }
 
-fn set_property_core(
+pub(super) fn set_property_resolved(
     scope: &mut v8::PinScope<'_, '_>,
     raw: Local<'_, v8::Object>,
+    handle: ArenaHandle,
+    owner_opt: Option<Local<'_, v8::Object>>,
     name_raw: &str,
     val: Local<'_, v8::Value>,
-    prio_arg: Option<Local<'_, v8::Value>>,
+    prio_parsed: Result<bool, ()>,
 ) {
-    css_decl_pull(scope, raw);
-    if !has_decl_state(scope, raw) {
-        return;
+    if let Some(owner) = owner_opt {
+        fast_api::pull_style_attr_with_handle(scope, raw, handle, owner);
     }
-    let mut k_str = normalize_css_prop_name(name_raw, false);
-    if k_str == "-webkit-line-clamp" {
-        k_str = "line-clamp".to_string();
-    }
-    let rk = decl_rule_kind(scope, raw);
+    let k_cow = fast_api::normalize_prop_name_cow(name_raw);
+    let k_str = k_cow.as_ref();
+    let rk = if owner_opt.is_some() {
+        None
+    } else {
+        decl_rule_kind(scope, raw)
+    };
     if k_str.is_empty()
-        || !helpers::is_known_css_property(&k_str, rk.as_deref())
-        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), &k_str)
+        || !helpers::is_known_css_property(k_str, rk.as_deref())
+        || !helpers::prop_allowed_in_rule_kind(rk.as_deref(), k_str)
     {
         return;
     }
@@ -1053,13 +1019,13 @@ fn set_property_core(
     // (invalid no-op for standard properties; literal `"undefined"` for `--*`).
     // Coerce all JS arguments BEFORE borrowing `NativeArena<CssDeclState>`.
     let is_empty_remove =
-        val.is_null() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty());
+        val.is_null() || Local::<v8::String>::try_from(val).is_ok_and(|s| s.length() == 0);
     // Snapshot pre-change computed style before setting `transition*` so
     // an inline style change on the same tick can launch transitions against
     // the actual before-change values (CSS Transitions §3).
     if !is_empty_remove
         && k_str.starts_with("transition")
-        && let Some(owner) = decl_owner_obj(scope, raw)
+        && let Some(owner) = owner_opt
     {
         let global = scope.get_current_context().global(scope);
         crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
@@ -1067,108 +1033,120 @@ fn set_property_core(
         );
     }
     let changed = if is_empty_remove {
-        with_decl_state_mut(scope, raw, |st| {
-            if k_str == "all" {
-                st.remove_all_non_custom()
-            } else {
-                let mut ch = st.remove(&k_str);
-                if let Some(lhs) = shorthand_longhands(&k_str) {
-                    for &lh in lhs {
-                        ch |= st.remove(lh);
+        fast_api::with_realm_fast(scope, |realm| {
+            let mut decls = realm.css_decls.borrow_mut();
+            decls.get_mut(handle).is_some_and(|st| {
+                if k_str == "all" {
+                    st.remove_all_non_custom()
+                } else {
+                    let mut ch = st.remove(k_str);
+                    if let Some(lhs) = shorthand_longhands(k_str) {
+                        for &lh in lhs {
+                            ch |= st.remove(lh);
+                        }
                     }
+                    ch
                 }
-                ch
-            }
+            })
         })
         .unwrap_or(false)
     } else {
         // CSSOM §6.7.2: priority must be "" or ASCII case-insensitive "important",
         // otherwise setProperty returns without modifying the declaration.
-        let is_important = match prio_arg {
-            None => false,
-            Some(pa) if pa.is_undefined() || pa.is_null() => false,
-            Some(pa) => {
-                let p_str = pa.to_rust_string_lossy(scope);
-                if p_str.is_empty() {
-                    false
-                } else if p_str.eq_ignore_ascii_case("important") {
-                    true
-                } else {
-                    return;
-                }
-            }
-        };
-        let Some(v_js) = val.to_string(scope) else {
+        let Ok(is_important) = prio_parsed else {
             return;
         };
-        let v_str = v_js.to_rust_string_lossy(scope);
+        let mut stack_buf = [0u8; 256];
+        let v_owned: String;
+        let v_str: &str = if let Ok(s) = Local::<v8::String>::try_from(val) {
+            if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut stack_buf) {
+                a
+            } else {
+                v_owned = s.to_rust_string_lossy(scope);
+                &v_owned
+            }
+        } else {
+            let Some(v_js) = val.to_string(scope) else {
+                return;
+            };
+            if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, v_js, &mut stack_buf) {
+                a
+            } else {
+                v_owned = v_js.to_rust_string_lossy(scope);
+                &v_owned
+            }
+        };
         // CSSOM §6.7.2: `!important` in the value argument of setProperty is invalid
         // for standard properties and must be ignored.
-        if !k_str.starts_with("--") && split_css_important(&v_str).1 {
+        if !k_str.starts_with("--") && split_css_important(v_str).1 {
             return;
         }
-        let cur_base =
-            decl_owner_obj(scope, raw).and_then(|o| super::css_dom::decl_owner_base_uri(scope, o));
-        with_decl_state_mut(scope, raw, |st| {
-            if let Some(sh_changed) =
-                st.try_expand_shorthand(&k_str, v_str.trim(), is_important, false)
-            {
-                return sh_changed;
-            }
-            let Some(canon_str) = canonicalize_css_decl_value(&k_str, &v_str) else {
-                return false;
-            };
-            let final_str = if k_str == "font-family" {
-                let Some(ff) = super::css_dom::canon_font_family(&canon_str) else {
+        let cur_base = if fast_api::contains_ascii_ci(v_str, b"url(") {
+            owner_opt.and_then(|o| super::css_dom::decl_owner_base_uri(scope, o))
+        } else {
+            None
+        };
+        fast_api::with_realm_fast(scope, |realm| {
+            let mut decls = realm.css_decls.borrow_mut();
+            decls.get_mut(handle).is_some_and(|st| {
+                if let Some(sh_changed) =
+                    st.try_expand_shorthand(k_str, v_str.trim(), is_important, false)
+                {
+                    return sh_changed;
+                }
+                let Some(canon_str) = canonicalize_css_decl_value(k_str, v_str) else {
                     return false;
                 };
-                ff
-            } else {
-                canon_str
-            };
-            if !super::css_dom::css_decl_accepted_rust(&k_str, &final_str) {
-                return false;
-            }
-            let mut move_on_redeclare = false;
-            if contains_var_ci(&final_str) {
-                if let Some(lhs) = shorthand_longhands(&k_str) {
-                    for &lh in lhs {
-                        st.remove(lh);
+                let final_str = if k_str == "font-family" {
+                    let Some(ff) = super::css_dom::canon_font_family(&canon_str) else {
+                        return false;
+                    };
+                    ff
+                } else {
+                    canon_str
+                };
+                if !super::css_dom::css_decl_accepted_rust(k_str, &final_str) {
+                    return false;
+                }
+                let mut move_on_redeclare = false;
+                if contains_var_ci(&final_str) {
+                    if let Some(lhs) = shorthand_longhands(k_str) {
+                        for &lh in lhs {
+                            st.remove(lh);
+                        }
+                        move_on_redeclare = true;
+                    } else if matches!(
+                        k_str,
+                        "border"
+                            | "border-top"
+                            | "border-right"
+                            | "border-bottom"
+                            | "border-left"
+                            | "background"
+                            | "font"
+                    ) {
+                        move_on_redeclare = true;
                     }
-                    move_on_redeclare = true;
-                } else if matches!(
-                    k_str.as_str(),
-                    "border"
-                        | "border-top"
-                        | "border-right"
-                        | "border-bottom"
-                        | "border-left"
-                        | "background"
-                        | "font"
-                ) {
-                    move_on_redeclare = true;
                 }
-            }
-            let ch = st.set_one_slot(&k_str, &final_str, is_important, false, move_on_redeclare);
-            let has_url = final_str
-                .as_bytes()
-                .windows(4)
-                .any(|w| w.eq_ignore_ascii_case(b"url("));
-            if has_url {
-                if let Some(b) = cur_base.as_deref().filter(|b| !b.is_empty()) {
-                    st.url_bases.insert(k_str.clone(), b.to_string());
+                let ch = st.set_one_slot(k_str, &final_str, is_important, false, move_on_redeclare);
+                let has_url = fast_api::contains_ascii_ci(&final_str, b"url(");
+                if has_url {
+                    if let Some(b) = cur_base.as_deref().filter(|b| !b.is_empty()) {
+                        st.url_bases.insert(k_str.to_string(), b.to_string());
+                    }
+                } else if !st.url_bases.is_empty() {
+                    st.url_bases.remove(k_str);
                 }
-            } else {
-                st.url_bases.remove(&k_str);
-            }
-            ch
+                ch
+            })
         })
         .unwrap_or(false)
     };
     if changed {
-        css_decl_push(scope, raw);
+        fast_api::push_style_attr_with_handle(scope, raw, handle, owner_opt);
         if (k_str == "width" || k_str == "height")
-            && let Some(owner) = decl_owner_obj(scope, raw)
+            && let Some(owner) = owner_opt
+            && fast_api::owner_may_be_iframe(owner)
             && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
         {
             let global = scope.get_current_context().global(scope);
@@ -1179,7 +1157,7 @@ fn set_property_core(
     }
 }
 
-webidl_cb!(fn cb_css_decl_set_property(scope, args) -> Option<()> {
+webidl_cb!(pub(super) fn cb_css_decl_set_property(scope, args) -> Option<()> {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -1192,8 +1170,31 @@ webidl_cb!(fn cb_css_decl_set_property(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
-    let name_raw = args.get(0).to_rust_string_lossy(scope);
-    set_property_core(scope, raw, &name_raw, args.get(1), Some(args.get(2)));
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let handle = get_arena_handle(scope, raw, pk)?;
+    let mut name_buf = [0u8; 128];
+    let mut name_owned = String::new();
+    let name_raw = fast_api::read_v8_str_stack(scope, args.get(0), &mut name_buf, &mut name_owned);
+    let val_arg = args.get(1);
+    let is_empty_val =
+        val_arg.is_null() || Local::<v8::String>::try_from(val_arg).is_ok_and(|s| s.length() == 0);
+    let pa = args.get(2);
+    let prio_parsed = if is_empty_val || pa.is_undefined() || pa.is_null() {
+        Ok(false)
+    } else {
+        let mut pbuf = [0u8; 32];
+        let mut p_owned = String::new();
+        let p_str = fast_api::read_v8_str_stack(scope, pa, &mut pbuf, &mut p_owned);
+        if p_str.is_empty() {
+            Ok(false)
+        } else if p_str.eq_ignore_ascii_case("important") {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    };
+    let owner_opt = decl_owner_obj(scope, raw);
+    set_property_resolved(scope, raw, handle, owner_opt, name_raw, val_arg, prio_parsed);
 });
 
 webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
@@ -1207,13 +1208,15 @@ webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    let Some(raw) = require_css_decl(scope, global, this) else {
+    let Some(raw) = require_css_decl(scope, global, args.this()) else {
         return;
     };
     css_decl_pull(scope, raw);
-    let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let k_str = normalize_css_prop_name(&name_raw, false);
+    let mut name_buf = [0u8; 128];
+    let mut name_owned = String::new();
+    let name_raw = fast_api::read_v8_str_stack(scope, args.get(0), &mut name_buf, &mut name_owned);
+    let k_cow = fast_api::normalize_prop_name_cow(name_raw);
+    let k_str = k_cow.as_ref();
     if k_str.is_empty() {
         rv.set(v8::String::empty(scope).into());
         return;
@@ -1222,9 +1225,9 @@ webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
         if k_str == "all" {
             return (st.remove_all_non_custom(), String::new());
         }
-        let old = st.read_prop_value(&k_str);
-        let mut ch = st.remove(&k_str);
-        if let Some(lhs) = shorthand_longhands(&k_str) {
+        let old = st.read_prop_value(k_str);
+        let mut ch = st.remove(k_str);
+        if let Some(lhs) = shorthand_longhands(k_str) {
             for &lh in lhs {
                 ch |= st.remove(lh);
             }
@@ -1246,22 +1249,37 @@ pub(crate) fn get_property_value_direct<'s>(
     raw_decl: Local<'_, v8::Object>,
     name_raw: &str,
 ) -> Local<'s, v8::String> {
-    css_decl_pull(scope, raw_decl);
-    let mut k_str = normalize_css_prop_name(name_raw, false);
-    if k_str == "-webkit-line-clamp" {
-        k_str = "line-clamp".to_string();
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let Some(handle) = get_arena_handle(scope, raw_decl, pk) else {
+        return v8::String::empty(scope);
+    };
+    if let Some(owner) = decl_owner_obj(scope, raw_decl) {
+        fast_api::pull_style_attr_with_handle(scope, raw_decl, handle, owner);
     }
+    let k_cow = fast_api::normalize_prop_name_cow(name_raw);
+    let k_str = k_cow.as_ref();
     if k_str.is_empty() {
         return v8::String::empty(scope);
     }
-    let Some(raw_val) = with_decl_state(scope, raw_decl, |st| st.read_prop_value(&k_str)) else {
+    let Some(raw_val) = fast_api::with_realm_fast(scope, |realm| {
+        realm
+            .css_decls
+            .borrow()
+            .get(handle)
+            .map(|st| st.read_prop_value(k_str))
+    })
+    .flatten() else {
         return v8::String::empty(scope);
     };
     if raw_val.is_empty() {
         return v8::String::empty(scope);
     }
-    let formatted = format_css_color_read_value(&k_str, &raw_val);
-    v8_str(scope, &formatted)
+    if k_str == "color" || k_str.ends_with("-color") {
+        let formatted = format_css_color_read_value(k_str, &raw_val);
+        v8_str(scope, &formatted)
+    } else {
+        v8_str(scope, &raw_val)
+    }
 }
 
 webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> {
@@ -1277,8 +1295,8 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
     let global = scope.get_current_context().global(scope);
     let this = args.this();
     let raw_decl = require_css_decl(scope, global, this)?;
-    css_decl_pull(scope, raw_decl);
-    if !has_decl_state(scope, raw_decl) {
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let Some(handle) = get_arena_handle(scope, raw_decl, pk) else {
         if this.is_proxy()
             && let Some(f) = prop_fn(scope, this, "getPropertyValue") {
                 let proto_fn = css_decl_proto(scope, global)
@@ -1291,21 +1309,38 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
             }
         rv.set(v8::String::empty(scope).into());
         return None;
+    };
+    if let Some(owner) = decl_owner_obj(scope, raw_decl) {
+        fast_api::pull_style_attr_with_handle(scope, raw_decl, handle, owner);
     }
-    let name_raw = args.get(0).to_rust_string_lossy(scope);
-    let k_str = normalize_css_prop_name(&name_raw, false);
+    let mut name_buf = [0u8; 128];
+    let mut name_owned = String::new();
+    let name_raw = fast_api::read_v8_str_stack(scope, args.get(0), &mut name_buf, &mut name_owned);
+    let k_cow = fast_api::normalize_prop_name_cow(name_raw);
+    let k_str = k_cow.as_ref();
     if k_str.is_empty() {
         rv.set(v8::String::empty(scope).into());
         return None;
     }
-    let raw_val = with_decl_state(scope, raw_decl, |st| st.read_prop_value(&k_str))
-        .unwrap_or_default();
+    let raw_val = fast_api::with_realm_fast(scope, |realm| {
+        realm
+            .css_decls
+            .borrow()
+            .get(handle)
+            .map(|st| st.read_prop_value(k_str))
+    })
+    .flatten()
+    .unwrap_or_default();
     if raw_val.is_empty() {
         rv.set(v8::String::empty(scope).into());
         return None;
     }
-    let formatted = format_css_color_read_value(&k_str, &raw_val);
-    rv_str(&mut rv, scope, &formatted);
+    if k_str == "color" || k_str.ends_with("-color") {
+        let formatted = format_css_color_read_value(k_str, &raw_val);
+        rv_str(&mut rv, scope, &formatted);
+    } else {
+        rv_str(&mut rv, scope, &raw_val);
+    }
 });
 
 webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
@@ -1341,7 +1376,7 @@ webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
     rv.set(out.into());
 });
 
-webidl_cb!(fn cb_css_decl_csstext_get(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw);
@@ -1353,8 +1388,10 @@ webidl_cb!(fn cb_css_decl_csstext_get(scope, global, args, mut rv) -> Option<()>
             return None;
         }
     }
-    let text = with_decl_state(scope, raw, |st| serialize_css_props(&st.entries))
-        .unwrap_or_default();
+    let text = with_decl_state(scope, raw, |st| {
+        fast_api::serialize_css_props_fast(&st.entries)
+    })
+    .unwrap_or_default();
     let out = v8_str(scope, &text);
     if is_rule_decl {
         let pk = decl_csstext_priv(scope);
@@ -1363,28 +1400,16 @@ webidl_cb!(fn cb_css_decl_csstext_get(scope, global, args, mut rv) -> Option<()>
     rv.set(out.into());
 });
 
-webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
+webidl_cb!(pub(super) fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
-    let val = args.get(0);
-    let text = if val.is_null_or_undefined() || !val.boolean_value(scope) {
-        String::new()
-    } else {
-        val.to_rust_string_lossy(scope)
-    };
-    let rk = decl_rule_kind(scope, raw);
-    if text.to_ascii_lowercase().contains("transition")
-        && let Some(owner) = decl_owner_obj(scope, raw) {
-            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-                scope, global, owner, false,
-            );
-        }
-    let cur_base =
-        decl_owner_obj(scope, raw).and_then(|o| super::css_dom::decl_owner_base_uri(scope, o));
-    let _ = with_decl_state_mut(scope, raw, |st| {
-        st.parse_css_str(&text, rk.as_deref(), false, cur_base.as_deref());
-    });
-    css_decl_push(scope, raw);
+    let pk = decl_priv(scope, PRIV_DECL_HANDLE);
+    let handle = get_arena_handle(scope, raw, pk)?;
+    let mut stack_buf = [0u8; 256];
+    let mut owned = String::new();
+    let text = fast_api::read_csstext_val(scope, args.get(0), &mut stack_buf, &mut owned);
+    let owner_opt = decl_owner_obj(scope, raw);
+    fast_api::css_decl_csstext_set_with_handle(scope, raw, handle, owner_opt, text);
 });
 
 webidl_cb!(fn cb_css_decl_length_get(scope, global, args, mut rv) -> Option<()> {
@@ -1427,29 +1452,19 @@ pub fn install_css_style_decl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
         let pk_proto = decl_priv(scope, PRIV_DECL_PROTO);
         let _ = global.set_private(scope, pk_proto, proto.into());
+        fast_api::install_css_fast_set_property(scope, proto);
         crate::webidl_methods!(
             scope,
             proto,
             [
-                ("setProperty", cb_css_decl_set_property, 2),
                 ("removeProperty", cb_css_decl_remove_property, 1),
                 ("getPropertyValue", cb_css_decl_get_property_value, 1),
                 ("getPropertyPriority", cb_css_decl_get_property_priority, 0),
                 ("item", cb_css_decl_item, 1),
             ]
         );
-        crate::webidl_accessors!(
-            scope,
-            proto,
-            [
-                (
-                    "cssText",
-                    get = cb_css_decl_csstext_get,
-                    set = cb_css_decl_csstext_set
-                ),
-                ("length", get = cb_css_decl_length_get),
-            ]
-        );
+        fast_api::install_css_fast_csstext(scope, proto);
+        crate::webidl_accessors!(scope, proto, [("length", get = cb_css_decl_length_get)]);
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
     }
 

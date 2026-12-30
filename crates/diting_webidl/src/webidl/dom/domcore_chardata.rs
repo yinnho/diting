@@ -16,7 +16,15 @@ use super::domcore_node_ns::{
 };
 use crate::webidl::core::bootstrap::bump_mutation_epoch;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::make_native_fn;
+use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ANY_CD_U16_SURROGATE_EVER: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn any_cd_u16_surrogate_ever() -> bool {
+    ANY_CD_U16_SURROGATE_EVER.load(Ordering::Relaxed)
+}
 use crate::webidl::html::htmlelem_core::{build_elem_sub_ctor, push_hide_list};
 use crate::webidl::svg::svg_values::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
@@ -202,6 +210,7 @@ pub(crate) fn sync_cd_u16_slot(
         let mut buf = vec![0u16; len];
         sv.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
         if has_unpaired_surrogate(&buf) {
+            ANY_CD_U16_SURROGATE_EVER.store(true, Ordering::Relaxed);
             let _ = this.set_private(scope, pk, sv.into());
             return;
         }
@@ -344,15 +353,23 @@ pub(crate) fn replace_character_data_all(
     replace_character_data_impl(scope, global, this, 0, usize::MAX, sv);
 }
 
-webidl_cb!(fn cb_cd_data_set(scope, global, args) -> Option<()> {
-    let val = args.get(0);
+pub(crate) fn cd_data_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) -> Option<()> {
     let sv = if val.is_null() {
         v8_str(scope, "")
     } else {
-
         val.to_string(scope)?
     };
-    replace_character_data_all(scope, global, args.this(), sv);
+    replace_character_data_all(scope, global, this, sv);
+    Some(())
+}
+
+webidl_cb!(fn cb_cd_data_set(scope, global, args) -> Option<()> {
+    cd_data_set_impl(scope, global, args.this(), args.get(0))?;
 });
 
 webidl_cb!(fn cb_cd_length_get(scope, args, mut rv) {
@@ -784,14 +801,23 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(cd_ns.into()),
     )
     .unwrap();
-    svg_dacc(
-        scope,
-        cdp,
-        "data",
-        cb_cd_data_get,
-        Some(cb_cd_data_set),
-        None,
-    );
+    if let (Some(gf), Some(sf)) = (
+        make_native_fn(scope, cb_cd_data_get, "get data", 0, None),
+        make_native_fn_fast(
+            scope,
+            cb_cd_data_set,
+            super::domcore_elem_fast_api::FAST_CD_DATA_SET.as_slice(),
+            "set data",
+            1,
+            None,
+        ),
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k: Local<v8::Name> = v8_str(scope, "data").into();
+        let _ = cdp.define_property(scope, k, &desc);
+    }
     svg_dacc(scope, cdp, "length", cb_cd_length_get, None, None);
     svg_dmth(scope, cdp, "substringData", 2, cb_cd_substring_data, None);
     svg_dmth(scope, cdp, "appendData", 1, cb_cd_append_data, None);
