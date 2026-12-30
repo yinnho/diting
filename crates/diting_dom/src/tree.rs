@@ -1192,18 +1192,7 @@ impl DomTree {
     #[inline]
     pub fn new_plain_html_element(&self, local: LocalName, is_base: bool) -> NodeId {
         let mut inner = self.inner.borrow_mut();
-        let slot = if let Some(slot) = inner.free_list.pop() {
-            dirty_bits::clear_slot(&mut inner, slot as usize);
-            slot
-        } else {
-            let idx = inner.nodes.len() as u32;
-            inner.nodes.push(None);
-            inner.generations.push(0);
-            inner.attr_revs.push(0);
-            dirty_bits::ensure_slot(&mut inner, idx as usize);
-            idx
-        };
-        let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
+        let id = Self::alloc_slot(&mut inner);
         if is_base {
             inner.base_ever = true;
         }
@@ -1230,20 +1219,27 @@ impl DomTree {
         id
     }
 
-    pub fn new_node(&self, data: NodeData) -> NodeId {
-        let mut inner = self.inner.borrow_mut();
+    #[inline]
+    fn alloc_slot(inner: &mut DomTreeInner) -> NodeId {
         let slot = if let Some(slot) = inner.free_list.pop() {
-            dirty_bits::clear_slot(&mut inner, slot as usize);
+            dirty_bits::clear_slot(inner, slot as usize);
             slot
         } else {
             let idx = inner.nodes.len() as u32;
             inner.nodes.push(None);
-            inner.generations.push(0);
+            if inner.generations.len() <= idx as usize {
+                inner.generations.resize(idx as usize + 1, 0);
+            }
             inner.attr_revs.push(0);
-            dirty_bits::ensure_slot(&mut inner, idx as usize);
+            dirty_bits::ensure_slot(inner, idx as usize);
             idx
         };
-        let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
+        NodeId::from_slot(slot, inner.generations[slot as usize])
+    }
+
+    pub fn new_node(&self, data: NodeData) -> NodeId {
+        let mut inner = self.inner.borrow_mut();
+        let id = Self::alloc_slot(&mut inner);
 
         if let NodeData::Element {
             ref name,
@@ -1475,8 +1471,8 @@ impl DomTree {
 
     /// Drop persisted cascade and selector-match caches so an idle document
     /// does not retain compiled selector buckets, rule hit sets, or per-node
-    /// style memos between commands. The next style pass rebuilds them
-    /// transparently with identical output.
+    /// style memos between commands. Also compacts trailing freed arena slots
+    /// while preserving monotonic `generations` for ABA safety.
     pub fn clear_idle_caches(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.style_memo = None;
@@ -1485,6 +1481,7 @@ impl DomTree {
         inner.within_match_cache = None;
         inner.within_match_dirty.clear();
         inner.within_id_cache = None;
+        Self::compact_trailing_none_slots(&mut inner, true);
     }
 }
 
@@ -1511,6 +1508,94 @@ mod tests {
         let after = tree.rule_match_sets_incremental(&["div.card", "span"], 1);
         assert_eq!(before.hits, after.hits);
         assert!(tree.inner.borrow().match_cache.is_some());
+    }
+
+    #[test]
+    fn trailing_none_compaction_shrinks_arena_and_preserves_aba_generations() {
+        use super::{BATCH_NONE, BatchNode, DomTree, NodeData};
+        use diting_html5ever::{LocalName, QualName, ns};
+
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let ul = tree.new_plain_html_element(LocalName::from("ul"), false);
+        tree.append_child(doc, ul);
+
+        // Allocate 600 detached elements at the tail of the arena, then bulk-free them.
+        let mut old_ids = Vec::with_capacity(600);
+        for _ in 0..600 {
+            old_ids.push(tree.new_plain_html_element(LocalName::from("li"), false));
+        }
+        let peak_slots = tree.node_slot_count();
+        assert!(peak_slots >= 602);
+        let stale_tail = *old_ids.last().unwrap();
+        let stale_mid = old_ids[300];
+        assert!(tree.get_node(stale_tail).is_some());
+
+        assert!(tree.free_detached_subtrees_bulk(&old_ids));
+        // Post-bulk-free compaction immediately truncates the 600 trailing None slots.
+        assert_eq!(tree.node_slot_count(), 2);
+        assert!(tree.get_node(stale_tail).is_none());
+        assert!(tree.get_node(stale_mid).is_none());
+
+        // clear_idle_caches shrinks backing capacity too.
+        tree.clear_idle_caches();
+        assert!(tree.inner.borrow().nodes.capacity() <= 128);
+        assert!(tree.inner.borrow().generations.len() >= peak_slots);
+
+        // Regrow across all 600 slots via both single-node and batch materialization:
+        // every stale NodeId MUST remain dead (generation strictly incremented!).
+        let single_new = tree.new_plain_html_element(LocalName::from("span"), false);
+        assert_eq!(single_new.index(), old_ids[0].index());
+        assert_ne!(single_new.generation(), old_ids[0].generation());
+        assert!(tree.get_node(old_ids[0]).is_none());
+        assert!(tree.get_node(single_new).is_some());
+
+        let mut batch: Vec<BatchNode> = (0..600)
+            .map(|i| BatchNode {
+                parent: BATCH_NONE,
+                first_child: BATCH_NONE,
+                last_child: BATCH_NONE,
+                prev_sibling: if i == 0 { BATCH_NONE } else { (i - 1) as u32 },
+                next_sibling: if i == 599 { BATCH_NONE } else { (i + 1) as u32 },
+                child_count: 0,
+                data: NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                    attrs: Vec::new(),
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
+            })
+            .collect();
+        let mut new_ids = Vec::new();
+        let mut top_roots = Vec::new();
+        assert!(tree.materialize_and_replace_children_fast(
+            ul,
+            &mut batch,
+            &mut new_ids,
+            &mut top_roots,
+            0,
+            false,
+            false,
+            true,
+            Some((0, 0, false)),
+        ));
+        assert_eq!(new_ids.len(), 600);
+        // Every single old ID from the compacted tail must STILL read as dead!
+        for &old in &old_ids {
+            assert!(
+                tree.get_node(old).is_none(),
+                "stale NodeId {old} aliased a regrown slot after compaction!"
+            );
+        }
+        assert!(tree.get_node(stale_tail).is_none());
+        assert!(tree.get_node(stale_mid).is_none());
+        // And every new ID must be live with bumped generation.
+        for &nid in &new_ids {
+            assert!(tree.get_node(nid).is_some());
+        }
     }
 
     #[test]

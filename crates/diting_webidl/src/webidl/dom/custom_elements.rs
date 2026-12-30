@@ -26,14 +26,16 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
 use super::custom_elements_core::{
-    PRIV_CER_HAS_DEFS, PRIV_CER_HAS_EXTENDS, ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS,
-    ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET, alloc_slot, ce_bind, ce_binds_active_fast,
-    ce_collect_candidate_nids_in_dom, ce_collect_connected_nids_in_dom, ce_ever, ce_extends_ever,
-    ce_get_binding, ce_name_registered, ce_option, ce_process_el, ce_process_nid_fast,
-    ce_registry_id, ce_set_upgraded_fast, ce_upgrade_from, ce_upgrade_from_with_state,
-    cer_has_defs, fast_nid, fast_prop, fire_disconnected, fire_disconnected_nid, get_state,
-    iframe_doc_has_no_ce_definitions, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn,
-    pack_data, unpack_op, unpack_slot, upgrade_element, upgrade_element_with_state,
+    PRIV_CER_HAS_DEFS, PRIV_CER_HAS_EXTENDS, PRIV_CLS_NOT_FACE, ST_BINDS_EVER, ST_ORIG_CREATE,
+    ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET, alloc_slot, ce_bind,
+    ce_binds_active_fast, ce_collect_candidate_nids_in_dom, ce_collect_connected_nids_in_dom,
+    ce_ever, ce_extends_ever, ce_get_binding, ce_manual_target_set, ce_name_registered, ce_option,
+    ce_process_el, ce_process_nid_fast_with_foreign, ce_registry_id, ce_set_upgraded_fast,
+    ce_set_upgraded_with_rid, ce_upgrade_from, ce_upgrade_from_with_state,
+    ce_upgrade_target_definitely_null, cer_has_defs, fast_nid, fast_prop, fire_disconnected,
+    fire_disconnected_nid, get_state, iframe_doc_has_no_ce_definitions, is_constructor_ce,
+    is_instance_of, is_valid_ce_name, mk_fn, pack_data, unpack_op, unpack_slot, upgrade_element,
+    upgrade_element_with_state,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -183,6 +185,11 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     let _ = ext_map.set(tc, cls, ext_s.into());
                     priv_set_bool(tc, this, PRIV_CER_HAS_EXTENDS, true);
                     priv_set_bool(tc, global, b"diting#g:ceExtendsEver", true);
+                }
+                if let Some(cls_obj) = as_obj(cls)
+                    && !prop_bool(tc, cls_obj, "formAssociated")
+                {
+                    priv_set_bool(tc, cls_obj, PRIV_CLS_NOT_FACE, true);
                 }
                 priv_set_bool(tc, this, PRIV_CER_HAS_DEFS, true);
                 let bt = v8::Boolean::new(tc, true);
@@ -356,6 +363,7 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     diting_dom::NodeId::new(root_nid_i as u32),
                     true,
                     check_is,
+                    false,
                 )
             })
             .unwrap_or_default();
@@ -484,6 +492,26 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
         return None;
     }
 
+    if op == 4 {
+        if let Some(el) = as_obj(args.get(0)) {
+            let reg = as_obj(args.get(1));
+            let nid_i = fast_nid(scope, el).unwrap_or(0);
+            if let Some(r) = reg
+                && let Some(rid_i) = fast_prop(scope, r, b"_ceRid")
+                    .and_then(|v| v.int32_value(scope))
+                    .filter(|&n| n > 0)
+            {
+                ce_set_upgraded_with_rid(scope, nid_i, Some(rid_i as u32));
+                return None;
+            }
+            let slot = unpack_slot(packed);
+            let global = scope.get_current_context().global(scope);
+            let st_opt = get_state(scope, slot);
+            ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i, reg);
+        }
+        return None;
+    }
+
     let slot = unpack_slot(packed);
     let global = scope.get_current_context().global(scope);
 
@@ -503,6 +531,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
             if let Some(reactions) = scan_reactions {
                 let root_nid = fast_nid(scope, root).unwrap_or(-1);
                 let len = reactions.length();
+                let has_foreign = super::domcore_node::foreign_doc_state(scope, global)
+                    != Some(super::domcore_node::FOREIGN_DOC_NONE);
                 for i in 0..len {
                     let Some(r) = reactions.get_index(scope, i) else {
                         continue;
@@ -523,7 +553,15 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                     if (!include_root && nid_i == root_nid) || nid_i < 0 {
                         continue;
                     }
-                    if !ce_process_nid_fast(scope, global, st_opt, slot, nid_i, kind_is_c) {
+                    if !ce_process_nid_fast_with_foreign(
+                        scope,
+                        global,
+                        st_opt,
+                        slot,
+                        nid_i,
+                        kind_is_c,
+                        has_foreign,
+                    ) {
                         return None;
                     }
                 }
@@ -539,11 +577,24 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                         diting_dom::NodeId::new(root_nid_i as u32),
                         include_root,
                         check_is,
+                        false,
                     )
                 });
                 if let Some(nids) = nids_opt {
+                    let has_foreign = (!nids.is_empty()).then(|| {
+                        super::domcore_node::foreign_doc_state(scope, global)
+                            != Some(super::domcore_node::FOREIGN_DOC_NONE)
+                    });
                     for nid_i in nids {
-                        if !ce_process_nid_fast(scope, global, st_opt, slot, nid_i, false) {
+                        if !ce_process_nid_fast_with_foreign(
+                            scope,
+                            global,
+                            st_opt,
+                            slot,
+                            nid_i,
+                            false,
+                            has_foreign.unwrap_or(true),
+                        ) {
                             return None;
                         }
                     }
@@ -697,27 +748,25 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
             }
         }
         3 => ce_bind(scope, global, slot, args.get(0), args.get(1)),
-        4 => {
-            if let Some(el) = as_obj(args.get(0)) {
-                let reg = as_obj(args.get(1));
-                let nid_i = fast_nid(scope, el).unwrap_or(0);
-                let st_opt = get_state(scope, slot);
-                ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i, reg);
-            }
-        }
         _ => {}
     }
 });
 
 webidl_cb!(fn cb_ce_target_acc(scope, args, mut rv) -> Option<()> {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let slot = unpack_slot(packed);
     let op = unpack_op(packed);
+    if op == 0 && ce_upgrade_target_definitely_null() {
+        rv.set_null();
+        return None;
+    }
+    let slot = unpack_slot(packed);
     let st = get_state(scope, slot)?;
     if op == 0 {
         rv_opt(&mut rv, st.get_index(scope, ST_UPGRADE_TARGET));
     } else {
-        st.set_index(scope, ST_UPGRADE_TARGET, args.get(0));
+        let v = args.get(0);
+        ce_manual_target_set(!v.is_null_or_undefined());
+        st.set_index(scope, ST_UPGRADE_TARGET, v);
     }
 });
 
@@ -907,16 +956,22 @@ fn attach_shadow_direct<'s>(
         });
     }
     crate::dom_wrapper::wrapper_birth(scope, rn, shadow);
+    let direct_host_doc = (!host_connected)
+        .then(|| {
+            crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+                .filter(|v| v.is_object() && !v.is_null())
+        })
+        .flatten();
     if !host_connected
-        && (has_parent
-            || crate::dom_wrapper::has_child_iframes(scope)
-            || crate::webidl::core::v8_util::owner_doc_get(scope, this.into()).is_some())
+        && (direct_host_doc.is_some() || has_parent || crate::dom_wrapper::has_child_iframes(scope))
     {
         let main_doc = super::dom_wrap_sel::cached_main_document(scope, global)
             .or_else(|| fast_prop(scope, global, b"document"));
-        if let Some(host_doc) = fast_prop(scope, this, b"ownerDocument")
-            .filter(|v| v.is_object() && !v.is_null())
-            .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
+        let host_doc_opt = direct_host_doc.or_else(|| {
+            fast_prop(scope, this, b"ownerDocument").filter(|v| v.is_object() && !v.is_null())
+        });
+        if let Some(host_doc) =
+            host_doc_opt.filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
         {
             crate::webidl::core::v8_util::owner_doc_set(scope, global, shadow.into(), host_doc);
         }
@@ -1298,3 +1353,100 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let ce_bind = mk_fn(scope, cb_ce_helper, "ceBind", 2, pack_data(slot, 3));
     priv_set(scope, global, b"diting#g:ceBind", ce_bind.into());
 }
+
+pub(crate) fn is_text_entry_element(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let tag = get_prop(scope, el, "tagName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    if tag == "textarea" {
+        return true;
+    }
+    let attr = |scope: &mut v8::PinScope<'_, '_>, name: &[u8]| {
+        let k = istr(scope, name);
+        call_method(scope, el, "getAttribute", &[k.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+    };
+    const NON_TEXT: &[&str] = &[
+        "button", "submit", "reset", "image", "checkbox", "radio", "range", "color", "file",
+        "hidden",
+    ];
+    if tag == "input" {
+        return !NON_TEXT.contains(&attr(scope, b"type").as_deref().unwrap_or("text"));
+    }
+    attr(scope, b"contenteditable")
+        .is_some_and(|v| matches!(v.trim(), "" | "true" | "plaintext-only"))
+}
+
+webidl_cb!(pub(crate) fn cb_elem_focus_hook(scope, global, args) -> Option<()> {
+    let orig = crate::webidl::window::tail_dom_canvas::read_patch_slot(
+        scope,
+        global,
+        args.data().int32_value(scope).unwrap_or(-1),
+    )
+    .and_then(as_fn)?;
+    let _ = crate::webidl::finalize::finalize_ladders::call_forwarded(
+        scope,
+        orig,
+        args.this().into(),
+        &args,
+    );
+});
+
+webidl_cb!(pub(crate) fn cb_elem_blur_hook(scope, global, args) -> Option<()> {
+    let this = args.this();
+    let orig = crate::webidl::window::tail_dom_canvas::read_patch_slot(
+        scope,
+        global,
+        args.data().int32_value(scope).unwrap_or(-1),
+    )
+    .and_then(as_fn)?;
+    orig.call(scope, this.into(), &[])?;
+    let still_active = prop_obj(scope, global, "document")
+        .and_then(|d| get_prop(scope, d, "activeElement"))
+        .is_some_and(|ae| ae.strict_equals(this.into()));
+    if !still_active {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+            d.set_focus_visible(-1, false, false, -1)
+        });
+    }
+});
+
+pub(crate) fn dedup_rev_join<'a>(rev_lines: impl Iterator<Item = &'a str>) -> String {
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    let mut out: Vec<&'a str> = Vec::new();
+    for line in rev_lines {
+        if seen.insert(line) {
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    out.reverse();
+    format!("{}\n", out.join("\n"))
+}
+
+webidl_cb!(
+    /// `ShadowRoot.prototype.styleSheets` (excludes `adoptedStyleSheets`).
+    pub(crate) fn cb_shadow_stylesheets_get(scope, global, args, mut rv) {
+        let sheets = v8::Array::new(scope, 0);
+        let mut idx = 0u32;
+        let qsel = v8_str(scope, "style, link");
+        if let Some(list) = call_method(scope, args.this(), "querySelectorAll", &[qsel.into()]).and_then(as_obj) {
+            for i in 0..prop_u32(scope, list, "length").unwrap_or(0) {
+                if let Some(el) = list.get_index(scope, i)
+                    && let Some(sh) = call_global(scope, global, "_elementSheet", &[el]).filter(|v| v.is_object() && !v.is_null())
+                {
+                    let _ = sheets.set_index(scope, idx, sh);
+                    idx += 1;
+                }
+            }
+        }
+        rv.set(call_global(scope, global, "_sheetList", &[sheets.into()]).unwrap_or_else(|| sheets.into()));
+    }
+);

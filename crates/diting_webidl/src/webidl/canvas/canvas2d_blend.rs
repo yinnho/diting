@@ -638,7 +638,7 @@ impl ColorParseCache {
     }
 }
 
-const SAVE_PROP_BYTES: [&[u8]; 7] = [
+const SAVE_PROP_BYTES: [&[u8]; 9] = [
     b"fillStyle",
     b"strokeStyle",
     b"globalAlpha",
@@ -646,7 +646,72 @@ const SAVE_PROP_BYTES: [&[u8]; 7] = [
     b"lineWidth",
     b"textAlign",
     b"textBaseline",
+    b"lineCap",
+    b"lineJoin",
 ];
+
+/// Zero-`CallbackScope` pure-Rust `save()` fast path when `fillStyle`/`strokeStyle`
+/// are plain strings (not CanvasGradient/CanvasPattern) and no slow `STATE_ATTRS`
+/// (`attr_ver == 0`) have been mutated.
+#[inline]
+pub(crate) fn try_fast_save_native(c2d_id: u64) -> bool {
+    with_c2d_native_mut(c2d_id, |ns| {
+        if ns.fill_is_obj || ns.stroke_is_obj || ns.attr_ver != 0 {
+            return false;
+        }
+        ns.mat_stack.push(ns.mat);
+        ns.clip_stack.push(ns.clip.clone());
+        ns.attr_ver_stack.push(0);
+        ns.has_line_dash_stack.push(ns.has_line_dash);
+        ns.font_stack.push(ns.font.clone());
+        let depth = ns.mat_stack.len();
+        push_native_style_snap(ns, depth);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Zero-`CallbackScope` pure-Rust `restore()` fast path when the saved state has
+/// no object paint styles and no slow `STATE_ATTRS` changes (`attr_ver == saved_ver == 0`).
+/// Returns `Some((fill_changed, stroke_changed))` if handled natively (including empty stack),
+/// or `None` when the full V8 path (`c2d_restore_impl`) is required.
+#[inline]
+pub(crate) fn try_fast_restore_native(c2d_id: u64) -> Option<(bool, bool)> {
+    with_c2d_native_mut(c2d_id, |ns| {
+        let expected_depth = ns.mat_stack.len();
+        if expected_depth == 0 {
+            return Some((false, false));
+        }
+        let saved_ver = *ns.attr_ver_stack.last()?;
+        if saved_ver != 0 || saved_ver != ns.attr_ver {
+            return None;
+        }
+        let ss = ns
+            .style_stack
+            .last()
+            .filter(|e| e.depth == expected_depth)?;
+        if ss.fill_is_obj || ss.stroke_is_obj {
+            return None;
+        }
+        if let Some(saved_m) = ns.mat_stack.pop() {
+            ns.mat = saved_m;
+        }
+        if let Some(saved_clip) = ns.clip_stack.pop() {
+            ns.clip = saved_clip;
+        }
+        if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
+            ns.has_line_dash = saved_dash;
+        }
+        let _ = ns.attr_ver_stack.pop();
+        if let Some(saved_font) = ns.font_stack.pop() {
+            ns.font = saved_font;
+        }
+        let (_, _, fill_ch, stroke_ch) =
+            pop_restore_native_style_snap(ns, expected_depth).unwrap_or((false, false, true, true));
+        Some((fill_ch, stroke_ch))
+    })
+    .flatten()
+}
 
 #[inline]
 fn c2d_stack_arr<'s>(
@@ -678,6 +743,7 @@ pub(crate) fn c2d_save_impl(
         ns.clip_stack.push(ns.clip.clone());
         ns.attr_ver_stack.push(ns.attr_ver);
         ns.has_line_dash_stack.push(ns.has_line_dash);
+        ns.font_stack.push(ns.font.clone());
         let depth = ns.mat_stack.len();
         push_native_style_snap(ns, depth);
         (
@@ -689,20 +755,14 @@ pub(crate) fn c2d_save_impl(
         )
     });
     if let Some((depth, attr_ver, cached_ver, fill_is_obj, stroke_is_obj)) = native_info {
-        // Flat stride-4 stack slots (`[fill_obj, stroke_obj, font, attr_snap]`):
-        // zero per-`save()` `v8::Array` allocation, zero JS writes when font/attrs
-        // remain at defaults, and zero `textAlign`/`textBaseline` FFI.
+        // Flat stride-4 stack slots (`[fill_obj, stroke_obj, _unused, attr_snap]`):
+        // font is saved/restored natively via `ns.font_stack` (O(1) `Rc::clone`).
         let base = ((depth - 1) * 4) as u32;
         if fill_is_obj && let Some(v) = get_istr(scope, this, b"fillStyle") {
             stack.set_index(scope, base, v);
         }
         if stroke_is_obj && let Some(v) = get_istr(scope, this, b"strokeStyle") {
             stack.set_index(scope, base + 1, v);
-        }
-        if let Some(fs) = priv_get(scope, this, PRIV_C2D_FONT)
-            && !fs.is_null_or_undefined()
-        {
-            stack.set_index(scope, base + 2, fs);
         }
         if attr_ver != 0 {
             let attr_v: Local<v8::Value> = if attr_ver == cached_ver
@@ -735,14 +795,14 @@ pub(crate) fn c2d_save_impl(
         }
         return;
     }
-    let snap = v8::Array::new(scope, 9);
+    let snap = v8::Array::new(scope, 11);
     for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
         if let Some(v) = get_istr(scope, this, prop) {
             snap.set_index(scope, i as u32, v);
         }
     }
     let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
-    snap.set_index(scope, 7, fs);
+    snap.set_index(scope, 9, fs);
     let attr_v: Local<v8::Value> = if let Some(attr_st) = priv_get_obj(scope, this, PRIV_C2D_ATTR) {
         let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
         let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
@@ -759,7 +819,7 @@ pub(crate) fn c2d_save_impl(
     } else {
         v8::null(scope).into()
     };
-    snap.set_index(scope, 8, attr_v);
+    snap.set_index(scope, 10, attr_v);
     let l = stack.length();
     stack.set_index(scope, l, snap.into());
 }
@@ -783,6 +843,9 @@ pub(crate) fn c2d_restore_impl(
         }
         if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
             ns.has_line_dash = saved_dash;
+        }
+        if let Some(saved_font) = ns.font_stack.pop() {
+            ns.font = saved_font;
         }
         let saved_ver = ns.attr_ver_stack.pop();
         let attrs_ok = saved_ver.is_some_and(|v| v == ns.attr_ver);
@@ -835,26 +898,6 @@ pub(crate) fn c2d_restore_impl(
             }
             stack.set_index(scope, base + 1, undef);
         }
-        if let Some(fs) = stack.get_index(scope, base + 2) {
-            let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
-            let unchanged = if fs.is_null_or_undefined() {
-                cur_fs.is_none_or(|c| c.is_null_or_undefined())
-            } else {
-                cur_fs.is_some_and(|c| c.strict_equals(fs))
-            };
-            if !unchanged {
-                priv_set(
-                    scope,
-                    this,
-                    PRIV_C2D_FONT,
-                    if fs.is_null_or_undefined() { undef } else { fs },
-                );
-                c2d_invalidate_font(scope, this);
-            }
-            if !fs.is_null_or_undefined() {
-                stack.set_index(scope, base + 2, undef);
-            }
-        }
         if !attrs_unchanged {
             if saved_ver_nz {
                 if let Some(saved_attrs) = stack.get_index(scope, base + 3) {
@@ -892,7 +935,7 @@ pub(crate) fn c2d_restore_impl(
             set_istr(scope, this, prop, v);
         }
     }
-    if let Some(fs) = snap.get_index(scope, 7) {
+    if let Some(fs) = snap.get_index(scope, 9) {
         let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
         let unchanged = if fs.is_null_or_undefined() {
             cur_fs.is_none_or(|c| c.is_null_or_undefined())
@@ -914,7 +957,7 @@ pub(crate) fn c2d_restore_impl(
             c2d_invalidate_font(scope, this);
         }
     }
-    if let Some(saved_attrs) = snap.get_index(scope, 8) {
+    if let Some(saved_attrs) = snap.get_index(scope, 10) {
         restore_attr_snap(scope, this, st, c2d_id, saved_attrs);
     }
 }

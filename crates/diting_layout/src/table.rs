@@ -11,6 +11,7 @@ use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Style, auto,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::element_build::{build_element, build_normal_sibling};
 use crate::flow_tree::FlowTree as TaffyTree;
@@ -62,7 +63,7 @@ pub(crate) struct TableBuildMeta {
     /// the resolved border on the grid line; halves reproduce that for
     /// equal widths. Width conflicts keep proportional halves, not
     /// winner-takes-all — a documented v2 approximation).
-    pub(super) collapsed_edges: HashMap<NodeId, [bool; 4]>,
+    pub(super) collapsed_edges: FxHashMap<NodeId, [bool; 4]>,
 }
 
 // Rows in document order, row groups flattened; CSS `display: table-row`
@@ -140,9 +141,9 @@ fn build_table_rows<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     rows: &[RowSrc],
     col_authored: &mut Vec<Option<f32>>,
@@ -774,9 +775,9 @@ pub(crate) fn build_table<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
     let tag_of = |nid: NodeId| -> String {

@@ -35,15 +35,14 @@ pub use rule_cache::clear_thread_rule_index_cache;
 use rustc_hash::FxHashSet;
 
 use super::dirty::{
-    MatchDirty, StateRuleReach, classify_state_rule_for_kinds, emit_scoped_hit_adds,
-    extend_rule_match_sets, partition_anchored_state_rules, resolve_state_buckets,
-    route_affected_rules, rule_depends_on_live_control,
+    MatchDirty, StateRuleReach, emit_scoped_hit_adds, extend_rule_match_sets,
+    partition_anchored_state_rules, resolve_state_buckets, route_affected_rules,
 };
 use super::rule_compile::{CompiledRule, compile_rule, compile_rule_for_probe};
 use super::rule_deps::RuleDepTablesBuilder;
 use crate::tree::{DomTree, NodeId};
 use fast_match::{STATE_ACTIVE, STATE_FOCUS, STATE_HOVER, active_tree_state};
-use probe::{SubBuckets, compact_hit_maps};
+use probe::{SubBuckets, SubBucketsCache, compact_hit_maps, probe_rule_subset};
 
 /// Collect the sorted, deduplicated rule indices affected by `dirty`, along
 /// with per-rule dependency-side firing bitsets (`fired_subj`, `fired_desc`,
@@ -60,14 +59,9 @@ pub(super) fn collect_affected_rules(
     if dirty.state {
         affected.extend(idx.deps.state_rules.iter().map(|&r| r as usize));
     } else if !dirty.state_nodes.is_empty() {
-        for &r in idx.deps.state_rules.iter() {
-            let r = r as usize;
-            let rule = &idx.rules[r];
-            if rule.dep_flags.zone_unsafe()
-                || classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors)
-                    != StateRuleReach::None
-            {
-                affected.push(r);
+        for &(r, info) in idx.deps.state_rule_infos.iter() {
+            if info.reach_for(dirty.state_kinds, dirty.state_ancestors) != StateRuleReach::None {
+                affected.push(r as usize);
             }
         }
     }
@@ -143,62 +137,24 @@ pub(super) fn collect_affected_rules(
     if has_attr_keys {
         affected.extend(idx.deps.wild_rules.iter().map(|&r| r as usize));
     } else if live_wide {
-        for &r in idx.deps.wild_rules.iter() {
-            let r = r as usize;
-            if rule_depends_on_live_control(&idx.rules[r]) {
-                affected.push(r);
-            }
-        }
+        affected.extend(
+            idx.deps
+                .live_wild_rule_infos
+                .iter()
+                .map(|&(r, _)| r as usize),
+        );
     } else if !dirty.state_nodes.is_empty()
         && (dirty.state_kinds & MatchDirty::STATE_KIND_LIVE) != 0
     {
-        for &r in idx.deps.wild_rules.iter() {
-            let r = r as usize;
-            let rule = &idx.rules[r];
-            if rule.dep_flags.zone_unsafe()
-                || classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors)
-                    != StateRuleReach::None
-            {
-                affected.push(r);
+        for &(r, info) in idx.deps.live_wild_rule_infos.iter() {
+            if info.reach_for(dirty.state_kinds, dirty.state_ancestors) != StateRuleReach::None {
+                affected.push(r as usize);
             }
         }
     }
     affected.sort_unstable();
     affected.dedup();
     (affected, fired_subj, fired_desc, fired_sib)
-}
-
-/// Probe `ids` against a strictly ascending subset `rules`, using direct
-/// full-index filtering when `ids` is tiny and `SubBuckets` otherwise.
-pub(super) fn probe_rule_subset(
-    tree: &DomTree,
-    cache_index: &RuleIndex,
-    rules: &[usize],
-    ids: &[NodeId],
-    isolate_outer_shadow: bool,
-    sub_hits: &mut HashMap<usize, Vec<(usize, u32)>>,
-    sub_pseudo: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
-) {
-    if ids.len() <= 16 && rules.len() > ids.len() * 4 {
-        tree.probe_elements_into_view(
-            &cache_index.as_probe(),
-            ids.iter().copied(),
-            isolate_outer_shadow,
-            Some(rules),
-            sub_hits,
-            sub_pseudo,
-        );
-    } else {
-        let sub = SubBuckets::build(cache_index, rules);
-        tree.probe_elements_into_view(
-            &sub.as_probe(cache_index),
-            ids.iter().copied(),
-            isolate_outer_shadow,
-            None,
-            sub_hits,
-            sub_pseudo,
-        );
-    }
 }
 
 /// Independent 128-bit hash of one selector string using std's pre-optimized
@@ -443,7 +399,7 @@ impl DomTree {
         });
 
         let mut remapped = false;
-        let cache = if fast_hit {
+        let mut cache = if fast_hit {
             existing.expect("checked Some above")
         } else {
             let incoming_fp = selectors_fingerprint(rule_selectors);
@@ -508,6 +464,7 @@ impl DomTree {
                         isolate_outer_shadow,
                         index,
                         sets: sets.clone(),
+                        sub_buckets_cache: SubBucketsCache::default(),
                     });
                     if trace {
                         let _ = std::io::Write::write_fmt(
@@ -834,6 +791,7 @@ impl DomTree {
             fn reprobe_rules<F>(
                 tree: &DomTree,
                 cache_index: &RuleIndex,
+                sub_cache: &mut SubBucketsCache,
                 sets: &mut RuleMatchSets,
                 rules: &[usize],
                 document_wide: bool,
@@ -892,6 +850,7 @@ impl DomTree {
                         probe_rule_subset(
                             tree,
                             cache_index,
+                            sub_cache,
                             &bucket_rules,
                             &cands,
                             isolate_outer_shadow,
@@ -905,7 +864,7 @@ impl DomTree {
                     }
                     let mut sub_hits = HashMap::new();
                     let mut sub_pseudo = HashMap::new();
-                    let sub = SubBuckets::build(cache_index, &rem_wide);
+                    let sub = sub_cache.get_or_build(cache_index, &rem_wide);
                     let probe_ids = if isolate_outer_shadow && !sub.has_part_rules {
                         tree.descendants(tree.document())
                     } else {
@@ -958,6 +917,7 @@ impl DomTree {
                 probe_rule_subset(
                     tree,
                     cache_index,
+                    sub_cache,
                     rules,
                     zone_ids,
                     isolate_outer_shadow,
@@ -1124,6 +1084,7 @@ impl DomTree {
             }
             let routed = route_affected_rules(
                 &cache_index.rules,
+                &cache_index.deps,
                 &dirty,
                 &affected,
                 &fired_subj,
@@ -1234,9 +1195,11 @@ impl DomTree {
                     dirty.parent_zones.len(),
                 );
             }
+            let sub_cache = &mut cache.sub_buckets_cache;
             reprobe_rules(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &wide,
                 true,
@@ -1250,6 +1213,7 @@ impl DomTree {
                 reprobe_rules(
                     self,
                     cache_index,
+                    sub_cache,
                     &mut sets,
                     rules,
                     false,
@@ -1263,6 +1227,7 @@ impl DomTree {
             reprobe_rules(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &elem,
                 false,
@@ -1275,6 +1240,7 @@ impl DomTree {
             reprobe_rules(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &subtree,
                 false,
@@ -1287,6 +1253,7 @@ impl DomTree {
             reprobe_rules(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &parent,
                 false,
@@ -1299,6 +1266,7 @@ impl DomTree {
             reprobe_rules(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &parent_sub,
                 false,
@@ -1413,7 +1381,7 @@ impl DomTree {
                 Some(&i) => {
                     let rule = old.index.rules[i].clone();
                     let deps = rule.extract_deps();
-                    dep_builder.push(ri, deps, rule.dep_flags);
+                    dep_builder.push(ri, deps, &rule);
                     compiled.push(rule);
                 }
                 None => {
@@ -1424,7 +1392,7 @@ impl DomTree {
                     } else {
                         compile_rule(sel)
                     };
-                    dep_builder.push(ri, deps, rule.dep_flags);
+                    dep_builder.push(ri, deps, &rule);
                     compiled.push(rule);
                 }
             }
@@ -1494,6 +1462,7 @@ impl DomTree {
                 pseudo_hits,
             }),
             index: Arc::new(index),
+            sub_buckets_cache: SubBucketsCache::default(),
         }
     }
 }
@@ -1519,6 +1488,9 @@ pub(crate) struct MatchCacheBox {
     /// drops its handle before the next sync (the style run's shape), the
     /// sync moves the sets in place instead of copying the whole hit map.
     sets: Arc<RuleMatchSets>,
+    /// Small MRU cache of compiled [`SubBuckets`] for repeated scoped/wide
+    /// subset re-probes on immutable `index`.
+    pub(super) sub_buckets_cache: SubBucketsCache,
 }
 
 impl MatchCacheBox {

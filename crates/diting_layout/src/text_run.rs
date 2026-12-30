@@ -3,7 +3,10 @@
 //! Callers still see these names on the crate root. This module names the
 //! DOM, text, and float helpers it measures with.
 
+#[cfg(test)]
 use std::collections::HashMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(test)]
 use diting_css::TextTransform;
@@ -212,6 +215,18 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
     id: NodeId,
     styles: &S,
 ) -> bool {
+    let view = tree.read_view();
+    let has_shadows = view.has_shadow_roots();
+    blockifies_for_block_child_view(&view, tree, has_shadows, id, styles)
+}
+
+pub(crate) fn blockifies_for_block_child_view<S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
+    tree: &DomTree,
+    has_shadows: bool,
+    id: NodeId,
+    styles: &S,
+) -> bool {
     const MAX_BLOCKIFY_DEPTH: usize = 256;
     const MAX_BLOCKIFY_VISITED: usize = 4096;
     if styles.get_style(&id).and_then(|s| s.display) != Some(CssDisplay::Inline) {
@@ -222,8 +237,6 @@ pub(crate) fn blockifies_for_block_child<S: StyleLookup>(
     // `<span>`/`<a>`/`<label>`, even when shadow roots exist elsewhere in the
     // document or iframe).
     {
-        let view = tree.read_view();
-        let has_shadows = view.has_shadow_roots();
         let mut need_composed = false;
         let root_container = if has_shadows {
             view.shadow_root(id).unwrap_or(id)
@@ -385,7 +398,7 @@ pub(crate) fn fix_flex_basis_carry<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     parent: &ComputedStyle,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     children: &[diting_taffy::tree::NodeId],
 ) {
     if parent.display != Some(CssDisplay::Flex) {
@@ -1032,7 +1045,7 @@ pub(crate) fn is_alignment_promote(s: &Style, css: &ComputedStyle) -> bool {
 /// gives them under text-align.
 pub(crate) fn stretch_block_children_in_aligned_parent<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &S,
     children: &[diting_taffy::tree::NodeId],
     vert_rl: bool,
@@ -1072,60 +1085,49 @@ pub(crate) fn stretch_block_children_in_aligned_parent<S: StyleLookup>(
 pub(crate) fn collapse_adjacent_sibling_margins<S: StyleLookup>(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     direct: &[diting_taffy::tree::NodeId],
 ) {
     let px = |v: Option<diting_css::Length>| match v {
         Some(diting_css::Length::Px(px)) => Some(px),
         _ => None,
     };
-    for pair in direct.windows(2) {
-        let (prev, next) = (pair[0], pair[1]);
-        let (Some(&dprev), Some(&dnext)) = (node_map.get(&prev), node_map.get(&next)) else {
-            continue; // run wrapper / synthetic node — not an element pair
-        };
-        let (Some(sp), Some(sn)) = (styles.get_style(&dprev), styles.get_style(&dnext)) else {
-            continue;
-        };
-        // Both in-flow block-level: flex/grid containers, floats, and
-        // positioned boxes never collapse (CSS §8.3.1).
-        if !matches!(sp.display, Some(CssDisplay::Block) | None)
-            || !matches!(sn.display, Some(CssDisplay::Block) | None)
-        {
-            continue;
-        }
-        let out_of_flow = |s: &ComputedStyle| {
-            matches!(
+    let is_inflow_block = |s: &ComputedStyle| {
+        matches!(s.display, Some(CssDisplay::Block) | None)
+            && !matches!(
                 s.position,
                 Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
             )
-        };
-        if out_of_flow(sp) || out_of_flow(sn) || sp.float_side.is_some() || sn.float_side.is_some()
+            && s.float_side.is_none()
+    };
+    let mut prev = direct[0];
+    let mut prev_style = node_map
+        .get(&prev)
+        .and_then(|d| styles.get_style(d))
+        .filter(|s| is_inflow_block(s));
+    for &next in &direct[1..] {
+        let next_style = node_map
+            .get(&next)
+            .and_then(|d| styles.get_style(d))
+            .filter(|s| is_inflow_block(s));
+        if let (Some(sp), Some(sn)) = (prev_style, next_style)
+            && let (Some(mp), Some(mn)) = (px(sp.margin.bottom), px(sn.margin.top))
+            && (mp != 0.0 || mn != 0.0)
         {
-            continue;
+            let separated = (sp.border_style.is_some() && side_px(sp.border_width.bottom) > 0.0)
+                || side_px(sp.padding.bottom) > 0.0
+                || (sn.border_style.is_some() && side_px(sn.border_width.top) > 0.0)
+                || side_px(sn.padding.top) > 0.0;
+            let gap = if separated { mp + mn } else { mp.max(mn) };
+            let _ = taffy_tree.with_style_mut(prev, |prev_s| {
+                prev_s.margin.bottom = diting_taffy::style::LengthPercentageAuto::length(0.0);
+            });
+            let _ = taffy_tree.with_style_mut(next, |next_s| {
+                next_s.margin.top = diting_taffy::style::LengthPercentageAuto::length(gap);
+            });
         }
-        let (Some(mp), Some(mn)) = (px(sp.margin.bottom), px(sn.margin.top)) else {
-            continue; // % margins: keep the summed gap (approximation above)
-        };
-        if mp == 0.0 && mn == 0.0 {
-            continue;
-        }
-        // Border/padding on the touching edges separates the boxes: the
-        // margins stop adjoining and SUM instead of collapsing to max
-        // (CSS §8.3.1). Either way the pair is re-encoded as
-        // [prev.bottom=0 | next.top=gap] — see the doc comment for why
-        // both engine regimes land on `gap`.
-        let separated = (sp.border_style.is_some() && side_px(sp.border_width.bottom) > 0.0)
-            || side_px(sp.padding.bottom) > 0.0
-            || (sn.border_style.is_some() && side_px(sn.border_width.top) > 0.0)
-            || side_px(sn.padding.top) > 0.0;
-        let gap = if separated { mp + mn } else { mp.max(mn) };
-        let _ = taffy_tree.with_style_mut(prev, |prev_style| {
-            prev_style.margin.bottom = diting_taffy::style::LengthPercentageAuto::length(0.0);
-        });
-        let _ = taffy_tree.with_style_mut(next, |next_style| {
-            next_style.margin.top = diting_taffy::style::LengthPercentageAuto::length(gap);
-        });
+        prev = next;
+        prev_style = next_style;
     }
 }
 
@@ -1510,7 +1512,7 @@ pub(crate) fn empty_inline_anchor<S: StyleLookup>(
 /// `<span style="white-space: normal">` retains its wrapping behavior.
 pub(crate) fn unwrap_inline_run_wrappers(
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     nodes: Vec<diting_taffy::tree::NodeId>,
     enclosing_nowrap: bool,
 ) -> Vec<diting_taffy::tree::NodeId> {

@@ -27,7 +27,9 @@ fn alloc_node_inner(dest: &mut DomTreeInner, data: NodeData, saw_id: &mut bool) 
     } else {
         let idx = dest.nodes.len() as u32;
         dest.nodes.push(None);
-        dest.generations.push(0);
+        if dest.generations.len() <= idx as usize {
+            dest.generations.resize(idx as usize + 1, 0);
+        }
         dest.attr_revs.push(0);
         idx
     };

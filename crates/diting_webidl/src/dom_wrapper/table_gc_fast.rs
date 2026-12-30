@@ -315,11 +315,12 @@ pub(super) fn has_live_in_subtree_fast(
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
     let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
     let mut next_sub_root = Some(root_id);
+    let mut found_live = false;
 
     while let Some(sub_root) = next_sub_root {
         steps += 1;
         if steps > cap {
-            return false;
+            return found_live;
         }
         let sr_raw = sub_root.raw();
         let sr_n = sr_raw as i32;
@@ -327,18 +328,27 @@ pub(super) fn has_live_in_subtree_fast(
         let sr_w = sr_idx >> 6;
         if sr_w < live_words && (t.live_bits[sr_w] & (1u64 << (sr_idx & 63))) != 0 {
             if t.check_dense_slot(sr_idx, sr_n, arm_survivors) {
-                return true;
+                if !arm_survivors {
+                    return true;
+                }
+                found_live = true;
             }
         } else if has_overflow
             && sr_idx >= DENSE_SLOT_CAP
             && t.is_live_or_arm_overflow(sr_n, arm_survivors)
         {
-            return true;
+            if !arm_survivors {
+                return true;
+            }
+            found_live = true;
         }
-        if pinned.is_some_and(|p| p.contains(&sr_n)) {
-            return true;
+        if !found_live && pinned.is_some_and(|p| p.contains(&sr_n)) {
+            if !arm_survivors {
+                return true;
+            }
+            found_live = true;
         }
-        if let Some(ref mut out) = visited_out {
+        if !found_live && let Some(ref mut out) = visited_out {
             out.push(sr_n);
         }
         if let Some(sr_node) = view.get(sub_root) {
@@ -364,7 +374,7 @@ pub(super) fn has_live_in_subtree_fast(
                 loop {
                     steps += 1;
                     if steps > cap {
-                        return false;
+                        return found_live;
                     }
                     let raw_u = cur.raw();
                     let n = raw_u as i32;
@@ -372,18 +382,27 @@ pub(super) fn has_live_in_subtree_fast(
                     let w = idx >> 6;
                     if w < live_words && (t.live_bits[w] & (1u64 << (idx & 63))) != 0 {
                         if t.check_dense_slot(idx, n, arm_survivors) {
-                            return true;
+                            if !arm_survivors {
+                                return true;
+                            }
+                            found_live = true;
                         }
                     } else if has_overflow
                         && idx >= DENSE_SLOT_CAP
                         && t.is_live_or_arm_overflow(n, arm_survivors)
                     {
-                        return true;
+                        if !arm_survivors {
+                            return true;
+                        }
+                        found_live = true;
                     }
-                    if pinned.is_some_and(|p| p.contains(&n)) {
-                        return true;
+                    if !found_live && pinned.is_some_and(|p| p.contains(&n)) {
+                        if !arm_survivors {
+                            return true;
+                        }
+                        found_live = true;
                     }
-                    if let Some(ref mut out) = visited_out {
+                    if !found_live && let Some(ref mut out) = visited_out {
                         out.push(n);
                     }
                     if let Some(cn) = view.get(cur) {
@@ -438,7 +457,7 @@ pub(super) fn has_live_in_subtree_fast(
         }
         next_sub_root = extra_roots.pop();
     }
-    false
+    found_live
 }
 
 /// Specialized plain-subtree demotion & synchronous leaf/unwrapped reclamation

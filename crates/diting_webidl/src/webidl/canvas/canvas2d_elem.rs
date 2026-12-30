@@ -16,7 +16,7 @@ use super::canvas2d_text::{
 use super::webgl_ext::{PRIV_GL_ATTRS, PRIV_GL_CANVAS};
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn, make_native_fn_fast};
 use crate::webidl::media::audio_nodes::def_acc_on;
 use crate::webidl::media::webrtc_media::lift_slot;
 
@@ -129,47 +129,79 @@ webidl_cb!(fn cb_c2d_parse_color(scope, args, mut rv) {
     rv.set(arr.into());
 });
 
+pub(super) fn set_c2d_font_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    v: Local<'_, v8::Value>,
+) {
+    let c2d_id = super::canvas2d_raster::c2d_id_of(scope, this);
+    if c2d_id.is_none() && !super::canvas_api::check_ctx_receiver(scope, this) {
+        return;
+    }
+    let raw_opt = if let Ok(vs) = Local::<v8::String>::try_from(v) {
+        let mut buf = [0u8; 64];
+        if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, vs, &mut buf) {
+            if let Some(id) = c2d_id
+                && super::canvas2d_raster::try_fast_set_font_from_lru(id, ascii)
+            {
+                return;
+            }
+            Some(ascii.to_string())
+        } else {
+            let s = vs.to_rust_string_lossy(scope);
+            if let Some(id) = c2d_id
+                && super::canvas2d_raster::try_fast_set_font_from_lru(id, &s)
+            {
+                return;
+            }
+            Some(s)
+        }
+    } else {
+        None
+    };
+    if let Some(sp) =
+        call_global(scope, global, "_ditingParseFont", &[v]).filter(|x| !x.is_null_or_undefined())
+    {
+        priv_set(scope, this, PRIV_C2D_FONT, sp);
+        if let (Some(id), Some(sp_obj)) = (c2d_id, as_obj(sp)) {
+            super::canvas2d_text::cache_parsed_font_slot(
+                scope,
+                id,
+                raw_opt.unwrap_or_default(),
+                sp_obj,
+            );
+        } else {
+            super::canvas2d_raster::c2d_invalidate_font(scope, this);
+        }
+    }
+}
+
 webidl_cb!(fn cb_c2d_font_acc(scope, global, args, mut rv) {
     let this = args.this();
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
+        if let Some(id) = super::canvas2d_raster::c2d_id_fast(this)
+            .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this))
+            && let Some(serial_opt) =
+                with_c2d_native(id, |ns| ns.font.as_ref().map(|f| f.serial.clone()))
+        {
+            let s: Local<v8::Value> = match serial_opt {
+                Some(ser) => v8_str(scope, &ser).into(),
+                None => crate::webidl::core::v8_util::istr(scope, b"10px sans-serif").into(),
+            };
+            rv.set(s);
+            return;
+        }
+        if !super::canvas_api::check_ctx_receiver(scope, this) {
+            return;
+        }
         let s = priv_get_obj(scope, this, PRIV_C2D_FONT)
             .and_then(|sp| get_prop(scope, sp, "serial"))
             .unwrap_or_else(|| v8_str(scope, "10px sans-serif").into());
         rv.set(s);
     } else {
-        // set font(v): fast-path repeated identical font strings (Chart.js ticks/labels)
-        let v = args.get(0);
-        let c2d_id = super::canvas2d_raster::c2d_id_of(scope, this);
-        let raw_opt = if v.is_string() {
-            let s = v.to_rust_string_lossy(scope);
-            if let Some(id) = c2d_id
-                && super::canvas2d_raster::with_c2d_native(id, |ns| {
-                    ns.font.as_ref().is_some_and(|f| f.raw_input == s)
-                })
-                .unwrap_or(false)
-            {
-                return;
-            }
-            Some(s)
-        } else {
-            None
-        };
-        if let Some(sp) = call_global(scope, global, "_ditingParseFont", &[v])
-            .filter(|x| !x.is_null_or_undefined())
-        {
-            priv_set(scope, this, PRIV_C2D_FONT, sp);
-            if let (Some(id), Some(sp_obj)) = (c2d_id, as_obj(sp)) {
-                super::canvas2d_text::cache_parsed_font_slot(
-                    scope,
-                    id,
-                    raw_opt.unwrap_or_default(),
-                    sp_obj,
-                );
-            } else {
-                super::canvas2d_raster::c2d_invalidate_font(scope, this);
-            }
-        }
+        set_c2d_font_val(scope, global, this, args.get(0));
     }
 });
 
@@ -184,6 +216,29 @@ webidl_cb!(fn cb_gl_proxy_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
+    let type_arg = args.get(0);
+    // Repeat `canvas.getContext('2d')` fast path (e.g. Perf-Dashboard 42×/iter):
+    // when `_ctx` is already cached and no own data `width`/`height` properties
+    // exist on the canvas wrapper, skip `Object.getOwnPropertyDescriptor` FFI.
+    if let Ok(ts) = Local::<v8::String>::try_from(type_arg) {
+        let mut tbuf = [0u8; 8];
+        if crate::dom_wrapper::v8_str_ascii_fast(scope, ts, &mut tbuf) == Some("2d") {
+            let ctx_k = crate::webidl::core::v8_util::istr(scope, b"_ctx");
+            if let Some(existing) = this
+                .get(scope, ctx_k.into())
+                .filter(|v| !v.is_null_or_undefined())
+            {
+                let wk = crate::webidl::core::v8_util::istr(scope, b"width");
+                let hk = crate::webidl::core::v8_util::istr(scope, b"height");
+                if this.has_own_property(scope, wk.into()) != Some(true)
+                    && this.has_own_property(scope, hk.into()) != Some(true)
+                {
+                    rv.set(existing);
+                    return None;
+                }
+            }
+        }
+    }
 
     // Fold pre-ctx own data `width`/`height` into HTML attribute if `setAttribute` exists
     if get_prop(scope, this, "setAttribute").is_some_and(|v| v.is_function())
@@ -784,8 +839,18 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     ) {
         install_c2d_draw_methods(scope, global, p, true);
 
+        if let Some(f) = make_native_fn_fast(
+            scope,
+            cb_c2d_fill_text,
+            super::canvas2d_fast_api::FAST_C2D_FILL_TEXT.as_slice(),
+            "fillText",
+            3,
+            None,
+        ) {
+            let k = v8_str(scope, "fillText");
+            let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+        }
         for (name, len, cb) in [
-            ("fillText", 3, cb_c2d_fill_text as RawCb),
             ("strokeText", 3, cb_c2d_stroke_text as RawCb),
             ("measureText", 1, cb_c2d_measure_text as RawCb),
             ("_parseColor", 1, cb_c2d_parse_color as RawCb),
@@ -797,12 +862,19 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
             }
         }
 
-        // `font` prototype accessor (`rw:ec`, backed by `_dFontSlots`)
+        // `font` prototype accessor (`rw:ec`, backed by `NativeC2dState` + `PRIV_C2D_FONT`)
         let z = v8::Integer::new(scope, 0);
         let one = v8::Integer::new(scope, 1);
         if let (Some(gf), Some(sf)) = (
             make_native_fn(scope, cb_c2d_font_acc, "get font", 0, Some(z.into())),
-            make_native_fn(scope, cb_c2d_font_acc, "set font", 1, Some(one.into())),
+            make_native_fn_fast(
+                scope,
+                cb_c2d_font_acc,
+                super::canvas2d_fast_api::FAST_C2D_FONT_SET.as_slice(),
+                "set font",
+                1,
+                Some(one.into()),
+            ),
         ) {
             def_acc_on(scope, global, p, "font", gf, Some(sf));
         }

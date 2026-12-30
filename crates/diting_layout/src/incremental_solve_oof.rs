@@ -629,7 +629,7 @@ pub(crate) fn detect_oof_child_toggles(
 /// `icb_kids[1..]` are existing ICB OOFs in composed pre-order).
 pub(crate) fn find_icb_oof_insert_idx(
     tree: &DomTree,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_kids: &[diting_taffy::tree::NodeId],
     d: NodeId,
     root_id: NodeId,
@@ -652,6 +652,13 @@ pub(crate) fn find_icb_oof_insert_idx(
 /// Run local static-position planning/harvest, OOF reparent slot swaps,
 /// subset reparenting, warm-cache Taffy solve, and post-solve static-position
 /// application for `try_incremental_solve`. Returns `Some(ran_local_harvest)`.
+///
+/// When `in_place_oof_shows` is non-empty (every spliced op was a pure
+/// definite-inset `OofHide`/`OofShow` whose containing block supports in-place
+/// OOF positioning) and no local `static_pos` or nested OOF reparenting is
+/// needed, lays out and rounds ONLY the newly shown OOF subtrees via
+/// [`crate::flow_tree::FlowTree::compute_oof_children_in_place_with_block_measure`],
+/// skipping full-tree `re_solve_taffy` and preserving every ancestor cache.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_incremental_taffy_solve(
     tree: &DomTree,
@@ -659,13 +666,18 @@ pub(crate) fn run_incremental_taffy_solve(
     fonts: &crate::text::FontBook,
     solved_mut: &mut SolvedGeometry,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    local_node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    local_node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     reparent_slot_swaps: &[(
         NodeId,
         diting_taffy::tree::NodeId,
         diting_taffy::tree::NodeId,
     )],
     reparent_roots: &[NodeId],
+    in_place_oof_shows: &[(
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+        usize,
+    )],
     icb_node: diting_taffy::tree::NodeId,
     viewport: (f32, f32),
     dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
@@ -675,6 +687,7 @@ pub(crate) fn run_incremental_taffy_solve(
         height: diting_taffy::prelude::AvailableSpace::MaxContent,
     };
     let mut ran_local_harvest = false;
+    let mut in_place_tried_reparent = false;
     let (pre_fl, post_static_entries) = if local_node_map.is_empty() {
         (None, Vec::new())
     } else {
@@ -687,9 +700,66 @@ pub(crate) fn run_incremental_taffy_solve(
             Some(dom_to_taffy),
             icb_node,
         ) {
-            crate::solve_fixup::StaticHarvestPlan::NoneNeeded => (None, Vec::new()),
-            crate::solve_fixup::StaticHarvestPlan::PostSolve(entries) => (None, entries),
+            crate::solve_fixup::StaticHarvestPlan::NoneNeeded => {
+                if !in_place_oof_shows.is_empty() && reparent_slot_swaps.is_empty() {
+                    let did_reparent = crate::solve_fixup::reparent_out_of_flow_subset(
+                        tree,
+                        styles,
+                        &mut solved_mut.taffy_tree,
+                        &solved_mut.node_map,
+                        local_node_map,
+                        Some(dom_to_taffy),
+                        icb_node,
+                        reparent_roots,
+                    );
+                    in_place_tried_reparent = true;
+                    if !did_reparent {
+                        crate::float_lines::reset();
+                        if solved_mut
+                            .taffy_tree
+                            .compute_oof_children_in_place_with_block_measure(
+                                icb_node,
+                                viewport.0,
+                                in_place_oof_shows,
+                                |inputs, id, ctx, style, block| {
+                                    crate::float_lines::measure_node(
+                                        fonts, inputs, id, ctx, style, block,
+                                    )
+                                },
+                            )
+                            .ok()?
+                        {
+                            let delta_fl = crate::float_lines::take_slots();
+                            if !delta_fl.is_empty() {
+                                let fl = Rc::make_mut(&mut solved_mut.float_lines);
+                                for (&t, slots) in delta_fl.iter() {
+                                    fl.insert(t, slots.clone());
+                                }
+                            }
+                            return Some(false);
+                        }
+                    }
+                    // Fallback: an unclaimed OOF bubbled or a nested OOF reparented.
+                    // Mark the affected CB parents dirty so `re_solve_taffy` runs cleanly.
+                    for &(parent_tnid, _, _) in in_place_oof_shows {
+                        let _ = solved_mut.taffy_tree.mark_dirty_node(parent_tnid);
+                        solved_mut.taffy_tree.invalidate_round_subtree(parent_tnid);
+                    }
+                }
+                (None, Vec::new())
+            }
+            crate::solve_fixup::StaticHarvestPlan::PostSolve(entries) => {
+                for &(parent_tnid, _, _) in in_place_oof_shows {
+                    let _ = solved_mut.taffy_tree.mark_dirty_node(parent_tnid);
+                    solved_mut.taffy_tree.invalidate_round_subtree(parent_tnid);
+                }
+                (None, entries)
+            }
             crate::solve_fixup::StaticHarvestPlan::NeedsPreSolve(needs_static) => {
+                for &(parent_tnid, _, _) in in_place_oof_shows {
+                    let _ = solved_mut.taffy_tree.mark_dirty_node(parent_tnid);
+                    solved_mut.taffy_tree.invalidate_round_subtree(parent_tnid);
+                }
                 crate::float_lines::reset();
                 let ran = crate::solve_fixup::harvest_needs_static_into(
                     tree,
@@ -729,7 +799,7 @@ pub(crate) fn run_incremental_taffy_solve(
             super::mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, dirty_taffy);
         }
     }
-    let did_reparent = if !local_node_map.is_empty() {
+    let did_reparent = if !local_node_map.is_empty() && !in_place_tried_reparent {
         crate::solve_fixup::reparent_out_of_flow_subset(
             tree,
             styles,
@@ -741,7 +811,7 @@ pub(crate) fn run_incremental_taffy_solve(
             reparent_roots,
         )
     } else {
-        false
+        in_place_tried_reparent
     };
     let delta_fl = if ran_local_harvest && reparent_slot_swaps.is_empty() && !did_reparent {
         None

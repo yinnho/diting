@@ -26,6 +26,9 @@ use std::cell::UnsafeCell;
 /// Unified native `Event` / `CustomEvent` / `UIEvent` family CppHeap tag.
 pub const TAG_EVENT: u16 = 1;
 
+/// Native `EventTarget` Oilpan listener store (`ListenerStoreCppObj`) tag.
+pub const TAG_EVENT_TARGET_LISTENERS: u16 = 2;
+
 /// Interior-mutable `v8::TracedReference<T>` slot for `cppgc::GarbageCollected`
 /// structs.
 ///
@@ -110,6 +113,26 @@ impl<T: v8::cppgc::GarbageCollected> MemberSlot<T> {
         // `cppgc::Member::operator=` executes Oilpan's write barrier.
         unsafe {
             (*self.inner.get()).set(other);
+        }
+    }
+
+    /// Clear the stored `Member<T>` back to `null` with Oilpan's write barrier.
+    #[inline]
+    pub fn clear(&self, _isolate: &v8::Isolate) {
+        let null_member = v8::cppgc::Member::<T>::empty();
+        // SAFETY: Caller holds `&v8::Isolate` on the isolate thread; C++
+        // `cppgc::Member::operator=(nullptr)` executes Oilpan's write barrier.
+        unsafe {
+            (*self.inner.get()).set(&null_member);
+        }
+    }
+
+    /// Assign `Some(other)` or clear (`None`) with Oilpan's write barrier.
+    #[inline]
+    pub fn set_opt(&self, isolate: &v8::Isolate, other: Option<&impl v8::cppgc::GetRustObj<T>>) {
+        match other {
+            Some(o) => self.set(isolate, o),
+            None => self.clear(isolate),
         }
     }
 
@@ -886,5 +909,209 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, "ok");
+    }
+
+    #[test]
+    fn cppgc_wrap_coexists_with_internal_fields_0_and_1() {
+        // Empirically verify V8 158 `Object::wrap::<TAG_EVENT_TARGET_LISTENERS, _>`
+        // is 100% orthogonal to `InternalField(0)` and `InternalField(1)` aligned
+        // pointers (exact `DomWrapperTable` layout, field counts 2 and 3), across
+        // writes before/after wrap, full GC cycles, `MemberSlot::clear`, and
+        // `SharedIsolate` multi-context teardown.
+        const DOM_PTR_TAG: u16 = 0;
+        let p0: usize = (0b101usize << 45) | (1usize << 44) | (1234usize << 1);
+        let p1: usize = (0b101usize << 45) | (5678usize << 1);
+        let p0_after: usize = (0b101usize << 45) | (1usize << 44) | (4321usize << 1);
+        let p1_after: usize = (0b101usize << 45) | (8765usize << 1);
+
+        for field_count in [2usize, 3usize] {
+            let parent_traces = Arc::new(AtomicUsize::new(0));
+            let parent_drops = Arc::new(AtomicUsize::new(0));
+            let child_drops = Arc::new(AtomicUsize::new(0));
+
+            let shared = SharedIsolate::new();
+            let mut vm = Vm::new_in_shared_isolate(shared.clone());
+
+            vm.with_scope(|scope| {
+                let ot = v8::ObjectTemplate::new(scope);
+                ot.set_internal_field_count(field_count);
+                let obj = ot.new_instance(scope).expect("ObjectTemplate instance");
+                assert!(obj.is_api_wrapper());
+                assert_eq!(obj.internal_field_count(), field_count);
+
+                // Stamp InternalField(0) and InternalField(1) BEFORE Object::wrap.
+                obj.set_aligned_pointer_in_internal_field(
+                    0,
+                    p0 as *const std::ffi::c_void,
+                    DOM_PTR_TAG,
+                );
+                obj.set_aligned_pointer_in_internal_field(
+                    1,
+                    p1 as *const std::ffi::c_void,
+                    DOM_PTR_TAG,
+                );
+
+                // Wrap CppHeap object under TAG_EVENT_TARGET_LISTENERS.
+                let ring = v8::Object::new(scope);
+                let k_back = v8::String::new(scope, "back").unwrap();
+                ring.set(scope, k_back.into(), obj.into());
+                let child_node = ChildNode {
+                    score: Cell::new(321),
+                    extra: TracedSlot::new(scope, ring.into()),
+                    drops: Arc::clone(&child_drops),
+                };
+                let child = alloc(scope, child_node).expect("CppHeap present");
+                let parent_node = ParentNode {
+                    id: Cell::new(777),
+                    peer: TracedSlot::new(scope, ring.into()),
+                    child: MemberSlot::empty(),
+                    traces: Arc::clone(&parent_traces),
+                    drops: Arc::clone(&parent_drops),
+                };
+                let wrapped = alloc_and_wrap::<TAG_EVENT_TARGET_LISTENERS, ParentNode>(
+                    scope,
+                    obj,
+                    parent_node,
+                )
+                .expect("alloc_and_wrap succeeds on internal-field ObjectTemplate");
+                unsafe { wrapped.as_ref() }.child.set(scope, &child);
+
+                // Verify InternalField(0/1) AND unwrap are completely intact!
+                let got_p0 =
+                    unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+                let got_p1 =
+                    unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+                assert_eq!(
+                    got_p0, p0,
+                    "field 0 corrupted by Object::wrap (count={field_count})"
+                );
+                assert_eq!(
+                    got_p1, p1,
+                    "field 1 corrupted by Object::wrap (count={field_count})"
+                );
+                let unwrapped_id = unsafe {
+                    with_unwrapped::<TAG_EVENT_TARGET_LISTENERS, ParentNode, i32>(scope, obj, |n| {
+                        n.id.get()
+                    })
+                };
+                assert_eq!(unwrapped_id, Some(777));
+
+                // Mutate InternalField(0/1) AFTER Object::wrap and re-verify unwrap!
+                obj.set_aligned_pointer_in_internal_field(
+                    0,
+                    p0_after as *const std::ffi::c_void,
+                    DOM_PTR_TAG,
+                );
+                obj.set_aligned_pointer_in_internal_field(
+                    1,
+                    p1_after as *const std::ffi::c_void,
+                    DOM_PTR_TAG,
+                );
+                assert_eq!(
+                    unsafe {
+                        with_unwrapped::<TAG_EVENT_TARGET_LISTENERS, ParentNode, i32>(
+                            scope,
+                            obj,
+                            |n| n.id.get(),
+                        )
+                    },
+                    Some(777),
+                    "Object::wrap corrupted by InternalField(0/1) writes (count={field_count})"
+                );
+
+                // Root `obj` on globalThis across GC cycles.
+                let global = scope.get_current_context().global(scope);
+                let k_obj = v8::String::new(scope, "__coexistObj").unwrap();
+                global.set(scope, k_obj.into(), obj.into());
+
+                // Also create 16 unrooted cyclic objects with both internal fields + CppHeap wrap.
+                for i in 0..16 {
+                    let cyc = ot.new_instance(scope).unwrap();
+                    cyc.set_aligned_pointer_in_internal_field(
+                        0,
+                        p0 as *const std::ffi::c_void,
+                        DOM_PTR_TAG,
+                    );
+                    cyc.set_aligned_pointer_in_internal_field(
+                        1,
+                        p1 as *const std::ffi::c_void,
+                        DOM_PTR_TAG,
+                    );
+                    let back = v8::Object::new(scope);
+                    back.set(scope, k_back.into(), cyc.into());
+                    let cyc_node = ParentNode {
+                        id: Cell::new(i),
+                        peer: TracedSlot::new(scope, back.into()),
+                        child: MemberSlot::empty(),
+                        traces: Arc::clone(&parent_traces),
+                        drops: Arc::clone(&parent_drops),
+                    };
+                    let _ = alloc_and_wrap::<TAG_EVENT_TARGET_LISTENERS, ParentNode>(
+                        scope, cyc, cyc_node,
+                    )
+                    .unwrap();
+                }
+            });
+
+            // Run full GC cycles.
+            for _ in 0..4 {
+                vm.shrink_heap();
+            }
+            assert!(
+                parent_drops.load(Ordering::SeqCst) >= 16,
+                "cyclic wrapped internal-field objects must be collected (count={field_count})"
+            );
+            assert_eq!(
+                child_drops.load(Ordering::SeqCst),
+                0,
+                "live MemberSlot child must survive GC"
+            );
+
+            // Re-check rooted object's InternalField(0/1), unwrap, and test MemberSlot::clear().
+            vm.with_scope(|scope| {
+                let global = scope.get_current_context().global(scope);
+                let k_obj = v8::String::new(scope, "__coexistObj").unwrap();
+                let obj =
+                    v8::Local::<v8::Object>::try_from(global.get(scope, k_obj.into()).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize,
+                    p0_after
+                );
+                assert_eq!(
+                    unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize,
+                    p1_after
+                );
+                let ptr = unsafe { unwrap::<TAG_EVENT_TARGET_LISTENERS, ParentNode>(scope, obj) }
+                    .expect("wrapped survives GC");
+                let node = unsafe { ptr.as_ref() };
+                assert_eq!(node.id.get(), 777);
+                assert_eq!(
+                    unsafe { node.child.get_ptr().map(|c| c.as_ref().score.get()) },
+                    Some(321)
+                );
+                // Clear MemberSlot and verify child drops on next GC while parent stays alive.
+                node.child.clear(scope);
+                assert!(unsafe { node.child.get_ptr() }.is_none());
+            });
+
+            for _ in 0..4 {
+                vm.shrink_heap();
+            }
+            assert_eq!(
+                child_drops.load(Ordering::SeqCst),
+                1,
+                "cleared MemberSlot child must drop on GC"
+            );
+
+            // Unroot parent and verify clean drop.
+            vm.eval_string("globalThis.__coexistObj = null;").unwrap();
+            for _ in 0..4 {
+                vm.shrink_heap();
+            }
+            assert_eq!(parent_drops.load(Ordering::SeqCst), 17);
+            drop(vm);
+            drop(shared);
+        }
     }
 }

@@ -20,7 +20,7 @@ use super::fast_match::{
     STATE_ACTIVE, STATE_FOCUS, STATE_HOVER, WithinWideCache, active_tree_state,
 };
 use super::invalidation::InvalidationSet;
-use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, compact_hit_maps};
+use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, SubBucketsCache, compact_hit_maps};
 use super::{MatchCacheBox, collect_affected_rules, probe_rule_subset, selectors_fingerprint};
 use crate::tree::{DomTree, DomTreeInner, NodeId, WithinMatchCache};
 
@@ -505,6 +505,7 @@ fn emit_wide_rule_diff<F>(
 fn reprobe_wide_rules_within<F>(
     tree: &DomTree,
     cache_index: &RuleIndex,
+    sub_cache: &mut SubBucketsCache,
     wide_cache: &mut Option<WithinWideCache>,
     sets: &mut RuleMatchSets,
     root: NodeId,
@@ -584,6 +585,7 @@ fn reprobe_wide_rules_within<F>(
             probe_rule_subset(
                 tree,
                 cache_index,
+                sub_cache,
                 &bucket_rules,
                 &cands,
                 false,
@@ -689,6 +691,7 @@ fn reprobe_wide_rules_within<F>(
 fn reprobe_rules_within<F>(
     tree: &DomTree,
     cache_index: &RuleIndex,
+    sub_cache: &mut SubBucketsCache,
     sets: &mut RuleMatchSets,
     rules: &[usize],
     zone_seen: &FxHashSet<usize>,
@@ -704,15 +707,21 @@ fn reprobe_rules_within<F>(
     let mut purged_slots: Vec<usize> = Vec::new();
     let rec = emit_scoped;
     if zone_seen.len() <= 16 {
-        let mut zone_sorted: Vec<usize> = zone_seen.iter().copied().collect();
+        let mut stack_buf = [0usize; 16];
+        let mut len = 0usize;
+        for &s in zone_seen {
+            stack_buf[len] = s;
+            len += 1;
+        }
+        let zone_sorted = &mut stack_buf[..len];
         zone_sorted.sort_unstable();
         for r in rules {
             if let Some(v) = sets.hits.get_mut(r) {
-                purge_sorted_small(v, &zone_sorted, rec.then_some(&mut purged_slots));
+                purge_sorted_small(v, zone_sorted, rec.then_some(&mut purged_slots));
             }
             if let Some(s) = sets.pseudo_hits.get_mut(r) {
                 for v in s.iter_mut() {
-                    purge_sorted_small(v, &zone_sorted, rec.then_some(&mut purged_slots));
+                    purge_sorted_small(v, zone_sorted, rec.then_some(&mut purged_slots));
                 }
             }
         }
@@ -747,8 +756,10 @@ fn reprobe_rules_within<F>(
         }
     }
     if emit_scoped && !purged_slots.is_empty() {
-        purged_slots.sort_unstable();
-        purged_slots.dedup();
+        if purged_slots.len() > 1 {
+            purged_slots.sort_unstable();
+            purged_slots.dedup();
+        }
         on_patch(1, rules, &purged_slots, &[]);
     }
     let mut sub_hits = HashMap::new();
@@ -756,6 +767,7 @@ fn reprobe_rules_within<F>(
     probe_rule_subset(
         tree,
         cache_index,
+        sub_cache,
         rules,
         zone_ids,
         false,
@@ -765,14 +777,23 @@ fn reprobe_rules_within<F>(
     if emit_scoped {
         emit_scoped_hit_adds(&sub_hits, &sub_pseudo, on_patch);
     }
-    extend_rule_match_sets(sets, sub_hits, sub_pseudo);
-    for r in rules {
-        if let Some(v) = sets.hits.get_mut(r) {
-            v.sort_unstable_by_key(|&(i, _)| i);
+    for (ri, v) in sub_hits {
+        let dst = sets.hits.entry(ri).or_default();
+        let need_sort = !dst.is_empty();
+        dst.extend(v);
+        if need_sort {
+            dst.sort_unstable_by_key(|&(i, _)| i);
         }
-        if let Some(s) = sets.pseudo_hits.get_mut(r) {
-            for v in s.iter_mut() {
-                v.sort_unstable_by_key(|&(i, _)| i);
+    }
+    for (ri, [a, b]) in sub_pseudo {
+        let dst = sets.pseudo_hits.entry(ri).or_default();
+        for (slot, v) in [a, b].into_iter().enumerate() {
+            if !v.is_empty() {
+                let need_sort = !dst[slot].is_empty();
+                dst[slot].extend(v);
+                if need_sort {
+                    dst[slot].sort_unstable_by_key(|&(i, _)| i);
+                }
             }
         }
     }
@@ -890,6 +911,7 @@ impl DomTree {
                             isolate_outer_shadow: false,
                             index,
                             sets: sets.clone(),
+                            sub_buckets_cache: SubBucketsCache::default(),
                         },
                     }));
                     #[cfg(test)]
@@ -1174,6 +1196,7 @@ impl DomTree {
         let scoped_state = !dirty.state && !dirty.state_nodes.is_empty();
         let routed = route_affected_rules(
             &cached.cache.index.rules,
+            &cached.cache.index.deps,
             &dirty,
             &affected,
             &fired_subj,
@@ -1369,9 +1392,11 @@ impl DomTree {
 
         let live_subtree_count = cached.cached_nodes.len();
         if !no_pass2_work {
+            let sub_cache = &mut cached.cache.sub_buckets_cache;
             reprobe_wide_rules_within(
                 self,
                 cache_index,
+                sub_cache,
                 &mut cached.wide_cache,
                 &mut sets,
                 root,
@@ -1386,6 +1411,7 @@ impl DomTree {
                 reprobe_rules_within(
                     self,
                     cache_index,
+                    sub_cache,
                     &mut sets,
                     rules,
                     seen,
@@ -1397,6 +1423,7 @@ impl DomTree {
             reprobe_rules_within(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &elem,
                 &elem_seen,
@@ -1407,6 +1434,7 @@ impl DomTree {
             reprobe_rules_within(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &subtree,
                 &subtree_seen,
@@ -1417,6 +1445,7 @@ impl DomTree {
             reprobe_rules_within(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &parent,
                 &parent_seen,
@@ -1427,6 +1456,7 @@ impl DomTree {
             reprobe_rules_within(
                 self,
                 cache_index,
+                sub_cache,
                 &mut sets,
                 &parent_sub,
                 &parent_sub_seen,

@@ -2,7 +2,6 @@
 //! dirty filtering, and local style collection helpers for
 //! [`crate::incremental_solve::PersistentLayoutSession`].
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use diting_css::{ComputedStyle, Display as CssDisplay, Overflow, PositionMode};
@@ -567,7 +566,7 @@ pub(crate) fn local_floats_overlap_later_bfc(
     tree: &DomTree,
     styles: &SharedStyleMap,
     taffy_tree: &FlowTree<TextLeaf>,
-    local_node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    local_node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
     root_id: NodeId,
 ) -> bool {

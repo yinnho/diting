@@ -495,6 +495,9 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             19 => {
+                if super::canvas2d_circle::blend::try_fast_save_native(c2d_id) {
+                    return None;
+                }
                 if let Some(st) = this
                     .get_internal_field(scope, 1)
                     .and_then(|d| Local::<v8::Value>::try_from(d).ok())
@@ -505,6 +508,20 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 }
             }
             20 => {
+                if let Some((fill_ch, stroke_ch)) =
+                    super::canvas2d_circle::blend::try_fast_restore_native(c2d_id)
+                {
+                    if fill_ch || stroke_ch {
+                        let undef: Local<v8::Value> = v8::undefined(scope).into();
+                        if fill_ch {
+                            this.set_internal_field(3, undef.into());
+                        }
+                        if stroke_ch {
+                            this.set_internal_field(4, undef.into());
+                        }
+                    }
+                    return None;
+                }
                 if let Some(st) = this
                     .get_internal_field(scope, 1)
                     .and_then(|d| Local::<v8::Value>::try_from(d).ok())

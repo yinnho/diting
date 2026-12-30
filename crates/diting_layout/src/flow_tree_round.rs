@@ -19,6 +19,13 @@ impl<C> FlowTree<C> {
         }
     }
 
+    /// Mark `node` and its ancestors round-dirty (used when an in-place OOF
+    /// solve falls back to a full Taffy pass).
+    #[inline]
+    pub fn invalidate_round_subtree(&mut self, node: NodeId) {
+        self.mark_round_dirty(node);
+    }
+
     #[inline]
     pub(super) fn mark_round_dirty(&mut self, node: NodeId) {
         let mut cur = Some(node);
@@ -46,7 +53,12 @@ impl<C> FlowTree<C> {
         self.round_layout_incremental_inner(node, 0.0, 0.0);
     }
 
-    fn round_layout_incremental_inner(&mut self, node_id: NodeId, parent_x: f32, parent_y: f32) {
+    pub(super) fn round_layout_incremental_inner(
+        &mut self,
+        node_id: NodeId,
+        parent_x: f32,
+        parent_y: f32,
+    ) {
         if let Some(i) = word_index(node_id) {
             let Some(Some(w)) = self.words.get_mut(i) else {
                 return;

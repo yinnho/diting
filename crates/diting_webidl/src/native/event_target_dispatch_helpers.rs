@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use super::event::{S_CANCELABLE, S_PASSIVE, S_PREVENTED};
-use super::event_target::{E_CAPTURE, E_CB, flag, hook_fn, private, remove_entry, s};
+use super::event_target::{hook_fn, private, s};
 use super::event_target_dispatch::{DispatchCtx, EventView};
 use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool, prop_bool};
 use crate::webidl::iframe::iframe_context as ictx;
@@ -49,11 +49,14 @@ pub(super) fn report_listener_exc<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     global: Local<'a, v8::Object>,
     h: Option<Local<'a, v8::Object>>,
+    native_hooks: bool,
     child_win: Option<Local<'a, v8::Object>>,
     exc: Local<'a, v8::Value>,
 ) {
     if let Some(cw) = child_win {
         crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(scope, global, cw, exc);
+    } else if native_hooks {
+        crate::webidl::dom::event_hooks::eh_report_direct(scope, global, exc);
     } else {
         report(scope, h, exc);
     }
@@ -460,17 +463,6 @@ pub(super) fn call_hook_noarg<'a>(
     {
         let u = v8::undefined(scope);
         f.call(scope, u.into(), &[]);
-    }
-}
-
-pub(super) fn remove_entry_by<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    target: Local<'a, v8::Object>,
-    ty: Local<'a, v8::String>,
-    entry: Local<'a, v8::Array>,
-) {
-    if let (Some(cb), cap) = (entry.get_index(scope, E_CB), flag(scope, entry, E_CAPTURE)) {
-        remove_entry(scope, target, ty, cb, cap);
     }
 }
 

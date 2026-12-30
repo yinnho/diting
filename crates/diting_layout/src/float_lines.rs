@@ -338,26 +338,36 @@ pub(crate) fn measure_node(
             atomic,
             ..
         }) => {
-            let pad = super::text_run::shift_pad(
-                *baseline_shift,
-                super::text_run::leaf_descent(fonts, *font_size, *bold),
-            );
-            let shaped = super::text_run::run_tokens(
-                text,
-                *font_size,
-                *bold,
-                fonts,
-                *mono,
-                *word_spacing,
-                *ws,
-                tokens,
-                *small_caps,
-                *han,
-            );
+            let pad = if *baseline_shift == 0.0 {
+                0.0
+            } else {
+                let descent = if *baseline_shift > 0.0 {
+                    super::text_run::leaf_descent(fonts, *font_size, *bold)
+                } else {
+                    0.0
+                };
+                super::text_run::shift_pad(*baseline_shift, descent)
+            };
+            if tokens.borrow().is_none() {
+                let built = text::cached_run_tokens(
+                    text,
+                    *font_size,
+                    *bold,
+                    fonts,
+                    *mono,
+                    *word_spacing,
+                    *ws,
+                    *small_caps,
+                    *han,
+                );
+                *tokens.borrow_mut() = Some(built);
+            }
+            let guard = tokens.borrow();
+            let shaped = guard.as_deref().expect("populated above");
             if let Some(b) = block.as_deref()
                 && let Some(out) = measure(
                     id,
-                    &shaped,
+                    shaped,
                     *line_height,
                     pad,
                     &inputs,
@@ -370,14 +380,7 @@ pub(crate) fn measure_node(
             {
                 return out;
             }
-            super::text_run::measure_text_leaf(
-                &shaped,
-                *line_height,
-                pad,
-                &inputs,
-                *ws,
-                *line_clamp,
-            )
+            super::text_run::measure_text_leaf(shaped, *line_height, pad, &inputs, *ws, *line_clamp)
         }
         // Word leaves keep their style-driven sizing.
         _ => diting_taffy::compute_leaf_layout(

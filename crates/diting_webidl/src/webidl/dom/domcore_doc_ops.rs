@@ -933,11 +933,6 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
     } else {
         crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc)
     };
-    let win_opt = if is_main_doc {
-        None
-    } else {
-        prop_obj(scope, this_doc, "_win")
-    };
 
     // Single-borrow zero-eager-wrap fast path for non-ShadowRoot DocumentFragments
     // (e.g. `document.importNode(template.content, true)` in Lit & WebComponents)
@@ -962,6 +957,7 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                         diting_dom::NodeId::new(cn as u32),
                         false,
                         check_is,
+                        true,
                     )
                 } else {
                     Vec::new()
@@ -973,7 +969,14 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
         if target_rid != 0 {
             crate::dom_wrapper::stamp_subtree_creation_realm(scope, cn_nid, target_rid, true);
         }
-        let c = super::dom_wrap_sel::wrap_nid_fast(scope, global, cn_nid);
+        let c = super::domcore_sub::wrap_cloned_frag_or_leaf(
+            scope,
+            global,
+            (!is_main_doc).then_some(this_doc),
+            target_rid,
+            cn_nid,
+            nt,
+        );
         if let Some(co) = as_obj(c) {
             if !is_main_doc {
                 crate::webidl::core::v8_util::owner_doc_set(
@@ -983,33 +986,39 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                     this_doc.into(),
                 );
             }
-            if target_rid == 0
-                && let Some(win) = win_opt
-            {
-                let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(
-                    scope, global,
-                )
-                .unwrap_or(global);
-                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
-                    scope, top_g, win, co,
-                );
-            }
-            if !ce_nids.is_empty()
-                && (is_main_doc
-                    || get_prop(scope, this_doc, "_customElementRegistry")
-                        .is_some_and(|v| v.is_object() && !v.is_null()))
-            {
-                super::custom_elements_core::upgrade_ce_nids_direct(
-                    scope,
-                    global,
-                    &ce_nids,
-                    is_main_doc,
-                );
+            if !ce_nids.is_empty() {
+                let reg_opt = if is_main_doc {
+                    super::custom_elements_core::fast_prop(scope, global, b"customElements")
+                        .and_then(as_obj)
+                } else {
+                    super::custom_elements_core::fast_prop(
+                        scope,
+                        this_doc,
+                        b"_customElementRegistry",
+                    )
+                    .and_then(as_obj)
+                };
+                if reg_opt.is_some() {
+                    super::custom_elements_core::upgrade_ce_nids_direct(
+                        scope,
+                        global,
+                        &ce_nids,
+                        reg_opt,
+                        (!is_main_doc).then_some(this_doc.into()),
+                        true,
+                    );
+                }
             }
             rv.set(c);
             return;
         }
     }
+
+    let win_opt = if is_main_doc {
+        None
+    } else {
+        prop_obj(scope, this_doc, "_win")
+    };
 
     let dv = v8::Boolean::new(scope, deep);
     let Some(c) = call_method(scope, no, "cloneNode", &[dv.into()]) else {
@@ -1108,30 +1117,41 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                     }
                 }
             }
-            if (!same_doc || nt != 1)
-                && super::domcore_scan::ce_ever_fast(scope, global)
-                && (is_main_doc
-                    || get_prop(scope, this_doc, "_customElementRegistry")
-                        .is_some_and(|v| v.is_object() && !v.is_null()))
-            {
-                let check_is = super::custom_elements_core::ce_extends_ever(scope, global);
-                let ce_nids = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                    super::custom_elements_core::ce_collect_candidate_nids_in_dom(
-                        dom,
-                        c,
-                        diting_dom::NodeId::new(c_nid as u32),
-                        true,
-                        check_is,
-                    )
-                })
-                .unwrap_or_default();
-                if !ce_nids.is_empty() {
-                    super::custom_elements_core::upgrade_ce_nids_direct(
+            if (!same_doc || nt != 1) && super::domcore_scan::ce_ever_fast(scope, global) {
+                let reg_opt = if is_main_doc {
+                    super::custom_elements_core::fast_prop(scope, global, b"customElements")
+                        .and_then(as_obj)
+                } else {
+                    super::custom_elements_core::fast_prop(
                         scope,
-                        global,
-                        &ce_nids,
-                        is_main_doc,
-                    );
+                        this_doc,
+                        b"_customElementRegistry",
+                    )
+                    .and_then(as_obj)
+                };
+                if reg_opt.is_some() {
+                    let check_is = super::custom_elements_core::ce_extends_ever(scope, global);
+                    let ce_nids = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+                        super::custom_elements_core::ce_collect_candidate_nids_in_dom(
+                            dom,
+                            c,
+                            diting_dom::NodeId::new(c_nid as u32),
+                            true,
+                            check_is,
+                            false,
+                        )
+                    })
+                    .unwrap_or_default();
+                    if !ce_nids.is_empty() {
+                        super::custom_elements_core::upgrade_ce_nids_direct(
+                            scope,
+                            global,
+                            &ce_nids,
+                            reg_opt,
+                            (!is_main_doc).then_some(this_doc.into()),
+                            false,
+                        );
+                    }
                 }
             }
         } else {

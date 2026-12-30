@@ -45,6 +45,16 @@ static FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 10] = [
     std::sync::atomic::AtomicUsize::new(0),
 ];
 
+#[cfg(test)]
+pub(crate) fn dtl_contains_fast_hits() -> usize {
+    FAST_HIT_COUNTS[4].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_dtl_contains_fast_hits() {
+    FAST_HIT_COUNTS[4].store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[inline(always)]
 fn bump_fast_hit(idx: usize) {
     #[cfg(test)]
@@ -734,6 +744,52 @@ fn dtl_contains_nid_pure(scope: &v8::PinScope<'_, '_>, nid: i32, attr: &str, tok
     .unwrap_or(false)
 }
 
+#[inline(never)]
+fn fast_dtl_contains_slow(
+    recv: Local<v8::Value>,
+    bytes: &[u8],
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) -> bool {
+    let mut stack = [0u8; 256];
+    let mut heap = Vec::new();
+    let stable = copy_one_byte_off_heap(bytes, &mut stack, &mut heap);
+    let tok_s = decode_one_byte_cow(stable);
+    v8::callback_scope!(unsafe scope, opts);
+    let Ok(recv_obj) = Local::<v8::Object>::try_from(recv) else {
+        throw_type_pure(scope, "Illegal invocation");
+        return false;
+    };
+    let Some((meta, _raw)) =
+        super::super::dom_tokens_life::resolve_dtl_meta_and_raw(scope, recv_obj)
+    else {
+        throw_type_pure(scope, "Illegal invocation");
+        return false;
+    };
+    if tok_s.is_empty() || tok_s.bytes().any(is_html_space) {
+        return false;
+    }
+    let Some(nid) = meta.owner_nid else {
+        return false;
+    };
+    if meta.is_class_attr {
+        return with_fast_dom_tree(scope, |d| {
+            super::super::dom_tokens_life::dtl_raw_attr_contains(d.0, nid, "class", &tok_s)
+        })
+        .unwrap_or(false);
+    }
+    let Some(h) = meta.handle else {
+        return false;
+    };
+    let Some(attr) = super::super::dom_tokens_life::with_dtl(scope, h, |s| s.attr.clone()) else {
+        throw_type_pure(scope, "Illegal invocation");
+        return false;
+    };
+    with_fast_dom_tree(scope, |d| {
+        super::super::dom_tokens_life::dtl_raw_attr_contains(d.0, nid, &attr, &tok_s)
+    })
+    .unwrap_or(false)
+}
+
 unsafe extern "C" fn fast_dtl_contains(
     recv: Local<v8::Value>,
     tok: *const v8::fast_api::FastApiOneByteString,
@@ -742,31 +798,28 @@ unsafe extern "C" fn fast_dtl_contains(
     bump_fast_hit(4);
     diting_runtime::op_reg::guard_v8_boundary(false, || {
         let (bytes, opts) = unsafe { ((&*tok).as_bytes(), &*options) };
-        let mut stack = [0u8; 256];
-        let mut heap = Vec::new();
-        let stable = copy_one_byte_off_heap(bytes, &mut stack, &mut heap);
-        let tok_s = decode_one_byte_cow(stable);
-        v8::callback_scope!(unsafe scope, opts);
-        let Ok(recv_obj) = Local::<v8::Object>::try_from(recv) else {
-            throw_type_pure(scope, "Illegal invocation");
-            return false;
-        };
-        let Some((h, el)) = super::super::dom_tokens_life::dtl_resolve(scope, recv_obj) else {
-            throw_type_pure(scope, "Illegal invocation");
-            return false;
-        };
-        let Some(attr) = super::super::dom_tokens_life::with_dtl(scope, h, |s| s.attr.clone())
-        else {
-            throw_type_pure(scope, "Illegal invocation");
-            return false;
-        };
-        if tok_s.is_empty() || tok_s.bytes().any(is_html_space) {
-            return false;
+        // fast-path: non-packed / proxy / non-class / non-ASCII falls back to `fast_dtl_contains_slow`.
+        if let Ok(recv_obj) = Local::<v8::Object>::try_from(recv)
+            && let Some(meta) = super::super::dom_tokens_life::read_dtl_meta_fast(recv_obj)
+            && bytes.is_ascii()
+        {
+            if bytes.is_empty() || bytes.iter().any(|&b| is_html_space(b)) {
+                return false;
+            }
+            if meta.is_class_attr
+                && let Some(nid) = meta.owner_nid
+            {
+                // SAFETY: checked `bytes.is_ascii()` above.
+                let tok_s = unsafe { std::str::from_utf8_unchecked(bytes) };
+                let isolate = unsafe { opts.isolate_unchecked() };
+                if let Some(hit) = with_fast_dom_tree_iso(isolate, |d| {
+                    super::super::dom_tokens_life::dtl_raw_attr_contains(d.0, nid, "class", tok_s)
+                }) {
+                    return hit;
+                }
+            }
         }
-        let Some(nid) = super::super::dom_tokens_life::dtl_elem_nid(scope, el) else {
-            return false;
-        };
-        dtl_contains_nid_pure(scope, nid, &attr, &tok_s)
+        fast_dtl_contains_slow(recv, bytes, opts)
     })
 }
 
@@ -785,11 +838,19 @@ webidl_cb!(fn cb_dtl_contains_native(scope, args, mut rv) {
     ) {
         return;
     }
-    let Some((h, el)) = super::super::dom_tokens_life::dtl_resolve(scope, args.this()) else {
+    let Some((meta, raw)) =
+        super::super::dom_tokens_life::resolve_dtl_meta_and_raw(scope, args.this())
+    else {
         throw_type_pure(scope, "Illegal invocation");
         return;
     };
-    let Some(attr) = super::super::dom_tokens_life::with_dtl(scope, h, |s| s.attr.clone()) else {
+    let attr: Cow<'static, str> = if meta.is_class_attr {
+        Cow::Borrowed("class")
+    } else if let Some(h) = meta.handle
+        && let Some(a) = super::super::dom_tokens_life::with_dtl(scope, h, |s| s.attr.clone())
+    {
+        Cow::Owned(a)
+    } else {
         throw_type_pure(scope, "Illegal invocation");
         return;
     };
@@ -810,17 +871,21 @@ webidl_cb!(fn cb_dtl_contains_native(scope, args, mut rv) {
         rv.set_bool(false);
         return;
     }
-    if let Some(nid) = super::super::dom_tokens_life::dtl_elem_nid(scope, el) {
+    if let Some(nid) = meta.owner_nid {
         rv.set_bool(dtl_contains_nid_pure(scope, nid, &attr, &tok));
         return;
     }
+    let Some(el) = super::super::dom_tokens_life::read_dtl_owner_fast(scope, raw) else {
+        rv.set_bool(false);
+        return;
+    };
     let attr_v = v8_str(scope, &attr);
-    let raw = call_method(scope, el, "getAttribute", &[attr_v.into()])
+    let raw_s = call_method(scope, el, "getAttribute", &[attr_v.into()])
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    rv.set_bool(raw_attr_contains_token(&raw, &tok));
+    rv.set_bool(raw_attr_contains_token(&raw_s, &tok));
 });
 
 // ---------------------------------------------------------------------------

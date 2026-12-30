@@ -14,8 +14,6 @@
 //! enter its OWN record — paint applies that later, and the static
 //! position is the pre-transform placement.
 
-use std::collections::HashMap;
-
 use rustc_hash::FxHashMap;
 
 use diting_taffy::style::Position;
@@ -41,7 +39,7 @@ const MAX_ABS_RECT_DEPTH: usize = 256;
 pub(crate) fn collect<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
     cb: (f32, f32),
@@ -54,7 +52,7 @@ pub(crate) fn collect<S: StyleLookup>(
 fn collect_depth<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
     cb: (f32, f32),

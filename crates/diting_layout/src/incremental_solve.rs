@@ -19,7 +19,7 @@
 #[path = "incremental_solve_ext.rs"]
 mod ext;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -949,13 +949,23 @@ impl PersistentLayoutSession {
             reparent_roots.extend(new_icb_oofs.iter().copied());
         }
 
-        let all_oof_hide = !plans.is_empty()
+        let all_oof_ops = !plans.is_empty()
             && reparent_slot_swaps.is_empty()
             && removed_reparented_oofs.is_empty()
             && new_icb_oofs.is_empty()
             && plans
                 .iter()
+                .all(|p| matches!(p, SplicePlan::OofHide { .. } | SplicePlan::OofShow { .. }));
+        let all_oof_hide = all_oof_ops
+            && plans
+                .iter()
                 .all(|p| matches!(p, SplicePlan::OofHide { .. }));
+        let mut in_place_oof_ok = all_oof_ops;
+        let mut in_place_oof_shows: Vec<(
+            diting_taffy::tree::NodeId,
+            diting_taffy::tree::NodeId,
+            usize,
+        )> = Vec::new();
 
         // Execute splices into the persistent `FlowTree` (with slot recycling!).
         let solved_mut = self.solved.as_mut().expect("checked Some");
@@ -963,10 +973,11 @@ impl PersistentLayoutSession {
         let mut new_tnids: Vec<(diting_taffy::tree::NodeId, diting_taffy::prelude::Layout)> =
             Vec::with_capacity(plans.len());
         let mut any_size_changed = false;
-        let mut local_node_map: HashMap<diting_taffy::tree::NodeId, NodeId> = HashMap::new();
+        let mut local_node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId> =
+            FxHashMap::default();
         let mut stale_cands: Vec<NodeId> = Vec::new();
         let mut newly_flattened: Vec<NodeId> = Vec::new();
-        let mut affected_wrappers: HashSet<diting_taffy::tree::NodeId> = HashSet::new();
+        let mut affected_wrappers: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
 
         // Purge side-map entries for any pre-existing reparented OOF subtrees
         // BEFORE building/merging fresh subtrees (keeping their Taffy nodes
@@ -1019,7 +1030,13 @@ impl PersistentLayoutSession {
                         solved_mut.static_pos.remove(&dom_k);
                         solved_mut.collapsed_edges.remove(&dom_k);
                     }
-                    solved_mut.taffy_tree.recycle_subtree(old_tnid);
+                    if all_oof_ops {
+                        solved_mut
+                            .taffy_tree
+                            .recycle_oof_subtree_preserving_caches(old_tnid);
+                    } else {
+                        solved_mut.taffy_tree.recycle_subtree(old_tnid);
+                    }
                     mark_taffy_ancestors(&solved_mut.taffy_tree, parent_tnid, &mut dirty_taffy);
                     new_tnids.push((parent_tnid, p_old_layout));
                 }
@@ -1031,11 +1048,12 @@ impl PersistentLayoutSession {
                     subtree_doms,
                 } => {
                     text_src::reset();
-                    let mut sub_node_map: HashMap<diting_taffy::tree::NodeId, NodeId> =
-                        HashMap::new();
-                    let mut sub_flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
-                        HashMap::new();
-                    let mut sub_run_wrappers: HashSet<diting_taffy::tree::NodeId> = HashSet::new();
+                    let mut sub_node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId> =
+                        FxHashMap::default();
+                    let mut sub_flattened: FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
+                        FxHashMap::default();
+                    let mut sub_run_wrappers: FxHashSet<diting_taffy::tree::NodeId> =
+                        FxHashSet::default();
                     let mut sub_table_meta = TableBuildMeta::default();
 
                     let sub_has_floats = subtree_doms
@@ -1072,12 +1090,15 @@ impl PersistentLayoutSession {
                     } else {
                         insert_idx
                     };
-                    if solved_mut
-                        .taffy_tree
-                        .insert_child_at(parent_tnid, live_insert_idx, new_tnid)
-                        .is_err()
-                    {
-                        solved_mut.taffy_tree.recycle_subtree(new_tnid);
+                    if !ext::insert_oof_show_child(
+                        &mut solved_mut.taffy_tree,
+                        parent_tnid,
+                        icb_node,
+                        live_insert_idx,
+                        new_tnid,
+                        &mut in_place_oof_ok,
+                        &mut in_place_oof_shows,
+                    ) {
                         return None;
                     }
                     for dom_k in subtree_doms {
@@ -1124,11 +1145,12 @@ impl PersistentLayoutSession {
                     subtree_doms,
                 } => {
                     text_src::reset();
-                    let mut sub_node_map: HashMap<diting_taffy::tree::NodeId, NodeId> =
-                        HashMap::new();
-                    let mut sub_flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
-                        HashMap::new();
-                    let mut sub_run_wrappers: HashSet<diting_taffy::tree::NodeId> = HashSet::new();
+                    let mut sub_node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId> =
+                        FxHashMap::default();
+                    let mut sub_flattened: FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
+                        FxHashMap::default();
+                    let mut sub_run_wrappers: FxHashSet<diting_taffy::tree::NodeId> =
+                        FxHashSet::default();
                     let mut sub_table_meta = TableBuildMeta::default();
 
                     let sub_has_floats = subtree_doms
@@ -1274,6 +1296,7 @@ impl PersistentLayoutSession {
                 &local_node_map,
                 &reparent_slot_swaps,
                 &reparent_roots,
+                &in_place_oof_shows,
                 icb_node,
                 viewport,
                 &mut dirty_taffy,
@@ -3877,9 +3900,9 @@ mod tests {
         // Verify plan_static_positions takes PostSolve (not NeedsPreSolve) on the whole tree.
         let root_id = tree.query_selector("html").unwrap().unwrap();
         let mut taffy_check = crate::flow_tree::FlowTree::new();
-        let mut nm = HashMap::new();
-        let mut fl = HashMap::new();
-        let mut rw = HashSet::new();
+        let mut nm = FxHashMap::default();
+        let mut fl = FxHashMap::default();
+        let mut rw = FxHashSet::default();
         let mut tm = TableBuildMeta::default();
         let rn = build_element_with_flags(
             &tree,
@@ -4774,5 +4797,405 @@ mod tests {
             Some(3101),
             "remove-canvas1",
         );
+    }
+
+    #[test]
+    fn newssite_oof_in_place_preserves_ancestor_caches_and_matches_cold() {
+        let html = r#"<!DOCTYPE html><html><body style="margin:0">
+            <div class="shell">
+                <div class="flex-cb">
+                    <div class="inflow">Flex Sibling</div>
+                    <div id="dd-flex" class="dd-flex">
+                        <a class="item">Item A</a>
+                        <a class="item">Item B</a>
+                    </div>
+                </div>
+                <div class="block-cb">
+                    <div class="inflow">Block Sibling</div>
+                    <div id="dd-block" class="dd-block">
+                        <span>Block OOF Content</span>
+                    </div>
+                </div>
+                <div class="grid-cb">
+                    <div class="cell">G1</div>
+                    <div class="cell">G2</div>
+                    <div id="dd-grid" class="dd-grid"><span>Grid OOF</span></div>
+                </div>
+                <div id="fixed-toast" class="toast"><span>Fixed Toast</span></div>
+            </div>
+        </body></html>"#;
+        let css = r#"
+            .shell { display: flex; flex-direction: column; width: 600px; padding: 8px; }
+            .flex-cb { position: relative; display: flex; padding: 6px; border: 2px solid #000; }
+            .block-cb { position: relative; display: block; padding: 8px; border: 1px solid #333; margin-top: 10px; }
+            .grid-cb { position: relative; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 4px; border: 2px solid #666; }
+            .dd-flex { position: absolute; top: 100%; left: 4px; width: 160px; display: none; flex-direction: column; z-index: 10; }
+            .dd-flex.open { display: flex; }
+            .dd-block { position: absolute; bottom: 0; right: 10px; display: none; padding: 4px; }
+            .dd-block.open { display: block; }
+            .dd-grid { position: absolute; top: 4px; right: 4px; width: 90px; display: none; }
+            .dd-grid.open { display: block; }
+            .toast { position: fixed; left: 0; bottom: 0; width: 100%; height: 48px; display: none; }
+            .toast.open { display: flex; }
+            .item { height: 22px; }
+        "#;
+        let vp = (800.0, 600.0);
+        let tree = parse_html(html);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(None);
+        crate::with_scrollbars_hidden(true, || {
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(4101),
+                "oof-cold",
+            );
+            let baseline_caches = sess.live_taffy_cache_count();
+            for (id, cls_open, cls_close, label) in [
+                ("dd-flex", "dd-flex open", "dd-flex", "flex"),
+                ("dd-block", "dd-block open", "dd-block", "block"),
+                ("dd-grid", "dd-grid open", "dd-grid", "grid"),
+                ("fixed-toast", "toast open", "toast", "fixed"),
+            ] {
+                let el = tree.get_element_by_id(id).unwrap();
+                tree.set_attribute_noted(el, "class", cls_open);
+                assert_matches_cold(
+                    &mut sess,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(4101),
+                    &format!("oof-open-{label}"),
+                );
+                assert!(sess.last_used_incremental_solve());
+                assert!(
+                    sess.live_taffy_cache_count() >= baseline_caches,
+                    "in-place OOF show ({label}) must preserve ancestor caches"
+                );
+                tree.set_attribute_noted(el, "class", cls_close);
+                assert_matches_cold(
+                    &mut sess,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(4101),
+                    &format!("oof-close-{label}"),
+                );
+                assert!(sess.last_used_incremental_solve());
+                assert_eq!(
+                    sess.live_taffy_cache_count(),
+                    baseline_caches,
+                    "in-place OOF hide ({label}) must preserve exact ancestor cache count"
+                );
+            }
+            // Mixed simultaneous show + hide in one frame.
+            let f = tree.get_element_by_id("dd-flex").unwrap();
+            let b = tree.get_element_by_id("dd-block").unwrap();
+            tree.set_attribute_noted(f, "class", "dd-flex open");
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(4101),
+                "oof-mix-1",
+            );
+            tree.set_attribute_noted(f, "class", "dd-flex");
+            tree.set_attribute_noted(b, "class", "dd-block open");
+            assert_matches_cold(
+                &mut sess,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(4101),
+                "oof-mix-2",
+            );
+            assert!(sess.last_used_incremental_solve());
+        });
+    }
+
+    #[test]
+    #[ignore = "profiling harness for real Speedometer Complex-DOM & NewsSite layout phases"]
+    fn profile_real_complex_dom_and_newssite_layout_phases() {
+        use std::path::Path;
+        use std::time::Instant;
+        let spd = Path::new(
+            "/Users/sophiehe/.gemini/antigravity-cli/brain/e8815681-9feb-4214-8981-e033ad3a1ea1/scratch/Speedometer",
+        );
+        let preact_dir = spd.join("resources/todomvc/architecture-examples/preact-complex/dist");
+        if !preact_dir.exists() {
+            return;
+        }
+        let html = std::fs::read_to_string(preact_dir.join("index.html")).unwrap();
+        let css_app = std::fs::read_to_string(preact_dir.join("app.css")).unwrap();
+        let css_big = std::fs::read_to_string(
+            preact_dir.join("big-dom-with-stacking-context-scrollable.css"),
+        )
+        .unwrap();
+        let mut full_css = String::with_capacity(css_app.len() + css_big.len() + 30000);
+        full_css.push_str(&css_app);
+        full_css.push('\n');
+        full_css.push_str(&css_big);
+        full_css.push('\n');
+        let mut hrest = html.as_str();
+        while let Some(s) = hrest.find("<style>") {
+            let after = &hrest[s + 7..];
+            if let Some(e) = after.find("</style>") {
+                full_css.push_str(&after[..e]);
+                full_css.push('\n');
+                hrest = &after[e + 8..];
+            } else {
+                break;
+            }
+        }
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(&full_css, vp, CssMediaType::Screen, &Default::default());
+        let tree = parse_html(&html);
+        let html_el = tree.query_selector("html").unwrap().unwrap();
+        tree.detach(html_el);
+        tree.set_subdoc_root(html_el, true);
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let mut sess = PersistentLayoutSession::new(Some(html_el));
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(0x5555));
+        let styles = sess.styles();
+
+        crate::with_scrollbars_hidden(true, || {
+            let mut build_us = 0u128;
+            let mut taffy_us = 0u128;
+            let mut fixup_us = 0u128;
+            let mut collect_us = 0u128;
+            let mut total_solve_us = 0u128;
+            let runs = 5u128;
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                let mut taffy_tree = crate::flow_tree::FlowTree::new();
+                let mut node_map =
+                    FxHashMap::with_capacity_and_hasher(styles.len(), Default::default());
+                let mut flattened =
+                    FxHashMap::with_capacity_and_hasher(styles.len() / 4, Default::default());
+                let mut run_wrappers =
+                    FxHashSet::with_capacity_and_hasher(styles.len() / 4, Default::default());
+                let mut table_meta = TableBuildMeta::default();
+                let images = HashMap::new();
+                let page_has_floats = styles.values().any(|s| s.float_side.is_some());
+                let root_node = build_element_with_flags(
+                    &tree,
+                    html_el,
+                    styles,
+                    &images,
+                    &fonts,
+                    &mut taffy_tree,
+                    &mut node_map,
+                    &mut flattened,
+                    &mut run_wrappers,
+                    &mut table_meta,
+                    page_has_floats,
+                )
+                .unwrap();
+                let icb_node = taffy_tree
+                    .new_leaf(diting_taffy::Style {
+                        display: diting_taffy::Display::Block,
+                        size: diting_taffy::Size {
+                            width: diting_taffy::Dimension::length(vp.0),
+                            height: diting_taffy::Dimension::length(vp.1),
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let _ = taffy_tree.add_child(icb_node, root_node);
+                let t1 = Instant::now();
+                let avail = diting_taffy::Size {
+                    width: diting_taffy::AvailableSpace::Definite(vp.0),
+                    height: diting_taffy::AvailableSpace::MaxContent,
+                };
+                crate::solve_fixup::re_solve_taffy(&mut taffy_tree, &fonts, icb_node, avail)
+                    .ok()
+                    .expect("re_solve");
+                let t2 = Instant::now();
+                let (solved, _, _) = layout_solve_rooted_core(
+                    &tree,
+                    styles,
+                    &fonts,
+                    vp.0,
+                    vp.1,
+                    None,
+                    None,
+                    Some(html_el),
+                    Some(&img_cache),
+                    ImageDecodeMode::DimensionsOnly,
+                    true,
+                );
+                let t3 = Instant::now();
+                let mut cache = crate::layout_collect::SubtreeCollectCache::default();
+                let mut rects = FxHashMap::default();
+                let mut order = Vec::new();
+                let mut local_g = FxHashMap::default();
+                let mut dvr = Vec::new();
+                let _ = layout_collect_geometry_incremental_shared(
+                    &tree,
+                    styles,
+                    &fonts,
+                    &solved,
+                    vp.0,
+                    true,
+                    None,
+                    &FxHashSet::default(),
+                    &[],
+                    &[],
+                    None,
+                    None,
+                    &mut cache,
+                    &mut rects,
+                    &mut order,
+                    &mut local_g,
+                    &mut dvr,
+                );
+                let t4 = Instant::now();
+                build_us += (t1 - t0).as_micros();
+                taffy_us += (t2 - t1).as_micros();
+                total_solve_us += (t3 - t2).as_micros();
+                fixup_us += (t3 - t2).as_micros().saturating_sub((t2 - t0).as_micros());
+                collect_us += (t4 - t3).as_micros();
+            }
+            eprintln!(
+                "=== REAL COMPLEX-DOM COLD LAYOUT (avg/{runs}) === build={}us taffy={}us other_solve~={}us full_solve={}us collect={}us TOTAL={}us",
+                build_us / runs,
+                taffy_us / runs,
+                fixup_us / runs,
+                total_solve_us / runs,
+                collect_us / runs,
+                (total_solve_us + collect_us) / runs,
+            );
+        });
+
+        // Also profile REAL NewsSite-Nuxt 150x dropdown toggle (full style + layout, split Show vs Hide!)
+        let nuxt_css_path = spd.join("resources/newssite/news-nuxt/dist/_nuxt/entry.4163a698.css");
+        if nuxt_css_path.exists() {
+            let nuxt_css = std::fs::read_to_string(&nuxt_css_path).unwrap();
+            let (n_rules, n_kf, _) =
+                parse_stylesheet_full(&nuxt_css, vp, CssMediaType::Screen, &Default::default());
+            let mut body_html = String::from(
+                r##"<div id="__nuxt"><div class="_page_1"><header class="_header_1"><nav class="_navbar_1">
+                <input type="checkbox" id="_navbar-toggle_19jec_1" class="_navbar-toggle_1">
+                <label for="_navbar-toggle_19jec_1" class="_navbar-label_19jec_19"><div><span><span></span><span></span><span></span></span></div></label>
+                <div class="_navbar-content_19jec_54"><ul class="_navbar-list_1">
+                <li class="_navbar-item_19jec_69"><a href="#a">World</a></li>
+                <li class="_navbar-item_19jec_69"><a href="#b">Politics</a></li>
+                <li class="_navbar-item_19jec_69"><a href="#c">Business</a></li>
+                <li class="_navbar-item_19jec_69"><a href="#d">Opinion</a></li>
+                <li class="_navbar-item_19jec_69">
+                  <div class="_dropdown_q5jug_1">
+                    <input type="checkbox" id="navbar-dropdown-toggle" class="_dropdown-toggle_q5jug_8">
+                    <label for="navbar-dropdown-toggle" class="_dropdown-label_q5jug_21">More<div><span><span></span><span></span></span></div></label>
+                    <ul class="_dropdown-content_q5jug_58">
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#us">US</a></li>
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#world">World</a></li>
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#tech">Tech</a></li>
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#sci">Science</a></li>
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#art">Arts</a></li>
+                      <li class="_navbar-dropdown-item_19jec_81"><a href="#sport">Sports</a></li>
+                    </ul>
+                  </div>
+                </li></ul></div></nav></header><main class="_page-main_1">"##,
+            );
+            for i in 0..120 {
+                body_html.push_str(&format!(
+                    r##"<article class="_article_1"><div class="_article-header_1"><h2><a href="#a{i}">Headline {i}</a></h2></div><ul class="_article-list_1esiw_153"><li class="_article-list-item_1esiw_161"><span class="text">Body {i}</span></li><li class="_article-list-item_1esiw_161"><span class="text">More {i}</span></li></ul></article>"##
+                ));
+            }
+            body_html.push_str("</main></div></div>");
+            let ntree = parse_html(&format!(
+                "<!DOCTYPE html><html><body>{body_html}</body></html>"
+            ));
+            let nroot = ntree.query_selector("html").unwrap().unwrap();
+            let toggle = ntree
+                .query_selector("#navbar-dropdown-toggle")
+                .unwrap()
+                .unwrap();
+            ntree.detach(nroot);
+            ntree.set_subdoc_root(nroot, true);
+            let mut nsess = PersistentLayoutSession::new(Some(nroot));
+            crate::with_scrollbars_hidden(true, || {
+                nsess.sync_styles(&ntree, &n_rules, &n_kf, None, &[], vp, Some(0x9999));
+                let tc0 = Instant::now();
+                nsess.sync_layout_incremental(
+                    &ntree,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    ImageDecodeMode::DimensionsOnly,
+                );
+                let cold_ly_us = tc0.elapsed().as_micros();
+                let mut checked = false;
+                let (mut st_us, mut show_ly_us, mut hide_ly_us) = (0u128, 0u128, 0u128);
+                let (mut show_n, mut hide_n) = (0u128, 0u128);
+                for step in 0..150 {
+                    checked = !checked;
+                    ntree.with_node_mut(toggle, |n| {
+                        if let diting_dom::tree::NodeData::Element { live_checked, .. } =
+                            &mut n.data
+                        {
+                            *live_checked = Some(checked);
+                        }
+                    });
+                    ntree.note_live_change_for(toggle);
+                    let t0 = Instant::now();
+                    nsess.sync_styles(&ntree, &n_rules, &n_kf, None, &[], vp, Some(0x9999));
+                    let t1 = Instant::now();
+                    nsess.sync_layout_incremental(
+                        &ntree,
+                        &fonts,
+                        vp,
+                        &img_cache,
+                        ImageDecodeMode::DimensionsOnly,
+                    );
+                    let t2 = Instant::now();
+                    assert!(
+                        nsess.last_used_incremental_solve(),
+                        "step {step} fell back to cold!"
+                    );
+                    st_us += (t1 - t0).as_micros();
+                    if checked {
+                        show_ly_us += (t2 - t1).as_micros();
+                        show_n += 1;
+                    } else {
+                        hide_ly_us += (t2 - t1).as_micros();
+                        hide_n += 1;
+                    }
+                }
+                eprintln!(
+                    "=== REAL NEWSSITE-NUXT 150x === cold_ly={}us | 150x st_avg={}us | show_ly_avg={}us ({}x) | hide_ly_avg={}us ({}x) | total_150={}us",
+                    cold_ly_us,
+                    st_us / 150,
+                    show_ly_us / show_n.max(1),
+                    show_n,
+                    hide_ly_us / hide_n.max(1),
+                    hide_n,
+                    st_us + show_ly_us + hide_ly_us,
+                );
+            });
+        }
     }
 }

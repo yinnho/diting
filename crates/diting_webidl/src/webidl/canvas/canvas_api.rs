@@ -54,7 +54,10 @@ webidl_cb!(fn cb_canvas_illegal_ctor(scope, args) {
     );
 });
 
-fn check_ctx_receiver(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
+pub(super) fn check_ctx_receiver(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+) -> bool {
     let global = scope.get_current_context().global(scope);
     if is_instance_of_global(scope, global, this.into(), "CanvasRenderingContext2D")
         || is_instance_of_global(
@@ -375,13 +378,13 @@ webidl_cb!(fn cb_pattern_set_transform(scope, args) {
 #[rustfmt::skip]
 pub(crate) const STATE_ATTRS: &[&str] = &[
     "lang", "direction", "fontKerning", "fontStretch", "fontVariantCaps", "letterSpacing",
-    "textRendering", "wordSpacing", "filter", "imageSmoothingQuality", "shadowColor", "lineCap",
-    "lineJoin", "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY", "shadowBlur",
+    "textRendering", "wordSpacing", "filter", "imageSmoothingQuality", "shadowColor",
+    "imageSmoothingEnabled", "shadowOffsetX", "shadowOffsetY", "shadowBlur",
     "miterLimit", "lineDashOffset",
 ];
 
 pub(crate) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8::Object>) {
-    let str_fields: [(&str, &str); 13] = [
+    let str_fields: [(&str, &str); 11] = [
         ("lang", "inherit"),
         ("direction", "inherit"),
         ("fontKerning", "auto"),
@@ -393,8 +396,6 @@ pub(crate) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8:
         ("filter", "none"),
         ("imageSmoothingQuality", "low"),
         ("shadowColor", "rgba(0, 0, 0, 0)"),
-        ("lineCap", "butt"),
-        ("lineJoin", "miter"),
     ];
     for (k, v) in str_fields {
         let ks = v8::String::new(scope, k).unwrap();
@@ -533,8 +534,6 @@ fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
             "titling-caps",
         ],
         "imageSmoothingQuality" => &["low", "medium", "high"],
-        "lineCap" => &["butt", "round", "square"],
-        "lineJoin" => &["round", "bevel", "miter"],
         "textRendering" => &[
             "auto",
             "optimizeSpeed",
@@ -704,10 +703,10 @@ webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
 // ---------------------------------------------------------------------------
 // Native-mirrored hot style accessors (`fillStyle`, `strokeStyle`,
 // `globalAlpha`, `lineWidth`, `globalCompositeOperation`, `textAlign`,
-// `textBaseline`)
+// `textBaseline`, `lineCap`, `lineJoin`)
 // ---------------------------------------------------------------------------
 
-const HOT_STYLE_ATTRS: [&str; 7] = [
+const HOT_STYLE_ATTRS: [&str; 9] = [
     "fillStyle",
     "strokeStyle",
     "globalAlpha",
@@ -715,10 +714,12 @@ const HOT_STYLE_ATTRS: [&str; 7] = [
     "globalCompositeOperation",
     "textAlign",
     "textBaseline",
+    "lineCap",
+    "lineJoin",
 ];
 
 #[rustfmt::skip]
-const COMPOSITE_OPS: &[&str] = &[
+pub(super) const COMPOSITE_OPS: &[&str] = &[
     "source-over", "source-in", "source-out", "source-atop",
     "destination-over", "destination-in", "destination-out", "destination-atop",
     "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten",
@@ -726,8 +727,8 @@ const COMPOSITE_OPS: &[&str] = &[
     "exclusion", "hue", "saturation", "color", "luminosity",
 ];
 
-const TEXT_ALIGN_VALS: &[&str] = &["start", "end", "left", "right", "center"];
-const TEXT_BASELINE_VALS: &[&str] = &[
+pub(super) const TEXT_ALIGN_VALS: &[&str] = &["start", "end", "left", "right", "center"];
+pub(super) const TEXT_BASELINE_VALS: &[&str] = &[
     "top",
     "hanging",
     "middle",
@@ -735,6 +736,8 @@ const TEXT_BASELINE_VALS: &[&str] = &[
     "ideographic",
     "bottom",
 ];
+pub(super) const LINE_CAP_VALS: &[&str] = &["butt", "round", "square"];
+pub(super) const LINE_JOIN_VALS: &[&str] = &["round", "bevel", "miter"];
 
 #[inline]
 fn get_or_init_style_slot<'s>(
@@ -839,6 +842,16 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
                     .unwrap_or("alphabetic");
                 rv.set(istr(scope, bl.as_bytes()).into());
             }
+            7 => {
+                let lc = super::canvas2d_raster::with_c2d_native(id, |ns| ns.line_cap)
+                    .unwrap_or("butt");
+                rv.set(istr(scope, lc.as_bytes()).into());
+            }
+            8 => {
+                let lj = super::canvas2d_raster::with_c2d_native(id, |ns| ns.line_join)
+                    .unwrap_or("miter");
+                rv.set(istr(scope, lj.as_bytes()).into());
+            }
             _ => {}
         }
         return None;
@@ -862,6 +875,8 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
         4 => rv.set(istr(scope, b"source-over").into()),
         5 => rv.set(istr(scope, b"start").into()),
         6 => rv.set(istr(scope, b"alphabetic").into()),
+        7 => rv.set(istr(scope, b"butt").into()),
+        8 => rv.set(istr(scope, b"miter").into()),
         _ => {}
     }
 });
@@ -951,14 +966,16 @@ pub(super) fn set_hot_style_val(
                     });
                 }
             }
-            4..=6 => {
+            4..=8 => {
                 let Some(s) = v.to_string(scope) else {
                     return;
                 };
                 let allowed = match idx {
                     4 => COMPOSITE_OPS,
                     5 => TEXT_ALIGN_VALS,
-                    _ => TEXT_BASELINE_VALS,
+                    6 => TEXT_BASELINE_VALS,
+                    7 => LINE_CAP_VALS,
+                    _ => LINE_JOIN_VALS,
                 };
                 let mut buf = [0u8; 32];
                 let matched = if let Some(ascii) =
@@ -976,7 +993,9 @@ pub(super) fn set_hot_style_val(
                             ns.global_composite_default = val == "source-over";
                         }
                         5 => ns.text_align = val,
-                        _ => ns.text_baseline = val,
+                        6 => ns.text_baseline = val,
+                        7 => ns.line_cap = val,
+                        _ => ns.line_join = val,
                     });
                 }
             }
@@ -1073,7 +1092,7 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
             this.set_internal_field(5, empty_stack.into());
         }
     }
-    let props: [(&str, Local<v8::Value>); 8] = [
+    let props: [(&str, Local<v8::Value>); 10] = [
         ("fillStyle", istr(scope, b"#000000").into()),
         ("strokeStyle", istr(scope, b"#000000").into()),
         ("lineWidth", v8::Number::new(scope, 1.0).into()),
@@ -1085,6 +1104,8 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
         ("font", istr(scope, b"10px sans-serif").into()),
         ("textAlign", istr(scope, b"start").into()),
         ("textBaseline", istr(scope, b"alphabetic").into()),
+        ("lineCap", istr(scope, b"butt").into()),
+        ("lineJoin", istr(scope, b"miter").into()),
     ];
     for (k, v) in props {
         let ks = v8::String::new(scope, k).unwrap();

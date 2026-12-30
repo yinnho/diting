@@ -3,20 +3,28 @@
 //! The public entry points stay re-exported from the crate root. This
 //! module names the style, image, and text helpers it calls.
 
-use std::collections::{HashMap, HashSet};
+#[path = "replaced_cb.rs"]
+mod cb;
+pub(crate) use cb::{
+    cb_height_definite, cb_width_definite, cb_width_definite_view, pct_height_resolves,
+    pct_height_resolves_view,
+};
+
+use std::collections::HashMap;
 
 use diting_css::{
     AlignMode, ComputedStyle, Display as CssDisplay, FlexDirection as CssFlexDirection,
-    FlexWrapMode, GridTrack, JustifyMode, Length, ObjectFit, ObjectPositionPart, PositionMode,
-    TrackSize,
+    JustifyMode, Length, ObjectFit, ObjectPositionPart, PositionMode,
 };
-use diting_dom::tree::{DomTree, NodeId};
+use diting_dom::tree::{DomReadView, DomTree, NodeId};
 use diting_taffy::prelude::{
     AvailableSpace, Dimension, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
 };
 use diting_taffy::style::{AlignSelf, GridPlacement};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Rect;
+use crate::element_build::TaffyStyleCache;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{self, DecodedImage};
 use crate::solve_fixup::{SolveAborted, StyleLookup, re_solve_taffy};
@@ -244,275 +252,6 @@ pub fn object_paint_rect(
     }
 }
 
-fn is_fixed_px_track(t: &GridTrack) -> bool {
-    match t {
-        GridTrack::Px(_) => true,
-        GridTrack::MinMax {
-            min: TrackSize::Px(a),
-            max: TrackSize::Px(b),
-        } => (a - b).abs() < f32::EPSILON,
-        _ => false,
-    }
-}
-
-fn is_definite_or_fr_track(t: &GridTrack) -> bool {
-    match t {
-        GridTrack::Px(_)
-        | GridTrack::Percent(_)
-        | GridTrack::Fr(_)
-        | GridTrack::Calc { .. }
-        | GridTrack::Math { .. } => true,
-        GridTrack::MinMax { max, .. } => matches!(
-            max,
-            TrackSize::Px(_)
-                | TrackSize::Percent(_)
-                | TrackSize::Fr(_)
-                | TrackSize::Calc { .. }
-                | TrackSize::Math { .. }
-        ),
-        _ => false,
-    }
-}
-
-fn auto_rows_has_fixed_px(spec: Option<&str>) -> bool {
-    let Some(s) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    s.split_whitespace().all(|tok| {
-        tok.strip_suffix("px")
-            .and_then(|n| n.trim().parse::<f32>().ok())
-            .is_some_and(|v| v.is_finite() && v > 0.0)
-    })
-}
-
-/// Whether `id`'s containing block has a definite inline width (not
-/// shrink-to-fit): document root, explicit `px`, normal-flow block chain,
-/// stretched/flexed flex item, or explicit-column grid item.
-pub(super) fn cb_width_definite<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
-    let mut cur = tree.with_node(id, |n| n.parent).flatten();
-    while let Some(nid) = cur {
-        let parent = tree.with_node(nid, |n| n.parent).flatten();
-        if parent.is_none() {
-            return true;
-        }
-        let Some(s) = styles.get_style(&nid) else {
-            return false;
-        };
-        match s.width {
-            Some(Length::Px(_)) => return true,
-            Some(Length::Percent(_)) | Some(Length::Calc { .. }) => {
-                if matches!(
-                    s.position,
-                    Some(PositionMode::Absolute | PositionMode::Fixed)
-                ) {
-                    return true;
-                }
-                cur = parent;
-                continue;
-            }
-            _ => {}
-        }
-        if matches!(
-            s.position,
-            Some(PositionMode::Absolute | PositionMode::Fixed)
-        ) {
-            return s.left.is_some_and(|l| !matches!(l, Length::Auto))
-                && s.right.is_some_and(|l| !matches!(l, Length::Auto));
-        }
-        if s.float_side.is_some()
-            || matches!(
-                s.display,
-                Some(
-                    CssDisplay::Inline
-                        | CssDisplay::InlineBlock
-                        | CssDisplay::Table
-                        | CssDisplay::TableCell
-                )
-            )
-        {
-            return false;
-        }
-        if let Some(pid) = parent
-            && let Some(ps) = styles.get_style(&pid)
-        {
-            match ps.display {
-                Some(CssDisplay::Flex) => {
-                    let col = matches!(
-                        ps.flex_direction,
-                        Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
-                    );
-                    if col {
-                        let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
-                            || (s.align_self.is_none()
-                                && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
-                        let no_auto_hmargin = !matches!(s.margin.left, Some(Length::Auto))
-                            && !matches!(s.margin.right, Some(Length::Auto));
-                        if stretches && no_auto_hmargin {
-                            cur = Some(pid);
-                            continue;
-                        }
-                        return false;
-                    }
-                    let grow = s.flex_grow.unwrap_or(0.0);
-                    let shrink = s.flex_shrink.unwrap_or(1.0);
-                    if matches!(s.flex_basis, Some(Length::Px(_))) && grow == 0.0 && shrink == 0.0 {
-                        return true;
-                    }
-                    if grow > 0.0
-                        || matches!(
-                            s.flex_basis,
-                            Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
-                        )
-                    {
-                        cur = Some(pid);
-                        continue;
-                    }
-                    return false;
-                }
-                Some(CssDisplay::Grid) => {
-                    if let Some(cols) = ps.grid_template_columns.as_deref()
-                        && !cols.is_empty()
-                    {
-                        if cols.iter().all(is_fixed_px_track) {
-                            return true;
-                        }
-                        cur = Some(pid);
-                        continue;
-                    }
-                    if ps
-                        .grid_cols_specified
-                        .as_deref()
-                        .is_some_and(|g| !g.trim().is_empty())
-                    {
-                        cur = Some(pid);
-                        continue;
-                    }
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        cur = parent;
-    }
-    false
-}
-
-/// CSS 2.1 §10.5, CSS Sizing 4 §5.2, CSS Flexbox §9.8 & CSS Grid §11: a
-/// percentage height resolves when the containing block has a definite block
-/// size — explicit `px`, percentage chain reaching a definite ancestor,
-/// `aspect-ratio` + definite width, abspos with both `top` & `bottom`, a
-/// flexed/stretched flex item inside a definite-height flex container, or a
-/// stretched grid item in definite/fr row tracks. The document root counts as
-/// definite (resolving against the viewport).
-pub(super) fn cb_height_definite<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
-    let mut cur = tree.with_node(id, |n| n.parent).flatten();
-    while let Some(nid) = cur {
-        let parent = tree.with_node(nid, |n| n.parent).flatten();
-        if parent.is_none() {
-            return true;
-        }
-        let Some(s) = styles.get_style(&nid) else {
-            return false;
-        };
-        let abspos = matches!(
-            s.position,
-            Some(PositionMode::Absolute | PositionMode::Fixed)
-        );
-        match s.height {
-            Some(Length::Px(_)) => return true,
-            Some(Length::Percent(_)) | Some(Length::Calc { .. }) => {
-                if abspos {
-                    return true;
-                }
-                cur = parent;
-                continue;
-            }
-            _ => {}
-        }
-        if abspos
-            && s.top.is_some_and(|l| !matches!(l, Length::Auto))
-            && s.bottom.is_some_and(|l| !matches!(l, Length::Auto))
-        {
-            return true;
-        }
-        // CSS Sizing 4 §5.2: a definite width paired with a positive
-        // aspect-ratio makes the box's block size definite.
-        if s.aspect_ratio.is_some_and(|ar| ar.is_finite() && ar > 0.0)
-            && (matches!(s.width, Some(Length::Px(_)))
-                || (matches!(s.width, Some(Length::Percent(_) | Length::Calc { .. }))
-                    && cb_width_definite(tree, styles, nid)))
-        {
-            return true;
-        }
-        if !abspos
-            && let Some(pid) = parent
-            && let Some(ps) = styles.get_style(&pid)
-        {
-            match ps.display {
-                Some(CssDisplay::Flex) => {
-                    let col = matches!(
-                        ps.flex_direction,
-                        Some(CssFlexDirection::Column | CssFlexDirection::ColumnReverse)
-                    );
-                    if col {
-                        let grow = s.flex_grow.unwrap_or(0.0);
-                        let shrink = s.flex_shrink.unwrap_or(1.0);
-                        if matches!(s.flex_basis, Some(Length::Px(_)))
-                            && grow == 0.0
-                            && shrink == 0.0
-                        {
-                            return true;
-                        }
-                        if grow > 0.0
-                            || matches!(
-                                s.flex_basis,
-                                Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
-                            )
-                        {
-                            cur = Some(pid);
-                            continue;
-                        }
-                    } else {
-                        let single_line = ps.flex_wrap != Some(FlexWrapMode::Wrap);
-                        let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
-                            || (s.align_self.is_none()
-                                && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
-                        let no_auto_vmargin = !matches!(s.margin.top, Some(Length::Auto))
-                            && !matches!(s.margin.bottom, Some(Length::Auto));
-                        if single_line && stretches && no_auto_vmargin {
-                            cur = Some(pid);
-                            continue;
-                        }
-                    }
-                }
-                Some(CssDisplay::Grid) => {
-                    let stretches = matches!(s.align_self, Some(AlignMode::Stretch))
-                        || (s.align_self.is_none()
-                            && matches!(ps.align_items, None | Some(AlignMode::Stretch)));
-                    if stretches {
-                        if let Some(rows) = ps.grid_template_rows.as_deref()
-                            && !rows.is_empty()
-                        {
-                            if rows.iter().all(is_fixed_px_track) {
-                                return true;
-                            }
-                            if rows.iter().any(is_definite_or_fr_track) {
-                                cur = Some(pid);
-                                continue;
-                            }
-                        } else if auto_rows_has_fixed_px(ps.grid_auto_rows_specified.as_deref()) {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        return false;
-    }
-    false
-}
-
 /// Empty every cached layout in `root`'s subtree (taffy's `mark_dirty`
 /// propagates only to ancestors). The two post-layout repair passes use it
 /// when a fixup touched a float: a repaired float's new collision extent is
@@ -549,29 +288,6 @@ pub(crate) fn taffy_depth(
     d
 }
 
-/// Whether `height: <percent>` on element `id` resolves, or folds to `auto`
-/// per CSS 2.1 §10.5: it resolves when the containing-block chain is definite
-/// (see [`cb_height_definite`]) OR the element is absolutely positioned (the
-/// §10.5 exception — its containing block is the nearest positioned
-/// ancestor's padding box, definite by construction once that ancestor has
-/// laid out).
-pub(crate) fn pct_height_resolves<S: StyleLookup>(tree: &DomTree, styles: &S, id: NodeId) -> bool {
-    let Some(s) = styles.get_style(&id) else {
-        return false;
-    };
-    if !matches!(
-        s.height,
-        Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
-    ) {
-        return false;
-    }
-    let abspos = matches!(
-        s.position,
-        Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
-    );
-    abspos || cb_height_definite(tree, styles, id)
-}
-
 /// Build the taffy leaf for a replaced element. Per-tag natural-size
 /// semantics (batch 7a), mirroring blitz-dom layout/mod.rs:
 ///
@@ -589,8 +305,34 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
     styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     strut_descent: f32,
+) -> Option<diting_taffy::tree::NodeId> {
+    let view = tree.read_view();
+    build_replaced_leaf_view(
+        &view,
+        tree,
+        id,
+        styles,
+        images,
+        taffy_tree,
+        node_map,
+        strut_descent,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_replaced_leaf_view<S: StyleLookup>(
+    view: &DomReadView<'_>,
+    tree: &DomTree,
+    id: NodeId,
+    styles: &S,
+    images: &HashMap<NodeId, DecodedImage>,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    strut_descent: f32,
+    style_cache: Option<&mut TaffyStyleCache>,
 ) -> Option<diting_taffy::tree::NodeId> {
     // #196: replaced elements skip build_element_inner's display gate (they
     // attach from three run-attach sites that call here directly), so a
@@ -611,7 +353,6 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
         }
     };
     let (tag, parent_id, aw, ah, nat_w, nat_h, ratio_transfer) = {
-        let view = tree.read_view();
         let node = view.get(id);
         let parent_id = node.and_then(|n| n.parent);
         let tag_str = node
@@ -690,7 +431,6 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                     .and_then(|n| n.live_value())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string);
-                drop(view);
                 let label = live_label
                     .or_else(|| selected_option_label(tree, id))
                     .unwrap_or_default();
@@ -706,7 +446,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                     22.0
                 };
                 return build_replaced_leaf_finish(
-                    tree,
+                    view,
                     styles,
                     id,
                     parent_id,
@@ -720,6 +460,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                     w,
                     h,
                     false,
+                    style_cache,
                 );
             }
             "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), true),
@@ -735,15 +476,25 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
             }
             "svg" => {
                 let fs = style.font_size.unwrap_or(16.0);
-                let svg_attr = |name: &str| {
-                    node.and_then(|n| n.get_attribute(name))
-                        .map(|v| svg::parse_svg_attr_len(v, fs))
-                        .unwrap_or(svg::SvgAttrLen::Missing)
-                };
-                let (sw, sh) = (svg_attr("width"), svg_attr("height"));
-                let vb = node
-                    .and_then(|n| n.get_attribute("viewBox"))
-                    .and_then(svg::parse_view_box);
+                let (mut raw_w, mut raw_h, mut raw_vb) = (None, None, None);
+                if let Some(attrs) = node.and_then(|n| n.attrs()) {
+                    for a in attrs {
+                        if raw_w.is_none() && a.qualified_name_eq("width") {
+                            raw_w = Some(a.value.as_str());
+                        } else if raw_h.is_none() && a.qualified_name_eq("height") {
+                            raw_h = Some(a.value.as_str());
+                        } else if raw_vb.is_none() && a.qualified_name_eq("viewBox") {
+                            raw_vb = Some(a.value.as_str());
+                        }
+                    }
+                }
+                let sw = raw_w
+                    .map(|v| svg::parse_svg_attr_len(v, fs))
+                    .unwrap_or(svg::SvgAttrLen::Missing);
+                let sh = raw_h
+                    .map(|v| svg::parse_svg_attr_len(v, fs))
+                    .unwrap_or(svg::SvgAttrLen::Missing);
+                let vb = raw_vb.and_then(svg::parse_view_box);
                 let (w, h, rt) = match vb {
                     Some((_, _, vw, vh)) => {
                         let r = vw / vh;
@@ -781,7 +532,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                     },
                 );
                 return build_replaced_leaf_finish(
-                    tree,
+                    view,
                     styles,
                     id,
                     parent_id,
@@ -795,6 +546,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
                     w,
                     h,
                     rt,
+                    style_cache,
                 );
             }
             _ => {
@@ -816,7 +568,7 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
         (static_tag, parent_id, aw, ah, nat_w, nat_h, ratio_transfer)
     };
     build_replaced_leaf_finish(
-        tree,
+        view,
         styles,
         id,
         parent_id,
@@ -830,18 +582,19 @@ pub(crate) fn build_replaced_leaf<S: StyleLookup>(
         nat_w,
         nat_h,
         ratio_transfer,
+        style_cache,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_replaced_leaf_finish<S: StyleLookup>(
-    tree: &DomTree,
+    view: &DomReadView<'_>,
     styles: &S,
     id: NodeId,
     parent_id: Option<NodeId>,
     style: &ComputedStyle,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     strut_descent: f32,
     tag: &str,
     aw: Option<f32>,
@@ -849,6 +602,7 @@ fn build_replaced_leaf_finish<S: StyleLookup>(
     nat_w: f32,
     nat_h: f32,
     ratio_transfer: bool,
+    mut style_cache: Option<&mut TaffyStyleCache>,
 ) -> Option<diting_taffy::tree::NodeId> {
     // #120 zoom: the natural box is a declaration-class size — attrs are
     // presentational hints, decoded image dimensions and the form-control
@@ -1044,10 +798,16 @@ fn build_replaced_leaf_finish<S: StyleLookup>(
             Some(Length::Px(_) | Length::Percent(_) | Length::Calc { .. })
         );
     let pct_h_ok = matches!(style.height, Some(Length::Percent(_) | Length::Calc { .. }))
-        && pct_height_resolves(tree, styles, id);
+        && pct_height_resolves_view(view, styles, id, style_cache.as_deref_mut());
     let css_w_definite = matches!(style.width, Some(Length::Px(_)))
         || (matches!(style.width, Some(Length::Percent(_) | Length::Calc { .. }))
-            && (abspos || cb_width_definite(tree, styles, id)))
+            && (abspos
+                || cb_width_definite_view(
+                    view,
+                    styles,
+                    id,
+                    style_cache.map(|sc| &mut sc.cb_width_cache),
+                )))
         || (parent_is_flex_row && flexed_main);
     let css_h_definite = matches!(style.height, Some(Length::Px(_)))
         || pct_h_ok
@@ -1305,7 +1065,7 @@ pub(crate) fn repair_replaced_sizes<S: StyleLookup>(
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
     candidates_in: &[(diting_taffy::tree::NodeId, NodeId)],
-    run_wrappers: &HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &FxHashSet<diting_taffy::tree::NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
 ) -> Result<bool, SolveAborted> {

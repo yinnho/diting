@@ -1290,7 +1290,9 @@ impl DomTree {
             } else {
                 let idx = inner.nodes.len() as u32;
                 inner.nodes.push(None);
-                inner.generations.push(0);
+                if inner.generations.len() <= idx as usize {
+                    inner.generations.resize(idx as usize + 1, 0);
+                }
                 inner.attr_revs.push(0);
                 super::dirty_bits::ensure_slot(inner, idx as usize);
                 idx

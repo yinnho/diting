@@ -3,7 +3,6 @@
 //! `layout_solve`.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use diting_css::{
     AlignMode, Display as CssDisplay, FlexDirection as CssFlexDirection, JustifyMode, PositionMode,
@@ -193,8 +192,8 @@ pub(crate) fn plan_static_positions<S: StyleLookup>(
     tree: &DomTree,
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    candidates: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    candidates: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_of_ext: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
     icb_node: diting_taffy::tree::NodeId,
 ) -> StaticHarvestPlan {
@@ -339,7 +338,7 @@ fn try_plan_single_post_solve<S: StyleLookup>(
     view: &diting_dom::DomReadView<'_>,
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_of: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     tnid: diting_taffy::tree::NodeId,
@@ -665,7 +664,7 @@ fn flex_static_positions(
 fn apply_flex_grid_align_override<S: StyleLookup>(
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     dom_id: NodeId,
     tnid: diting_taffy::tree::NodeId,
@@ -751,10 +750,10 @@ fn apply_flex_grid_align_override<S: StyleLookup>(
 pub(crate) fn apply_post_solve_static_positions<S: StyleLookup>(
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     entries: &[PostSolveStaticEntry],
-    static_pos: &mut HashMap<NodeId, (f32, f32)>,
+    static_pos: &mut FxHashMap<NodeId, (f32, f32)>,
 ) {
     let mut memo: FxHashMap<diting_taffy::tree::NodeId, AbsNodeState> = FxHashMap::default();
     for e in entries {
@@ -1051,7 +1050,7 @@ pub(crate) fn composed_preorder_cmp(
 /// pre-order walk for large groups.
 pub(crate) fn sort_reparents_fast(
     tree: &DomTree,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     roots: &[NodeId],
     reparents: &mut [(diting_taffy::tree::NodeId, diting_taffy::tree::NodeId)],
 ) {
@@ -1240,7 +1239,7 @@ pub(crate) fn collect_candidate_img_nodes(
     }
 }
 
-/// Stack-buffered child slice for [`render_children_fast`]: avoids heap
+/// Stack-buffered child slice for [`render_children_fast_view`]: avoids heap
 /// allocation for elements with `<= 8` composed children (95%+ of DOM nodes).
 pub(crate) enum SmallChildren {
     Inline { buf: [NodeId; 8], len: u8 },
@@ -1263,67 +1262,71 @@ impl std::ops::Deref for SmallChildren {
 /// skips non-element/non-text nodes (comments, PIs, doctypes), and only falls
 /// back to `render_children` when a `<slot>` or `<noscript>` is present.
 #[inline]
-pub(crate) fn render_children_fast(tree: &DomTree, id: NodeId) -> SmallChildren {
-    let (out, has_special) = {
-        let view = tree.read_view();
-        let container = view.shadow_root(id).unwrap_or(id);
-        let Some(first) = view.get(container).and_then(|n| n.first_child) else {
-            return SmallChildren::Inline {
-                buf: [id; 8],
-                len: 0,
-            };
+pub(crate) fn render_children_fast_view(
+    view: &diting_dom::DomReadView<'_>,
+    tree: &DomTree,
+    has_shadows: bool,
+    id: NodeId,
+) -> SmallChildren {
+    let container = if has_shadows {
+        view.shadow_root(id).unwrap_or(id)
+    } else {
+        id
+    };
+    let Some(first) = view.get(container).and_then(|n| n.first_child) else {
+        return SmallChildren::Inline {
+            buf: [id; 8],
+            len: 0,
         };
-        let mut buf = [id; 8];
-        let mut len = 0usize;
-        let mut heap: Option<Vec<NodeId>> = None;
-        let mut has_special = false;
-        let max_nodes = view.node_slot_count();
-        let mut visited = 0usize;
-        let mut child = Some(first);
-        while let Some(cid) = child {
-            if visited >= max_nodes {
-                break;
-            }
-            visited += 1;
-            let Some(cn) = view.get(cid) else {
-                break;
-            };
-            child = cn.next_sibling;
-            let keep = if let Some(el) = cn.as_element() {
-                if &*el.ns == HTML_NS && matches!(el.local.as_str(), "slot" | "noscript") {
-                    has_special = true;
-                    break;
-                }
-                true
-            } else {
-                cn.is_text()
-            };
-            if !keep {
-                continue;
-            }
-            if let Some(ref mut v) = heap {
-                v.push(cid);
-            } else if len < 8 {
-                buf[len] = cid;
-                len += 1;
-            } else {
-                let mut v = Vec::with_capacity(16);
-                v.extend_from_slice(&buf);
-                v.push(cid);
-                heap = Some(v);
-            }
+    };
+    let mut buf = [id; 8];
+    let mut len = 0usize;
+    let mut heap: Option<Vec<NodeId>> = None;
+    let mut has_special = false;
+    let max_nodes = view.node_slot_count();
+    let mut visited = 0usize;
+    let mut child = Some(first);
+    while let Some(cid) = child {
+        if visited >= max_nodes {
+            break;
         }
-        let res = match heap {
+        visited += 1;
+        let Some(cn) = view.get(cid) else {
+            break;
+        };
+        child = cn.next_sibling;
+        let keep = if let Some(el) = cn.as_element() {
+            if &*el.ns == HTML_NS && matches!(el.local.as_str(), "slot" | "noscript") {
+                has_special = true;
+                break;
+            }
+            true
+        } else {
+            cn.is_text()
+        };
+        if !keep {
+            continue;
+        }
+        if let Some(ref mut v) = heap {
+            v.push(cid);
+        } else if len < 8 {
+            buf[len] = cid;
+            len += 1;
+        } else {
+            let mut v = Vec::with_capacity(16);
+            v.extend_from_slice(&buf);
+            v.push(cid);
+            heap = Some(v);
+        }
+    }
+    if !has_special {
+        return match heap {
             Some(v) => SmallChildren::Heap(v),
             None => SmallChildren::Inline {
                 buf,
                 len: len as u8,
             },
         };
-        (res, has_special)
-    };
-    if !has_special {
-        return out;
     }
     SmallChildren::Heap(render_children(tree, id))
 }

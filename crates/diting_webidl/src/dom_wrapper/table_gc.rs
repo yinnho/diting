@@ -667,7 +667,7 @@ fn check_subtree_and_queue_free(
     cr_buf: &mut Vec<i32>,
     roots_to_free: &mut Vec<diting_dom::NodeId>,
     deferred_mo: &mut Vec<i32>,
-) {
+) -> bool {
     let cr_mark = cr_buf.len();
     if !tbl.has_live_in_subtree_view(
         view,
@@ -681,6 +681,7 @@ fn check_subtree_and_queue_free(
     ) {
         tbl.remove_doc_root_nid(root);
         roots_to_free.push(diting_dom::NodeId::new(root as u32));
+        true
     } else {
         cr_buf.truncate(cr_mark);
         if mo_pinned.is_some()
@@ -696,7 +697,9 @@ fn check_subtree_and_queue_free(
             )
         {
             deferred_mo.push(root);
+            return true;
         }
+        false
     }
 }
 
@@ -853,7 +856,7 @@ fn drain_pending_gc_for_state_with_extra(
                 }
                 continue;
             }
-            check_subtree_and_queue_free(
+            let _ = check_subtree_and_queue_free(
                 &mut tbl,
                 &view,
                 w.root,
@@ -868,6 +871,8 @@ fn drain_pending_gc_for_state_with_extra(
                 &mut deferred_mo,
             );
         }
+        let effective_arm = arm_survivors || !tbl.pending_gc.sentinel_armed.get();
+        let mut requeue_unarmed: Vec<i32> = Vec::new();
         let mut last_parent: i32 = -1;
         let mut last_root: i32 = -1;
         for nid in pending {
@@ -885,7 +890,10 @@ fn drain_pending_gc_for_state_with_extra(
                     continue;
                 }
             }
-            if tbl.is_live_or_arm(nid, arm_survivors) {
+            if tbl.is_live_or_arm(nid, effective_arm) {
+                if !effective_arm {
+                    requeue_unarmed.push(nid);
+                }
                 continue;
             }
             let is_elem = matches!(node.data, diting_dom::NodeData::Element { .. });
@@ -937,7 +945,7 @@ fn drain_pending_gc_for_state_with_extra(
             if !checked_roots.insert(root) || root == doc_nid || tbl.is_iframe_root(root) {
                 continue;
             }
-            check_subtree_and_queue_free(
+            let handled = check_subtree_and_queue_free(
                 &mut tbl,
                 &view,
                 root,
@@ -945,12 +953,20 @@ fn drain_pending_gc_for_state_with_extra(
                 has_shadow,
                 has_tmpl,
                 shadow_check,
-                arm_survivors,
+                effective_arm,
                 has_cr,
                 &mut cr_buf,
                 &mut roots_to_free,
                 &mut deferred_mo,
             );
+            if !handled && !effective_arm {
+                requeue_unarmed.push(root);
+            }
+        }
+        if !requeue_unarmed.is_empty()
+            && let Ok(mut u) = tbl.pending_gc.unarmed_roots.try_borrow_mut()
+        {
+            u.extend(requeue_unarmed);
         }
         if has_cr && !cr_buf.is_empty() {
             tbl.creation_realms.purge_nids_slice(&cr_buf);
@@ -1620,5 +1636,58 @@ mod wave7_gc_tests {
         assert!(dom.get_node(li_survive).is_none());
         assert!(dom.get_node(div_survive).is_none());
         assert!(dom.get_node(span_survive).is_none());
+    }
+
+    #[test]
+    fn drain_without_needs_arm_does_not_orphan_unarmed_shadow_host() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc = dom.document();
+        let body = mk_el(&dom, "body");
+        dom.append_child(doc, body);
+
+        let host = mk_el(&dom, "div");
+        dom.append_child(body, host);
+        let sr = dom
+            .attach_shadow_root(host, diting_dom::ShadowRootMode::Open)
+            .unwrap();
+        let inner = mk_el(&dom, "em");
+        dom.append_child(sr, inner);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        let mut keep_inner: Option<v8::Global<v8::Object>> = None;
+
+        vm.with_scope(|scope| {
+            super::super::table::sync_isolate_fast_ptrs(scope);
+            {
+                v8::scope!(let inner_sc, scope);
+                let w_inner = v8::Object::new(inner_sc);
+                keep_inner = Some(v8::Global::new(inner_sc, w_inner));
+                super::super::table::wrapper_insert_strong(inner_sc, inner.raw() as i32, w_inner);
+                dom.detach(host);
+                wrapper_demote_nids(
+                    inner_sc,
+                    &[host.raw() as i32, sr.raw() as i32, inner.raw() as i32],
+                );
+            }
+            // Simulate a synchronous drain triggered by `prune_dead_doc_root_nids_and_drain`
+            // (where `needs_arm` is false) while `inner` is still live as an unarmed `Weak`.
+            let _ = prune_dead_doc_root_nids_and_drain(scope, host.raw() as i32);
+            assert_eq!(dom.shadow_root_count(), 1);
+        });
+
+        drop(keep_inner);
+        vm.with_scope(|scope| {
+            for _ in 0..3 {
+                scope.low_memory_notification();
+                let _ = super::super::table::drain_pending_gc(scope);
+            }
+        });
+        assert_eq!(
+            dom.shadow_root_count(),
+            0,
+            "detached shadow root must not be orphaned after a !arm_survivors drain"
+        );
+        assert!(dom.get_node(host).is_none());
     }
 }

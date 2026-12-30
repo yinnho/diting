@@ -115,6 +115,37 @@ impl FreeSlotBitmap {
         popped
     }
 
+    /// Clear every free bit at slot index `>= new_len` and shrink `words`
+    /// accordingly, preserving exact `len` and `min_word` invariants. Used
+    /// when trailing `None` slots are truncated from `DomTreeInner::nodes`.
+    pub(crate) fn truncate_from(&mut self, new_len: usize) {
+        let full_words = new_len >> 6;
+        if full_words >= self.words.len() {
+            return;
+        }
+        let rem_bits = new_len & 63;
+        let mut removed = 0usize;
+        if rem_bits != 0 {
+            let keep_mask = (1u64 << rem_bits) - 1;
+            let tail = self.words[full_words] & !keep_mask;
+            removed += tail.count_ones() as usize;
+            self.words[full_words] &= keep_mask;
+            for &w in &self.words[full_words + 1..] {
+                removed += w.count_ones() as usize;
+            }
+            self.words.truncate(full_words + 1);
+        } else {
+            for &w in &self.words[full_words..] {
+                removed += w.count_ones() as usize;
+            }
+            self.words.truncate(full_words);
+        }
+        self.len -= removed;
+        if self.min_word > self.words.len() {
+            self.min_word = self.words.len();
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -223,5 +254,31 @@ mod tests {
         assert_eq!(bm.pop(), None);
         bm.push(5);
         assert_eq!(bm.pop(), Some(5));
+    }
+
+    #[test]
+    fn truncate_from_clears_tail_bits_and_preserves_len_and_order() {
+        let mut bm = FreeSlotBitmap::new();
+        for &s in &[1u32, 63, 64, 65, 127, 128, 500] {
+            bm.push(s);
+        }
+        assert_eq!(bm.len(), 7);
+        bm.truncate_from(65);
+        assert_eq!(bm.len(), 3);
+        let mut rem = Vec::new();
+        while let Some(s) = bm.pop() {
+            rem.push(s);
+        }
+        assert_eq!(rem, vec![1, 63, 64]);
+        assert!(bm.is_empty());
+
+        for &s in &[0u32, 63, 64, 192] {
+            bm.push(s);
+        }
+        bm.truncate_from(64);
+        assert_eq!(bm.len(), 2);
+        assert_eq!(bm.pop(), Some(0));
+        assert_eq!(bm.pop(), Some(63));
+        assert_eq!(bm.pop(), None);
     }
 }

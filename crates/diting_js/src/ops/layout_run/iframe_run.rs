@@ -209,6 +209,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static IFRAME_CSS_PARSE_LRU: std::cell::RefCell<Vec<IframeCssParseLruEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static EMPTY_LAYOUT_MARKER: Rc<LayoutRun> = Rc::new((
+        Rc::new(HashMap::new()),
+        Vec::new(),
+        Default::default(),
+        Vec::new(),
+        Rc::new(HashMap::new()),
+        Vec::new(),
+        Vec::new(),
+    ));
+    static EMPTY_STYLE_MARKER: Rc<diting_layout::SharedStyleMap> = Rc::new(Default::default());
 }
 
 #[cfg(feature = "screenshot")]
@@ -697,8 +707,13 @@ fn ensure_iframe_styles_inc(
             slot.layout_ready = false;
         }
     }
-    *gs.iframe_style_cache.borrow_mut() =
-        Some((epoch, root, raw_vwb, vhb, Rc::new(Default::default())));
+    *gs.iframe_style_cache.borrow_mut() = Some((
+        epoch,
+        root,
+        raw_vwb,
+        vhb,
+        EMPTY_STYLE_MARKER.with(Rc::clone),
+    ));
     true
 }
 
@@ -849,17 +864,16 @@ fn ensure_iframe_layout_inc(
             out.text_ink_extent
         },
     );
-    let marker: Rc<LayoutRun> = Rc::new((
-        Rc::new(HashMap::new()),
-        Vec::new(),
-        Default::default(),
-        Vec::new(),
-        Rc::new(HashMap::new()),
-        Vec::new(),
-        Vec::new(),
+    *gs.iframe_layout_cache.borrow_mut() = Some((
+        epoch,
+        root,
+        vwb,
+        vhb,
+        false,
+        ink,
+        EMPTY_LAYOUT_MARKER.with(Rc::clone),
+        String::new(),
     ));
-    *gs.iframe_layout_cache.borrow_mut() =
-        Some((epoch, root, vwb, vhb, false, ink, marker, String::new()));
     true
 }
 

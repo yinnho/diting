@@ -1,34 +1,43 @@
 //! Inline run partitioning types (`RunSeg`, `RunOwner`) and `flush_run_into`
 //! (split out of `element_build.rs`).
 
+use std::collections::HashMap;
+
 use diting_css::{
     ComputedStyle, Display as CssDisplay, PositionMode, TextAlign, TextDecorations, TextOverflow,
-    WhiteSpace,
+    TextTransform, WhiteSpace,
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{JustifyContent, Style};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::{BUILD_DEPTH, BuildFlags, build_element, build_flattened_inline_children};
+use crate::counters::wrap_q_quotes;
 use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
-use crate::replaced::is_replaced_tag;
+use crate::image::DecodedImage;
+use crate::replaced::{build_replaced_leaf, is_replaced_tag};
 use crate::solve_fixup::StyleLookup;
 use crate::style_map::to_taffy_style_with_display;
+use crate::table::TableBuildMeta;
 use crate::text::{self, FontBook};
-use crate::text_ctx::ResolvedTextCtx;
+use crate::text_ctx::{ResolvedTextCtx, resolve_text_context};
 use crate::text_run::{
-    TextLeaf, build_word_leaves, font_context, leaf_descent, pin_leaf_widths,
-    run_wrapper_style_dir, ws_rank,
+    TextLeaf, blockifies_for_block_child, build_word_leaves, font_context, ifc_white_space,
+    leaf_descent, pin_leaf_widths, run_wrapper_style, run_wrapper_style_dir,
+    unwrap_inline_run_wrappers, ws_rank,
 };
 use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
 
-/// Per-build memo for `to_taffy_style_with_display`, keyed by
-/// `(raw_style as *const ComputedStyle as usize, eff_display, pct_h)`.
-/// Sound for the lifetime of one `build_element_with_flags` pass because
-/// `styles` is immutably borrowed for the entire pass.
+/// Per-build memo for `to_taffy_style_with_display` and containing-block
+/// definiteness queries (`cb_width_definite` / `cb_height_definite`), valid
+/// for the lifetime of one `build_element_with_flags` pass because `styles`
+/// and the DOM tree are immutably borrowed for the entire pass.
 #[derive(Default)]
 pub(crate) struct TaffyStyleCache {
     map: FxHashMap<(usize, u8), Style>,
+    pub(crate) cb_width_cache: FxHashMap<NodeId, bool>,
+    pub(crate) cb_height_cache: FxHashMap<NodeId, bool>,
 }
 
 impl TaffyStyleCache {
@@ -180,6 +189,25 @@ pub(crate) fn classify_child<'a, S: StyleLookup>(
     next_child: Option<NodeId>,
 ) -> ChildKind<'a> {
     let view = tree.read_view();
+    classify_child_view(
+        &view,
+        child,
+        styles,
+        skip_empty_ws,
+        atomic_container,
+        next_child,
+    )
+}
+
+#[inline]
+pub(crate) fn classify_child_view<'a, S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
+    child: NodeId,
+    styles: &'a S,
+    skip_empty_ws: bool,
+    atomic_container: bool,
+    next_child: Option<NodeId>,
+) -> ChildKind<'a> {
     let Some(n) = view.get(child) else {
         return ChildKind::skipped(None);
     };
@@ -246,7 +274,6 @@ pub(crate) fn classify_child<'a, S: StyleLookup>(
     let is_noscript = s == "noscript" && &*e.ns == "http://www.w3.org/1999/xhtml";
     let (is_br, is_replaced, is_q, is_button) =
         (s == "br", is_replaced_tag(s), s == "q", s == "button");
-    drop(view);
     let style = if is_noscript {
         None
     } else {
@@ -290,15 +317,13 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
     run: &mut Vec<RunSeg>,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     clip: Option<NodeId>,
 ) {
     if run.is_empty() {
         return;
     }
     let mut segs = std::mem::take(run);
-    let pending = text_src::drain_pending(run_frame);
-    let mut pending_it = pending.iter().copied();
     let is_inline_owner = matches!(
         owner,
         RunOwner::Element {
@@ -314,7 +339,14 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
         && (segs.first().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.starts_with(char::is_whitespace)))
             || segs.last().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.ends_with(char::is_whitespace))));
     if all_text && !inline_edge_ws {
+        let single_seg = segs.len() == 1;
+        let (pending_one, pending_many) = if single_seg {
+            (text_src::drain_pending_one(run_frame), Vec::new())
+        } else {
+            (None, text_src::drain_pending(run_frame))
+        };
         let (
+            single_len,
             seg_lens,
             text,
             fs,
@@ -329,7 +361,7 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
             han,
             run_ws,
             preserves_ws,
-        ) = if segs.len() == 1 {
+        ) = if single_seg {
             let RunSeg::Text(t, fs, bold, color, lh, deco, vs, mono, wsp, w, sc, han) =
                 segs.pop().unwrap()
             else {
@@ -338,7 +370,8 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
             let len = t.chars().count() as u32;
             let pres = w.preserves_spaces() || w.preserves_newlines();
             (
-                vec![len],
+                len,
+                Vec::new(),
                 t,
                 fs,
                 bold,
@@ -380,7 +413,7 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
                 matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines())
             });
             (
-                seg_lens, text, *fs, *bold, *color, *lh, *deco, *vs, *mono, *wsp, *sc, *han,
+                0, seg_lens, text, *fs, *bold, *color, *lh, *deco, *vs, *mono, *wsp, *sc, *han,
                 run_ws, pres,
             )
         };
@@ -418,7 +451,10 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
                     });
                 }
                 RunOwner::AnonymousColumn { .. } => {
-                    if let Some(target_node) = clip.or_else(|| pending.first().copied()) {
+                    if let Some(target_node) = clip
+                        .or(pending_one)
+                        .or_else(|| pending_many.first().copied())
+                    {
                         crate::web_fonts::with_node_web_font(tree, target_node, styles, || {
                             let _ = crate::text_run::run_tokens(
                                 &text, *fs, *bold, fonts, *mono, *wsp, run_ws, &tokens, *sc, *han,
@@ -451,11 +487,19 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
                 clip_src: clip,
             },
         ) {
-            text_src::register(leaf, text_src::seg_ranges(&pending, &seg_lens));
+            if single_seg {
+                if let Some(src) = pending_one {
+                    text_src::register_one(leaf, src, 0, single_len);
+                }
+            } else {
+                text_src::register(leaf, text_src::seg_ranges(&pending_many, &seg_lens));
+            }
             direct.push(leaf);
         }
         return;
     }
+    let pending = text_src::drain_pending(run_frame);
+    let mut pending_it = pending.iter().copied();
     // A lone plain inline element around the whole run (#314, float
     // hosts only): mount its Run leaf directly instead of wrapping it.
     if let RunOwner::Element { float_host, .. } = owner {
@@ -568,6 +612,235 @@ pub(crate) fn flush_run_into<S: StyleLookup>(
             run_wrappers.insert(wrapper);
             direct.push(wrapper);
         }
+    }
+}
+
+/// Build one child into its parent's normal-flow child list — the same
+/// replaced/text/inline-run/block dispatch as build_element's main loop,
+/// factored out so the float-zone branches (8b/8c) can append zone-external
+/// siblings without duplicating the body. Runs are flushed internally (the
+/// float branches interleave zone rows between siblings, so a shared pending
+/// run across calls would misorder).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_normal_sibling<S: StyleLookup>(
+    child: NodeId,
+    tree: &DomTree,
+    styles: &S,
+    images: &HashMap<NodeId, DecodedImage>,
+    fonts: &FontBook,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
+    meta: &mut TableBuildMeta,
+    atomic_container: bool,
+    font_size: f32,
+    line_height: f32,
+    direct: &mut Vec<diting_taffy::tree::NodeId>,
+) {
+    let ChildKind {
+        is_text,
+        is_replaced,
+        is_q,
+        text: child_text,
+        style: child_style,
+        display: child_display,
+        inline_level,
+        out_of_flow,
+        ..
+    } = classify_child(tree, child, styles, false, atomic_container, None);
+    if !is_text && child_display == Some(CssDisplay::None) {
+        return;
+    } // hidden: no box, must not cut the run
+    if !is_text && is_replaced {
+        let inline_atom = inline_level || child_display == Some(CssDisplay::InlineBlock);
+        if inline_atom && !atomic_container && !out_of_flow {
+            let sd = strut_descent_for(tree, child, styles, fonts);
+            if let Some(leaf) =
+                build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, sd)
+            {
+                disable_flex_shrink(taffy_tree, leaf);
+                if let Ok(wrapper) = taffy_tree.new_with_children(
+                    run_wrapper_style(ifc_white_space(tree, styles, child, false)),
+                    &[leaf],
+                ) {
+                    run_wrappers.insert(wrapper);
+                    direct.push(wrapper);
+                }
+            }
+        } else if let Some(leaf) =
+            build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, 0.0)
+        {
+            direct.push(leaf);
+        }
+        return;
+    }
+    if !is_text
+        && child_display == Some(CssDisplay::InlineBlock)
+        && !atomic_container
+        && !out_of_flow
+    {
+        if let Some(sub) = build_element(
+            tree,
+            child,
+            styles,
+            images,
+            fonts,
+            taffy_tree,
+            node_map,
+            flattened,
+            run_wrappers,
+            meta,
+        ) && let Ok(wrapper) = taffy_tree.new_with_children(
+            run_wrapper_style(ifc_white_space(tree, styles, child, false)),
+            &[sub],
+        ) {
+            run_wrappers.insert(wrapper);
+            direct.push(wrapper);
+        }
+        return;
+    }
+    if is_text
+        || (inline_level
+            && !atomic_container
+            && !out_of_flow
+            && !blockifies_for_block_child(tree, child, styles))
+    {
+        let mut leaves: Vec<diting_taffy::tree::NodeId> = Vec::new();
+        if is_text {
+            let text = child_text.unwrap_or_default();
+            let ctx = resolve_text_context(tree, child, styles, fonts);
+            let text = if ctx.text_transform == TextTransform::None {
+                text
+            } else {
+                text::apply_text_transform(&text, ctx.text_transform)
+            };
+            if text.trim().is_empty() {
+                return;
+            }
+            let has_own = child_style.is_some();
+            let fs = if has_own { ctx.font_size } else { font_size };
+            let lh = if has_own {
+                ctx.line_height
+            } else {
+                line_height
+            };
+            text_src::set_cur(Some(child));
+            crate::web_fonts::with_node_web_font(tree, child, styles, || {
+                leaves.extend(build_word_leaves(
+                    &text,
+                    fs,
+                    ctx.bold,
+                    ctx.color,
+                    lh,
+                    ctx.decorations,
+                    ctx.valign_shift,
+                    ctx.mono,
+                    ctx.word_spacing,
+                    ctx.small_caps,
+                    ctx.han,
+                    fonts,
+                    taffy_tree,
+                ));
+            });
+            text_src::set_cur(None);
+        } else {
+            let has_pseudos = child_style.is_some_and(|s| s.pseudos.is_some());
+            let base_depth = BUILD_DEPTH.with(|d| d.get());
+            let sub_children_opt = if !has_pseudos {
+                let view = tree.read_view();
+                let has_shadows = view.has_shadow_roots();
+                build_flattened_inline_children(
+                    &view,
+                    tree,
+                    child,
+                    styles,
+                    images,
+                    fonts,
+                    taffy_tree,
+                    node_map,
+                    flattened,
+                    run_wrappers,
+                    meta,
+                    None,
+                    base_depth,
+                    BuildFlags {
+                        page_has_floats: true,
+                        track_floats: true,
+                        has_shadows,
+                    },
+                    child_style,
+                    None,
+                    &mut TaffyStyleCache::default(),
+                )
+            } else {
+                build_element(
+                    tree,
+                    child,
+                    styles,
+                    images,
+                    fonts,
+                    taffy_tree,
+                    node_map,
+                    flattened,
+                    run_wrappers,
+                    meta,
+                )
+                .map(|sub| {
+                    node_map.remove(&sub);
+                    taffy_tree.take_children_and_remove(sub)
+                })
+            };
+            if let Some(mut sub_children) = sub_children_opt {
+                if is_q {
+                    wrap_q_quotes(
+                        tree,
+                        child,
+                        "q",
+                        styles,
+                        fonts,
+                        taffy_tree,
+                        &mut sub_children,
+                    );
+                }
+                let enclosing_nowrap = ifc_white_space(tree, styles, child, is_text).no_soft_wrap();
+                let sub_children = unwrap_inline_run_wrappers(
+                    taffy_tree,
+                    run_wrappers,
+                    sub_children,
+                    enclosing_nowrap,
+                );
+                leaves.extend(sub_children.clone());
+                if !sub_children.is_empty() {
+                    flattened.insert(child, sub_children);
+                }
+            }
+        }
+        if !leaves.is_empty() {
+            let ws = ifc_white_space(tree, styles, child, is_text);
+            if ws.no_soft_wrap() {
+                pin_leaf_widths(taffy_tree, &leaves);
+            }
+            if let Ok(wrapper) = taffy_tree.new_with_children(run_wrapper_style(ws), &leaves) {
+                run_wrappers.insert(wrapper);
+                direct.push(wrapper);
+            }
+        }
+        return;
+    }
+    if let Some(node) = build_element(
+        tree,
+        child,
+        styles,
+        images,
+        fonts,
+        taffy_tree,
+        node_map,
+        flattened,
+        run_wrappers,
+        meta,
+    ) {
+        direct.push(node);
     }
 }
 

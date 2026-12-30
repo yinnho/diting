@@ -512,24 +512,68 @@ pub(crate) fn fill_subs_clipped_ref(
     if let Some(C2dClip::Rect { x0, y0, x1, y1 }) = detect_clip_rect(subs, m, w, h) {
         return fill_rect_device_clipped(store, clip, w, h, x0, y0, x1, y1, ga, rgba);
     }
+    let stride = (w as usize).saturating_mul(4);
+    let fast255_ok = rgba[3] > 0
+        && rgba[3] < 255
+        && ga >= 1.0
+        && !matches!(clip, C2dClip::Mask(_))
+        && stride > 0
+        && store.len() >= (h as usize).saturating_mul(stride)
+        && ((store.as_ptr() as usize) & 3) == 0;
     let mut touched = false;
     match clip {
         C2dClip::None => {
-            each_span_subs(subs, m, evenodd, w, h, None, |py, px0, px1| {
-                if style.fill_span_unclipped(store, w, h, py, px0, px1) {
-                    touched = true;
-                }
-            });
+            if fast255_ok {
+                let fb = super::canvas2d_circle::blend::FastBlend255::from_rgba_opaque_ga(rgba);
+                each_span_subs(subs, m, evenodd, w, h, None, |py, px0, px1| {
+                    let sx0 = px0.max(0);
+                    let sx1 = px1.min(w);
+                    if sx0 < sx1 {
+                        super::canvas2d_circle::blend::blend_cells32_fast255(
+                            store,
+                            (py as usize) * stride,
+                            sx0,
+                            sx1,
+                            &fb,
+                        );
+                        touched = true;
+                    }
+                });
+            } else {
+                each_span_subs(subs, m, evenodd, w, h, None, |py, px0, px1| {
+                    if style.fill_span_unclipped(store, w, h, py, px0, px1) {
+                        touched = true;
+                    }
+                });
+            }
         }
         C2dClip::Rect { x0, y0, x1, y1 } => {
             let (rx0, ry0, rx1, ry1) = (*x0, *y0, *x1, *y1);
-            each_span_subs(subs, m, evenodd, w, h, Some((ry0, ry1)), |py, px0, px1| {
-                let sx0 = px0.max(rx0);
-                let sx1 = px1.min(rx1);
-                if sx0 < sx1 && style.fill_span_unclipped(store, w, h, py, sx0, sx1) {
-                    touched = true;
-                }
-            });
+            if fast255_ok {
+                let fb = super::canvas2d_circle::blend::FastBlend255::from_rgba_opaque_ga(rgba);
+                each_span_subs(subs, m, evenodd, w, h, Some((ry0, ry1)), |py, px0, px1| {
+                    let sx0 = px0.max(rx0);
+                    let sx1 = px1.min(rx1);
+                    if sx0 < sx1 {
+                        super::canvas2d_circle::blend::blend_cells32_fast255(
+                            store,
+                            (py as usize) * stride,
+                            sx0,
+                            sx1,
+                            &fb,
+                        );
+                        touched = true;
+                    }
+                });
+            } else {
+                each_span_subs(subs, m, evenodd, w, h, Some((ry0, ry1)), |py, px0, px1| {
+                    let sx0 = px0.max(rx0);
+                    let sx1 = px1.min(rx1);
+                    if sx0 < sx1 && style.fill_span_unclipped(store, w, h, py, sx0, sx1) {
+                        touched = true;
+                    }
+                });
+            }
         }
         C2dClip::Mask(cm) => {
             each_span_subs(subs, m, evenodd, w, h, None, |py, px0, px1| {

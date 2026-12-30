@@ -1254,6 +1254,9 @@ impl DomTree {
                         inner.within_stylesheet_epoch_gen.wrapping_add(1);
                 }
             }
+            if inner.nodes.len() > 256 && inner.nodes.last().is_some_and(Option::is_none) {
+                Self::compact_trailing_none_slots(&mut inner, false);
+            }
             return (true, st.freed_canvas);
         }
         (false, false)
@@ -1262,5 +1265,32 @@ impl DomTree {
     /// Single-borrow bulk arena free for already-detached GC-dead subtree roots.
     pub fn free_detached_subtrees_bulk(&self, roots: &[NodeId]) -> bool {
         self.free_detached_subtrees_bulk_stats(roots).0
+    }
+
+    /// Truncate trailing freed (`None`) slots from `nodes`, `dirty_bits`,
+    /// `attr_revs`, and `free_list` while keeping `generations` intact so
+    /// regrown slots always inherit their bumped monotonic generation counter
+    /// (preserving 100% generational ABA safety).
+    pub(crate) fn compact_trailing_none_slots(inner: &mut DomTreeInner, shrink_cap: bool) {
+        let mut new_len = inner.nodes.len();
+        while new_len > 1 && inner.nodes[new_len - 1].is_none() {
+            new_len -= 1;
+        }
+        if new_len < inner.nodes.len() {
+            inner.nodes.truncate(new_len);
+            if inner.dirty_bits.len() > new_len {
+                inner.dirty_bits.truncate(new_len);
+            }
+            if inner.attr_revs.len() > new_len {
+                inner.attr_revs.truncate(new_len);
+            }
+            inner.free_list.truncate_from(new_len);
+        }
+        if shrink_cap && inner.nodes.capacity() > new_len.saturating_mul(2).max(256) {
+            let cap = new_len.max(64);
+            inner.nodes.shrink_to(cap);
+            inner.dirty_bits.shrink_to(cap);
+            inner.attr_revs.shrink_to(cap);
+        }
     }
 }

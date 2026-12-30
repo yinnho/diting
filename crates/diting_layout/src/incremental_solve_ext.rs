@@ -830,3 +830,45 @@ pub(super) fn attach_new_icb_oofs(
     }
     true
 }
+
+/// Insert a freshly built `OofShow` child into `parent_tnid`, preserving
+/// ancestor Taffy caches whenever `in_place_oof_ok` holds and the containing
+/// block supports in-place OOF positioning; otherwise marks any previously
+/// deferred in-place parents dirty and falls back to `insert_child_at`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_oof_show_child(
+    taffy_tree: &mut crate::flow_tree::FlowTree<crate::text_run::TextLeaf>,
+    parent_tnid: diting_taffy::tree::NodeId,
+    icb_node: diting_taffy::tree::NodeId,
+    live_insert_idx: usize,
+    new_tnid: diting_taffy::tree::NodeId,
+    in_place_oof_ok: &mut bool,
+    in_place_oof_shows: &mut Vec<(
+        diting_taffy::tree::NodeId,
+        diting_taffy::tree::NodeId,
+        usize,
+    )>,
+) -> bool {
+    let use_in_place = *in_place_oof_ok
+        && taffy_tree.can_solve_oof_child_in_place(parent_tnid, icb_node, new_tnid);
+    let insert_res = if use_in_place {
+        taffy_tree.insert_oof_child_preserving_caches(parent_tnid, live_insert_idx, new_tnid)
+    } else {
+        if *in_place_oof_ok {
+            *in_place_oof_ok = false;
+            for (p_t, _, _) in in_place_oof_shows.drain(..) {
+                let _ = taffy_tree.mark_dirty_node(p_t);
+                taffy_tree.invalidate_round_subtree(p_t);
+            }
+        }
+        taffy_tree.insert_child_at(parent_tnid, live_insert_idx, new_tnid)
+    };
+    if insert_res.is_err() {
+        taffy_tree.recycle_subtree(new_tnid);
+        return false;
+    }
+    if use_in_place {
+        in_place_oof_shows.push((parent_tnid, new_tnid, live_insert_idx));
+    }
+    true
+}

@@ -4,9 +4,9 @@
 //! 1,500-line module cap.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_f64, idx_i32, idx_obj, idx_u32, istr,
-    priv_delete, priv_get_arr, priv_get_obj, priv_set, prop_fn, prop_i32, prop_map, prop_obj,
-    prop_set, prop_str, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, istr, priv_delete,
+    priv_get, priv_get_arr, priv_get_obj, priv_set, prop_fn, prop_i32, prop_map, prop_obj,
+    prop_set, prop_str, set_prop_i32, set_prop_str, webidl_cb,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -18,12 +18,19 @@ use super::css_rules_parse::{contains_bare_host, parse_array_index, replace_bare
 use super::cssom_sheets::read_slot_obj;
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_fn};
+use crate::webidl::dom::domcore_sub::dom_sync_host_attr;
 use crate::webidl::fetch::blob_form::{
     call_global, call_method, collect_iterable, get_prop, set_prop, v8_str,
 };
-use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
+
+pub(crate) use crate::webidl::dom::custom_elements::{
+    cb_elem_blur_hook, cb_elem_focus_hook, cb_shadow_stylesheets_get, dedup_rev_join,
+    is_text_entry_element,
+};
 
 const PRIV_ADOPTED_SHEET_CACHE: &[u8] = b"diting:adopted_sheet_cache";
+const PRIV_VALIDATED_CTOR_DOC: &[u8] = b"diting:adopted_ctor_doc";
 const PRIV_ADOPTED_PACK: &[u8] = b"diting#adoptedPack";
 const PACK_OWNERS: (u32, &str) = (0, "owners");
 const PACK_SHEET_OWNERS: (u32, &str) = (1, "sheetOwners");
@@ -38,11 +45,58 @@ static NEXT_SHEET_ANALYSIS_ID: AtomicU64 = AtomicU64::new(1);
 type AnalyzedRef = (u64, Rc<AnalyzedSheet>);
 
 struct AnalyzedSheet {
+    epoch: i32,
     token: String,
     doc_lines: Vec<String>,
     shadow_host_lines: Vec<String>,
     shadow_scoped_lines: Vec<String>,
     shadow_scoped_text: String,
+}
+
+type EmittedStamp = (usize, i32, i32, i32, usize, usize);
+
+#[derive(Default)]
+struct EmittedFastCache {
+    stamp: EmittedStamp,
+    emitted_tokens: Vec<String>,
+    active_ids: Vec<u64>,
+}
+impl EmittedFastCache {
+    fn sync(stp: EmittedStamp) {
+        EMITTED_FAST_CACHE.with(|c| {
+            let mut fc = c.borrow_mut();
+            if fc.stamp != stp {
+                *fc = Self {
+                    stamp: stp,
+                    ..Default::default()
+                };
+            }
+        });
+    }
+    fn tok(tok: &str, add_sz: Option<Option<usize>>) -> bool {
+        EMITTED_FAST_CACHE.with(|c| match add_sz {
+            None => c.borrow().emitted_tokens.iter().any(|t| t == tok),
+            Some(sz) => {
+                let mut fc = c.borrow_mut();
+                fc.emitted_tokens.push(tok.to_string());
+                if let Some(s) = sz {
+                    fc.stamp.4 = s;
+                }
+                true
+            }
+        })
+    }
+    fn active(id: u64, add_sz: Option<usize>) -> bool {
+        EMITTED_FAST_CACHE.with(|c| match add_sz {
+            None => c.borrow().active_ids.contains(&id),
+            Some(sz) => {
+                let mut fc = c.borrow_mut();
+                fc.active_ids.push(id);
+                fc.stamp.5 = sz;
+                true
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +115,7 @@ enum MergedKey {
 thread_local! {
     static ANALYZED_SHEET_CACHE: RefCell<HashMap<u64, Rc<AnalyzedSheet>>> = RefCell::new(HashMap::new());
     static MERGED_SHADOW_CACHE: RefCell<HashMap<MergedKey, Rc<MergedShadowEntry>>> = RefCell::new(HashMap::new());
+    static EMITTED_FAST_CACHE: RefCell<EmittedFastCache> = RefCell::new(EmittedFastCache::default());
 }
 
 #[inline]
@@ -103,43 +158,46 @@ fn epoch_seq(scope: &mut v8::PinScope<'_, '_>, state: Local<'_, v8::Object>) -> 
     )
 }
 
-#[inline]
-fn pack_set<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: Local<'_, v8::Object>,
-    pack: Option<Local<'_, v8::Array>>,
-    slot: (u32, &str),
-) -> Option<Local<'s, v8::Set>> {
-    pack.and_then(|p| p.get_index(scope, slot.0))
-        .and_then(as_set)
-        .or_else(|| prop_set(scope, state, slot.1))
+struct AdoptedCtx<'s> {
+    global: Local<'s, v8::Object>,
+    state: Local<'s, v8::Object>,
+    pack: Option<Local<'s, v8::Array>>,
 }
-
-#[inline]
-fn pack_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    state: Local<'_, v8::Object>,
-    pack: Option<Local<'_, v8::Array>>,
-    slot: (u32, &str),
-) -> Option<Local<'s, v8::Map>> {
-    pack.and_then(|p| p.get_index(scope, slot.0))
-        .and_then(as_map)
-        .or_else(|| prop_map(scope, state, slot.1))
-}
-
-fn dedup_rev_join<'a>(rev_lines: impl Iterator<Item = &'a str>) -> String {
-    let mut seen: HashSet<&'a str> = HashSet::new();
-    let mut out: Vec<&'a str> = Vec::new();
-    for line in rev_lines {
-        if seen.insert(line) {
-            out.push(line);
+impl<'s> AdoptedCtx<'s> {
+    #[inline]
+    fn new(
+        scope: &mut v8::PinScope<'s, '_>,
+        global: Local<'s, v8::Object>,
+        state: Local<'s, v8::Object>,
+    ) -> Self {
+        Self {
+            global,
+            state,
+            pack: priv_get_arr(scope, state, PRIV_ADOPTED_PACK),
         }
     }
-    if out.is_empty() {
-        return String::new();
+    #[inline]
+    fn set(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        slot: (u32, &str),
+    ) -> Option<Local<'s, v8::Set>> {
+        self.pack
+            .and_then(|p| p.get_index(scope, slot.0))
+            .and_then(as_set)
+            .or_else(|| prop_set(scope, self.state, slot.1))
     }
-    out.reverse();
-    format!("{}\n", out.join("\n"))
+    #[inline]
+    fn map(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        slot: (u32, &str),
+    ) -> Option<Local<'s, v8::Map>> {
+        self.pack
+            .and_then(|p| p.get_index(scope, slot.0))
+            .and_then(as_map)
+            .or_else(|| prop_map(scope, self.state, slot.1))
+    }
 }
 
 fn arr_set_data(
@@ -162,13 +220,9 @@ fn adopted_cache_get_rust(
     host_seq: i32,
     sheet: Local<'_, v8::Object>,
 ) -> Option<AnalyzedRef> {
-    let pair = priv_get_arr(scope, sheet, PRIV_ADOPTED_SHEET_CACHE)?;
-    if idx_i32(scope, pair, 0)? != epoch {
-        return None;
-    }
-    let id = idx_f64(scope, pair, 1)? as u64;
+    let id = priv_get(scope, sheet, PRIV_ADOPTED_SHEET_CACHE)?.number_value(scope)? as u64;
     let entry = ANALYZED_SHEET_CACHE.with(|c| c.borrow().get(&id).cloned())?;
-    if !entry.token.is_empty() && host_seq == 0 {
+    if entry.epoch != epoch || (!entry.token.is_empty() && host_seq == 0) {
         return None;
     }
     Some((id, entry))
@@ -176,7 +230,6 @@ fn adopted_cache_get_rust(
 
 fn adopted_cache_set_rust(
     scope: &mut v8::PinScope<'_, '_>,
-    epoch: i32,
     sheet: Local<'_, v8::Object>,
     analysis: AnalyzedSheet,
 ) -> AnalyzedRef {
@@ -189,24 +242,17 @@ fn adopted_cache_set_rust(
         }
         map.insert(id, Rc::clone(&rc));
     });
-    let pair = v8::Array::new_with_elements(
-        scope,
-        &[
-            v8::Integer::new(scope, epoch).into(),
-            v8::Number::new(scope, id as f64).into(),
-        ],
-    );
-    priv_set(scope, sheet, PRIV_ADOPTED_SHEET_CACHE, pair.into());
+    let id_v: Local<v8::Value> = v8::Number::new(scope, id as f64).into();
+    priv_set(scope, sheet, PRIV_ADOPTED_SHEET_CACHE, id_v);
     (id, rc)
 }
 
-fn adopted_token_for_host_rules(
-    scope: &mut v8::PinScope<'_, '_>,
-    state: Local<'_, v8::Object>,
-    pack: Option<Local<'_, v8::Array>>,
+fn adopted_token_for_host_rules<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: &AdoptedCtx<'s>,
     host_key: &str,
 ) -> String {
-    let Some(map) = pack_map(scope, state, pack, PACK_HOST_TOKENS) else {
+    let Some(map) = ctx.map(scope, PACK_HOST_TOKENS) else {
         return String::new();
     };
     let hk = v8_str(scope, host_key);
@@ -218,18 +264,17 @@ fn adopted_token_for_host_rules(
     {
         return s;
     }
-    let next_seq = fast_i32(scope, state, b"hostSeq").unwrap_or(0) + 1;
-    set_prop_i32(scope, state, "hostSeq", next_seq);
+    let next_seq = fast_i32(scope, ctx.state, b"hostSeq").unwrap_or(0) + 1;
+    set_prop_i32(scope, ctx.state, "hostSeq", next_seq);
     let tok = format!("s{next_seq}");
     let tv = istr(scope, tok.as_bytes());
     let _ = map.set(scope, hk.into(), tv.into());
     tok
 }
 
-fn adopted_analyze_sheet(
-    scope: &mut v8::PinScope<'_, '_>,
-    state: Local<'_, v8::Object>,
-    pack: Option<Local<'_, v8::Array>>,
+fn adopted_analyze_sheet<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: &AdoptedCtx<'s>,
     sheet: Local<'_, v8::Object>,
     epoch: i32,
     host_seq: i32,
@@ -240,7 +285,6 @@ fn adopted_analyze_sheet(
     let base_url_opt = fast_bool(scope, sheet, b"_constructed")
         .then(|| prop_str(scope, sheet, "_baseURL").filter(|s| !s.is_empty()))
         .flatten();
-    let global = scope.get_current_context().global(scope);
     let (mut rule_texts, mut host_parts) = (Vec::new(), Vec::new());
     if let Some(rules) = fast_prop(scope, sheet, b"_rules").and_then(as_arr) {
         for i in 0..rules.length() {
@@ -256,7 +300,7 @@ fn adopted_analyze_sheet(
             }
             if let Some(ref bu) = base_url_opt {
                 t = crate::webidl::iframe::iframe_scripts::resolve_relative_urls_in_css(
-                    scope, global, &t, bu,
+                    scope, ctx.global, &t, bu,
                 );
             }
             if contains_bare_host(&t) {
@@ -268,7 +312,7 @@ fn adopted_analyze_sheet(
     let token = if host_parts.is_empty() {
         String::new()
     } else {
-        adopted_token_for_host_rules(scope, state, pack, &host_parts.join("\n"))
+        adopted_token_for_host_rules(scope, ctx, &host_parts.join("\n"))
     };
     let scope_sel = if token.is_empty() {
         String::new()
@@ -287,13 +331,14 @@ fn adopted_analyze_sheet(
     }
     let shadow_scoped_text = dedup_rev_join(shadow_scoped_lines.iter().rev().map(String::as_str));
     let info = AnalyzedSheet {
+        epoch,
         token,
         doc_lines: rule_texts,
         shadow_host_lines: host_only_lines,
         shadow_scoped_lines,
         shadow_scoped_text,
     };
-    adopted_cache_set_rust(scope, epoch, sheet, info)
+    adopted_cache_set_rust(scope, sheet, info)
 }
 
 fn adopted_merged_shadow(analyzed: &[Option<AnalyzedRef>]) -> Rc<MergedShadowEntry> {
@@ -341,70 +386,13 @@ fn adopted_merged_shadow(analyzed: &[Option<AnalyzedRef>]) -> Rc<MergedShadowEnt
         scoped_text,
     });
     MERGED_SHADOW_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= 128 {
-            map.clear();
+        let mut m = c.borrow_mut();
+        if m.len() >= 128 {
+            m.clear();
         }
-        map.insert(key, Rc::clone(&rc));
+        m.insert(key, Rc::clone(&rc));
     });
     rc
-}
-
-fn dom_sync_host_attr(
-    c: &crate::dom_core::DomCore,
-    dom: &diting_dom::DomTree,
-    h: &dyn crate::layout_host::LayoutStyleHost,
-    hnid: u32,
-    next: &str,
-) -> bool {
-    let id = diting_dom::NodeId::new(hnid);
-    let same = dom
-        .with_node(id, |n| {
-            matches!(&n.data, diting_dom::NodeData::Element { attrs, .. } if {
-                let cur = attrs.iter().find(|a| a.qualified_name_eq("data-diting-css-host")).map(|a| a.value.as_str());
-                (next.is_empty() && cur.is_none()) || cur == Some(next)
-            })
-        })
-        .unwrap_or(false);
-    if same {
-        false
-    } else if !next.is_empty() {
-        c.set_attribute(dom, Some(h), hnid as i32, "data-diting-css-host", next, "")
-            .mo
-    } else {
-        c.remove_attribute(dom, Some(h), hnid as i32, "data-diting-css-host", false, "")
-            .mo
-    }
-}
-
-fn adopted_set_host_attr_str(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    host: Local<'_, v8::Object>,
-    hnid_opt: Option<u32>,
-    next: &str,
-) {
-    if let Some(hnid) = hnid_opt
-        && let Some(mo_needed) = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, h| {
-            dom_sync_host_attr(c, dom, h, hnid, next)
-        })
-    {
-        if mo_needed {
-            let _ = call_global(scope, global, "__moArm", &[]);
-        }
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let ak = istr(tc, b"data-diting-css-host");
-    if !next.is_empty() {
-        let nv = v8_str(tc, next);
-        let _ = call_method(tc, host, "setAttribute", &[ak.into(), nv.into()]);
-    } else {
-        let _ = call_method(tc, host, "removeAttribute", &[ak.into()]);
-    }
-    if tc.has_caught() {
-        diting_runtime::tc_reset_safe!(tc);
-    }
 }
 
 fn adopted_iframe_root_nid(
@@ -419,17 +407,16 @@ fn adopted_iframe_root_nid(
 
 fn adopted_sync_owner_iframe<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    state: Local<'s, v8::Object>,
-    pack: Option<Local<'s, v8::Array>>,
+    ctx: &AdoptedCtx<'s>,
     root_nid: u32,
     items: &[Local<'s, v8::Value>],
 ) {
-    let (epoch, host_seq) = epoch_seq(scope, state);
+    let (epoch, host_seq) = epoch_seq(scope, ctx.state);
     let mut lines: Vec<String> = Vec::new();
     for item in items {
         if let Some(sh) = as_obj(*item).filter(|s| !fast_bool(scope, *s, b"disabled")) {
             lines.extend(
-                adopted_analyze_sheet(scope, state, pack, sh, epoch, host_seq)
+                adopted_analyze_sheet(scope, ctx, sh, epoch, host_seq)
                     .1
                     .doc_lines
                     .iter()
@@ -487,92 +474,105 @@ fn adopted_owner_sheets<'s>(
         .unwrap_or_default()
 }
 
-/// Sync a single shadow root's host attribute and `\0adopted_shadow:{hnid}` in one DOM borrow.
 fn adopted_sync_owner_shadow<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    state: Local<'s, v8::Object>,
-    pack: Option<Local<'s, v8::Array>>,
+    ctx: &AdoptedCtx<'s>,
     host: Local<'s, v8::Object>,
     items: &[Local<'s, v8::Value>],
-) -> (Vec<Option<AnalyzedRef>>, Rc<MergedShadowEntry>) {
-    let (epoch, host_seq) = epoch_seq(scope, state);
+    had_prev: bool,
+) -> (Vec<Option<AnalyzedRef>>, Rc<MergedShadowEntry>, i32, i32) {
+    let (epoch, host_seq) = epoch_seq(scope, ctx.state);
     let analyzed: Vec<_> = items
         .iter()
         .map(|item| {
             as_obj(*item)
                 .filter(|sh| !fast_bool(scope, *sh, b"disabled"))
-                .map(|sh| adopted_analyze_sheet(scope, state, pack, sh, epoch, host_seq))
+                .map(|sh| adopted_analyze_sheet(scope, ctx, sh, epoch, host_seq))
         })
         .collect();
     let merged = adopted_merged_shadow(&analyzed);
     let hnid_opt = fast_nid_u32(scope, host);
     if let Some(hnid) = hnid_opt {
-        let key = format!("\0adopted_shadow:{hnid}");
         let s_text = merged.scoped_text.as_str();
+        let skip_ext = !had_prev && s_text.is_empty();
+        let key = (!skip_ext).then(|| format!("\0adopted_shadow:{hnid}"));
         let mo = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, h| {
             let mo_needed = dom_sync_host_attr(c, dom, h, hnid, &merged.host_attr);
-            let same_ext = c
-                .ext_sheets
-                .borrow()
-                .get(&key)
-                .map_or(s_text.is_empty(), |old| old.as_str() == s_text);
-            if !same_ext {
-                c.bump_mutation_epoch();
-                if crate::document::ext_sheet_put_raw(
-                    &c.ext_sheets,
-                    &c.sheet_link_claims,
-                    &key,
-                    s_text,
-                ) {
-                    h.invalidate_layout(true);
+            if let Some(ref k) = key {
+                let same_ext = c
+                    .ext_sheets
+                    .borrow()
+                    .get(k)
+                    .map_or(s_text.is_empty(), |o| o.as_str() == s_text);
+                if !same_ext {
+                    c.bump_mutation_epoch();
+                    if crate::document::ext_sheet_put_raw(
+                        &c.ext_sheets,
+                        &c.sheet_link_claims,
+                        k,
+                        s_text,
+                    ) {
+                        h.invalidate_layout(true);
+                    }
                 }
             }
             mo_needed
         });
-        if let Some(map) = pack_map(scope, state, pack, PACK_LAST_SHADOW_BY_HOST) {
+        if !skip_ext && let Some(map) = ctx.map(scope, PACK_LAST_SHADOW_BY_HOST) {
             let hk = v8::Integer::new_from_unsigned(scope, hnid);
-            if s_text.is_empty() {
-                let _ = map.delete(scope, hk.into());
+            let _ = if s_text.is_empty() {
+                map.delete(scope, hk.into()).map(|_| ())
             } else {
-                let _ = map.set(scope, hk.into(), v8::Boolean::new(scope, true).into());
-            }
+                map.set(scope, hk.into(), v8::Boolean::new(scope, true).into())
+                    .map(|_| ())
+            };
         }
         if let Some(mo_needed) = mo {
             if mo_needed {
-                let _ = call_global(scope, global, "__moArm", &[]);
+                let _ = call_global(scope, ctx.global, "__moArm", &[]);
             }
-            return (analyzed, merged);
+            return (analyzed, merged, epoch, host_seq);
         }
     }
-    adopted_set_host_attr_str(scope, global, host, hnid_opt, &merged.host_attr);
-    (analyzed, merged)
+    v8::tc_scope!(let tc, scope);
+    let ak = istr(tc, b"data-diting-css-host");
+    if !merged.host_attr.is_empty() {
+        let nv = v8_str(tc, &merged.host_attr);
+        let _ = call_method(tc, host, "setAttribute", &[ak.into(), nv.into()]);
+    } else {
+        let _ = call_method(tc, host, "removeAttribute", &[ak.into()]);
+    }
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+    }
+    (analyzed, merged, epoch, host_seq)
 }
 
 fn adopted_update_sheet_owners<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    state: Local<'s, v8::Object>,
-    pack: Option<Local<'s, v8::Array>>,
+    ctx: &AdoptedCtx<'s>,
     owner: Local<'s, v8::Object>,
     prev_items: &[Local<'s, v8::Value>],
     items: &[Local<'s, v8::Value>],
 ) {
-    let Some(map) = pack_map(scope, state, pack, PACK_SHEET_OWNERS) else {
+    let Some(map) = ctx.map(scope, PACK_SHEET_OWNERS) else {
         return;
     };
-    for prev in prev_items {
-        if items.iter().any(|cur| cur.strict_equals(*prev)) {
-            continue;
-        }
-        if let Some(set) = map.get(scope, *prev).and_then(as_set) {
-            let _ = set.delete(scope, owner.into());
-            if set.size() == 0 {
-                let _ = map.delete(scope, *prev);
+    if !prev_items.is_empty() {
+        for prev in prev_items {
+            if items.iter().any(|cur| cur.strict_equals(*prev)) {
+                continue;
+            }
+            if let Some(set) = map.get(scope, *prev).and_then(as_set) {
+                let _ = set.delete(scope, owner.into());
+                if set.size() == 0 {
+                    let _ = map.delete(scope, *prev);
+                }
             }
         }
     }
     for cur in items {
-        if prev_items.iter().any(|prev| prev.strict_equals(*cur)) {
+        if !prev_items.is_empty() && prev_items.iter().any(|prev| prev.strict_equals(*cur)) {
             continue;
         }
         let set = map.get(scope, *cur).and_then(as_set).unwrap_or_else(|| {
@@ -586,27 +586,23 @@ fn adopted_update_sheet_owners<'s>(
 
 /// Rebuild ONLY the document-level `\0adopted` stylesheet (`docLines` +
 /// shadow `:host` rules) and active sheet sets in place.
-fn adopted_sync_global(
-    scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-    state: Local<'_, v8::Object>,
-    pack: Option<Local<'_, v8::Array>>,
-) {
+fn adopted_sync_global<'s>(scope: &mut v8::PinScope<'s, '_>, ctx: &AdoptedCtx<'s>) {
+    EMITTED_FAST_CACHE.with(|c| c.borrow_mut().stamp.0 = 0);
     let (Some(owners_set), Some(next_doc), Some(next_shadow), Some(next_host_tokens)) = (
-        pack_set(scope, state, pack, PACK_OWNERS),
-        pack_set(scope, state, pack, PACK_ACTIVE_DOC),
-        pack_set(scope, state, pack, PACK_ACTIVE_SHADOW),
-        pack_set(scope, state, pack, PACK_EMITTED_HOST_TOKENS),
+        ctx.set(scope, PACK_OWNERS),
+        ctx.set(scope, PACK_ACTIVE_DOC),
+        ctx.set(scope, PACK_ACTIVE_SHADOW),
+        ctx.set(scope, PACK_EMITTED_HOST_TOKENS),
     ) else {
         return;
     };
     next_doc.clear();
     next_shadow.clear();
     next_host_tokens.clear();
-    let (epoch, host_seq) = epoch_seq(scope, state);
+    let (epoch, host_seq) = epoch_seq(scope, ctx.state);
     let owners_arr = owners_set.as_array(scope);
-    let mut seen_host_tokens: HashSet<String> = HashSet::new();
-    let mut rev_lines: Vec<String> = Vec::new();
+    let (mut seen_host_tokens, mut rev_lines): (HashSet<String>, Vec<String>) =
+        (HashSet::new(), Vec::new());
     for oi in (0..owners_arr.length()).rev() {
         let Some(owner) = idx_obj(scope, owners_arr, oi) else {
             continue;
@@ -621,7 +617,7 @@ fn adopted_sync_global(
                 continue;
             };
             let _ = active_set.add(scope, sheet.into());
-            let (_, info) = adopted_analyze_sheet(scope, state, pack, sheet, epoch, host_seq);
+            let (_, info) = adopted_analyze_sheet(scope, ctx, sheet, epoch, host_seq);
             if is_shadow {
                 if !info.token.is_empty() && seen_host_tokens.insert(info.token.clone()) {
                     let _ = next_host_tokens.add(scope, istr(scope, info.token.as_bytes()).into());
@@ -633,8 +629,8 @@ fn adopted_sync_global(
         }
     }
     let text = dedup_rev_join(rev_lines.iter().map(String::as_str));
-    if text != prop_str(scope, state, "lastText").unwrap_or_default() {
-        set_prop_str(scope, state, "lastText", &text);
+    if text != prop_str(scope, ctx.state, "lastText").unwrap_or_default() {
+        set_prop_str(scope, ctx.state, "lastText", &text);
         crate::document::ext_sheet_put(scope, "\0adopted", &text);
     }
 }
@@ -643,43 +639,36 @@ fn adopted_sync_global(
 /// shadows, `None` for iframes, or `Err(())` for a main-document owner.
 fn adopted_sync_one_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    state: Local<'s, v8::Object>,
-    pack: Option<Local<'s, v8::Array>>,
+    ctx: &AdoptedCtx<'s>,
     owner: Local<'s, v8::Object>,
 ) -> Result<Option<u32>, ()> {
     if let Some(host) = adopted_is_shadow(scope, owner) {
         let sheets = adopted_owner_sheets(scope, owner);
-        let _ = adopted_sync_owner_shadow(scope, global, state, pack, host, &sheets);
+        let _ = adopted_sync_owner_shadow(scope, ctx, host, &sheets, true);
         return Ok(fast_nid_u32(scope, host));
     }
     if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
         let sheets = adopted_owner_sheets(scope, owner);
-        adopted_sync_owner_iframe(scope, state, pack, rnid, &sheets);
+        adopted_sync_owner_iframe(scope, ctx, rnid, &sheets);
         return Ok(None);
     }
     Err(())
 }
 
-fn adopted_sync<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    state: Local<'s, v8::Object>,
-    pack: Option<Local<'s, v8::Array>>,
-) {
-    let Some(owners_set) = pack_set(scope, state, pack, PACK_OWNERS) else {
+fn adopted_sync<'s>(scope: &mut v8::PinScope<'s, '_>, ctx: &AdoptedCtx<'s>) {
+    let Some(owners_set) = ctx.set(scope, PACK_OWNERS) else {
         return;
     };
     let owners_arr = owners_set.as_array(scope);
-    let mut active_hosts: HashSet<u32> = HashSet::new();
+    let mut active_hosts = HashSet::new();
     for oi in 0..owners_arr.length() {
         if let Some(owner) = idx_obj(scope, owners_arr, oi)
-            && let Ok(Some(hnid)) = adopted_sync_one_owner(scope, global, state, pack, owner)
+            && let Ok(Some(hnid)) = adopted_sync_one_owner(scope, ctx, owner)
         {
             active_hosts.insert(hnid);
         }
     }
-    if let Some(last_shadow_map) = pack_map(scope, state, pack, PACK_LAST_SHADOW_BY_HOST) {
+    if let Some(last_shadow_map) = ctx.map(scope, PACK_LAST_SHADOW_BY_HOST) {
         let entries = last_shadow_map.as_array(scope);
         let mut stale = Vec::new();
         for idx in (0..entries.length()).step_by(2) {
@@ -690,26 +679,25 @@ fn adopted_sync<'s>(
             }
         }
         for hnid in stale {
-            let hk = v8::Integer::new_from_unsigned(scope, hnid);
-            let _ = last_shadow_map.delete(scope, hk.into());
+            let _ =
+                last_shadow_map.delete(scope, v8::Integer::new_from_unsigned(scope, hnid).into());
             crate::document::ext_sheet_put(scope, &format!("\0adopted_shadow:{hnid}"), "");
         }
     }
-    adopted_sync_global(scope, global, state, pack);
+    adopted_sync_global(scope, ctx);
 }
 
 fn adopted_resync_single_sheet<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    state: Local<'s, v8::Object>,
+    ctx: &AdoptedCtx<'s>,
     sh: Local<'s, v8::Object>,
 ) {
-    let pack = priv_get_arr(scope, state, PRIV_ADOPTED_PACK);
-    let (epoch, host_seq) = epoch_seq(scope, state);
+    let (epoch, host_seq) = epoch_seq(scope, ctx.state);
     let prev_had_host = adopted_cache_get_rust(scope, epoch, host_seq, sh)
         .is_some_and(|(_, info)| !info.token.is_empty());
     priv_delete(scope, sh, PRIV_ADOPTED_SHEET_CACHE);
-    let Some(owners_set) = pack_map(scope, state, pack, PACK_SHEET_OWNERS)
+    let Some(owners_set) = ctx
+        .map(scope, PACK_SHEET_OWNERS)
         .and_then(|m| m.get(scope, sh.into()))
         .and_then(as_set)
         .filter(|s| s.size() > 0)
@@ -718,7 +706,7 @@ fn adopted_resync_single_sheet<'s>(
     };
     let disabled = fast_bool(scope, sh, b"disabled");
     let is_active = [PACK_ACTIVE_DOC, PACK_ACTIVE_SHADOW].into_iter().any(|s| {
-        pack_set(scope, state, pack, s)
+        ctx.set(scope, s)
             .and_then(|set| set.has(scope, sh.into()))
             .unwrap_or(false)
     });
@@ -726,7 +714,7 @@ fn adopted_resync_single_sheet<'s>(
         return;
     }
     let new_has_host = !disabled
-        && !adopted_analyze_sheet(scope, state, pack, sh, epoch, host_seq)
+        && !adopted_analyze_sheet(scope, ctx, sh, epoch, host_seq)
             .1
             .token
             .is_empty();
@@ -734,32 +722,32 @@ fn adopted_resync_single_sheet<'s>(
     let mut has_doc_owner = false;
     for i in 0..owners_arr.length() {
         if let Some(owner) = idx_obj(scope, owners_arr, i)
-            && adopted_sync_one_owner(scope, global, state, pack, owner).is_err()
+            && adopted_sync_one_owner(scope, ctx, owner).is_err()
         {
             has_doc_owner = true;
         }
     }
     if has_doc_owner || prev_had_host || new_has_host || disabled {
-        adopted_sync_global(scope, global, state, pack);
+        adopted_sync_global(scope, ctx);
     }
 }
 
 webidl_cb!(pub(crate) fn cb_adopted_resync(scope, global, args) -> Option<()> {
     let state = read_slot_obj(scope, global, args.data().int32_value(scope).unwrap_or(-1))?;
-    let pack = priv_get_arr(scope, state, PRIV_ADOPTED_PACK);
+    let ctx = AdoptedCtx::new(scope, global, state);
     let next_gen = fast_i32(scope, state, b"resyncGen").unwrap_or(0).wrapping_add(1);
     set_prop_i32(scope, state, "resyncGen", next_gen);
     if args.length() >= 1 {
         if let Some(sh) = as_obj(args.get(0)) {
-            adopted_resync_single_sheet(scope, global, state, sh);
+            adopted_resync_single_sheet(scope, &ctx, sh);
             return None;
         }
     } else {
         let next_epoch = fast_i32(scope, state, b"cacheEpoch").unwrap_or(0).wrapping_add(1);
         set_prop_i32(scope, state, "cacheEpoch", next_epoch);
     }
-    if pack_set(scope, state, pack, PACK_OWNERS).is_some_and(|s| s.size() > 0) {
-        adopted_sync(scope, global, state, pack);
+    if ctx.set(scope, PACK_OWNERS).is_some_and(|s| s.size() > 0) {
+        adopted_sync(scope, &ctx);
     }
 });
 
@@ -816,23 +804,29 @@ fn resolve_owner_doc<'s>(
         if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
             return Some(owner.into());
         }
-        if (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) != 0
-            && !crate::dom_wrapper::has_child_iframes(scope)
-            && crate::webidl::core::v8_util::owner_doc_get(scope, owner.into()).is_none()
-            && host_opt.is_some_and(|h| {
-                crate::webidl::core::v8_util::owner_doc_get(scope, h.into()).is_none()
-                    && fast_nid_u32(scope, h).is_some_and(|hnid| {
-                        crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
-                            let id = diting_dom::NodeId::new(hnid);
-                            d.0.is_connected(id)
-                                || d.0.with_node(id, |n| n.parent.is_none()).unwrap_or(false)
+        if (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) != 0 {
+            if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, owner.into())
+                .filter(|v| v.is_object() && !v.is_null())
+            {
+                return Some(od);
+            }
+            if !crate::dom_wrapper::has_child_iframes(scope)
+                && host_opt.is_some_and(|h| {
+                    crate::webidl::core::v8_util::owner_doc_get(scope, h.into()).is_none()
+                        && fast_nid_u32(scope, h).is_some_and(|hnid| {
+                            crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                                let id = diting_dom::NodeId::new(hnid);
+                                d.0.is_connected(id)
+                                    || d.0.with_node(id, |n| n.parent.is_none()).unwrap_or(false)
+                            })
+                            .unwrap_or(false)
                         })
-                        .unwrap_or(false)
-                    })
-            })
-            && let Some(md) = crate::webidl::dom::dom_wrap_sel::cached_main_document(scope, global)
-        {
-            return Some(md);
+                })
+                && let Some(md) =
+                    crate::webidl::dom::dom_wrap_sel::cached_main_document(scope, global)
+            {
+                return Some(md);
+            }
         }
     } else if fast_i32(scope, owner, b"nodeType") == Some(9) {
         return Some(owner.into());
@@ -840,13 +834,39 @@ fn resolve_owner_doc<'s>(
     fast_prop(scope, owner, b"ownerDocument").filter(|v| v.is_object() && !v.is_null())
 }
 
+const MSG_MULTI_DOC: &str = "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.";
+
+fn check_ctor_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: Local<'s, v8::Object>,
+    owner_doc: Option<Local<'s, v8::Value>>,
+    ctor_doc: Local<'s, v8::Value>,
+) -> bool {
+    if ctor_doc.is_true()
+        || owner_doc
+            .is_none_or(|od| od.strict_equals(ctor_doc) || same_doc_family(scope, od, ctor_doc))
+    {
+        return true;
+    }
+    throw_dom_in_owner_realm(scope, owner, MSG_MULTI_DOC, "NotAllowedError");
+    false
+}
+
 fn validate_adopted_sheet_with_ctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    css_ctor: Option<Local<'s, v8::Object>>,
+    global: Local<'s, v8::Object>,
+    css_ctor_cache: &mut Option<Option<Local<'s, v8::Object>>>,
     owner: Local<'s, v8::Object>,
     owner_doc: Option<Local<'s, v8::Value>>,
     item: Local<'s, v8::Value>,
 ) -> bool {
+    if let Some(sh_obj) = as_obj(item)
+        && let Some(cached_cd) = priv_get(scope, sh_obj, PRIV_VALIDATED_CTOR_DOC)
+    {
+        return check_ctor_doc(scope, owner, owner_doc, cached_cd);
+    }
+    let css_ctor = *css_ctor_cache
+        .get_or_insert_with(|| fast_prop(scope, global, b"CSSStyleSheet").and_then(as_obj));
     if !css_ctor
         .and_then(|c| item.instance_of(scope, c))
         .unwrap_or(false)
@@ -855,10 +875,12 @@ fn validate_adopted_sheet_with_ctx<'s>(
             .and_then(|c| get_prop(scope, c, "name"))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "undefined".to_string());
-        let msg = format!(
-            "Failed to set the 'adoptedStyleSheets' property on '{cname}': Failed to convert value to 'CSSStyleSheet'."
+        throw_type_error(
+            scope,
+            &format!(
+                "Failed to set the 'adoptedStyleSheets' property on '{cname}': Failed to convert value to 'CSSStyleSheet'."
+            ),
         );
-        throw_type_error(scope, &msg);
         return false;
     }
     let Some(sh_obj) = as_obj(item) else {
@@ -873,20 +895,14 @@ fn validate_adopted_sheet_with_ctx<'s>(
         );
         return false;
     }
-    if let (Some(od), Some(cd)) = (
-        owner_doc,
-        fast_prop(scope, sh_obj, b"_ctorDoc").filter(|v| v.is_object() && !v.is_null()),
-    ) && !od.strict_equals(cd)
-        && !same_doc_family(scope, od, cd)
+    let ctor_doc = fast_prop(scope, sh_obj, b"_ctorDoc").filter(|v| v.is_object() && !v.is_null());
+    if let Some(cd) = ctor_doc
+        && !check_ctor_doc(scope, owner, owner_doc, cd)
     {
-        throw_dom_in_owner_realm(
-            scope,
-            owner,
-            "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.",
-            "NotAllowedError",
-        );
         return false;
     }
+    let tag_v: Local<v8::Value> = ctor_doc.unwrap_or_else(|| v8::Boolean::new(scope, true).into());
+    priv_set(scope, sh_obj, PRIV_VALIDATED_CTOR_DOC, tag_v);
     true
 }
 
@@ -959,6 +975,158 @@ pub(crate) fn get_or_create_adopted_proxy<'s>(
     }
 }
 
+fn adopted_finish_shadow_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: &AdoptedCtx<'s>,
+    host: Local<'s, v8::Object>,
+    prev_items: &[Local<'s, v8::Value>],
+    items: &[Local<'s, v8::Value>],
+    is_prefix: bool,
+) {
+    let prev_len = prev_items.len();
+    let (analyzed, merged, epoch, host_seq) =
+        adopted_sync_owner_shadow(scope, ctx, host, items, prev_len > 0);
+    let active_set = ctx.set(scope, PACK_ACTIVE_SHADOW);
+    if is_prefix && !items.is_empty() {
+        if let (Some(active_set), Some(emitted_tokens)) =
+            (active_set, ctx.set(scope, PACK_EMITTED_HOST_TOKENS))
+        {
+            let prev_has_host = analyzed[..prev_len]
+                .iter()
+                .flatten()
+                .any(|(_, i)| !i.token.is_empty());
+            let r_addr = crate::dom_wrapper::with_fast_realm(scope, |st| st as *const _ as usize)
+                .unwrap_or(0);
+            if r_addr != 0 {
+                let rgen = fast_i32(scope, ctx.state, b"resyncGen").unwrap_or(0);
+                EmittedFastCache::sync((
+                    r_addr,
+                    rgen,
+                    epoch,
+                    host_seq,
+                    emitted_tokens.size(),
+                    active_set.size(),
+                ));
+            }
+            let (mut can_fast, mut new_lines, mut new_toks, mut seen_toks) =
+                (true, Vec::new(), Vec::new(), HashSet::new());
+            for (_, info) in analyzed[prev_len..]
+                .iter()
+                .flatten()
+                .filter(|(_, i)| !i.shadow_host_lines.is_empty())
+            {
+                let mut tv_opt = None;
+                let already = (r_addr != 0 && EmittedFastCache::tok(&info.token, None)) || {
+                    let tv: Local<v8::Value> = istr(scope, info.token.as_bytes()).into();
+                    tv_opt = Some(tv);
+                    let has = emitted_tokens.has(scope, tv).unwrap_or(false);
+                    if has && r_addr != 0 {
+                        EmittedFastCache::tok(&info.token, Some(None));
+                    }
+                    has
+                };
+                if already || !seen_toks.insert(info.token.as_str()) {
+                    if prev_has_host {
+                        can_fast = false;
+                        break;
+                    }
+                } else {
+                    let tv = tv_opt.unwrap_or_else(|| istr(scope, info.token.as_bytes()).into());
+                    new_toks.push((tv, info.token.as_str()));
+                    new_lines.extend(info.shadow_host_lines.iter().map(String::as_str));
+                }
+            }
+            if can_fast {
+                for (item, slot) in items[prev_len..].iter().zip(&analyzed[prev_len..]) {
+                    if let Some((id, _)) = slot
+                        && (r_addr == 0 || !EmittedFastCache::active(*id, None))
+                    {
+                        let _ = active_set.add(scope, *item);
+                        if r_addr != 0 {
+                            EmittedFastCache::active(*id, Some(active_set.size()));
+                        }
+                    }
+                }
+                if !new_lines.is_empty() {
+                    for (tv, ts) in new_toks {
+                        let _ = emitted_tokens.add(scope, tv);
+                        if r_addr != 0 {
+                            EmittedFastCache::tok(ts, Some(Some(emitted_tokens.size())));
+                        }
+                    }
+                    let mut next_text = prop_str(scope, ctx.state, "lastText").unwrap_or_default();
+                    next_text.push_str(&dedup_rev_join(new_lines.iter().rev().copied()));
+                    set_prop_str(scope, ctx.state, "lastText", &next_text);
+                    crate::document::ext_sheet_put(scope, "\0adopted", &next_text);
+                }
+                return;
+            }
+        }
+    } else {
+        let touches_host = merged.has_any_host_rules
+            || prev_items.iter().any(|item| {
+                as_obj(*item).is_some_and(|sh| {
+                    !adopted_analyze_sheet(scope, ctx, sh, epoch, host_seq)
+                        .1
+                        .token
+                        .is_empty()
+                })
+            });
+        if !touches_host {
+            if let Some(active_set) = active_set {
+                for (item, slot) in items.iter().zip(&analyzed) {
+                    if slot.is_some() {
+                        let _ = active_set.add(scope, *item);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    adopted_sync_global(scope, ctx);
+}
+
+fn adopted_apply_owner_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: &AdoptedCtx<'s>,
+    owner: Local<'s, v8::Object>,
+    host_opt: Option<Local<'s, v8::Object>>,
+    prev_items: &[Local<'s, v8::Value>],
+    items: &[Local<'s, v8::Value>],
+    is_prefix: bool,
+) {
+    if let Some(owners) = ctx.set(scope, PACK_OWNERS) {
+        let _ = if !items.is_empty() {
+            owners.add(scope, owner.into()).map(|_| true)
+        } else {
+            owners.delete(scope, owner.into())
+        };
+    }
+    adopted_update_sheet_owners(scope, ctx, owner, prev_items, items);
+    if let Some(host) = host_opt {
+        adopted_finish_shadow_sync(scope, ctx, host, prev_items, items, is_prefix);
+        return;
+    }
+    if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
+        adopted_sync_owner_iframe(scope, ctx, rnid, items);
+        return;
+    }
+    if is_prefix
+        && !items.is_empty()
+        && prev_items.is_empty()
+        && let Some(active_set) = ctx.set(scope, PACK_ACTIVE_DOC)
+        && items.iter().all(|item| {
+            as_obj(*item).is_none_or(|sh| {
+                fast_bool(scope, sh, b"disabled")
+                    || active_set.has(scope, sh.into()).unwrap_or(false)
+            })
+        })
+    {
+        return;
+    }
+    adopted_sync_global(scope, ctx);
+}
+
 fn adopted_resync_proxy_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -966,26 +1134,17 @@ fn adopted_resync_proxy_owner<'s>(
     owner: Local<'s, v8::Object>,
     prev_items: &[Local<'s, v8::Value>],
 ) {
-    let (pack, items, host_opt) = (
-        priv_get_arr(scope, state, PRIV_ADOPTED_PACK),
+    let ctx = AdoptedCtx::new(scope, global, state);
+    let (items, host_opt) = (
         adopted_owner_sheets(scope, owner),
         adopted_is_shadow(scope, owner),
     );
-    if let Some(owners) = pack_set(scope, state, pack, PACK_OWNERS) {
-        let _ = if !items.is_empty() {
-            owners.add(scope, owner.into()).map(|_| true)
-        } else {
-            owners.delete(scope, owner.into())
-        };
-    }
-    adopted_update_sheet_owners(scope, state, pack, owner, prev_items, &items);
-    if let Some(host) = host_opt {
-        let _ = adopted_sync_owner_shadow(scope, global, state, pack, host, &items);
-    } else if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
-        adopted_sync_owner_iframe(scope, state, pack, rnid, &items);
-        return;
-    }
-    adopted_sync_global(scope, global, state, pack);
+    let is_prefix = prev_items.len() <= items.len()
+        && prev_items
+            .iter()
+            .zip(items.iter())
+            .all(|(a, b)| a.strict_equals(*b));
+    adopted_apply_owner_sync(scope, &ctx, owner, host_opt, prev_items, &items, is_prefix);
 }
 
 fn reflect_forward(
@@ -1013,10 +1172,10 @@ fn proxy_write_idx<'s>(
     idx: u32,
     val: Local<'s, v8::Value>,
 ) -> bool {
-    let css_ctor = fast_prop(scope, global, b"CSSStyleSheet").and_then(as_obj);
+    let mut css_ctor_cache = None;
     let host_opt = adopted_is_shadow(scope, owner);
     let owner_doc = resolve_owner_doc(scope, global, owner, host_opt);
-    if !validate_adopted_sheet_with_ctx(scope, css_ctor, owner, owner_doc, val) {
+    if !validate_adopted_sheet_with_ctx(scope, global, &mut css_ctor_cache, owner, owner_doc, val) {
         return false;
     }
     let prev_items = adopted_owner_sheets(scope, owner);
@@ -1141,19 +1300,25 @@ fn set_adopted_stylesheets_with_state<'s>(
     sheets_arg: Local<'s, v8::Value>,
     need_return_proxy: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    let pack = priv_get_arr(scope, state, PRIV_ADOPTED_PACK);
-    let items = collect_sheets_fast(scope, pack, sheets_arg)?;
+    let ctx = AdoptedCtx::new(scope, global, state);
+    let items = collect_sheets_fast(scope, ctx.pack, sheets_arg)?;
     let host_opt = adopted_is_shadow(scope, owner);
     if !items.is_empty() {
-        let css_ctor = fast_prop(scope, global, b"CSSStyleSheet").and_then(as_obj);
+        let mut css_ctor_cache = None;
         let owner_doc = resolve_owner_doc(scope, global, owner, host_opt);
         for item in &items {
-            if !validate_adopted_sheet_with_ctx(scope, css_ctor, owner, owner_doc, *item) {
+            if !validate_adopted_sheet_with_ctx(
+                scope,
+                global,
+                &mut css_ctor_cache,
+                owner,
+                owner_doc,
+                *item,
+            ) {
                 return None;
             }
         }
     }
-
     let _ = crate::dom_wrapper::with_fast_realm(scope, |st| st.has_adopted_sheets.set(true));
     let (prev_items, is_prefix) =
         if let Some(backing) = fast_prop(scope, owner, b"_adoptedStyleSheets").and_then(as_arr) {
@@ -1166,118 +1331,16 @@ fn set_adopted_stylesheets_with_state<'s>(
             write_backing_arr_safe(scope, backing, &items);
             (prev, pref)
         } else {
-            let backing = v8::Array::new_with_elements(scope, &items);
-            def_hidden_prop(scope, owner, b"_adoptedStyleSheets", backing.into());
+            def_hidden_prop(
+                scope,
+                owner,
+                b"_adoptedStyleSheets",
+                v8::Array::new_with_elements(scope, &items).into(),
+            );
             (Vec::new(), true)
         };
-    let prev_len = prev_items.len();
     let list_opt = need_return_proxy.then(|| get_or_create_adopted_proxy(scope, global, owner));
-
-    if let Some(owners) = pack_set(scope, state, pack, PACK_OWNERS) {
-        let _ = if !items.is_empty() {
-            owners.add(scope, owner.into()).map(|_| true)
-        } else {
-            owners.delete(scope, owner.into())
-        };
-    }
-    adopted_update_sheet_owners(scope, state, pack, owner, &prev_items, &items);
-
-    if let Some(host) = host_opt {
-        let (analyzed, merged) =
-            adopted_sync_owner_shadow(scope, global, state, pack, host, &items);
-        let active_set = pack_set(scope, state, pack, PACK_ACTIVE_SHADOW);
-        if is_prefix && !items.is_empty() {
-            if let (Some(active_set), Some(emitted_tokens)) = (
-                active_set,
-                pack_set(scope, state, pack, PACK_EMITTED_HOST_TOKENS),
-            ) {
-                let prev_has_host = analyzed[..prev_len]
-                    .iter()
-                    .flatten()
-                    .any(|(_, i)| !i.token.is_empty());
-                let (mut can_fast, mut new_lines, mut new_toks, mut seen_toks) =
-                    (true, Vec::new(), Vec::new(), HashSet::new());
-                for (_, info) in analyzed[prev_len..]
-                    .iter()
-                    .flatten()
-                    .filter(|(_, i)| !i.shadow_host_lines.is_empty())
-                {
-                    let tok_v: Local<v8::Value> = istr(scope, info.token.as_bytes()).into();
-                    if emitted_tokens.has(scope, tok_v).unwrap_or(false)
-                        || !seen_toks.insert(info.token.as_str())
-                    {
-                        if prev_has_host {
-                            can_fast = false;
-                            break;
-                        }
-                    } else {
-                        new_toks.push(tok_v);
-                        new_lines.extend(info.shadow_host_lines.iter().map(String::as_str));
-                    }
-                }
-                if can_fast {
-                    for (item, slot) in items[prev_len..].iter().zip(&analyzed[prev_len..]) {
-                        if slot.is_some() {
-                            let _ = active_set.add(scope, *item);
-                        }
-                    }
-                    if !new_lines.is_empty() {
-                        for tok_v in new_toks {
-                            let _ = emitted_tokens.add(scope, tok_v);
-                        }
-                        let mut next_text = prop_str(scope, state, "lastText").unwrap_or_default();
-                        next_text.push_str(&dedup_rev_join(new_lines.iter().rev().copied()));
-                        set_prop_str(scope, state, "lastText", &next_text);
-                        crate::document::ext_sheet_put(scope, "\0adopted", &next_text);
-                    }
-                    return list_opt;
-                }
-            }
-        } else {
-            let (epoch, host_seq) = epoch_seq(scope, state);
-            let touches_host = merged.has_any_host_rules
-                || prev_items.iter().any(|item| {
-                    as_obj(*item).is_some_and(|sh| {
-                        !adopted_analyze_sheet(scope, state, pack, sh, epoch, host_seq)
-                            .1
-                            .token
-                            .is_empty()
-                    })
-                });
-            if !touches_host {
-                if let Some(active_set) = active_set {
-                    for (item, slot) in items.iter().zip(&analyzed) {
-                        if slot.is_some() {
-                            let _ = active_set.add(scope, *item);
-                        }
-                    }
-                }
-                return list_opt;
-            }
-        }
-        adopted_sync_global(scope, global, state, pack);
-        return list_opt;
-    }
-
-    if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
-        adopted_sync_owner_iframe(scope, state, pack, rnid, &items);
-        return list_opt;
-    }
-
-    if is_prefix
-        && !items.is_empty()
-        && prev_len == 0
-        && let Some(active_set) = pack_set(scope, state, pack, PACK_ACTIVE_DOC)
-        && items.iter().all(|item| {
-            as_obj(*item).is_none_or(|sh| {
-                fast_bool(scope, sh, b"disabled")
-                    || active_set.has(scope, sh.into()).unwrap_or(false)
-            })
-        })
-    {
-        return list_opt;
-    }
-    adopted_sync_global(scope, global, state, pack);
+    adopted_apply_owner_sync(scope, &ctx, owner, host_opt, &prev_items, &items, is_prefix);
     list_opt
 }
 
@@ -1299,39 +1362,28 @@ webidl_cb!(pub(crate) fn cb_adopted_wrap_method(scope, global, args, mut rv) -> 
     let gen_before = prop_i32(scope, state, "resyncGen").unwrap_or(0);
     let res = crate::webidl::finalize::finalize_ladders::call_forwarded(scope, orig, this.into(), &args)?;
     if prop_i32(scope, state, "resyncGen").unwrap_or(0) == gen_before {
-        adopted_resync_single_sheet(scope, global, state, this);
+        let ctx = AdoptedCtx::new(scope, global, state);
+        adopted_resync_single_sheet(scope, &ctx, this);
     }
     rv.set(res);
 });
 
-webidl_cb!(
-    /// `ShadowRoot.prototype.styleSheets` (excludes `adoptedStyleSheets`).
-    pub(crate) fn cb_shadow_stylesheets_get(scope, global, args, mut rv) {
-        let sheets = v8::Array::new(scope, 0);
-        let mut idx = 0u32;
-        let qsel = v8_str(scope, "style, link");
-        if let Some(list) = call_method(scope, args.this(), "querySelectorAll", &[qsel.into()]).and_then(as_obj) {
-            for i in 0..prop_u32(scope, list, "length").unwrap_or(0) {
-                if let Some(el) = list.get_index(scope, i)
-                    && let Some(sh) = call_global(scope, global, "_elementSheet", &[el]).filter(|v| v.is_object() && !v.is_null())
-                {
-                    let _ = sheets.set_index(scope, idx, sh);
-                    idx += 1;
-                }
-            }
-        }
-        rv.set(call_global(scope, global, "_sheetList", &[sheets.into()]).unwrap_or_else(|| sheets.into()));
-    }
-);
+fn proto_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctor: &[u8],
+) -> Option<Local<'s, v8::Object>> {
+    fast_prop(scope, global, ctor)
+        .and_then(as_obj)
+        .and_then(|c| fast_prop(scope, c, b"prototype"))
+        .and_then(as_obj)
+}
 
 pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let state = v8::Object::new(scope);
     let (zero, empty): (Local<v8::Value>, Local<v8::Value>) =
         (v8::Integer::new(scope, 0).into(), v8_str(scope, "").into());
-    let orig_arr_iter = fast_prop(scope, global, b"Array")
-        .and_then(as_obj)
-        .and_then(|c| fast_prop(scope, c, b"prototype"))
-        .and_then(as_obj)
+    let orig_arr_iter = proto_of(scope, global, b"Array")
         .and_then(|ap| {
             let sym = v8::Symbol::get_iterator(scope);
             ap.get(scope, sym.into())
@@ -1347,7 +1399,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         v8::Map::new(scope).into(),
         orig_arr_iter,
     ];
-    for (k, v) in [
+    let pack_keys = [
         PACK_OWNERS.1,
         PACK_SHEET_OWNERS.1,
         PACK_HOST_TOKENS.1,
@@ -1355,11 +1407,9 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         PACK_ACTIVE_SHADOW.1,
         PACK_EMITTED_HOST_TOKENS.1,
         PACK_LAST_SHADOW_BY_HOST.1,
-    ]
-    .iter()
-    .zip(&pack_vals[..7])
-    {
-        set_prop(scope, state, k, *v);
+    ];
+    for (&k, &v) in pack_keys.iter().zip(&pack_vals[..7]) {
+        set_prop(scope, state, k, v);
     }
     for (k, v) in [
         ("resyncGen", zero),
@@ -1369,8 +1419,12 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     ] {
         set_prop(scope, state, k, v);
     }
-    let pack = v8::Array::new_with_elements(scope, &pack_vals);
-    priv_set(scope, state, PRIV_ADOPTED_PACK, pack.into());
+    priv_set(
+        scope,
+        state,
+        PRIV_ADOPTED_PACK,
+        v8::Array::new_with_elements(scope, &pack_vals).into(),
+    );
 
     let state_slot = alloc_patch_slot(scope, global, state.into());
     let state_v: Local<v8::Value> = v8::Integer::new(scope, state_slot).into();
@@ -1380,11 +1434,7 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     set_prop(scope, global, "__adoptedSet", f_set.into());
     priv_set(scope, global, b"diting#g:adoptedState", state.into());
 
-    if let Some(cs_proto) = fast_prop(scope, global, b"CSSStyleSheet")
-        .and_then(as_obj)
-        .and_then(|c| fast_prop(scope, c, b"prototype"))
-        .and_then(as_obj)
-    {
+    if let Some(cs_proto) = proto_of(scope, global, b"CSSStyleSheet") {
         for (name, op) in [
             ("insertRule", 0),
             ("deleteRule", 1),
@@ -1408,18 +1458,14 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
                 0,
                 v8::Integer::new(scope, ev_slot).into(),
             );
-            let k = v8_str(scope, name);
             let mut d = v8::PropertyDescriptor::new_from_value_writable(wrapped.into(), true);
             d.set_configurable(true);
+            let k = v8_str(scope, name);
             let _ = cs_proto.define_property(scope, k.into(), &d);
             let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
         }
     }
-    if let Some(sr_proto) = fast_prop(scope, global, b"ShadowRoot")
-        .and_then(as_obj)
-        .and_then(|c| fast_prop(scope, c, b"prototype"))
-        .and_then(as_obj)
-    {
+    if let Some(sr_proto) = proto_of(scope, global, b"ShadowRoot") {
         def_acc_data(
             scope,
             sr_proto,
@@ -1433,48 +1479,3 @@ pub fn install_adopted_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         scope, global,
     );
 }
-
-pub(crate) fn is_text_entry_element(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    let tag = get_prop(scope, el, "tagName")
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_default();
-    if tag == "textarea" {
-        return true;
-    }
-    let attr = |scope: &mut v8::PinScope<'_, '_>, name: &[u8]| {
-        let k = istr(scope, name);
-        call_method(scope, el, "getAttribute", &[k.into()])
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-    };
-    const NON_TEXT: &[&str] = &[
-        "button", "submit", "reset", "image", "checkbox", "radio", "range", "color", "file",
-        "hidden",
-    ];
-    if tag == "input" {
-        return !NON_TEXT.contains(&attr(scope, b"type").as_deref().unwrap_or("text"));
-    }
-    attr(scope, b"contenteditable")
-        .is_some_and(|v| matches!(v.trim(), "" | "true" | "plaintext-only"))
-}
-
-webidl_cb!(pub(crate) fn cb_elem_focus_hook(scope, global, args) -> Option<()> {
-    let orig = read_patch_slot(scope, global, args.data().int32_value(scope).unwrap_or(-1)).and_then(as_fn)?;
-    let _ = crate::webidl::finalize::finalize_ladders::call_forwarded(scope, orig, args.this().into(), &args);
-});
-
-webidl_cb!(pub(crate) fn cb_elem_blur_hook(scope, global, args) -> Option<()> {
-    let this = args.this();
-    let orig = read_patch_slot(scope, global, args.data().int32_value(scope).unwrap_or(-1)).and_then(as_fn)?;
-    orig.call(scope, this.into(), &[])?;
-    let still_active = prop_obj(scope, global, "document")
-        .and_then(|d| get_prop(scope, d, "activeElement"))
-        .is_some_and(|ae| ae.strict_equals(this.into()));
-    if !still_active {
-        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focus_visible(-1, false, false, -1));
-    }
-});

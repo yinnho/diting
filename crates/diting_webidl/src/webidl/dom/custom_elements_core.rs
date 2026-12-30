@@ -11,6 +11,37 @@ use v8::Local;
 
 pub(crate) const PRIV_CER_HAS_DEFS: &[u8] = b"diting#cerHasDefs";
 pub(crate) const PRIV_CER_HAS_EXTENDS: &[u8] = b"diting#cerHasExtends";
+pub(crate) const PRIV_CLS_NOT_FACE: &[u8] = b"diting#clsNotFace";
+
+thread_local! {
+    static CE_UPGRADE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CE_MANUAL_TARGET_NON_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+pub(crate) fn ce_upgrade_target_definitely_null() -> bool {
+    CE_UPGRADE_DEPTH.with(|d| d.get() == 0) && !CE_MANUAL_TARGET_NON_NULL.with(|b| b.get())
+}
+
+#[inline(always)]
+pub(crate) fn ce_manual_target_set(non_null: bool) {
+    CE_MANUAL_TARGET_NON_NULL.with(|b| b.set(non_null));
+}
+
+struct CeUpgradeGuard;
+impl CeUpgradeGuard {
+    #[inline(always)]
+    fn enter() -> Self {
+        CE_UPGRADE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+impl Drop for CeUpgradeGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        CE_UPGRADE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 pub(crate) const CE_RESERVED: &[&str] = &[
     "annotation-xml",
@@ -255,6 +286,23 @@ pub(crate) fn ce_registry_id(
     ce_registry_id_with_state(scope, global, None, slot, reg)
 }
 
+pub(crate) fn ce_set_upgraded_with_rid(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid_i: i32,
+    rid_u: Option<u32>,
+) {
+    let marked = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+        let (_, conn, _) = c.ce_query(nid_i);
+        c.ce_mark(dom, nid_i, true, conn, rid_u);
+    });
+    if marked.is_none() {
+        let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            let (_, conn, _) = c.ce_query(nid_i);
+            c.ce_mark(dom, nid_i, true, conn, rid_u);
+        });
+    }
+}
+
 pub(crate) fn ce_set_upgraded_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -267,16 +315,7 @@ pub(crate) fn ce_set_upgraded_fast<'s>(
         .map(|r| ce_registry_id_with_state(scope, global, st_opt, slot, r))
         .and_then(|r| u32::try_from(r).ok())
         .filter(|&r| r != 0);
-    let marked = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-        let (_, conn, _) = c.ce_query(nid_i);
-        c.ce_mark(dom, nid_i, true, conn, rid_u);
-    });
-    if marked.is_none() {
-        let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
-            let (_, conn, _) = c.ce_query(nid_i);
-            c.ce_mark(dom, nid_i, true, conn, rid_u);
-        });
-    }
+    ce_set_upgraded_with_rid(scope, nid_i, rid_u);
 }
 
 pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
@@ -423,16 +462,25 @@ pub(crate) fn ce_collect_candidate_nids_in_dom(
     root: diting_dom::NodeId,
     include_root: bool,
     check_is_attr: bool,
+    fresh_clone: bool,
 ) -> Vec<i32> {
     let view = dom.read_view();
     let has_shadow = view.has_shadow_roots();
-    let has_ce_state = core.has_ce.get();
-    let ce_state = has_ce_state.then(|| core.ce_state.borrow());
+    let ce_state = (!fresh_clone && core.has_ce.get()).then(|| core.ce_state.borrow());
     let mut out = Vec::new();
-    let mut stack = Vec::with_capacity(16);
-    stack.push(root);
+    let mut inline_stack = [root; 32];
+    let mut inline_len = 1usize;
+    let mut overflow: Vec<diting_dom::NodeId> = Vec::new();
     let mut steps = 0usize;
-    while let Some(id) = stack.pop() {
+    loop {
+        let id = if let Some(v) = overflow.pop() {
+            v
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            inline_stack[inline_len]
+        } else {
+            break;
+        };
         steps += 1;
         if steps > 100_000 {
             break;
@@ -460,11 +508,21 @@ pub(crate) fn ce_collect_candidate_nids_in_dom(
             if cid == id {
                 break;
             }
-            stack.push(cid);
+            if overflow.is_empty() && inline_len < inline_stack.len() {
+                inline_stack[inline_len] = cid;
+                inline_len += 1;
+            } else {
+                overflow.push(cid);
+            }
             child = view.get(cid).and_then(|n| n.prev_sibling);
         }
         if has_shadow && let Some(sr) = view.shadow_root(id) {
-            stack.push(sr);
+            if overflow.is_empty() && inline_len < inline_stack.len() {
+                inline_stack[inline_len] = sr;
+                inline_len += 1;
+            } else {
+                overflow.push(sr);
+            }
         }
     }
     out
@@ -582,13 +640,14 @@ fn invoke_connected_cb(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
 /// Fast single-borrow CE upgrade / connect processor by `nid`.
 /// Already-upgraded elements (e.g. `new TodoItem()` appended into DOM) skip
 /// registry lookup, `localName`, `Map.get`, and `isConnected` getter completely.
-pub(crate) fn ce_process_nid_fast<'s>(
+pub(crate) fn ce_process_nid_fast_with_foreign<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st_opt: Option<Local<'s, v8::Array>>,
     slot: i32,
     nid_i: i32,
     kind_is_c: bool,
+    has_foreign: bool,
 ) -> bool {
     enum Step {
         Done,
@@ -596,8 +655,6 @@ pub(crate) fn ce_process_nid_fast<'s>(
         CheckForeignConnected,
         TryUpgrade(Option<String>, bool),
     }
-    let has_foreign = super::domcore_node::foreign_doc_state(scope, global)
-        != Some(super::domcore_node::FOREIGN_DOC_NONE);
     let step = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
         let (up, conn, _) = c.ce_query(nid_i);
         let id = diting_dom::NodeId::new(nid_i as u32);
@@ -727,20 +784,22 @@ pub(crate) fn ce_process_nid_fast<'s>(
 /// Direct Rust custom-element upgrade loop for freshly cloned subtrees
 /// (`Document.importNode`, `DocumentFragment.cloneNode`), bypassing
 /// `call_global("__upgradeCustomElementsIn")` and non-CE wrapper minting.
+/// Works for BOTH main-document and iframe `CustomElementRegistry` instances.
 pub(crate) fn upgrade_ce_nids_direct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     nids: &[i32],
-    known_main_doc: bool,
+    explicit_reg: Option<Local<'_, v8::Object>>,
+    owner_doc_for_stamp: Option<Local<'_, v8::Value>>,
+    known_fresh: bool,
 ) {
     if nids.is_empty() {
         return;
     }
     let st_opt = priv_get_arr(scope, global, b"diting#g:ceState");
-    if known_main_doc && !ce_binds_active_fast(scope) {
-        let Some(ce_obj) = fast_prop(scope, global, b"customElements").and_then(as_obj) else {
-            return;
-        };
+    if let Some(ce_obj) = explicit_reg
+        && !ce_binds_active_fast(scope)
+    {
         if !cer_has_defs(scope, ce_obj) {
             return;
         }
@@ -750,16 +809,31 @@ pub(crate) fn upgrade_ce_nids_direct(
         if reg.size() == 0 {
             return;
         }
+        let rid_u = u32::try_from(ce_registry_id_with_state(scope, global, st_opt, -1, ce_obj))
+            .ok()
+            .filter(|&r| r != 0);
+        enum LocalNameBuf {
+            Inline([u8; 32], usize),
+            Heap(String),
+        }
         for &nid_i in nids {
             let ln_opt = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                if c.ce_query(nid_i).0 {
+                if !known_fresh && c.ce_query(nid_i).0 {
                     return None;
                 }
                 dom.with_node(diting_dom::NodeId::new(nid_i as u32), |n| {
                     if let diting_dom::NodeData::Element { name, .. } = &n.data
                         && name.ns == diting_dom::diting_html5ever::ns!(html)
                     {
-                        Some(name.local.as_str().to_string())
+                        let s = name.local.as_str();
+                        let bytes = s.as_bytes();
+                        if bytes.len() <= 32 && bytes.is_ascii() {
+                            let mut buf = [0u8; 32];
+                            buf[..bytes.len()].copy_from_slice(bytes);
+                            Some(LocalNameBuf::Inline(buf, bytes.len()))
+                        } else {
+                            Some(LocalNameBuf::Heap(s.to_string()))
+                        }
                     } else {
                         None
                     }
@@ -767,22 +841,40 @@ pub(crate) fn upgrade_ce_nids_direct(
                 .flatten()
             })
             .flatten();
-            let Some(ln_s) = ln_opt else {
+            let Some(ln_buf) = ln_opt else {
                 continue;
             };
-            let ln_v: Local<v8::Value> = ascii_or_v8_str(scope, &ln_s).into();
+            let ln_v: Local<v8::Value> = match &ln_buf {
+                LocalNameBuf::Inline(buf, len) => istr(scope, &buf[..*len]).into(),
+                LocalNameBuf::Heap(s) => ascii_or_v8_str(scope, s).into(),
+            };
             let Some(cls) = reg.get(scope, ln_v).filter(|v| v.boolean_value(scope)) else {
                 continue;
             };
             let el_v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
             if let Some(el) = as_obj(el_v) {
-                upgrade_element_with_state(scope, global, st_opt, -1, ce_obj, el, cls);
+                if let Some(od) = owner_doc_for_stamp {
+                    crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), od);
+                }
+                upgrade_element_inner(
+                    scope,
+                    global,
+                    st_opt,
+                    -1,
+                    ce_obj,
+                    el,
+                    cls,
+                    known_fresh,
+                    rid_u,
+                );
             }
         }
         return;
     }
+    let has_foreign = super::domcore_node::foreign_doc_state(scope, global)
+        != Some(super::domcore_node::FOREIGN_DOC_NONE);
     for &nid_i in nids {
-        if !ce_process_nid_fast(scope, global, st_opt, -1, nid_i, false) {
+        if !ce_process_nid_fast_with_foreign(scope, global, st_opt, -1, nid_i, false, has_foreign) {
             return;
         }
     }
@@ -929,7 +1021,8 @@ pub(crate) fn ce_bind(
     ce_bind_with_state(scope, global, None, slot, node, reg);
 }
 
-pub(crate) fn upgrade_element_with_state<'s>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upgrade_element_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st_opt: Option<Local<'s, v8::Array>>,
@@ -937,31 +1030,43 @@ pub(crate) fn upgrade_element_with_state<'s>(
     reg: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     cls: Local<'_, v8::Value>,
+    known_fresh: bool,
+    known_rid: Option<u32>,
 ) {
     let nid_i = fast_nid(scope, el).unwrap_or(-1);
     let nid = i64::from(nid_i.max(0));
-    if nid_i >= 0
-        && crate::dom_wrapper::with_fast_realm(scope, |st| st.dom_core.borrow().ce_query(nid_i).0)
+    if !known_fresh {
+        if nid_i >= 0
+            && crate::dom_wrapper::with_fast_realm(scope, |st| {
+                st.dom_core.borrow().ce_query(nid_i).0
+            })
             .unwrap_or(false)
-    {
-        return;
+        {
+            return;
+        }
+        let fail_k = istr(scope, b"_ceFailed");
+        if el.has_own_property(scope, fail_k.into()) == Some(true)
+            && el
+                .get(scope, fail_k.into())
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return;
+        }
     }
-    let fail_k = istr(scope, b"_ceFailed");
-    if el.has_own_property(scope, fail_k.into()) == Some(true)
-        && el
-            .get(scope, fail_k.into())
-            .is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
+    if known_rid.is_some() {
+        ce_set_upgraded_with_rid(scope, nid_i.max(0), known_rid);
+    } else {
+        ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i.max(0), Some(reg));
     }
-    ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i.max(0), Some(reg));
     v8::tc_scope!(let tc, scope);
     let orig_proto = el.get_prototype(tc);
     if let Some(cls_obj) = as_obj(cls) {
         if let Some(proto) = fast_prop(tc, cls_obj, b"prototype") {
             let _ = el.set_prototype(tc, proto);
         }
-        crate::webidl::window::face::face_mark_if_needed(tc, global, el, cls_obj);
+        if !priv_get_bool(tc, cls_obj, PRIV_CLS_NOT_FACE) {
+            crate::webidl::window::face::face_mark_if_needed(tc, global, el, cls_obj);
+        }
     }
     let st = get_ce_state_arr(tc, global, st_opt, slot);
     let prev = st
@@ -972,6 +1077,7 @@ pub(crate) fn upgrade_element_with_state<'s>(
     }
     let mut ctor_err: Option<Local<v8::Value>> = None;
     {
+        let _guard = CeUpgradeGuard::enter();
         v8::tc_scope!(let inner_tc, tc);
         if let Some(cls_fn) = as_fn(cls) {
             let _ = cls_fn.new_instance(inner_tc, &[]);
@@ -1010,24 +1116,47 @@ pub(crate) fn upgrade_element_with_state<'s>(
     let mut dom_connected_and_marked = false;
     let mut dom_connected_known: Option<bool> = None;
     if nid_i >= 0 {
-        let (attrs, pending_nonce, dom_conn, marked_conn) =
+        let has_iframes = crate::dom_wrapper::has_child_iframes(tc);
+        let (attrs, pending_nonce, conn_opt, marked_conn) =
             crate::dom_wrapper::with_fast_dom_core_tree(tc, |c, dom, _| {
                 let attrs = c.ce_upgrade_attrs(dom, nid_i);
                 let id = diting_dom::NodeId::new(nid_i as u32);
                 let pn = dom.take_ce_pending_nonce_hide(id);
                 if attrs.is_empty() {
-                    let dc = dom.is_connected(id);
-                    if dc {
+                    if dom.is_connected(id) {
                         c.ce_mark(dom, nid_i, true, true, None);
+                        (attrs, pn, Some(true), true)
+                    } else if !has_iframes {
+                        (attrs, pn, Some(false), false)
+                    } else {
+                        // Even with child iframes (e.g. Speedometer), a node whose root is itself
+                        // (createElement) or a DocumentFragment (importNode(template.content)) is
+                        // provably disconnected in Rust without invoking JS `isConnected`.
+                        let view = dom.read_view();
+                        let mut cur = id;
+                        for _ in 0..256 {
+                            let next = view
+                                .get(cur)
+                                .and_then(|n| n.parent)
+                                .or_else(|| view.shadow_host(cur));
+                            match next {
+                                Some(p) if p != cur => cur = p,
+                                _ => break,
+                            }
+                        }
+                        let provably_detached = cur == id
+                            || view.get(cur).is_some_and(|n| {
+                                matches!(n.data, diting_dom::NodeData::DocumentFragment)
+                            });
+                        (attrs, pn, provably_detached.then_some(false), false)
                     }
-                    (attrs, pn, dc, dc)
                 } else {
-                    (attrs, pn, false, false)
+                    (attrs, pn, None, false)
                 }
             })
             .unwrap_or_default();
         if attrs.is_empty() {
-            dom_connected_known = Some(dom_conn);
+            dom_connected_known = conn_opt;
             dom_connected_and_marked = marked_conn;
         } else if priv_get_fn(tc, global, b"diting#g:ceAttrInvoke").is_some() {
             let nl: Local<v8::Value> = v8::null(tc).into();
@@ -1054,9 +1183,8 @@ pub(crate) fn upgrade_element_with_state<'s>(
         }
     }
     let connected = match dom_connected_known {
-        Some(true) => true,
-        Some(false) if !crate::dom_wrapper::has_child_iframes(tc) => false,
-        _ => prop_bool(tc, el, "isConnected"),
+        Some(v) => v,
+        None => prop_bool(tc, el, "isConnected"),
     };
     if connected {
         if !dom_connected_and_marked {
@@ -1083,6 +1211,18 @@ pub(crate) fn upgrade_element_with_state<'s>(
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
     }
+}
+
+pub(crate) fn upgrade_element_with_state<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st_opt: Option<Local<'s, v8::Array>>,
+    slot: i32,
+    reg: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    cls: Local<'_, v8::Value>,
+) {
+    upgrade_element_inner(scope, global, st_opt, slot, reg, el, cls, false, None);
 }
 
 pub(crate) fn upgrade_element(
@@ -1256,4 +1396,86 @@ pub(crate) fn fire_disconnected(
     }
     ce_set(scope, global, nid, up, false, None);
     invoke_disconnected_cb(scope, el);
+}
+
+#[inline]
+fn tw_prop_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let k = v8::String::new(scope, name)?;
+    obj.get(scope, k.into()).and_then(as_obj)
+}
+
+pub(crate) fn node_is_inclusive_ancestor(
+    scope: &mut v8::PinScope<'_, '_>,
+    anc: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> bool {
+    anc.strict_equals(node.into())
+        || anc
+            .get(scope, istr(scope, b"contains").into())
+            .and_then(as_fn)
+            .and_then(|f| f.call(scope, anc.into(), &[node.into()]))
+            .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(crate) fn adjust_iter_pair(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    removed: Local<'_, v8::Object>,
+    node_key: &str,
+    before_key: &str,
+) {
+    let Some(ref_node) = tw_prop_node(scope, st, node_key) else {
+        return;
+    };
+    if !node_is_inclusive_ancestor(scope, removed, ref_node) {
+        return;
+    }
+    let (rk, bk) = (
+        v8::String::new(scope, node_key).unwrap(),
+        v8::String::new(scope, before_key).unwrap(),
+    );
+    if st
+        .get(scope, bk.into())
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(true)
+    {
+        let (mut cur, mut next_opt) = (removed, None);
+        for _ in 0..4096 {
+            if let Some(sib) = tw_prop_node(scope, cur, "nextSibling") {
+                next_opt = Some(sib);
+                break;
+            }
+            let Some(p) = tw_prop_node(scope, cur, "parentNode") else {
+                break;
+            };
+            if p.strict_equals(root.into()) {
+                break;
+            }
+            cur = p;
+        }
+        if let Some(next) = next_opt {
+            let _ = st.set(scope, rk.into(), next.into());
+            return;
+        }
+        let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
+    }
+    let new_ref = if let Some(mut prev) = tw_prop_node(scope, removed, "previousSibling") {
+        for _ in 0..4096 {
+            let Some(lc) = tw_prop_node(scope, prev, "lastChild") else {
+                break;
+            };
+            prev = lc;
+        }
+        Some(prev)
+    } else {
+        tw_prop_node(scope, removed, "parentNode")
+    };
+    if let Some(nr) = new_ref {
+        let _ = st.set(scope, rk.into(), nr.into());
+    }
 }

@@ -44,6 +44,7 @@ static NEXT_C2D_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug)]
 pub(crate) struct CachedC2dFont {
     pub(crate) raw_input: String,
+    pub(crate) serial: String,
     pub(crate) px: f64,
     pub(crate) fam_class: &'static str,
     pub(crate) fams: Vec<(String, bool)>,
@@ -91,12 +92,15 @@ pub(crate) struct NativeC2dState {
     pub(crate) global_composite_default: bool,
     pub(crate) text_align: &'static str,
     pub(crate) text_baseline: &'static str,
+    pub(crate) line_cap: &'static str,
+    pub(crate) line_join: &'static str,
     pub(crate) has_line_dash: bool,
     pub(crate) has_line_dash_stack: Vec<bool>,
     pub(crate) style_stack: Vec<NativeStyleSnap>,
     pub(crate) cached_fill_lut: Option<Box<CachedBlendLut>>,
     pub(crate) cached_stroke_lut: Option<Box<CachedBlendLut>>,
-    pub(crate) font: Option<CachedC2dFont>,
+    pub(crate) font: Option<std::rc::Rc<CachedC2dFont>>,
+    pub(crate) font_stack: Vec<Option<std::rc::Rc<CachedC2dFont>>>,
     pub(crate) font_platform: Option<&'static str>,
 }
 
@@ -140,12 +144,15 @@ impl NativeC2dState {
             global_composite_default: true,
             text_align: "start",
             text_baseline: "alphabetic",
+            line_cap: "butt",
+            line_join: "miter",
             has_line_dash: false,
             has_line_dash_stack: Vec::new(),
             style_stack: Vec::new(),
             cached_fill_lut: None,
             cached_stroke_lut: None,
             font: None,
+            font_stack: Vec::new(),
             font_platform: None,
         }
     }
@@ -287,6 +294,51 @@ thread_local! {
     static C2D_NATIVE: RefCell<C2dNativeTable> = RefCell::new(C2dNativeTable::default());
     static DEAD_C2D_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static C2D_HAS_DEAD: Cell<bool> = const { Cell::new(false) };
+    static C2D_FONT_LRU: RefCell<Vec<std::rc::Rc<CachedC2dFont>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn font_uses_viewport_unit(s: &str) -> bool {
+    s.as_bytes().windows(2).any(|w| {
+        let (a, c) = (w[0].to_ascii_lowercase(), w[1].to_ascii_lowercase());
+        (a == b'v' && matches!(c, b'w' | b'h' | b'm')) || (a == b'c' && c == b'q')
+    })
+}
+
+pub(crate) fn c2d_font_lru_put(cf: &std::rc::Rc<CachedC2dFont>) {
+    if cf.raw_input.is_empty() || font_uses_viewport_unit(&cf.raw_input) {
+        return;
+    }
+    C2D_FONT_LRU.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(pos) = v.iter().position(|f| f.raw_input == cf.raw_input) {
+            v[pos] = std::rc::Rc::clone(cf);
+            return;
+        }
+        if v.len() >= 32 {
+            v.remove(0);
+        }
+        v.push(std::rc::Rc::clone(cf));
+    });
+}
+
+#[inline]
+pub(crate) fn try_fast_set_font_from_lru(id: u64, raw: &str) -> bool {
+    if with_c2d_native(id, |ns| {
+        ns.font.as_ref().is_some_and(|f| f.raw_input == raw)
+    })
+    .unwrap_or(false)
+    {
+        return true;
+    }
+    if raw.is_empty() || font_uses_viewport_unit(raw) {
+        return false;
+    }
+    let cached = C2D_FONT_LRU.with(|c| c.borrow().iter().find(|f| f.raw_input == raw).cloned());
+    let Some(rc) = cached else {
+        return false;
+    };
+    with_c2d_native_mut(id, |ns| ns.font = Some(rc)).is_some()
 }
 
 /// Queue a GC-collected `c2d_id` for deferred removal from `C2D_NATIVE` (safe inside V8 GC callbacks).
@@ -498,10 +550,13 @@ pub(crate) fn reset_c2d_native(id: u64) {
         ns.global_composite_default = true;
         ns.text_align = "start";
         ns.text_baseline = "alphabetic";
+        ns.line_cap = "butt";
+        ns.line_join = "miter";
         ns.has_line_dash = false;
         ns.has_line_dash_stack.clear();
         ns.style_stack.clear();
         ns.font = None;
+        ns.font_stack.clear();
     });
 }
 
@@ -853,6 +908,17 @@ pub(crate) fn c2d_fill_rect_unclipped(
             wrote = true;
         }
         return wrote;
+    }
+
+    if global_alpha >= 1.0
+        && rgba[3] > 0
+        && rgba[3] < 255
+        && ((buf.as_ptr() as usize) & 3) == 0
+        && buf.len() >= (h as usize).saturating_mul(stride)
+    {
+        return super::canvas2d_circle::blend::fill_rect_aligned_fast255(
+            buf, w, x0, y0, x1, y1, rgba,
+        );
     }
 
     let alpha = (f64::from(rgba[3]) / 255.0) * global_alpha;

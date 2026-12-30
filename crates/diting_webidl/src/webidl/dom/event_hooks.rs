@@ -752,8 +752,11 @@ fn is_handler_slot(
 webidl_cb!(fn cb_et_has_listeners(scope, args, mut rv) {
     let res = (|| -> Option<bool> {
         let t = as_obj(args.get(0))?;
-        let set = priv_get(scope, t, PRIV_ET_LIVE_TYPES).and_then(as_set)?;
         let ty = args.get(1).to_rust_string_lossy(scope);
+        if crate::native::event_target::has_live_non_onprop_listener(scope, t, &ty) {
+            return Some(true);
+        }
+        let set = priv_get(scope, t, PRIV_ET_LIVE_TYPES).and_then(as_set)?;
         let ts = v8_str(scope, &ty);
         Some(set.has(scope, ts.into()).unwrap_or(false))
     })()
@@ -769,8 +772,12 @@ webidl_cb!(fn cb_eh_exit(scope, global, _) {
     eh_exit_direct(scope, global);
 });
 
-webidl_cb!(fn cb_eh_report(scope, global, args) {
-    let err = args.get(0);
+/// Direct Rust `report` hook when `native_hooks == true` (avoids JS `hook_fn` bounce).
+pub(crate) fn eh_report_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    err: Local<'_, v8::Value>,
+) {
     if let Some(tap) = priv_get_obj(scope, global, b"diting#g:etErrTap") {
         let active = prop_f64(scope, tap, "active").unwrap_or(0.0);
         let tap_err = get_prop(scope, tap, "err");
@@ -805,7 +812,16 @@ webidl_cb!(fn cb_eh_report(scope, global, args) {
         );
         return;
     }
-    let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:reportUncaughtError",
+        &[err],
+    );
+}
+
+webidl_cb!(fn cb_eh_report(scope, global, args) {
+    eh_report_direct(scope, global, args.get(0));
 });
 
 fn shadow_host_of_obj<'s>(
@@ -1283,6 +1299,48 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         eh_lifecycle_post_direct(scope, global, tobj, &ty);
     }
 });
+
+/// Direct Rust `registered` hook for animation events when `native_hooks == true`.
+/// Non-animation types need zero work because `cb_et_has_listeners` queries
+/// Oilpan `ListenerStoreCppObj` directly (zero `PRIV_ET_LIVE_TYPES` Set churn).
+#[inline]
+pub(crate) fn eh_registered_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ty_str: &str,
+) {
+    let is_anim_ev = ty_str.starts_with("animation")
+        || matches!(
+            ty_str,
+            "webkitAnimationStart" | "webkitAnimationIteration" | "webkitAnimationEnd"
+        );
+    if !is_anim_ev {
+        return;
+    }
+    let is_win_or_doc = target.strict_equals(global.into())
+        || crate::dom_wrapper::cached_main_doc_fast(scope)
+            .map(Local::<v8::Value>::from)
+            .or_else(|| get_prop(scope, global, "document"))
+            .is_some_and(|d| target.strict_equals(d));
+    let connected = if is_win_or_doc {
+        true
+    } else if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
+        crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid)).unwrap_or(false)
+    } else {
+        prop_obj(scope, global, "Node")
+            .is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc))
+            && call_global(scope, global, "_nodeInDocument", &[target.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+    };
+    if connected {
+        let root = prop_obj(scope, global, "document")
+            .and_then(|d| get_prop(scope, d, "body"))
+            .filter(|v| v.boolean_value(scope))
+            .unwrap_or_else(|| target.into());
+        let _ = call_global(scope, global, "_scheduleAnimationCheck", &[root]);
+    }
+}
 
 webidl_cb!(fn cb_eh_registered(scope, args) -> Option<()> {
     let slot = args.data().int32_value(scope).unwrap_or(-1);

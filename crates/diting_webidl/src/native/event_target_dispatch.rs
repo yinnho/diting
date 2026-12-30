@@ -1,9 +1,11 @@
 //! Event dispatch algorithm (DOM Standard §2.9) split out of `event_target.rs`.
 
+use super::event_target::listeners::{
+    self, DispatchDepthGuard, EventTypeBuf, EventTypeRef, ListenerSnap, TypeBucketHandle,
+};
 use super::event_target::{
-    E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, F_CAPTURE, F_HAS_INC,
-    F_ONCE, F_PASSIVE, F_REMOVED, ListenerSnap, flag, handler_incumbent, hook_fn, intern_ascii_ty,
-    list, receiver, s, skip_fallback_handler_fast, store, throw_dom, throw_type,
+    handler_incumbent, hook_fn, notify_unregistered_custom, receiver, s,
+    skip_fallback_handler_fast, throw_dom, throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
 use super::event_target_dispatch_helpers::{
@@ -11,8 +13,8 @@ use super::event_target_dispatch_helpers::{
     cb_iframe_win_and_ctx, fast_dispatch_realm_info, has_click_in_progress,
     inline_handler_key_fast, is_error_event_obj, legacy_event_type_alias,
     lookup_iframe_win_fallback_fast, mql_owner_type_error, push_cb_win_event,
-    push_incumbent_override, remove_entry_by, report_listener_exc, restore_cb_win_event,
-    restore_incumbent_override, stamp_caught_err_loc,
+    push_incumbent_override, report_listener_exc, restore_cb_win_event, restore_incumbent_override,
+    stamp_caught_err_loc,
 };
 use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
@@ -188,7 +190,7 @@ fn call_listener_cb<'a>(
         if let Some(exc) = exc {
             stamp_caught_err_loc(tc, exc, msg);
             if same_realm {
-                report_listener_exc(tc, ctx.global, ctx.h, cb_iwin, exc);
+                report_listener_exc(tc, ctx.global, ctx.h, ctx.native_hooks, cb_iwin, exc);
                 if tc.is_execution_terminating() {
                     return CbOutcome::Terminated;
                 }
@@ -211,6 +213,7 @@ pub(super) struct DispatchCtx<'a, 's> {
     pub(super) cur_ev_priv: Local<'a, v8::Private>,
     pub(super) ty: Local<'a, v8::String>,
     pub(super) ty_s: &'s str,
+    pub(super) ty_ref: EventTypeRef<'s>,
     pub(super) on_key: Option<&'s str>,
     pub(super) native_hooks: bool,
     pub(super) all_targets_fully_active: bool,
@@ -229,8 +232,8 @@ struct RunState<'a, 'b, 'p> {
 
 enum ListLookupCache<'a, 'b> {
     None,
-    Record(&'b mut Option<Local<'a, v8::Array>>, &'b mut bool),
-    Reuse(Option<Local<'a, v8::Array>>),
+    Record(&'b mut Option<TypeBucketHandle<'a>>, &'b mut bool),
+    Reuse(Option<TypeBucketHandle<'a>>),
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +305,7 @@ fn invoke_with_cache<'a>(
         let legacy_ctx = DispatchCtx {
             ty: legacy_ty,
             ty_s: legacy,
+            ty_ref: EventTypeRef::Utf8(legacy),
             on_key: legacy_on_key.as_deref(),
             ..ctx
         };
@@ -325,34 +329,28 @@ fn invoke_for_type<'a>(
     let (target, kind, capture_pass) = (step.target, step.kind, step.capture);
     let (global_for_ty, h, ty, ty_str, on_key) = (ctx.global, ctx.h, ctx.ty, ctx.ty_s, ctx.on_key);
     let (native_hooks, has_iframes) = (ctx.native_hooks, ctx.has_iframes);
-    let l = match list_cache {
+    let bucket = match list_cache {
         ListLookupCache::Reuse(cached) => cached,
         mut mode => {
-            let st_opt = if (!target.is_proxy()
-                && (matches!(
-                    kind,
-                    PathTargetKind::MainWin | PathTargetKind::MainDoc | PathTargetKind::IframeDoc
-                ) || crate::dom_wrapper::dom_node_brand_fast(target).is_some()))
-                || (!ctx.has_membrane && matches!(kind, PathTargetKind::IframeWin(_)))
-            {
-                target
-                    .get_private(scope, ctx.et_listeners_priv)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            } else {
-                store(scope, target, false)
-            };
-            let found_l = st_opt.and_then(|st| list(scope, st, ty, false));
+            let st_opt = listeners::get_store_for_dispatch(
+                scope,
+                target,
+                kind,
+                ctx.et_listeners_priv,
+                ctx.has_membrane,
+            );
+            let found_b = st_opt.and_then(|st| st.find_bucket(ctx.ty_ref));
             if let ListLookupCache::Record(slot, is_empty) = &mut mode {
-                if found_l.as_ref().is_none_or(|a| a.length() == 0) {
+                if found_b.is_none_or(|b| b.live_count() == 0) {
                     **is_empty = true;
                 } else {
-                    **slot = found_l;
+                    **slot = found_b;
                 }
             }
-            found_l
+            found_b
         }
     };
-    let n_listeners = l.map_or(0, |arr| arr.length());
+    let n_listeners = bucket.map_or(0, |b| b.live_count());
     if capture_pass && n_listeners == 0 {
         return false;
     }
@@ -383,30 +381,19 @@ fn invoke_for_type<'a>(
     if n_listeners == 0 && skip_fallback_handler {
         return false;
     }
-    let (snapshot, first_entry_verified) = match l {
-        Some(l) if n_listeners > 0 => {
-            let Some(res) =
-                ListenerSnap::collect(scope, l, n_listeners, skip_fallback_handler, capture_pass)
-            else {
-                return false;
-            };
-            res
-        }
-        _ => (ListenerSnap::Empty, false),
+    let snapshot = match bucket {
+        Some(b) if n_listeners > 0 => ListenerSnap::collect(b, capture_pass),
+        _ => ListenerSnap::Empty,
     };
     let snap_slice = snapshot.as_slice();
-    if skip_fallback_handler
-        && !first_entry_verified
-        && !snap_slice.iter().any(|&(e, f)| {
-            if f >= 0 {
-                (f & F_REMOVED) == 0 && ((f & F_CAPTURE) != 0) == capture_pass
-            } else {
-                !flag(scope, e, E_REMOVED) && flag(scope, e, E_CAPTURE) == capture_pass
-            }
-        })
-    {
+    if skip_fallback_handler && snap_slice.is_empty() {
         return false;
     }
+    // Pin all snapshot entries in Oilpan before any fallback handler or user JS
+    // listener executes so mid-dispatch removal + GC can never sweep a snapshot entry.
+    let depth_guard = (!snap_slice.is_empty())
+        .then(|| bucket.map(|b| DispatchDepthGuard::enter(b.store)))
+        .flatten();
     if let Some(rt) = step.retargeted {
         ev.set(scope, S_TARGET, rt.into());
     }
@@ -417,10 +404,8 @@ fn invoke_for_type<'a>(
     let mut found_listener = false;
     let mut inc_priv: Option<Local<'a, v8::Private>> = None;
     if !skip_fallback_handler && !ev.truthy(scope, S_IMMEDIATE) {
-        let has_synced_on_prop = !legacy_on_handler
-            && snap_slice
-                .iter()
-                .any(|&(e, f)| f < 0 && flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED));
+        let has_synced_on_prop =
+            !legacy_on_handler && snap_slice.iter().any(|e| e.is_on_prop() && !e.is_removed());
         let fallback_handler = if has_synced_on_prop {
             None
         } else if pre_fallback_handler.is_some() {
@@ -507,7 +492,7 @@ fn invoke_for_type<'a>(
                             diting_runtime::tc_reset_safe!(tc);
                             if let Some(exc) = exc {
                                 stamp_caught_err_loc(tc, exc, msg);
-                                report_listener_exc(tc, global, h, handler_iwin, exc);
+                                report_listener_exc(tc, global, h, native_hooks, handler_iwin, exc);
                                 if tc.is_execution_terminating() {
                                     terminated = true;
                                 }
@@ -518,12 +503,18 @@ fn invoke_for_type<'a>(
                 restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
                 restore_incumbent_override(scope, global, prev_inc);
                 if terminated || scope.is_execution_terminating() {
+                    if let Some(g) = depth_guard {
+                        g.finish(scope);
+                    }
                     return found_listener;
                 }
             }
         }
     }
     if snap_slice.is_empty() {
+        if let Some(g) = depth_guard {
+            g.finish(scope);
+        }
         return found_listener;
     }
     if native_hooks {
@@ -543,47 +534,33 @@ fn invoke_for_type<'a>(
             | PathTargetKind::MainWin
             | PathTargetKind::IframeDoc
     );
-    for (entry_idx, &(e, f)) in snap_slice.iter().enumerate() {
+    for (entry_idx, &entry) in snap_slice.iter().enumerate() {
         if scope.is_execution_terminating() {
             break;
         }
-        let (is_on_prop, is_once, passive, has_inc) = if f >= 0 {
-            let removed = (f & F_REMOVED) != 0
-                || ((entry_idx > 0 || !skip_fallback_handler)
-                    && *run.any_listener_ran
-                    && flag(scope, e, E_REMOVED));
-            if removed || ((f & F_CAPTURE) != 0) != capture_pass {
-                continue;
-            }
-            let (once, pas, inc) = (
-                (f & F_ONCE) != 0,
-                (f & F_PASSIVE) != 0,
-                (f & F_HAS_INC) != 0,
-            );
-            (false, once, pas, inc)
-        } else {
-            if !(entry_idx == 0 && first_entry_verified)
-                && (flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass)
-            {
-                continue;
-            }
-            let op = flag(scope, e, E_ON_PROP);
-            if op && legacy_on_handler {
-                continue;
-            }
-            let (once, pas) = (!op && flag(scope, e, E_ONCE), flag(scope, e, E_PASSIVE));
-            (op, once, pas, true)
+        if entry.is_removed() {
+            continue;
+        }
+        let is_on_prop = entry.is_on_prop();
+        if is_on_prop && legacy_on_handler {
+            continue;
+        }
+        let is_once = !is_on_prop && entry.is_once();
+        let passive = entry.is_passive();
+        let Some(cb) = entry.cb(scope) else {
+            continue;
         };
+        let entry_inc = entry.incumbent(scope);
         found_listener = true;
-        if is_once {
-            remove_entry_by(scope, target, ty, e);
+        if is_once
+            && let Some(b) = bucket
+            && b.mark_entry_removed_in_dispatch(entry)
+        {
+            notify_unregistered_custom(scope, h, native_hooks, target, ty);
         }
         if passive {
             ev.set_bool(scope, S_PASSIVE, true);
         }
-        let Some(cb) = e.get_index(scope, E_CB) else {
-            continue;
-        };
         let global = global_for_ty;
         let cb_obj_opt = Local::<v8::Object>::try_from(cb).ok();
         let (cb_iwin, cb_realm_ctx) = if has_iframes {
@@ -602,19 +579,15 @@ fn invoke_for_type<'a>(
             }
             continue;
         }
-        let inc_override = if has_inc {
-            e.get_index(scope, E_INCUMBENT)
-                .filter(|v| v.is_object() && !v.is_null())
-        } else {
-            None
-        }
-        .or_else(|| {
-            if !ctx.has_stamped_incumbent && !*run.any_listener_ran && dom_or_main_kind {
-                None
-            } else {
-                cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
-            }
-        });
+        let inc_override = entry_inc
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| {
+                if !ctx.has_stamped_incumbent && !*run.any_listener_ran && dom_or_main_kind {
+                    None
+                } else {
+                    cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
+                }
+            });
         let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
         let saved_ev = cb_obj_opt
             .and_then(|_| push_cb_win_event(scope, ctx, step.hide_win_event, cb_iwin, ev.obj));
@@ -636,7 +609,14 @@ fn invoke_for_type<'a>(
                 terminated = true;
             }
             CbOutcome::CrossRealmExc(exc_g) => {
-                report_listener_exc(scope, global, h, cb_iwin, Local::new(scope, &exc_g));
+                report_listener_exc(
+                    scope,
+                    global,
+                    h,
+                    native_hooks,
+                    cb_iwin,
+                    Local::new(scope, &exc_g),
+                );
                 terminated = scope.is_execution_terminating();
             }
             CbOutcome::MissingHandleEventCtx(octx_g) => {
@@ -651,7 +631,14 @@ fn invoke_for_type<'a>(
                 };
                 let cg = Local::new(scope, &octx_g).global(scope);
                 let child_win = ictx::win_for_child_global(scope, cg);
-                report_listener_exc(scope, global, h, child_win, Local::new(scope, &ex_g));
+                report_listener_exc(
+                    scope,
+                    global,
+                    h,
+                    native_hooks,
+                    child_win,
+                    Local::new(scope, &ex_g),
+                );
                 terminated = scope.is_execution_terminating();
             }
         }
@@ -679,6 +666,9 @@ fn invoke_for_type<'a>(
         if entry_idx + 1 < snap_slice.len() && ev.truthy(scope, S_IMMEDIATE) {
             break;
         }
+    }
+    if let Some(g) = depth_guard {
+        g.finish(scope);
     }
     if native_hooks {
         event_hooks::eh_exit_direct(scope, global_for_ty);
@@ -737,17 +727,9 @@ pub(super) fn dispatch_direct<'a>(
     let ty = Local::<v8::String>::try_from(ty_raw)
         .ok()
         .or_else(|| ty_raw.to_string(scope))?;
-    let mut ty_ascii_buf = [0u8; 64];
-    let mut ty_buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
-    let ty_cow;
-    let ty_s: &str =
-        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, ty, &mut ty_ascii_buf) {
-            a
-        } else {
-            ty_cow = ty.to_rust_cow_lossy(scope, &mut ty_buf);
-            ty_cow.as_ref()
-        };
-    let ty = intern_ascii_ty(scope, ty, ty_s);
+    let ty_buf = EventTypeBuf::from_v8_str(scope, ty);
+    let ty_ref = ty_buf.as_ref();
+    let ty_s: &str = ty_buf.as_str().unwrap_or("");
     let is_trusted = ev.truthy(scope, S_TRUSTED);
 
     // Inline pre-dispatch DOM/CSS state hook (replaces `cb_dispatch_event_state_hook`).
@@ -907,6 +889,7 @@ pub(super) fn dispatch_direct<'a>(
             cur_ev_priv,
             ty,
             ty_s,
+            ty_ref,
             on_key,
             native_hooks,
             all_targets_fully_active: fp.all_targets_fully_active,
@@ -953,7 +936,7 @@ pub(super) fn dispatch_direct<'a>(
             let mut stopped = ev.truthy(scope, S_STOPPED);
             let mut cap_cache_valid = any_capture;
             let mut cap_empty_mask = 0u64;
-            let mut cap_lists: [Option<Local<'a, v8::Array>>; 32] = [None; 32];
+            let mut cap_lists: [Option<TypeBucketHandle<'a>>; 32] = [None; 32];
             let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
                 if sc.is_execution_terminating() {
                     return true;

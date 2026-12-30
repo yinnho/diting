@@ -75,6 +75,8 @@ pub(crate) use extra::{
     FAST_INPUT_CHECKED_SET, FAST_INPUT_VALUE_SET, FAST_NODE_IS_CONNECTED_GET, FAST_NODE_TYPE_GET,
     node_is_connected_pure_in_scope, remove_child_node_in_scope,
 };
+#[cfg(test)]
+pub(crate) use geom::{dtl_contains_fast_hits, reset_dtl_contains_fast_hits};
 pub(crate) use geom::{
     install_dom_exc_alloc, install_domrect_fast_getters, install_el_has_attr_fast,
     install_el_matches_fast, install_el_scroll_fast_accessors, install_el_scroll_fast_methods,
@@ -90,7 +92,7 @@ use crate::dom_wrapper::{
     with_fast_dom_core_tree,
 };
 use crate::webidl::core::v8_util::istr;
-use crate::webidl::fetch::blob_form::{call_global, call_method, v8_str};
+use crate::webidl::fetch::blob_form::{call_global, v8_str};
 use crate::webidl::finalize::finalize_window::{
     RawCb, make_native_fn, make_native_fn_fast, push_fast_cfunc_refs,
 };
@@ -574,106 +576,6 @@ define_fast_cfunc!(
 );
 
 // ---------------------------------------------------------------------------
-// 5. DOMTokenList.prototype.add(tok) / remove(tok) (`FAST_DTL_ADD` / `FAST_DTL_REMOVE`)
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn dtl_single_token_op(
-    scope: &mut v8::PinScope<'_, '_>,
-    recv: Local<v8::Object>,
-    tok: &str,
-    is_add: bool,
-) {
-    let Some((h, el)) = super::dom_tokens_life::dtl_resolve(scope, recv) else {
-        crate::webidl::core::convert::illegal_invocation(scope);
-        return;
-    };
-    let Some(attr) = super::dom_tokens_life::with_dtl(scope, h, |s| s.attr.clone()) else {
-        crate::webidl::core::convert::illegal_invocation(scope);
-        return;
-    };
-    if !super::dom_tokens_life::validate_token(scope, tok) {
-        return;
-    }
-    if is_add {
-        let mut toks = super::dom_tokens_life::dtl_read_tokens(scope, el, &attr);
-        if !toks.iter().any(|t| t == tok) {
-            toks.push(tok.to_string());
-        }
-        super::dom_tokens_life::dtl_write_tokens(scope, el, &attr, &toks);
-    } else {
-        let mut toks = super::dom_tokens_life::dtl_read_tokens(scope, el, &attr);
-        toks.retain(|x| x != tok);
-        let has_attr = if let Some(nid) = super::dom_tokens_life::dtl_elem_nid(scope, el) {
-            crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.has_attribute(nid, &attr))
-                .unwrap_or(true)
-        } else {
-            let ak = v8_str(scope, &attr);
-            call_method(scope, el, "hasAttribute", &[ak.into()])
-                .is_none_or(|v| v.boolean_value(scope))
-        };
-        if !has_attr {
-            return;
-        }
-        super::dom_tokens_life::dtl_write_tokens(scope, el, &attr, &toks);
-    }
-}
-
-unsafe extern "C" fn fast_dtl_add(
-    recv: Local<v8::Object>,
-    tok: *const v8::fast_api::FastApiOneByteString,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    diting_runtime::op_reg::guard_v8_boundary((), || {
-        let (bytes, opts) = unsafe { ((&*tok).as_bytes(), &*options) };
-        let mut stack = [0u8; 256];
-        let mut heap = Vec::new();
-        let stable = copy_one_byte_off_heap(bytes, &mut stack, &mut heap);
-        v8::callback_scope!(unsafe scope, opts);
-        if let Ok(s) = std::str::from_utf8(stable) {
-            dtl_single_token_op(scope, recv, s, true);
-        } else if let Some(vs) =
-            v8::String::new_from_one_byte(scope, stable, v8::NewStringType::Normal)
-        {
-            let s = vs.to_rust_string_lossy(scope);
-            dtl_single_token_op(scope, recv, &s, true);
-        }
-    });
-}
-
-unsafe extern "C" fn fast_dtl_remove(
-    recv: Local<v8::Object>,
-    tok: *const v8::fast_api::FastApiOneByteString,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) {
-    diting_runtime::op_reg::guard_v8_boundary((), || {
-        let (bytes, opts) = unsafe { ((&*tok).as_bytes(), &*options) };
-        let mut stack = [0u8; 256];
-        let mut heap = Vec::new();
-        let stable = copy_one_byte_off_heap(bytes, &mut stack, &mut heap);
-        v8::callback_scope!(unsafe scope, opts);
-        if let Ok(s) = std::str::from_utf8(stable) {
-            dtl_single_token_op(scope, recv, s, false);
-        } else if let Some(vs) =
-            v8::String::new_from_one_byte(scope, stable, v8::NewStringType::Normal)
-        {
-            let s = vs.to_rust_string_lossy(scope);
-            dtl_single_token_op(scope, recv, &s, false);
-        }
-    });
-}
-
-define_fast_cfunc!(
-    pub(crate) static FAST_DTL_ADD: FAST_DTL_ADD_INFO =
-        fast_dtl_add(V8Value, SeqOneByteString, CallbackOptions) -> Void;
-);
-
-define_fast_cfunc!(
-    pub(crate) static FAST_DTL_REMOVE: FAST_DTL_REMOVE_INFO =
-        fast_dtl_remove(V8Value, SeqOneByteString, CallbackOptions) -> Void;
-);
-
-// ---------------------------------------------------------------------------
 // Installers & external-reference registration
 // ---------------------------------------------------------------------------
 
@@ -726,8 +628,12 @@ pub(crate) fn install_dtl_fast_add_remove(
     cb_remove: RawCb,
 ) {
     for (name, slow, fast) in [
-        ("add", cb_add, &FAST_DTL_ADD),
-        ("remove", cb_remove, &FAST_DTL_REMOVE),
+        ("add", cb_add, &super::dom_tokens_life::FAST_DTL_ADD),
+        (
+            "remove",
+            cb_remove,
+            &super::dom_tokens_life::FAST_DTL_REMOVE,
+        ),
     ] {
         if let Some(f) = make_native_fn_fast(scope, slow, fast.as_slice(), name, 0, None) {
             let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
@@ -745,8 +651,6 @@ pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
     push_fast_cfunc_refs(refs, &FAST_EL_ID_SET);
     push_fast_cfunc_refs(refs, &FAST_EL_RM_ATTR);
     push_fast_cfunc_refs(refs, &FAST_NODE_VALUE_SET);
-    push_fast_cfunc_refs(refs, &FAST_DTL_ADD);
-    push_fast_cfunc_refs(refs, &FAST_DTL_REMOVE);
     push_fast_cfunc_refs(refs, &FAST_EL_SET_ATTR_NS);
     push_fast_cfunc_refs(refs, &FAST_EL_RM_ATTR_NS);
     push_fast_cfunc_refs(refs, &FAST_CHILD_NODE_REMOVE);
@@ -755,5 +659,6 @@ pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
     push_fast_cfunc_refs(refs, &FAST_INPUT_VALUE_SET);
     push_fast_cfunc_refs(refs, &FAST_NODE_TYPE_GET);
     push_fast_cfunc_refs(refs, &FAST_NODE_IS_CONNECTED_GET);
+    super::dom_tokens_life::push_dtl_fast_refs(refs);
     geom::push_geom_fast_api_refs(refs);
 }

@@ -3,7 +3,7 @@
 //! `classList`/`style`, and attribute operations (`*Attribute*`, `toggleAttribute`).
 
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{priv_call, priv_get, set_prop_str, webidl_cb};
+use crate::webidl::core::v8_util::{priv_call, priv_get, priv_set, set_prop_str, webidl_cb};
 use v8::Local;
 
 use super::domcore_elem_attr::{
@@ -1354,13 +1354,13 @@ webidl_cb!(fn cb_el_sib_elem_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_el_class_list_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some(cl) = get_prop(scope, this, "_classList").filter(|v| v.boolean_value(scope)) {
+    if let Some(cl) = priv_get(scope, this, b"diting#classList").filter(|v| v.is_object()) {
         rv.set(cl);
         return;
     }
     let global = scope.get_current_context().global(scope);
     if let Some(inst) = super::dom_tokens_life::make_class_list_native(scope, global, this) {
-        def_own_hidden(scope, this, "_classList", inst.into());
+        priv_set(scope, this, b"diting#classList", inst.into());
         rv.set(inst.into());
         return;
     }
@@ -1369,7 +1369,7 @@ webidl_cb!(fn cb_el_class_list_get(scope, args, mut rv) {
     {
         let ck = v8_str(scope, "class");
         if let Some(inst) = dtl.new_instance(scope, &[this.into(), ck.into()]) {
-            def_own_hidden(scope, this, "_classList", inst.into());
+            priv_set(scope, this, b"diting#classList", inst.into());
             rv.set(inst.into());
         }
     }

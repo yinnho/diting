@@ -328,6 +328,50 @@ impl SubBuckets {
     }
 }
 
+/// Small 4-entry MRU cache of compiled [`SubBuckets`] keyed by rule-subset
+/// slice, owned by [`super::MatchCacheBox`]. Because [`SubBuckets`] depends
+/// strictly on the immutable [`RuleIndex`] and rule indices, repeated toggles
+/// (e.g. NewsSite's 150× `:checked` dropdown flips) reuse compiled sub-buckets
+/// with zero allocations and never require DOM-mutation invalidation.
+#[derive(Default)]
+pub(in crate::selector) struct SubBucketsCache {
+    entries: Vec<(u64, Box<[usize]>, SubBuckets)>,
+}
+
+impl SubBucketsCache {
+    const CAP: usize = 4;
+
+    #[inline]
+    fn hash_rules(rules: &[usize]) -> u64 {
+        let mut h = (rules.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &r in rules {
+            h = (h ^ (r as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        h ^ (h >> 32)
+    }
+
+    pub(super) fn get_or_build(&mut self, index: &RuleIndex, rules: &[usize]) -> &SubBuckets {
+        let h = Self::hash_rules(rules);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(eh, er, _)| *eh == h && er.as_ref() == rules)
+        {
+            if pos > 0 {
+                let item = self.entries.remove(pos);
+                self.entries.insert(0, item);
+            }
+            return &self.entries[0].2;
+        }
+        let built = SubBuckets::build(index, rules);
+        if self.entries.len() >= Self::CAP {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (h, rules.into(), built));
+        &self.entries[0].2
+    }
+}
+
 impl DomTree {
     /// Selector-side compilation shared by the full and incremental faces:
     /// parsed selector lists, specificities, pseudo routing, and the
@@ -345,7 +389,7 @@ impl DomTree {
                 let rule = rules[leader].clone();
                 if !s.is_empty() {
                     let deps = rule.extract_deps();
-                    dep_builder.push(ri, deps, rule.dep_flags);
+                    dep_builder.push(ri, deps, &rule);
                 }
                 rules.push(rule);
                 continue;
@@ -358,7 +402,7 @@ impl DomTree {
             } else {
                 compile_rule(s)
             };
-            dep_builder.push(ri, deps, rule.dep_flags);
+            dep_builder.push(ri, deps, &rule);
             rules.push(rule);
         }
         self.assemble_index_core(rules, dep_builder.finish(), rule_selectors)
@@ -1314,4 +1358,39 @@ pub(crate) struct RuleIndex {
     /// Per-rule rightmost subject key filters for Blink/Servo-style scoped
     /// descendant invalidation inside `Subtree` / `parent_sub` zones.
     pub(super) invalidation: InvalidationTable,
+}
+
+/// Probe `ids` against a strictly ascending subset `rules`, using direct
+/// full-index filtering when `ids` is tiny and a cached `SubBuckets` otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_rule_subset(
+    tree: &DomTree,
+    cache_index: &RuleIndex,
+    sub_cache: &mut SubBucketsCache,
+    rules: &[usize],
+    ids: &[NodeId],
+    isolate_outer_shadow: bool,
+    sub_hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+    sub_pseudo: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+) {
+    if ids.len() <= 16 && rules.len() > ids.len() * 4 {
+        tree.probe_elements_into_view(
+            &cache_index.as_probe(),
+            ids.iter().copied(),
+            isolate_outer_shadow,
+            Some(rules),
+            sub_hits,
+            sub_pseudo,
+        );
+    } else {
+        let sub = sub_cache.get_or_build(cache_index, rules);
+        tree.probe_elements_into_view(
+            &sub.as_probe(cache_index),
+            ids.iter().copied(),
+            isolate_outer_shadow,
+            None,
+            sub_hits,
+            sub_pseudo,
+        );
+    }
 }

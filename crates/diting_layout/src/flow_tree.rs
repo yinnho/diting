@@ -60,9 +60,11 @@ impl<T> Chunked<T> {
         self.len += 1;
         self.len - 1
     }
+    #[inline(always)]
     fn get(&self, i: usize) -> Option<&T> {
         self.chunks.get(i / CHUNK)?.get(i % CHUNK)
     }
+    #[inline(always)]
     fn get_mut(&mut self, i: usize) -> Option<&mut T> {
         self.chunks.get_mut(i / CHUNK)?.get_mut(i % CHUNK)
     }
@@ -125,6 +127,7 @@ impl<C> Default for FlowTree<C> {
     }
 }
 
+#[inline(always)]
 fn word_index(id: NodeId) -> Option<usize> {
     let u = usize::from(id);
     (u & WORD != 0).then_some(u & !WORD)
@@ -132,10 +135,16 @@ fn word_index(id: NodeId) -> Option<usize> {
 
 impl<C> FlowTree<C> {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Create a tree with pre-sized cache storage for an estimated `node_cap`
+    /// elements, eliminating repeated `Vec<Cache>` reallocations on cold solves.
+    pub fn with_capacity(node_cap: usize) -> Self {
         FlowTree {
             nodes: Chunked::new(),
             words: Chunked::new(),
-            caches: Vec::new(),
+            caches: Vec::with_capacity(node_cap),
             free_nodes: Vec::new(),
             free_words: Vec::new(),
             free_caches: Vec::new(),
@@ -143,6 +152,11 @@ impl<C> FlowTree<C> {
             min_as_max: FxHashSet::default(),
             blank: Style::default(),
         }
+    }
+
+    #[inline(always)]
+    pub fn is_word(&self, id: NodeId) -> bool {
+        word_index(id).is_some()
     }
 
     /// Size `node`'s max-content like its min-content (a table caption).
@@ -248,6 +262,7 @@ impl<C> FlowTree<C> {
     }
 
     /// Full nodes only; word nodes have no style, children or cache.
+    #[inline(always)]
     fn get(&self, id: NodeId) -> Res<&Node<C>> {
         if word_index(id).is_some() {
             return Err(TaffyError::InvalidInputNode(id));
@@ -258,6 +273,7 @@ impl<C> FlowTree<C> {
             .ok_or(TaffyError::InvalidInputNode(id))
     }
 
+    #[inline(always)]
     fn get_mut(&mut self, id: NodeId) -> Res<&mut Node<C>> {
         if word_index(id).is_some() {
             return Err(TaffyError::InvalidInputNode(id));
@@ -754,10 +770,15 @@ impl<C> FlowTree<C> {
         if let Some(p) = self.parent(root) {
             if let Ok(pn) = self.get_mut(p) {
                 pn.children.retain(|c| *c != root);
+                pn.hoisted.retain(|c| *c != root);
             }
             self.mark_round_dirty(p);
             let _ = self.mark_dirty_node(p);
         }
+        self.recycle_detached_subtree(root);
+    }
+
+    pub(super) fn recycle_detached_subtree(&mut self, root: NodeId) {
         let mut stack = vec![root];
         let cap = self.nodes.len + self.words.len + 16;
         let mut steps = 0usize;
@@ -837,6 +858,8 @@ impl<C> FlowTree<C> {
     }
 }
 
+#[path = "flow_tree_oof.rs"]
+mod oof;
 #[path = "flow_tree_round.rs"]
 mod round;
 use round::layout_bits_eq;
@@ -864,39 +887,51 @@ impl StyleRef<'_> {
 
 impl CoreStyle for StyleRef<'_> {
     type CustomIdent = <Style as CoreStyle>::CustomIdent;
+    #[inline(always)]
     fn box_generation_mode(&self) -> BoxGenerationMode {
         CoreStyle::box_generation_mode(self.s())
     }
+    #[inline(always)]
     fn is_block(&self) -> bool {
         CoreStyle::is_block(self.s())
     }
+    #[inline(always)]
     fn is_compressible_replaced(&self) -> bool {
         CoreStyle::is_compressible_replaced(self.s())
     }
+    #[inline(always)]
     fn is_replaced(&self) -> bool {
         CoreStyle::is_replaced(self.s())
     }
+    #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
         CoreStyle::box_sizing(self.s())
     }
+    #[inline(always)]
     fn direction(&self) -> Direction {
         CoreStyle::direction(self.s())
     }
+    #[inline(always)]
     fn overflow(&self) -> Point<Overflow> {
         CoreStyle::overflow(self.s())
     }
+    #[inline(always)]
     fn scrollbar_width(&self) -> f32 {
         CoreStyle::scrollbar_width(self.s())
     }
+    #[inline(always)]
     fn position(&self) -> Position {
         CoreStyle::position(self.s())
     }
+    #[inline(always)]
     fn inset(&self) -> Rect<LengthPercentageAuto> {
         CoreStyle::inset(self.s())
     }
+    #[inline(always)]
     fn is_containing_block(&self) -> ContainingBlockClaims {
         CoreStyle::is_containing_block(self.s())
     }
+    #[inline(always)]
     fn size(&self) -> Size<Dimension> {
         match self {
             StyleRef::Full(s) => CoreStyle::size(s),
@@ -906,36 +941,46 @@ impl CoreStyle for StyleRef<'_> {
             },
         }
     }
+    #[inline(always)]
     fn min_size(&self) -> Size<LengthPercentageAuto> {
         CoreStyle::min_size(self.s())
     }
+    #[inline(always)]
     fn max_size(&self) -> Size<LengthPercentageAuto> {
         CoreStyle::max_size(self.s())
     }
+    #[inline(always)]
     fn aspect_ratio(&self) -> Option<f32> {
         CoreStyle::aspect_ratio(self.s())
     }
+    #[inline(always)]
     fn margin(&self) -> Rect<LengthPercentageAuto> {
         CoreStyle::margin(self.s())
     }
+    #[inline(always)]
     fn padding(&self) -> Rect<diting_taffy::LengthPercentage> {
         CoreStyle::padding(self.s())
     }
+    #[inline(always)]
     fn border(&self) -> Rect<diting_taffy::LengthPercentage> {
         CoreStyle::border(self.s())
     }
+    #[inline(always)]
     fn contain(&self) -> Contain {
         CoreStyle::contain(self.s())
     }
 }
 
 impl FlexboxItemStyle for StyleRef<'_> {
+    #[inline(always)]
     fn flex_basis(&self) -> Dimension {
         FlexboxItemStyle::flex_basis(self.s())
     }
+    #[inline(always)]
     fn flex_grow(&self) -> f32 {
         FlexboxItemStyle::flex_grow(self.s())
     }
+    #[inline(always)]
     fn flex_shrink(&self) -> f32 {
         match self {
             StyleRef::Full(s) => FlexboxItemStyle::flex_shrink(s),
@@ -948,6 +993,7 @@ impl FlexboxItemStyle for StyleRef<'_> {
             }
         }
     }
+    #[inline(always)]
     fn align_self(&self) -> Option<AlignSelf> {
         FlexboxItemStyle::align_self(self.s())
     }
@@ -959,6 +1005,7 @@ struct View<'a, C, M> {
 }
 
 impl<C, M> View<'_, C, M> {
+    #[inline(always)]
     fn n(&self, id: NodeId) -> &Node<C> {
         self.tree
             .nodes
@@ -966,6 +1013,7 @@ impl<C, M> View<'_, C, M> {
             .and_then(|n| n.as_ref())
             .expect("live full node")
     }
+    #[inline(always)]
     fn n_mut(&mut self, id: NodeId) -> &mut Node<C> {
         self.tree
             .nodes
@@ -973,14 +1021,17 @@ impl<C, M> View<'_, C, M> {
             .and_then(|n| n.as_mut())
             .expect("live full node")
     }
+    #[inline(always)]
     fn word(&self, id: NodeId) -> Option<&Word<C>> {
         self.tree.words.get(word_index(id)?)?.as_ref()
     }
+    #[inline(always)]
     fn word_mut(&mut self, id: NodeId) -> Option<&mut Word<C>> {
         self.tree.words.get_mut(word_index(id)?)?.as_mut()
     }
     /// A full node's style; the default for a word (item-style traits that
     /// have no use for a word's own).
+    #[inline(always)]
     fn style_or_default(&self, id: NodeId) -> &Style {
         if word_index(id).is_some() {
             &self.tree.blank
@@ -1149,19 +1200,21 @@ where
         = ChildIter<'a>
     where
         Self: 'a;
-    #[inline]
+    #[inline(always)]
     fn child_ids(&self, parent: NodeId) -> ChildIter<'_> {
         if word_index(parent).is_some() {
             return ChildIter([].iter());
         }
         ChildIter(self.n(parent).children.iter())
     }
+    #[inline(always)]
     fn child_count(&self, parent: NodeId) -> usize {
         if word_index(parent).is_some() {
             return 0;
         }
         self.n(parent).children.len()
     }
+    #[inline(always)]
     fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
         self.n(parent).children[index]
     }
@@ -1193,6 +1246,7 @@ where
     where
         Self: 'a;
     type CustomIdent = String;
+    #[inline(always)]
     fn get_core_container_style(&self, id: NodeId) -> StyleRef<'_> {
         match self.word(id) {
             Some(w) => StyleRef::Word {
@@ -1203,8 +1257,9 @@ where
             None => StyleRef::Full(&self.n(id).style),
         }
     }
+    #[inline]
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
-        let changed = match self.word_mut(id) {
+        let needs_mark = match self.word_mut(id) {
             Some(w) => {
                 if layout_bits_eq(&w.unrounded, layout) {
                     false
@@ -1219,17 +1274,19 @@ where
                     false
                 } else {
                     n.unrounded = *layout;
-                    true
+                    !n.round_subtree_dirty
                 }
             }
         };
-        if changed {
+        if needs_mark {
             self.tree.mark_round_dirty(id);
         }
     }
+    #[inline]
     fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
         crate::style_map::resolve_track_expr(val, basis)
     }
+    #[inline]
     fn compute_child_layout(&mut self, id: NodeId, inputs: LayoutInput) -> LayoutOutput {
         self.compute(id, inputs, None)
     }
@@ -1249,9 +1306,11 @@ where
         = &'a Style
     where
         Self: 'a;
+    #[inline(always)]
     fn get_oof_item_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }
+    #[inline]
     fn clear_hoisted_children(&mut self, id: NodeId) {
         if word_index(id).is_none() {
             let hoisted = &mut self.n_mut(id).hoisted;
@@ -1261,12 +1320,14 @@ where
             }
         }
     }
+    #[inline]
     fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
         if word_index(id).is_none() && !hoisted.is_empty() {
             self.n_mut(id).hoisted.extend_from_slice(hoisted);
             self.tree.mark_round_dirty(id);
         }
     }
+    #[inline(always)]
     fn get_detailed_layout_info(&self, id: NodeId) -> &DetailedLayoutInfo {
         static NONE: DetailedLayoutInfo = DetailedLayoutInfo::None;
         if word_index(id).is_some() {
@@ -1287,6 +1348,7 @@ where
         Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput,
 {
+    #[inline]
     fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         if word_index(id).is_some() {
             return None;
@@ -1298,6 +1360,7 @@ where
         let norm = self.normalize_cache_input(id, input);
         self.tree.caches[idx as usize].get(&norm)
     }
+    #[inline]
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, out: LayoutOutput) {
         if word_index(id).is_none() {
             let norm = self.normalize_cache_input(id, input);
@@ -1321,6 +1384,7 @@ where
             }
         }
     }
+    #[inline]
     fn cache_clear(&mut self, id: NodeId) {
         if word_index(id).is_none() {
             let idx = self.n(id).cache_idx;
@@ -1349,12 +1413,15 @@ where
         = &'a Style
     where
         Self: 'a;
+    #[inline(always)]
     fn get_block_container_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }
+    #[inline(always)]
     fn get_block_child_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }
+    #[inline]
     fn compute_block_child_layout(
         &mut self,
         id: NodeId,
@@ -1383,9 +1450,11 @@ where
         = StyleRef<'a>
     where
         Self: 'a;
+    #[inline(always)]
     fn get_flexbox_container_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }
+    #[inline(always)]
     fn get_flexbox_child_style(&self, id: NodeId) -> StyleRef<'_> {
         match self.word(id) {
             Some(w) => StyleRef::Word {
@@ -1416,9 +1485,11 @@ where
         = &'a Style
     where
         Self: 'a;
+    #[inline(always)]
     fn get_grid_container_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }
+    #[inline(always)]
     fn get_grid_child_style(&self, id: NodeId) -> &Style {
         self.style_or_default(id)
     }

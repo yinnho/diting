@@ -11,6 +11,7 @@ use diting_taffy::prelude::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentageAuto,
     Size, Style, auto, percent,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::composed::render_children;
 use crate::element_build::{build_element, build_normal_sibling};
@@ -210,9 +211,9 @@ fn float_zone_walk<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     style: &ComputedStyle,
     child_ids: &[NodeId],
@@ -712,9 +713,9 @@ pub(crate) fn build_float_zone<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     style: &ComputedStyle,
     eff_display: CssDisplay,

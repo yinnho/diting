@@ -8,30 +8,8 @@
 
 use v8::Local;
 
-use super::event_target::{
-    E_CAPTURE, E_CB, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, E_WORLD, current_incumbent,
-    current_iso_world, flag, list, private, receiver, s, store,
-};
-
-pub(super) fn order_map<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    target: Local<'a, v8::Object>,
-    create: bool,
-) -> Option<Local<'a, v8::Map>> {
-    let key = private(scope, "diting#et-order");
-    if let Some(m) = target
-        .get_private(scope, key)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-    {
-        return Some(m);
-    }
-    if !create {
-        return None;
-    }
-    let m = v8::Map::new(scope);
-    target.set_private(scope, key, m.into());
-    Some(m)
-}
+use super::event_target::listeners::{self, EventTypeRef};
+use super::event_target::{current_incumbent, current_iso_world, receiver, s};
 
 pub(crate) fn has_any_listeners<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -40,7 +18,7 @@ pub(crate) fn has_any_listeners<'a>(
     let Some(target) = receiver(scope, this.into()) else {
         return false;
     };
-    order_map(scope, target, false).is_some_and(|m| m.size() > 0)
+    listeners::get_store(scope, target).is_some_and(|st| st.total_live() > 0)
 }
 
 /// True when `this` currently has at least one non-removed, non-internal
@@ -54,30 +32,27 @@ pub(crate) fn has_event_listener(
     let Some(target) = receiver(scope, this.into()) else {
         return false;
     };
-    let Some(st) = store(scope, target, false) else {
+    let Some(st) = listeners::get_store(scope, target) else {
         return false;
     };
-    let ty = s(scope, event_type);
-    let Some(l) = list(scope, st, ty, false) else {
+    let Some(bucket) = st.find_bucket(EventTypeRef::Utf8(event_type)) else {
         return false;
     };
-    for i in 0..l.length() {
-        let Some(e) = l
-            .get_index(scope, i)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        else {
-            continue;
-        };
-        if flag(scope, e, E_REMOVED) {
-            continue;
+    if bucket.live_count() == 0 {
+        return false;
+    }
+    let mut found = false;
+    bucket.for_each_entry(|e| {
+        if found || e.is_removed() {
+            return;
         }
-        if let Some(cb) = e.get_index(scope, E_CB)
+        if let Some(cb) = e.cb(scope)
             && !is_internal_listener(scope, cb)
         {
-            return true;
+            found = true;
         }
-    }
-    false
+    });
+    found
 }
 
 pub(crate) fn sync_on_handler_listener<'a>(
@@ -89,88 +64,17 @@ pub(crate) fn sync_on_handler_listener<'a>(
     let Some(target) = receiver(scope, this.into()) else {
         return;
     };
-    let ty = s(scope, ev_name);
-    if stored.is_function() {
-        let Some(st) = store(scope, target, true) else {
-            return;
-        };
-        let Some(l) = list(scope, st, ty, true) else {
-            return;
-        };
-        let iso_world = current_iso_world(scope);
-        let world = v8::Integer::new(scope, iso_world);
-        for i in 0..l.length() {
-            if let Some(e) = l
-                .get_index(scope, i)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                && flag(scope, e, E_ON_PROP)
-                && !flag(scope, e, E_REMOVED)
-            {
-                e.set_index(scope, E_CB, stored);
-                e.set_index(scope, E_WORLD, world.into());
-                return;
-            }
-        }
-        if let Some(om) = order_map(scope, target, true)
-            && !om.has(scope, ty.into()).unwrap_or(false)
-        {
-            let tv = v8::Boolean::new(scope, true);
-            let _ = om.set(scope, ty.into(), tv.into());
-        }
-        let f = v8::Boolean::new(scope, false);
-        let t = v8::Boolean::new(scope, true);
-        let inc = current_incumbent(scope);
-        let entry = v8::Array::new_with_elements(
-            scope,
-            &[
-                stored,
-                f.into(),
-                f.into(),
-                f.into(),
-                f.into(),
-                inc,
-                world.into(),
-                t.into(),
-            ],
-        );
-        let n = l.length();
-        l.set_index(scope, n, entry.into());
+    let inc = if stored.is_function() {
+        current_incumbent(scope)
     } else {
-        let Some(st) = store(scope, target, false) else {
-            return;
-        };
-        let Some(l) = list(scope, st, ty, false) else {
-            return;
-        };
-        let keep = v8::Array::new(scope, 0);
-        let mut n = 0;
-        let mut removed_any = false;
-        for i in 0..l.length() {
-            let Some(x) = l.get_index(scope, i) else {
-                continue;
-            };
-            if let Ok(e) = Local::<v8::Array>::try_from(x)
-                && flag(scope, e, E_ON_PROP)
-            {
-                let t = v8::Boolean::new(scope, true);
-                e.set_index(scope, E_REMOVED, t.into());
-                removed_any = true;
-                continue;
-            }
-            keep.set_index(scope, n, x);
-            n += 1;
-        }
-        if removed_any {
-            if n == 0 {
-                let _ = st.delete(scope, ty.into());
-                if let Some(om) = order_map(scope, target, false) {
-                    let _ = om.delete(scope, ty.into());
-                }
-            } else {
-                st.set(scope, ty.into(), keep.into());
-            }
-        }
-    }
+        v8::undefined(scope).into()
+    };
+    let iso_world = if stored.is_function() {
+        current_iso_world(scope)
+    } else {
+        0
+    };
+    listeners::sync_on_handler(scope, target, ev_name, stored, inc, iso_world);
 }
 
 fn is_internal_listener<'a>(scope: &mut v8::PinScope<'a, '_>, cb: Local<'a, v8::Value>) -> bool {
@@ -215,27 +119,15 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
         return;
     };
     let pierce = args.get(1).boolean_value(scope);
-    let Some(st) = store(scope, target, false) else {
+    let Some(st) = listeners::get_store(scope, target) else {
         rv.set(out.into());
         return;
     };
-    let mut ordered_types: Vec<Local<v8::Value>> = Vec::new();
-    if let Some(om) = order_map(scope, target, false) {
-        let flat = om.as_array(scope);
-        let mut k = 0u32;
-        while k < flat.length() {
-            if let Some(tv) = flat.get_index(scope, k) {
-                ordered_types.push(tv);
-            }
-            k += 2;
-        }
-    } else if let Some(names) = st.get_own_property_names(scope, Default::default()) {
-        for i in 0..names.length() {
-            if let Some(tv) = names.get_index(scope, i) {
-                ordered_types.push(tv);
-            }
-        }
+    if st.total_live() == 0 {
+        rv.set(out.into());
+        return;
     }
+    let ordered_buckets = st.ordered_live_buckets();
     let mut idx = 0u32;
     let k_type = s(scope, "type");
     let k_cap = s(scope, "useCapture");
@@ -250,44 +142,30 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
     let k_he = s(scope, "handleEvent");
     let k_unw = s(scope, "__diting_orig_listener");
     for want_cap in [true, false] {
-        for &ty_val in &ordered_types {
-            let Some(arr) = st
-                .get(scope, ty_val)
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                continue;
-            };
-            for j in 0..arr.length() {
-                let Some(ent) = arr
-                    .get_index(scope, j)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                else {
-                    continue;
-                };
-                if flag(scope, ent, E_REMOVED) || flag(scope, ent, E_CAPTURE) != want_cap {
-                    continue;
+        for &bucket in &ordered_buckets {
+            let mut ty_val_cache: Option<Local<v8::Value>> = None;
+            bucket.for_each_entry(|ent| {
+                if ent.is_removed() || ent.is_capture() != want_cap {
+                    return;
                 }
-                let world_id = ent
-                    .get_index(scope, E_WORLD)
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                if !pierce && world_id != 0 {
-                    continue;
+                if !pierce && ent.iso_world() != 0 {
+                    return;
                 }
-                let Some(mut orig_cb) = ent.get_index(scope, E_CB) else {
-                    continue;
+                let Some(mut orig_cb) = ent.cb(scope) else {
+                    return;
                 };
                 if is_internal_listener(scope, orig_cb) {
-                    continue;
+                    return;
                 }
                 if let Ok(cb_obj) = Local::<v8::Object>::try_from(orig_cb)
                     && cb_obj.has_own_property(scope, k_unw.into()) == Some(true)
-                        && let Some(inner) = cb_obj.get(scope, k_unw.into())
-                            && inner.is_object() {
-                                orig_cb = inner;
-                            }
+                    && let Some(inner) = cb_obj.get(scope, k_unw.into())
+                    && inner.is_object()
+                {
+                    orig_cb = inner;
+                }
                 if is_internal_listener(scope, orig_cb) {
-                    continue;
+                    return;
                 }
                 let (eff_val, eff_fn): (Local<v8::Value>, Option<Local<v8::Function>>) =
                     if let Ok(f) = Local::<v8::Function>::try_from(orig_cb) {
@@ -317,18 +195,17 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
                 let col_num = eff_fn
                     .and_then(|f| f.get_script_column_number())
                     .unwrap_or(0) as i32;
+                let ty_val = *ty_val_cache
+                    .get_or_insert_with(|| bucket.ty_v8_string(scope).into());
                 let obj = v8::Object::new(scope);
                 obj.set(scope, k_type.into(), ty_val);
-                let is_pas = flag(scope, ent, E_PASSIVE);
-                let is_once = flag(scope, ent, E_ONCE);
-                let is_onp = flag(scope, ent, E_ON_PROP);
                 let v_cap = v8::Boolean::new(scope, want_cap);
-                let v_pas = v8::Boolean::new(scope, is_pas);
-                let v_once = v8::Boolean::new(scope, is_once);
+                let v_pas = v8::Boolean::new(scope, ent.is_passive());
+                let v_once = v8::Boolean::new(scope, ent.is_once());
                 let v_sid = s(scope, &sid_str);
                 let v_line = v8::Integer::new(scope, line_num);
                 let v_col = v8::Integer::new(scope, col_num);
-                let v_onp = v8::Boolean::new(scope, is_onp);
+                let v_onp = v8::Boolean::new(scope, ent.is_on_prop());
                 obj.set(scope, k_cap.into(), v_cap.into());
                 obj.set(scope, k_pas.into(), v_pas.into());
                 obj.set(scope, k_once.into(), v_once.into());
@@ -340,7 +217,7 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
                 obj.set(scope, k_onp.into(), v_onp.into());
                 out.set_index(scope, idx, obj.into());
                 idx += 1;
-            }
+            });
         }
     }
     rv.set(out.into());

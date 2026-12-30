@@ -742,13 +742,15 @@ impl DomTree {
                 let start = d.nodes.len();
                 let end = start + fresh;
                 d.nodes.reserve(fresh);
-                d.generations.resize(end, 0);
+                if d.generations.len() < end {
+                    d.generations.resize(end, 0);
+                }
                 d.attr_revs.resize(end, 0);
                 if d.dirty_bits.len() < end {
                     d.dirty_bits.resize(end, 0);
                 }
-                for idx in start..end {
-                    ids_out.push(NodeId::from_slot(idx as u32, 0));
+                for (offset, &g) in d.generations[start..end].iter().enumerate() {
+                    ids_out.push(NodeId::from_slot((start + offset) as u32, g));
                 }
             }
             take
@@ -1261,17 +1263,19 @@ impl DomTree {
                 let start = d.nodes.len();
                 let end = start + fresh;
                 d.nodes.reserve(fresh);
-                d.generations.resize(end, 0);
+                if d.generations.len() < end {
+                    d.generations.resize(end, 0);
+                }
                 d.attr_revs.resize(end, 0);
                 if d.dirty_bits.len() < end {
                     d.dirty_bits.resize(end, 0);
                 }
-                for idx in start..end {
+                for (offset, &g) in d.generations[start..end].iter().enumerate() {
                     // SAFETY: `out_idx < n <= spare.len()`.
                     unsafe {
                         spare
                             .get_unchecked_mut(out_idx)
-                            .write(NodeId::from_slot(idx as u32, 0));
+                            .write(NodeId::from_slot((start + offset) as u32, g));
                     }
                     out_idx += 1;
                 }
@@ -1457,20 +1461,8 @@ impl DomTree {
                     d.state = true;
                 }
                 d.parent_zone(target);
-                for &oid in &old_children {
-                    d.detached(oid);
-                    if d.full {
-                        break;
-                    }
-                }
-                if !d.full {
-                    for &cid in top_roots_out.iter() {
-                        d.inserted(cid);
-                        if d.full {
-                            break;
-                        }
-                    }
-                }
+                d.detached_slice(&old_children);
+                d.inserted_slice(top_roots_out);
             });
         }
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
@@ -2302,5 +2294,282 @@ mod tests {
             tree.inner.borrow().fast_aux.single_root_realm,
             Some((iframe_root, 7))
         );
+    }
+
+    #[test]
+    #[ignore = "TodoMVC-jQuery 300x innerHTML DomTree churn & trailing-None compaction benchmark"]
+    fn bench_todomvc_jquery_300x_dom_churn_and_compaction() {
+        use std::time::Instant;
+        let tree = parse_html("<html><body></body></html>");
+        let iframe_root = make_el(&tree, "html", &[]);
+        let body = make_el(&tree, "body", &[]);
+        let ul = make_el(&tree, "ul", &[("id", "todo-list")]);
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, ul);
+        tree.set_subdoc_root(iframe_root, true);
+        tree.stamp_subtree_realm(iframe_root, 1, true);
+
+        let build_batch = |count: usize, completed: usize, out: &mut Vec<BatchNode>| {
+            out.clear();
+            let nodes_per_item = 7usize;
+            out.reserve(count * nodes_per_item);
+            for i in 0..count {
+                let base = (i * nodes_per_item) as u32;
+                let prev_li = if i == 0 {
+                    BATCH_NONE
+                } else {
+                    ((i - 1) * nodes_per_item) as u32
+                };
+                let next_li = if i + 1 == count {
+                    BATCH_NONE
+                } else {
+                    ((i + 1) * nodes_per_item) as u32
+                };
+                let mut li_attrs = Vec::with_capacity(2);
+                if i < completed {
+                    li_attrs.push(crate::tree::Attribute {
+                        name: QualName::new(None, ns!(), LocalName::from("class")),
+                        value: "completed".to_string(),
+                    });
+                }
+                li_attrs.push(crate::tree::Attribute {
+                    name: QualName::new(None, ns!(), LocalName::from("data-id")),
+                    value: format!("id-{i}"),
+                });
+                // 0: <li>
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(None, ns!(html), diting_html5ever::local_name!("li")),
+                        attrs: li_attrs,
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: BATCH_NONE,
+                    first_child: base + 1,
+                    last_child: base + 6,
+                    prev_sibling: prev_li,
+                    next_sibling: next_li,
+                    child_count: 2,
+                });
+                // 1: <div class="view">
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(None, ns!(html), diting_html5ever::local_name!("div")),
+                        attrs: vec![crate::tree::Attribute {
+                            name: QualName::new(None, ns!(), LocalName::from("class")),
+                            value: "view".to_string(),
+                        }],
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: base,
+                    first_child: base + 2,
+                    last_child: base + 5,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: base + 6,
+                    child_count: 3,
+                });
+                // 2: <input class="toggle" type="checkbox">
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(
+                            None,
+                            ns!(html),
+                            diting_html5ever::local_name!("input"),
+                        ),
+                        attrs: vec![
+                            crate::tree::Attribute {
+                                name: QualName::new(None, ns!(), LocalName::from("class")),
+                                value: "toggle".to_string(),
+                            },
+                            crate::tree::Attribute {
+                                name: QualName::new(None, ns!(), LocalName::from("type")),
+                                value: "checkbox".to_string(),
+                            },
+                        ],
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: base + 1,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: base + 3,
+                    child_count: 0,
+                });
+                // 3: <label>
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(
+                            None,
+                            ns!(html),
+                            diting_html5ever::local_name!("label"),
+                        ),
+                        attrs: Vec::new(),
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: base + 1,
+                    first_child: base + 4,
+                    last_child: base + 4,
+                    prev_sibling: base + 2,
+                    next_sibling: base + 5,
+                    child_count: 1,
+                });
+                // 4: text
+                out.push(BatchNode {
+                    data: NodeData::Text {
+                        contents: format!("Something to do {i}"),
+                    },
+                    parent: base + 3,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: BATCH_NONE,
+                    next_sibling: BATCH_NONE,
+                    child_count: 0,
+                });
+                // 5: <button class="destroy">
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(
+                            None,
+                            ns!(html),
+                            diting_html5ever::local_name!("button"),
+                        ),
+                        attrs: vec![crate::tree::Attribute {
+                            name: QualName::new(None, ns!(), LocalName::from("class")),
+                            value: "destroy".to_string(),
+                        }],
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: base + 1,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: base + 3,
+                    next_sibling: BATCH_NONE,
+                    child_count: 0,
+                });
+                // 6: <input class="edit" value="...">
+                out.push(BatchNode {
+                    data: NodeData::Element {
+                        name: QualName::new(
+                            None,
+                            ns!(html),
+                            diting_html5ever::local_name!("input"),
+                        ),
+                        attrs: vec![
+                            crate::tree::Attribute {
+                                name: QualName::new(None, ns!(), LocalName::from("class")),
+                                value: "edit".to_string(),
+                            },
+                            crate::tree::Attribute {
+                                name: QualName::new(None, ns!(), LocalName::from("value")),
+                                value: format!("Something to do {i}"),
+                            },
+                        ],
+                        template_contents: None,
+                        mathml_annotation_xml_integration_point: false,
+                        live_value: None,
+                        live_checked: None,
+                        live_indeterminate: false,
+                    },
+                    parent: base,
+                    first_child: BATCH_NONE,
+                    last_child: BATCH_NONE,
+                    prev_sibling: base + 1,
+                    next_sibling: BATCH_NONE,
+                    child_count: 0,
+                });
+            }
+        };
+
+        let mut batch = Vec::new();
+        let mut ids = Vec::new();
+        let mut roots = Vec::new();
+        let mut pending_free: Vec<NodeId> = Vec::new();
+        let mut replace_ns = 0u128;
+        let mut free_ns = 0u128;
+        let mut peak_slots = 0usize;
+
+        // 300 steps: 100 adds (1..=100), 100 completes (100), 100 deletes (99..=0)
+        for iter in 0..3 {
+            let mut step_fn = |count: usize, completed: usize| {
+                build_batch(count, completed, &mut batch);
+                let prev_roots = tree.children(ul);
+                let t0 = Instant::now();
+                assert!(tree.materialize_and_replace_children_fast(
+                    ul,
+                    &mut batch,
+                    &mut ids,
+                    &mut roots,
+                    0,
+                    false,
+                    false,
+                    true,
+                    Some((0, 0, false)),
+                ));
+                if iter > 0 {
+                    replace_ns += t0.elapsed().as_nanos();
+                }
+                pending_free.extend(prev_roots);
+                peak_slots = peak_slots.max(tree.inner.borrow().nodes.len());
+                if pending_free.len() >= 200 {
+                    let tf0 = Instant::now();
+                    let _ = tree.free_detached_subtrees_bulk_stats(&pending_free);
+                    if iter > 0 {
+                        free_ns += tf0.elapsed().as_nanos();
+                    }
+                    pending_free.clear();
+                }
+            };
+            for i in 1..=100 {
+                step_fn(i, 0);
+            }
+            for i in 1..=100 {
+                step_fn(100, i);
+            }
+            for i in (0..100).rev() {
+                step_fn(i, i);
+            }
+            if !pending_free.is_empty() {
+                let tf0 = Instant::now();
+                let _ = tree.free_detached_subtrees_bulk_stats(&pending_free);
+                if iter > 0 {
+                    free_ns += tf0.elapsed().as_nanos();
+                }
+                pending_free.clear();
+            }
+        }
+        let post_compact_slots = tree.inner.borrow().nodes.len();
+        tree.clear_idle_caches();
+        let post_idle_slots = tree.inner.borrow().nodes.len();
+        let post_idle_cap = tree.inner.borrow().nodes.capacity();
+        eprintln!(
+            "=== TODOMVC-JQUERY 300x DOM CHURN (avg/2 iters) === replace={}us free={}us total={}us | peak_slots={} post_compact_slots={} post_idle_slots={} post_idle_cap={}",
+            replace_ns / 2 / 1000,
+            free_ns / 2 / 1000,
+            (replace_ns + free_ns) / 2 / 1000,
+            peak_slots,
+            post_compact_slots,
+            post_idle_slots,
+            post_idle_cap,
+        );
+        assert!(post_compact_slots < 64, "trailing Nones must compact down");
     }
 }

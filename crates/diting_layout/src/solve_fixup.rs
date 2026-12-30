@@ -29,7 +29,7 @@ pub(crate) mod static_pos_fast;
 pub(crate) use static_pos_fast::{
     PostSolveStaticEntry, StaticHarvestPlan, apply_post_solve_static_positions,
     collect_candidate_img_nodes, composed_preorder_cmp, plan_static_positions,
-    render_children_fast, sort_reparents_fast,
+    render_children_fast_view, sort_reparents_fast,
 };
 
 pub trait StyleLookup {
@@ -108,7 +108,7 @@ fn translate_px_static(l: &diting_css::Length, basis: f32) -> f32 {
 pub(crate) fn resolve_abs_state_chain<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     target: diting_taffy::tree::NodeId,
     memo: &mut FxHashMap<diting_taffy::tree::NodeId, AbsNodeState>,
@@ -182,7 +182,7 @@ pub(crate) fn resolve_abs_state_chain<S: StyleLookup>(
 pub(crate) fn resolve_abs_rect_chain<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     target: diting_taffy::tree::NodeId,
     memo: &mut FxHashMap<diting_taffy::tree::NodeId, AbsNodeState>,
@@ -193,7 +193,7 @@ pub(crate) fn resolve_abs_rect_chain<S: StyleLookup>(
 pub(crate) fn oof_parent_rel_rect<S: StyleLookup>(
     taffy_tree: &TaffyTree<TextLeaf>,
     styles: &S,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     p_tnid: diting_taffy::tree::NodeId,
     cb_tnid: diting_taffy::tree::NodeId,
@@ -217,7 +217,7 @@ pub(crate) fn harvest_needs_static_into<S: StyleLookup>(
     styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_of_ext: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
@@ -226,7 +226,7 @@ pub(crate) fn harvest_needs_static_into<S: StyleLookup>(
         NodeId,
         diting_taffy::tree::NodeId,
     )],
-    static_pos: &mut HashMap<NodeId, (f32, f32)>,
+    static_pos: &mut FxHashMap<NodeId, (f32, f32)>,
 ) -> bool {
     if needs_static.is_empty() {
         return false;
@@ -360,8 +360,8 @@ pub(crate) fn reparent_out_of_flow_subset<S: StyleLookup>(
     tree: &DomTree,
     styles: &S,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
-    candidates: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    candidates: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     dom_of_ext: Option<&FxHashMap<NodeId, diting_taffy::tree::NodeId>>,
     icb_node: diting_taffy::tree::NodeId,
     roots: &[NodeId],
@@ -458,7 +458,7 @@ fn needs_box_repair(s: &ComputedStyle) -> bool {
 pub(crate) fn scan_fixup_candidates<S: StyleLookup>(
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     pre_resolved: &rustc_hash::FxHashSet<diting_taffy::tree::NodeId>,
     repaired: &HashMap<diting_taffy::tree::NodeId, f32>,
 ) -> FixupCandidates {
@@ -777,7 +777,7 @@ fn parent_content_width(
 pub(crate) fn pre_resolve_icb_calc_widths<S: StyleLookup>(
     styles: &S,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     icb_content_w: f32,
 ) -> rustc_hash::FxHashSet<diting_taffy::tree::NodeId> {
@@ -1018,7 +1018,7 @@ pub(crate) fn repair_wrap_host_intrinsics<S: StyleLookup>(
     styles: &S,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     floats: &[(diting_taffy::tree::NodeId, NodeId)],
     dom_of: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
     has_shadows: bool,

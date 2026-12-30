@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use diting_css::ComputedStyle;
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AvailableSpace, Display, Size, Style};
@@ -153,7 +155,7 @@ const MAX_SOLVE_WALK_DEPTH: usize = 256;
 pub(crate) fn expand_wrapped_leaves(
     node: diting_taffy::tree::NodeId,
     taffy_tree: &TaffyTree<TextLeaf>,
-    wrapper_set: &std::collections::HashSet<diting_taffy::tree::NodeId>,
+    wrapper_set: &FxHashSet<diting_taffy::tree::NodeId>,
     local_by_node: &HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])>,
     fonts: &FontBook,
     pieces: &mut Vec<Rect>,
@@ -175,7 +177,7 @@ pub(crate) fn expand_wrapped_leaves(
 fn expand_wrapped_leaves_depth(
     node: diting_taffy::tree::NodeId,
     taffy_tree: &TaffyTree<TextLeaf>,
-    wrapper_set: &std::collections::HashSet<diting_taffy::tree::NodeId>,
+    wrapper_set: &FxHashSet<diting_taffy::tree::NodeId>,
     local_by_node: &HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])>,
     fonts: &FontBook,
     pieces: &mut Vec<Rect>,
@@ -293,7 +295,7 @@ fn subtree_last_baseline(
     taffy_tree: &TaffyTree<TextLeaf>,
     node: diting_taffy::tree::NodeId,
     rel_y: f32,
-    shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
+    shifts: &FxHashMap<diting_taffy::tree::NodeId, f32>,
     fonts: &FontBook,
     best: &mut Option<f32>,
     depth: usize,
@@ -374,13 +376,13 @@ fn subtree_last_baseline(
 /// runs mixing font metrics or atomic boxes move.
 pub(crate) fn compute_baseline_shifts<S: StyleLookup>(
     tree: &DomTree,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
-    run_wrappers: &std::collections::HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &FxHashSet<diting_taffy::tree::NodeId>,
     fonts: &FontBook,
-) -> HashMap<diting_taffy::tree::NodeId, f32> {
-    let mut shifts: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+) -> FxHashMap<diting_taffy::tree::NodeId, f32> {
+    let mut shifts: FxHashMap<diting_taffy::tree::NodeId, f32> = FxHashMap::default();
     if run_wrappers.is_empty() {
         return shifts;
     }
@@ -518,7 +520,7 @@ pub(crate) fn compute_baseline_shifts<S: StyleLookup>(
 /// negative values lower the box below the line baseline.
 fn atomic_vertical_align_raise<S: StyleLookup>(
     tree: &DomTree,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &S,
     child: diting_taffy::tree::NodeId,
     fonts: &FontBook,
@@ -559,11 +561,11 @@ fn atomic_vertical_align_raise<S: StyleLookup>(
 #[allow(clippy::too_many_arguments)] // Recursive baseline measurement carrying borrowed Taffy/DOM/style tables
 fn item_baseline<S: StyleLookup>(
     tree: &DomTree,
-    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &S,
     taffy_tree: &TaffyTree<TextLeaf>,
     child: diting_taffy::tree::NodeId,
-    shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
+    shifts: &FxHashMap<diting_taffy::tree::NodeId, f32>,
     first_baselines: &rustc_hash::FxHashMap<diting_taffy::tree::NodeId, f32>,
     fonts: &FontBook,
     height: f32,
@@ -654,18 +656,18 @@ pub enum ImageDecodeMode {
 /// independent of paint-only style writes (transform/opacity/color).
 pub struct SolvedGeometry {
     pub(crate) taffy_tree: TaffyTree<TextLeaf>,
-    pub(crate) node_map: HashMap<diting_taffy::tree::NodeId, NodeId>,
+    pub(crate) node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) images: HashMap<NodeId, DecodedImage>,
     /// `<img>` `(dom_id, resolved_src)` pairs captured during a `DimensionsOnly`
     /// solve so a subsequent lazy paint upgrade can hydrate full RGBA8 pixels
     /// without re-walking the DOM or re-solving Taffy.
     pub(crate) img_srcs: Vec<(NodeId, String)>,
     pub(crate) images_dims_only: bool,
-    pub(crate) static_pos: HashMap<NodeId, (f32, f32)>,
-    pub(crate) baseline_shifts: HashMap<diting_taffy::tree::NodeId, f32>,
-    pub(crate) run_wrappers: std::collections::HashSet<diting_taffy::tree::NodeId>,
-    pub(crate) collapsed_edges: HashMap<NodeId, [bool; 4]>,
-    pub(crate) flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    pub(crate) static_pos: FxHashMap<NodeId, (f32, f32)>,
+    pub(crate) baseline_shifts: FxHashMap<diting_taffy::tree::NodeId, f32>,
+    pub(crate) run_wrappers: FxHashSet<diting_taffy::tree::NodeId>,
+    pub(crate) collapsed_edges: FxHashMap<NodeId, [bool; 4]>,
+    pub(crate) flattened: FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
     /// The synthetic ICB the walk roots at; `None` marks an aborted solve
     /// (no element root, or a taffy error) — collect returns the same empty
     /// outputs the undivided pipeline returned on those paths.
@@ -769,15 +771,15 @@ impl SolvedGeometry {
         float_lines::reset();
         SolvedGeometry {
             taffy_tree: TaffyTree::new(),
-            node_map: HashMap::new(),
+            node_map: FxHashMap::default(),
             images: HashMap::new(),
             img_srcs: Vec::new(),
             images_dims_only: false,
-            static_pos: HashMap::new(),
-            baseline_shifts: HashMap::new(),
-            run_wrappers: std::collections::HashSet::new(),
-            collapsed_edges: HashMap::new(),
-            flattened: HashMap::new(),
+            static_pos: FxHashMap::default(),
+            baseline_shifts: FxHashMap::default(),
+            run_wrappers: FxHashSet::default(),
+            collapsed_edges: FxHashMap::default(),
+            flattened: FxHashMap::default(),
             icb_node: None,
             text_src: Default::default(),
             float_lines: Default::default(),
@@ -1131,9 +1133,9 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     text_src::reset();
     float_lines::reset();
     crate::style_map::reset_track_exprs();
-    let mut taffy_tree = TaffyTree::new();
-    let mut node_map: HashMap<diting_taffy::tree::NodeId, NodeId> =
-        HashMap::with_capacity(styles.style_len());
+    let mut taffy_tree = TaffyTree::with_capacity(styles.style_len());
+    let mut node_map: FxHashMap<diting_taffy::tree::NodeId, NodeId> =
+        FxHashMap::with_capacity_and_hasher(styles.style_len(), Default::default());
 
     // Image pre-pass backed by the persistent realm cache:
     // - `DimensionsOnly` (`GeometryOnly` layouts): reads only headers (0 RGBA8
@@ -1184,10 +1186,10 @@ pub(crate) fn solve_pass<S: StyleLookup>(
 
     // Flattened inline wrappers (see build_element) recorded as
     // dom id → hoisted taffy children, for the union pass after the walk.
-    let mut flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
-        HashMap::with_capacity(styles.style_len() / 4);
-    let mut run_wrappers: std::collections::HashSet<diting_taffy::tree::NodeId> =
-        std::collections::HashSet::with_capacity(styles.style_len() / 4);
+    let mut flattened: FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>> =
+        FxHashMap::with_capacity_and_hasher(styles.style_len() / 4, Default::default());
+    let mut run_wrappers: FxHashSet<diting_taffy::tree::NodeId> =
+        FxHashSet::with_capacity_and_hasher(styles.style_len() / 4, Default::default());
     // Table span bookkeeping (rowspan/colspan): build_table logs each spanned
     // table here; the post-layout fixup reads the placeholder geometry and
     // places the lifted absolute cells over their spanned band.
@@ -1255,7 +1257,7 @@ pub(crate) fn solve_pass<S: StyleLookup>(
     let trace_solve =
         *TRACE_SOLVE.get_or_init(|| std::env::var_os("DITING_LAYOUT_TRACE").is_some());
     let t_s0 = trace_solve.then(std::time::Instant::now);
-    let mut static_pos = HashMap::new();
+    let mut static_pos = FxHashMap::default();
     let static_plan = plan_static_positions(
         tree,
         styles,

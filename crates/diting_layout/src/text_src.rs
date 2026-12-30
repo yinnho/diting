@@ -9,8 +9,8 @@
 //! collect walk that stamps it onto the paint items.
 
 use diting_dom::tree::NodeId;
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,13 +19,13 @@ use std::sync::Arc;
 /// count). The start is signed: a line item cut from the middle of a run
 /// begins after some node's first chars.
 pub(crate) type Segs = Arc<[(NodeId, i32, u32)]>;
-pub(crate) type SrcMap = Rc<HashMap<diting_taffy::tree::NodeId, Segs>>;
+pub(crate) type SrcMap = Rc<FxHashMap<diting_taffy::tree::NodeId, Segs>>;
 
 thread_local! {
     static PENDING: RefCell<Vec<(u32, NodeId)>> = const { RefCell::new(Vec::new()) };
     static FRAMES: Cell<u32> = const { Cell::new(0) };
     static CUR: Cell<Option<NodeId>> = const { Cell::new(None) };
-    static BUILDING: RefCell<HashMap<diting_taffy::tree::NodeId, Segs>> = RefCell::new(HashMap::new());
+    static BUILDING: RefCell<FxHashMap<diting_taffy::tree::NodeId, Segs>> = RefCell::new(FxHashMap::default());
     static ACTIVE: RefCell<Option<SrcMap>> = const { RefCell::new(None) };
 }
 
@@ -76,8 +76,14 @@ pub(crate) fn new_frame() -> u32 {
 
 /// The run is being flushed: take its text nodes in order.
 pub(crate) fn drain_pending(frame: u32) -> Vec<NodeId> {
+    if frame == 0 {
+        return Vec::new();
+    }
     PENDING.with(|p| {
         let mut p = p.borrow_mut();
+        if p.is_empty() {
+            return Vec::new();
+        }
         let mine = p
             .iter()
             .filter(|(f, _)| *f == frame)
@@ -85,6 +91,32 @@ pub(crate) fn drain_pending(frame: u32) -> Vec<NodeId> {
             .collect();
         p.retain(|(f, _)| *f != frame);
         mine
+    })
+}
+
+/// Fast zero-allocation drain for the overwhelmingly common single-segment text
+/// run (runs nest strictly LIFO, so the matching entry is normally at the tail).
+#[inline]
+pub(crate) fn drain_pending_one(frame: u32) -> Option<NodeId> {
+    if frame == 0 {
+        return None;
+    }
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.last().is_some_and(|&(f, _)| f == frame) {
+            let (_, n) = p.pop().expect("checked last");
+            // Usually there was only 1 entry for this frame; clear any extras if present.
+            if p.last().is_some_and(|&(f, _)| f == frame) {
+                p.retain(|(f, _)| *f != frame);
+            }
+            return Some(n);
+        }
+        let pos = p.iter().position(|&(f, _)| f == frame)?;
+        let (_, n) = p.remove(pos);
+        if p.iter().any(|&(f, _)| f == frame) {
+            p.retain(|(f, _)| *f != frame);
+        }
+        Some(n)
     })
 }
 
@@ -101,6 +133,13 @@ pub(crate) fn register(leaf: diting_taffy::tree::NodeId, segs: Vec<(NodeId, i32,
     if !segs.is_empty() {
         BUILDING.with(|b| b.borrow_mut().insert(leaf, segs.into()));
     }
+}
+
+/// Zero-intermediate-`Vec` registration for a single-segment text run.
+#[inline]
+pub(crate) fn register_one(leaf: diting_taffy::tree::NodeId, node: NodeId, start: i32, len: u32) {
+    let segs: Segs = Arc::from([(node, start, len)]);
+    BUILDING.with(|b| b.borrow_mut().insert(leaf, segs));
 }
 
 /// Steal a leaf's build-time registration (used when a pre run is exploded

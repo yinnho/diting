@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use diting_selectors::parser::{self, SelectorList};
 
 use super::DitingSelector;
+use super::dirty::{StateRuleInfo, compute_state_rule_info};
+use super::rule_compile::CompiledRule;
 
 /// Compact 1-byte summary of [`RuleDeps`]'s boolean flags plus whether the
 /// rule carries any descendant-side dependency (`*_desc`). Stored inline on
@@ -100,6 +102,30 @@ pub(super) struct RuleDepTables {
     pub(super) state_rules: Box<[u32]>,
     pub(super) wild_rules: Box<[u32]>,
     pub(super) zone_unsafe_rules: Box<[u32]>,
+    pub(super) state_rule_infos: Box<[(u32, StateRuleInfo)]>,
+    pub(super) live_wild_rule_infos: Box<[(u32, StateRuleInfo)]>,
+}
+
+impl RuleDepTables {
+    /// O(log k) lookup of precomputed [`StateRuleInfo`] for a rule index in
+    /// `state_rules` or live-dependent `wild_rules`.
+    #[inline]
+    pub(super) fn state_rule_info(&self, ri: usize) -> Option<StateRuleInfo> {
+        let key = ri as u32;
+        if let Ok(i) = self
+            .state_rule_infos
+            .binary_search_by_key(&key, |&(r, _)| r)
+        {
+            return Some(self.state_rule_infos[i].1);
+        }
+        if let Ok(i) = self
+            .live_wild_rule_infos
+            .binary_search_by_key(&key, |&(r, _)| r)
+        {
+            return Some(self.live_wild_rule_infos[i].1);
+        }
+        None
+    }
 }
 
 fn freeze_dep_map(src: HashMap<String, Vec<u32>>) -> HashMap<Box<str>, Box<[u32]>> {
@@ -143,10 +169,13 @@ pub(super) struct RuleDepTablesBuilder {
     state_rules: Vec<u32>,
     wild_rules: Vec<u32>,
     zone_unsafe_rules: Vec<u32>,
+    state_rule_infos: Vec<(u32, StateRuleInfo)>,
+    live_wild_rule_infos: Vec<(u32, StateRuleInfo)>,
 }
 
 impl RuleDepTablesBuilder {
-    pub(super) fn push(&mut self, ri: usize, d: RuleDeps, f: RuleDepFlags) {
+    pub(super) fn push(&mut self, ri: usize, d: RuleDeps, rule: &CompiledRule) {
+        let f = rule.dep_flags;
         let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
         insert_dep_keys(&mut self.dep_class, d.classes, ri_u32);
         insert_dep_keys(&mut self.dep_id, d.ids, ri_u32);
@@ -160,11 +189,18 @@ impl RuleDepTablesBuilder {
         if f.structural() {
             self.struct_rules.push(ri_u32);
         }
+        let state_info = (f.state() || f.wild()).then(|| compute_state_rule_info(rule));
         if f.state() {
             self.state_rules.push(ri_u32);
+            self.state_rule_infos
+                .push((ri_u32, state_info.expect("computed for state")));
         }
         if f.wild() {
             self.wild_rules.push(ri_u32);
+            let info = state_info.expect("computed for wild");
+            if info.depends_on_live() {
+                self.live_wild_rule_infos.push((ri_u32, info));
+            }
         }
         if f.zone_unsafe() {
             self.zone_unsafe_rules.push(ri_u32);
@@ -186,6 +222,8 @@ impl RuleDepTablesBuilder {
             state_rules: self.state_rules.into_boxed_slice(),
             wild_rules: self.wild_rules.into_boxed_slice(),
             zone_unsafe_rules: self.zone_unsafe_rules.into_boxed_slice(),
+            state_rule_infos: self.state_rule_infos.into_boxed_slice(),
+            live_wild_rule_infos: self.live_wild_rule_infos.into_boxed_slice(),
         }
     }
 }

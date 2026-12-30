@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use diting_css::{PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
+use rustc_hash::FxHashMap;
 
 use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
@@ -127,13 +128,13 @@ pub(crate) struct Ctx<'a, S: StyleLookup> {
     pub(crate) tree: &'a DomTree,
     pub(crate) dom_view: &'a diting_dom::DomReadView<'a>,
     pub(crate) taffy_tree: &'a TaffyTree<TextLeaf>,
-    pub(crate) node_map: &'a HashMap<diting_taffy::tree::NodeId, NodeId>,
+    pub(crate) node_map: &'a FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) styles: &'a S,
     pub(crate) fonts: &'a FontBook,
     pub(crate) images: &'a HashMap<NodeId, DecodedImage>,
-    pub(crate) static_pos: &'a HashMap<NodeId, (f32, f32)>,
-    pub(crate) baseline_shifts: &'a HashMap<diting_taffy::tree::NodeId, f32>,
-    pub(crate) collapsed_edges: &'a HashMap<NodeId, [bool; 4]>,
+    pub(crate) static_pos: &'a FxHashMap<NodeId, (f32, f32)>,
+    pub(crate) baseline_shifts: &'a FxHashMap<diting_taffy::tree::NodeId, f32>,
+    pub(crate) collapsed_edges: &'a FxHashMap<NodeId, [bool; 4]>,
     pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
     pub(crate) collect_paint: bool,
@@ -1037,7 +1038,7 @@ pub(crate) fn collect_geometry_shared(
     }
 
     let mut child_xf = xf;
-    if cx.record_abs_by_node {
+    if cx.record_abs_by_node && out.cache.kid_to_flattened.contains_key(&node) {
         let h_raw = match node_ctx {
             Some(TextLeaf::EmptyInline { content_h, .. })
                 if !cx.baseline_shifts.is_empty() && cx.baseline_shifts.contains_key(&node) =>
@@ -1249,10 +1250,18 @@ pub(crate) fn collect_geometry_shared(
         if !(children.len() == 1 && barrier) {
             let mut max_lvl = 0u8;
             for (i, &child) in children.iter().enumerate() {
+                if cx.taffy_tree.is_word(child) {
+                    if max_lvl > 0 {
+                        first_special = Some((i, max_lvl));
+                        break;
+                    }
+                    continue;
+                }
                 let child_dom = cx.node_map.get(&child).copied();
-                let child_style = child_dom
-                    .and_then(|d| shared_style(cx.styles, &d))
-                    .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                let child_style = match child_dom {
+                    Some(d) => shared_style(cx.styles, &d),
+                    None => pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child),
+                };
                 if child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
                     first_special = Some((i, max_lvl));
                     break;

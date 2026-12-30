@@ -8,7 +8,8 @@
 mod run_flush;
 use run_flush::disable_flex_shrink;
 pub(crate) use run_flush::{
-    ChildKind, RunOwner, RunSeg, TaffyStyleCache, classify_child, flush_run_into, strut_descent_for,
+    ChildKind, RunOwner, RunSeg, TaffyStyleCache, build_normal_sibling, classify_child_view,
+    flush_run_into, strut_descent_for,
 };
 
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use diting_css::{
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AlignItems, Display, FlexDirection, JustifyContent};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::counters::wrap_q_quotes;
 use crate::float_flow;
@@ -25,8 +27,8 @@ use crate::float_zone::build_float_zone;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::pseudo::{append_pseudo_leaves, splice_pseudo_leaves_into_children};
-use crate::replaced::{build_replaced_leaf, is_replaced_tag, pct_height_resolves};
-use crate::solve_fixup::{StyleLookup, render_children_fast};
+use crate::replaced::{build_replaced_leaf_view, is_replaced_tag, pct_height_resolves_view};
+use crate::solve_fixup::{StyleLookup, render_children_fast_view};
 use crate::style_map::resolve_sizing_keywords;
 use crate::table::{TableBuildMeta, build_table};
 use crate::text::{self, FontBook};
@@ -34,17 +36,17 @@ use crate::text_ctx::{
     ResolvedTextCtx, resolve_text_context, resolve_text_context_for_children_of,
 };
 use crate::text_run::{
-    TextLeaf, blockifies_for_block_child, br_strut_leaf_dir, build_word_leaves,
+    TextLeaf, blockifies_for_block_child_view, br_strut_leaf_dir,
     collapse_adjacent_sibling_margins, empty_inline_anchor, fix_flex_basis_carry, font_context,
-    ifc_white_space, is_alignment_promote, pin_leaf_widths, run_wrapper_style,
-    stretch_block_children_in_aligned_parent, take_shy_run_leaf, unwrap_inline_run_wrappers,
+    is_alignment_promote, leaf_descent, stretch_block_children_in_aligned_parent,
+    take_shy_run_leaf, unwrap_inline_run_wrappers,
 };
 use crate::text_src;
 
 const MAX_BUILD_DEPTH: usize = 128;
 
 thread_local! {
-    static BUILD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BUILD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct BuildDepthRestore(usize);
@@ -62,9 +64,9 @@ pub(crate) fn build_element<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
     build_element_with_flags(
@@ -83,9 +85,10 @@ pub(crate) fn build_element<S: StyleLookup>(
 }
 
 #[derive(Clone, Copy)]
-struct BuildFlags {
-    page_has_floats: bool,
-    track_floats: bool,
+pub(super) struct BuildFlags {
+    pub(super) page_has_floats: bool,
+    pub(super) track_floats: bool,
+    pub(super) has_shadows: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -96,19 +99,22 @@ pub(crate) fn build_element_with_flags<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     page_has_floats: bool,
 ) -> Option<diting_taffy::tree::NodeId> {
+    let view = tree.read_view();
     let base_depth = BUILD_DEPTH.with(|d| d.get());
     let flags = BuildFlags {
         page_has_floats,
         track_floats: page_has_floats || float_flow::wrap_all() || float_flow::in_env(),
+        has_shadows: view.has_shadow_roots(),
     };
     let mut style_cache = TaffyStyleCache::default();
     build_element_with_ctx(
+        &view,
         tree,
         id,
         styles,
@@ -130,15 +136,16 @@ pub(crate) fn build_element_with_flags<S: StyleLookup>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_element_with_ctx<S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
     tree: &DomTree,
     id: NodeId,
     styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     skip_blockify_check: bool,
@@ -150,15 +157,13 @@ fn build_element_with_ctx<S: StyleLookup>(
     if depth >= MAX_BUILD_DEPTH {
         return None;
     }
-    // The float environment is a parent-to-child fact: inner reads what
-    // the parent decided for THIS element and re-sets it for its own
-    // children — restored here so a later sibling never inherits it.
     let env_saved = if flags.track_floats {
         float_flow::in_env()
     } else {
         false
     };
     let node = build_element_inner(
+        view,
         tree,
         id,
         styles,
@@ -186,16 +191,17 @@ fn build_element_with_ctx<S: StyleLookup>(
 /// element (`<span>`/`<a>`/`<label>`), skipping `to_taffy_style`, Taffy `Node`
 /// creation/removal, `node_map` insert/remove, and `scrollbars::apply`.
 #[allow(clippy::too_many_arguments)]
-fn build_flattened_inline_children<S: StyleLookup>(
+pub(super) fn build_flattened_inline_children<S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
     tree: &DomTree,
     id: NodeId,
     styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     depth: usize,
@@ -214,7 +220,7 @@ fn build_flattened_inline_children<S: StyleLookup>(
     if raw_style.display == Some(CssDisplay::None) {
         return None;
     }
-    let child_ids = render_children_fast(tree, id);
+    let child_ids = render_children_fast_view(view, tree, flags.has_shadows, id);
     if child_ids.is_empty() {
         return Some(Vec::new());
     }
@@ -237,11 +243,10 @@ fn build_flattened_inline_children<S: StyleLookup>(
     let mut direct: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let mut run: Vec<RunSeg> = Vec::new();
     let mut run_clip: Option<NodeId> = None;
-    let run_frame = text_src::new_frame();
+    let mut run_frame = 0u32;
     let elem_ctx = match parent_ctx {
         Some((pid, pctx))
-            if known_parent.unwrap_or_else(|| tree.with_node(id, |n| n.parent).flatten())
-                == Some(pid) =>
+            if known_parent.unwrap_or_else(|| view.get(id).and_then(|n| n.parent)) == Some(pid) =>
         {
             pctx.step_element(Some(raw_style), fonts)
         }
@@ -257,6 +262,7 @@ fn build_flattened_inline_children<S: StyleLookup>(
         wrap_v2,
     };
     build_flow_children_inner(
+        view,
         tree,
         styles,
         images,
@@ -268,7 +274,7 @@ fn build_flattened_inline_children<S: StyleLookup>(
         meta,
         &child_ids,
         owner,
-        run_frame,
+        &mut run_frame,
         &mut direct,
         &mut run,
         &mut run_clip,
@@ -304,20 +310,23 @@ pub(crate) fn build_flow_children<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     child_ids: &[NodeId],
     owner: RunOwner<'_>,
-    run_frame: u32,
+    mut run_frame: u32,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     run: &mut Vec<RunSeg>,
     run_clip: &mut Option<NodeId>,
 ) {
+    let view = tree.read_view();
     let base_depth = BUILD_DEPTH.with(|d| d.get());
     let mut style_cache = TaffyStyleCache::default();
+    let has_shadows = view.has_shadow_roots();
     build_flow_children_inner(
+        &view,
         tree,
         styles,
         images,
@@ -329,7 +338,7 @@ pub(crate) fn build_flow_children<S: StyleLookup>(
         meta,
         child_ids,
         owner,
-        run_frame,
+        &mut run_frame,
         direct,
         run,
         run_clip,
@@ -337,6 +346,7 @@ pub(crate) fn build_flow_children<S: StyleLookup>(
         BuildFlags {
             page_has_floats: true,
             track_floats: true,
+            has_shadows,
         },
         &mut style_cache,
     );
@@ -344,18 +354,19 @@ pub(crate) fn build_flow_children<S: StyleLookup>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_flow_children_inner<S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
     tree: &DomTree,
     styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     child_ids: &[NodeId],
     owner: RunOwner<'_>,
-    run_frame: u32,
+    run_frame: &mut u32,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     run: &mut Vec<RunSeg>,
     run_clip: &mut Option<NodeId>,
@@ -412,8 +423,8 @@ fn build_flow_children_inner<S: StyleLookup>(
             display: child_display,
             inline_level,
             out_of_flow,
-        } = classify_child(
-            tree,
+        } = classify_child_view(
+            view,
             child,
             styles,
             owner_ws_can_drop_empty && run.is_empty(),
@@ -424,13 +435,15 @@ fn build_flow_children_inner<S: StyleLookup>(
             continue;
         } // hidden: no box, must not cut the run
         if is_br && !out_of_flow {
-            // #275: inside an armed clamp the br folds into the run as a U+2028 marker.
             if matches!(owner, RunOwner::Element { style, .. } if style.clamp_lines().is_some()) {
                 let ctx = resolve_text_context(tree, child, styles, fonts);
                 let has_own = child_style.is_some();
                 let fs = if has_own { ctx.font_size } else { font_size };
                 let lh = if has_own { ctx.line_height } else { lh_elem };
-                text_src::note_seg(run_frame, child);
+                if *run_frame == 0 {
+                    *run_frame = text_src::new_frame();
+                }
+                text_src::note_seg(*run_frame, child);
                 run.push(RunSeg::Text(
                     "\u{2028}".to_string(),
                     fs,
@@ -447,7 +460,6 @@ fn build_flow_children_inner<S: StyleLookup>(
                 ));
                 continue;
             }
-            // #146: flush, then a strut only for an EMPTY ended line.
             let line_has_content = run.iter().any(|seg| match seg {
                 RunSeg::Text(t, ..) => !t.trim().is_empty(),
                 RunSeg::Nodes(n) if owner_id.is_some() => n.iter().any(|&node| {
@@ -465,7 +477,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                 styles,
                 fonts,
                 owner,
-                run_frame,
+                *run_frame,
                 run,
                 direct,
                 taffy_tree,
@@ -491,16 +503,35 @@ fn build_flow_children_inner<S: StyleLookup>(
             let floated = wrap_v2
                 && child_style.is_some_and(|s| s.float_side.is_some() || s.clear_side.is_some());
             let sd = if inline_atom && !atomic_container && !out_of_flow && !floated {
-                strut_descent_for(tree, child, styles, fonts)
+                match (owner, child_parent) {
+                    (RunOwner::Element { id, elem_ctx, .. }, Some(cp)) if cp == id => {
+                        let fs = child_style
+                            .and_then(|s| s.font_size)
+                            .unwrap_or(elem_ctx.font_size);
+                        let bold = child_style
+                            .and_then(|s| s.font_weight)
+                            .map(|w| w >= 600)
+                            .unwrap_or(elem_ctx.bold);
+                        leaf_descent(fonts, fs, bold).ceil()
+                    }
+                    _ => strut_descent_for(tree, child, styles, fonts),
+                }
             } else {
                 0.0
             };
-            let leaf = build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, sd);
+            let leaf = build_replaced_leaf_view(
+                view,
+                tree,
+                child,
+                styles,
+                images,
+                taffy_tree,
+                node_map,
+                sd,
+                Some(style_cache),
+            );
             if let Some(leaf) = leaf {
                 if inline_atom && !atomic_container && !out_of_flow && !floated {
-                    // Inline-level replaced atoms inside an anonymous inline-run
-                    // flex wrapper must keep their intrinsic/specified width
-                    // rather than flex-shrinking to the line width (CSS 2.1 §10.3.2).
                     disable_flex_shrink(taffy_tree, leaf);
                     run.push(RunSeg::Nodes(vec![leaf]));
                 } else {
@@ -509,7 +540,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                         styles,
                         fonts,
                         owner,
-                        run_frame,
+                        *run_frame,
                         run,
                         direct,
                         taffy_tree,
@@ -541,7 +572,10 @@ fn build_flow_children_inner<S: StyleLookup>(
             let fs = if has_own { ctx.font_size } else { font_size };
             let lh = if has_own { ctx.line_height } else { lh_elem };
             *run_clip = Some(child);
-            text_src::note_seg(run_frame, child);
+            if *run_frame == 0 {
+                *run_frame = text_src::new_frame();
+            }
+            text_src::note_seg(*run_frame, child);
             run.push(RunSeg::Text(
                 text,
                 fs,
@@ -561,6 +595,7 @@ fn build_flow_children_inner<S: StyleLookup>(
             && !out_of_flow
         {
             if let Some(sub) = build_element_with_ctx(
+                view,
                 tree,
                 child,
                 styles,
@@ -583,11 +618,12 @@ fn build_flow_children_inner<S: StyleLookup>(
         } else if inline_level
             && !atomic_container
             && !out_of_flow
-            && !blockifies_for_block_child(tree, child, styles)
+            && !blockifies_for_block_child_view(view, tree, flags.has_shadows, child, styles)
         {
             let has_pseudos = child_style.is_some_and(|s| s.pseudos.is_some());
             let mut sub_children_opt = if !has_pseudos {
                 build_flattened_inline_children(
+                    view,
                     tree,
                     child,
                     styles,
@@ -607,6 +643,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                 )
             } else {
                 build_element_with_ctx(
+                    view,
                     tree,
                     child,
                     styles,
@@ -721,7 +758,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                                 styles,
                                 fonts,
                                 owner,
-                                run_frame,
+                                *run_frame,
                                 run,
                                 direct,
                                 taffy_tree,
@@ -842,7 +879,10 @@ fn build_flow_children_inner<S: StyleLookup>(
                             han,
                         )) = take_shy_run_leaf(taffy_tree, &sub_children, &inflow_flat)
                         {
-                            text_src::note_seg(run_frame, tn);
+                            if *run_frame == 0 {
+                                *run_frame = text_src::new_frame();
+                            }
+                            text_src::note_seg(*run_frame, tn);
                             run.push(RunSeg::Text(
                                 text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han,
                             ));
@@ -861,7 +901,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                 styles,
                 fonts,
                 owner,
-                run_frame,
+                *run_frame,
                 run,
                 direct,
                 taffy_tree,
@@ -869,6 +909,7 @@ fn build_flow_children_inner<S: StyleLookup>(
                 run_clip.take(),
             );
             if let Some(node) = build_element_with_ctx(
+                view,
                 tree,
                 child,
                 styles,
@@ -897,15 +938,16 @@ fn build_flow_children_inner<S: StyleLookup>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_element_inner<S: StyleLookup>(
+    view: &diting_dom::DomReadView<'_>,
     tree: &DomTree,
     id: NodeId,
     styles: &S,
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
     skip_blockify_check: bool,
@@ -914,13 +956,6 @@ fn build_element_inner<S: StyleLookup>(
     known: Option<(&ComputedStyle, Option<NodeId>, bool)>,
     style_cache: &mut TaffyStyleCache,
 ) -> Option<diting_taffy::tree::NodeId> {
-    // #187: an element missing from the styles map used to fall to
-    // ComputedStyle::default(), whose display is None ≠ Some(None) — the
-    // gate below passed and raw-text elements (<style>/<script>) laid
-    // their text as visible runs (baidu homepage's injected styles
-    // surfaced as body text at the top-left). A coverage gap now renders
-    // hidden: a blank box beats leaked CSS text. The author-override path
-    // (an explicit display present in the map) is untouched.
     let (raw_style, is_button, elem_parent) = match known {
         Some((st, ep, btn)) => {
             if st.display == Some(CssDisplay::None) {
@@ -933,8 +968,9 @@ fn build_element_inner<S: StyleLookup>(
             if st.display == Some(CssDisplay::None) {
                 return None;
             }
-            let (is_noscript, is_replaced, is_button, elem_parent) = tree
-                .with_node(id, |n| {
+            let (is_noscript, is_replaced, is_button, elem_parent) = view
+                .get(id)
+                .map(|n| {
                     let (ns, rep, btn) = n.as_element().map_or((false, false, false), |e| {
                         let t = e.local.as_str();
                         (
@@ -950,7 +986,17 @@ fn build_element_inner<S: StyleLookup>(
                 return None;
             }
             if is_replaced {
-                return build_replaced_leaf(tree, id, styles, images, taffy_tree, node_map, 0.0);
+                return build_replaced_leaf_view(
+                    view,
+                    tree,
+                    id,
+                    styles,
+                    images,
+                    taffy_tree,
+                    node_map,
+                    0.0,
+                    Some(style_cache),
+                );
             }
             (st, is_button, elem_parent)
         }
@@ -961,7 +1007,8 @@ fn build_element_inner<S: StyleLookup>(
                 raw_style.position,
                 Some(PositionMode::Absolute | PositionMode::Fixed)
             )
-            || (!skip_blockify_check && blockifies_for_block_child(tree, id, styles)));
+            || (!skip_blockify_check
+                && blockifies_for_block_child_view(view, tree, flags.has_shadows, id, styles)));
     let eff_display = if blockified {
         CssDisplay::Block
     } else {
@@ -1004,7 +1051,7 @@ fn build_element_inner<S: StyleLookup>(
             Some(PositionMode::Absolute) | Some(PositionMode::Fixed)
         )
         && raw_style.float_side.is_none();
-    let child_ids = render_children_fast(tree, id);
+    let child_ids = render_children_fast_view(view, tree, flags.has_shadows, id);
     let mut direct: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let wrap_v2 = if child_ids.is_empty() {
         flags.track_floats
@@ -1048,7 +1095,7 @@ fn build_element_inner<S: StyleLookup>(
 
         let mut run: Vec<RunSeg> = Vec::new();
         let mut run_clip: Option<NodeId> = None;
-        let run_frame = text_src::new_frame();
+        let mut run_frame = 0u32;
 
         let elem_ctx = match parent_ctx {
             Some((pid, pctx)) if elem_parent == Some(pid) => {
@@ -1107,6 +1154,7 @@ fn build_element_inner<S: StyleLookup>(
             }
         } else {
             build_flow_children_inner(
+                view,
                 tree,
                 styles,
                 images,
@@ -1118,7 +1166,7 @@ fn build_element_inner<S: StyleLookup>(
                 meta,
                 &child_ids,
                 owner,
-                run_frame,
+                &mut run_frame,
                 &mut direct,
                 &mut run,
                 &mut run_clip,
@@ -1157,7 +1205,7 @@ fn build_element_inner<S: StyleLookup>(
     let pct_h = matches!(
         raw_style.height,
         Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
-    ) && pct_height_resolves(tree, styles, id);
+    ) && pct_height_resolves_view(view, styles, id, Some(style_cache));
     let mut taffy_style = style_cache.get_or_build(raw_style, eff_display, pct_h);
     crate::scrollbars::apply(tree, styles, id, raw_style, &mut taffy_style);
     let btn_box = matches!(eff_display, CssDisplay::Block | CssDisplay::InlineBlock);
@@ -1234,249 +1282,6 @@ fn build_element_inner<S: StyleLookup>(
         append_pseudo_leaves(tree, id, styles, node, fonts, taffy_tree);
     }
     Some(node)
-}
-
-/// Build one child into its parent's normal-flow child list — the same
-/// replaced/text/inline-run/block dispatch as build_element's main loop,
-/// factored out so the float-zone branches (8b/8c) can append zone-external
-/// siblings without duplicating the body. Runs are flushed internally (the
-/// float branches interleave zone rows between siblings, so a shared pending
-/// run across calls would misorder).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_normal_sibling<S: StyleLookup>(
-    child: NodeId,
-    tree: &DomTree,
-    styles: &S,
-    images: &HashMap<NodeId, DecodedImage>,
-    fonts: &FontBook,
-    taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
-    meta: &mut TableBuildMeta,
-    atomic_container: bool,
-    font_size: f32,
-    line_height: f32,
-    direct: &mut Vec<diting_taffy::tree::NodeId>,
-) {
-    let ChildKind {
-        is_text,
-        is_replaced,
-        is_q,
-        text: child_text,
-        style: child_style,
-        display: child_display,
-        inline_level,
-        out_of_flow,
-        ..
-    } = classify_child(tree, child, styles, false, atomic_container, None);
-    if !is_text && child_display == Some(CssDisplay::None) {
-        return;
-    } // hidden: no box, must not cut the run
-    if !is_text && is_replaced {
-        // A replaced element whose display resolves to any inline flavor
-        // (UA-sheet inline-block for form controls included) is an inline
-        // atom: it joins the text run instead of becoming a block sibling.
-        let inline_atom = inline_level || child_display == Some(CssDisplay::InlineBlock);
-        if inline_atom && !atomic_container && !out_of_flow {
-            let sd = strut_descent_for(tree, child, styles, fonts);
-            if let Some(leaf) =
-                build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, sd)
-            {
-                disable_flex_shrink(taffy_tree, leaf);
-                // A lone inline atom still gets the wrapping-run stand-in so
-                // it lays out on the text baseline path like the main loop.
-                if let Ok(wrapper) = taffy_tree.new_with_children(
-                    run_wrapper_style(ifc_white_space(tree, styles, child, false)),
-                    &[leaf],
-                ) {
-                    run_wrappers.insert(wrapper);
-                    direct.push(wrapper);
-                }
-            }
-        } else if let Some(leaf) =
-            build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, 0.0)
-        {
-            direct.push(leaf);
-        }
-        return;
-    }
-    if !is_text
-        && child_display == Some(CssDisplay::InlineBlock)
-        && !atomic_container
-        && !out_of_flow
-    {
-        // Atomic inline-level box (obscura#750 family): keeps its own subtree
-        // box and gets the wrapping-run stand-in so it sits on the text line
-        // path like a replaced atom, sized shrink-to-fit by the parent run.
-        if let Some(sub) = build_element(
-            tree,
-            child,
-            styles,
-            images,
-            fonts,
-            taffy_tree,
-            node_map,
-            flattened,
-            run_wrappers,
-            meta,
-        ) && let Ok(wrapper) = taffy_tree.new_with_children(
-            run_wrapper_style(ifc_white_space(tree, styles, child, false)),
-            &[sub],
-        ) {
-            run_wrappers.insert(wrapper);
-            direct.push(wrapper);
-        }
-        return;
-    }
-    if is_text
-        || (inline_level
-            && !atomic_container
-            && !out_of_flow
-            && !blockifies_for_block_child(tree, child, styles))
-    {
-        // Text and flattenable inlines become their own measured run here:
-        // single-segment runs are the overwhelmingly common case at
-        // zone boundaries, and build_word_leaves + the run wrapper reproduce
-        // the mixed-run path exactly.
-        let mut leaves: Vec<diting_taffy::tree::NodeId> = Vec::new();
-        if is_text {
-            let text = child_text.unwrap_or_default();
-            let ctx = resolve_text_context(tree, child, styles, fonts);
-            // text-transform folds into the string here so measure and paint
-            // agree (批240); the DOM keeps the original text.
-            let text = if ctx.text_transform == TextTransform::None {
-                text
-            } else {
-                text::apply_text_transform(&text, ctx.text_transform)
-            };
-            // Formatting-whitespace-only text generates no box (CSS white-
-            // space processing — keeps adjoining block margins adjacent).
-            if text.trim().is_empty() {
-                return;
-            }
-            let has_own = child_style.is_some();
-            let fs = if has_own { ctx.font_size } else { font_size };
-            let lh = if has_own {
-                ctx.line_height
-            } else {
-                line_height
-            };
-            text_src::set_cur(Some(child));
-            crate::web_fonts::with_node_web_font(tree, child, styles, || {
-                leaves.extend(build_word_leaves(
-                    &text,
-                    fs,
-                    ctx.bold,
-                    ctx.color,
-                    lh,
-                    ctx.decorations,
-                    ctx.valign_shift,
-                    ctx.mono,
-                    ctx.word_spacing,
-                    ctx.small_caps,
-                    ctx.han,
-                    fonts,
-                    taffy_tree,
-                ));
-            });
-            text_src::set_cur(None);
-        } else {
-            let has_pseudos = child_style.is_some_and(|s| s.pseudos.is_some());
-            let base_depth = BUILD_DEPTH.with(|d| d.get());
-            let sub_children_opt = if !has_pseudos {
-                build_flattened_inline_children(
-                    tree,
-                    child,
-                    styles,
-                    images,
-                    fonts,
-                    taffy_tree,
-                    node_map,
-                    flattened,
-                    run_wrappers,
-                    meta,
-                    None,
-                    base_depth,
-                    BuildFlags {
-                        page_has_floats: true,
-                        track_floats: true,
-                    },
-                    child_style,
-                    None,
-                    &mut TaffyStyleCache::default(),
-                )
-            } else {
-                build_element(
-                    tree,
-                    child,
-                    styles,
-                    images,
-                    fonts,
-                    taffy_tree,
-                    node_map,
-                    flattened,
-                    run_wrappers,
-                    meta,
-                )
-                .map(|sub| {
-                    node_map.remove(&sub);
-                    taffy_tree.take_children_and_remove(sub)
-                })
-            };
-            if let Some(mut sub_children) = sub_children_opt {
-                if is_q {
-                    wrap_q_quotes(
-                        tree,
-                        child,
-                        "q",
-                        styles,
-                        fonts,
-                        taffy_tree,
-                        &mut sub_children,
-                    );
-                }
-                let enclosing_nowrap = ifc_white_space(tree, styles, child, is_text).no_soft_wrap();
-                let sub_children = unwrap_inline_run_wrappers(
-                    taffy_tree,
-                    run_wrappers,
-                    sub_children,
-                    enclosing_nowrap,
-                );
-                leaves.extend(sub_children.clone());
-                // The element keeps its DOM identity boxless — the union
-                // pass after the collect walk rebuilds a rect from the kids.
-                if !sub_children.is_empty() {
-                    flattened.insert(child, sub_children);
-                }
-            }
-        }
-        if !leaves.is_empty() {
-            let ws = ifc_white_space(tree, styles, child, is_text);
-            if ws.no_soft_wrap() {
-                pin_leaf_widths(taffy_tree, &leaves);
-            }
-            if let Ok(wrapper) = taffy_tree.new_with_children(run_wrapper_style(ws), &leaves) {
-                run_wrappers.insert(wrapper);
-                direct.push(wrapper);
-            }
-        }
-        return;
-    }
-    if let Some(node) = build_element(
-        tree,
-        child,
-        styles,
-        images,
-        fonts,
-        taffy_tree,
-        node_map,
-        flattened,
-        run_wrappers,
-        meta,
-    ) {
-        direct.push(node);
-    }
 }
 
 #[cfg(test)]

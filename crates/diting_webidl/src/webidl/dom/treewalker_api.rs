@@ -10,8 +10,10 @@ use crate::webidl::core::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, seal_iface,
 };
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
-use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
+use crate::webidl::finalize::finalize_window::{
+    define_accessor, make_native_fn, make_native_fn_fast,
+};
+use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_tw_illegal_ctor, cb_tw_prop_get, cb_tw_current_set, cb_tw_parent_node,
@@ -143,33 +145,26 @@ fn tw_fast_params(meta: (usize, i32, i32, u32)) -> Option<(i32, i32, u32)> {
         .then_some((rn, cn, wts))
 }
 
+use super::custom_elements_core::{adjust_iter_pair, node_is_inclusive_ancestor};
+use super::domcore_sub::{TwFastHit, tw_make_hit, tw_wrap_hit_node};
+
 #[inline]
 fn tw_commit_hit(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
-    hit: Option<i32>,
+    hit: Option<TwFastHit>,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
 ) -> bool {
-    let Some(nid) = hit else {
+    let Some(h) = hit else {
         rv.set_null();
         return true;
     };
-    if let Some(existing) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
-        let ntk = istr(scope, b"nodeType");
-        if existing.has_own_property(scope, ntk.into()) == Some(true) {
-            return false;
-        }
-        let node_v: Local<v8::Value> = existing.into();
-        this.set_internal_field(TW_FLD_CURRENT, node_v.into());
-        tw_set_aligned(this, 1, tw_pack_nid(nid, 0));
-        rv.set(node_v);
-        return true;
-    }
-    let global = scope.get_current_context().global(scope);
-    let node_v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+    let Some(node_v) = tw_wrap_hit_node(scope, h) else {
+        return false;
+    };
     if node_v.is_object() && !node_v.is_null() {
         this.set_internal_field(TW_FLD_CURRENT, node_v.into());
-        tw_set_aligned(this, 1, tw_pack_nid(nid, 0));
+        tw_set_aligned(this, 1, tw_pack_nid(h.0, 0));
         rv.set(node_v);
     } else {
         rv.set_null();
@@ -472,13 +467,16 @@ webidl_cb!(fn cb_tw_prop_get(scope, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_tw_current_set(scope, args) {
-    let this = args.this();
+fn tw_current_set_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    v: Local<'_, v8::Value>,
+) {
     if tw_read_meta(this).is_none() {
         illegal_invocation(scope);
         return;
     }
-    let v = args.get(0);
+    // fast-path: non-proxy DOM Node writes internal fields directly; slow path below handles proxies/throws.
     if let Some(o) = as_obj(v)
         && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
     {
@@ -487,10 +485,7 @@ webidl_cb!(fn cb_tw_current_set(scope, args) {
         return;
     }
     let is_node = as_obj(v).is_some_and(|o| crate::dom_wrapper::dom_node_brand_fast(o).is_some())
-        || {
-            let global = scope.get_current_context().global(scope);
-            is_instance_of_global(scope, global, v, "Node")
-        };
+        || is_instance_of_global(scope, scope.get_current_context().global(scope), v, "Node");
     if !is_node {
         fail(
             scope,
@@ -504,7 +499,56 @@ webidl_cb!(fn cb_tw_current_set(scope, args) {
         .unwrap_or(-1);
     this.set_internal_field(TW_FLD_CURRENT, v.into());
     tw_set_aligned(this, 1, tw_pack_nid(nid, 0));
+}
+
+webidl_cb!(fn cb_tw_current_set(scope, args) {
+    tw_current_set_impl(scope, args.this(), args.get(0));
 });
+
+struct SyncCFunctionInfo(v8::fast_api::CFunctionInfo);
+unsafe impl Sync for SyncCFunctionInfo {}
+struct SyncCFunction(v8::fast_api::CFunction);
+unsafe impl Sync for SyncCFunction {}
+
+extern "C" fn fast_tw_current_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) {
+    // fast-path: non-proxy DOM Node + packed TreeWalker writes internal fields directly; fallback handles proxies/throws.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if tw_read_meta(recv).is_some()
+            && let Some(o) = as_obj(val)
+            && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
+        {
+            recv.set_internal_field(TW_FLD_CURRENT, val.into());
+            tw_set_aligned(recv, 1, tw_pack_nid(nid, 0));
+            return;
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        tw_current_set_impl(scope, recv, val);
+    }));
+}
+
+static INFO_TW_CURRENT_SET: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
+
+static FAST_TW_CURRENT_SET: SyncCFunction = SyncCFunction(v8::fast_api::CFunction::new(
+    fast_tw_current_set as *const std::ffi::c_void,
+    &INFO_TW_CURRENT_SET.0,
+));
+
+pub(crate) fn tw_current_set_cfunc() -> &'static v8::fast_api::CFunction {
+    &FAST_TW_CURRENT_SET.0
+}
 
 webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
     let this = args.this();
@@ -534,8 +578,10 @@ webidl_cb!(fn cb_tw_parent_node(scope, args, mut rv) {
                     return Ok(None);
                 };
                 node = parent;
-                if tw_node_matches_wts(&view, d, node, wts, check_cdata) {
-                    return Ok(Some(node.raw() as i32));
+                if let Some(nd) = view.get(node)
+                    && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
+                {
+                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
                 }
             }
             Ok(None)
@@ -605,8 +651,10 @@ webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
                     break;
                 }
                 steps += 1;
-                if tw_node_matches_wts(&view, d, node, wts, check_cdata) {
-                    return Some(node.raw() as i32);
+                if let Some(nd) = view.get(node)
+                    && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
+                {
+                    return Some(tw_make_hit(&view, d, node, &nd.data, root_id));
                 }
                 if let Some(child) = view.get(node).and_then(edge) {
                     node_opt = Some(child);
@@ -721,8 +769,10 @@ webidl_cb!(fn cb_tw_traverse_siblings(scope, args, mut rv) {
                     }
                     steps += 1;
                     node = sib;
-                    if tw_node_matches_wts(&view, d, node, wts, check_cdata) {
-                        return Ok(Some(node.raw() as i32));
+                    if let Some(nd) = view.get(node)
+                        && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
+                    {
+                        return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
                     }
                     sibling = view
                         .get(node)
@@ -849,8 +899,10 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
                     }
                     return Ok(None);
                 }
-                if tw_node_matches_wts(&view, d, node, wts, check_cdata) {
-                    return Ok(Some(node.raw() as i32));
+                if let Some(nd) = view.get(node)
+                    && tw_node_data_matches_wts(&nd.data, d, node, wts, check_cdata)
+                {
+                    return Ok(Some(tw_make_hit(&view, d, node, &nd.data, root_id)));
                 }
                 if node == root_id {
                     return Ok(None);
@@ -970,7 +1022,7 @@ webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
                 cur_id = next_id;
                 cur_node = view.get(cur_id)?;
                 if tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata) {
-                    return Some(cur_id.raw() as i32);
+                    return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, root_id));
                 }
             }
             None
@@ -1038,40 +1090,18 @@ webidl_cb!(fn cb_ni_detach(scope, args) {
 
 webidl_cb!(fn cb_ni_traverse(scope, args, mut rv) {
     let forward = args.data().int32_value(scope).unwrap_or(0) == 1;
-    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NI_STATE) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(root), Some(mut node)) = (
-        prop_node(scope, st, "root"),
-        prop_node(scope, st, "referenceNode"),
-    ) else {
-        rv.set_null();
-        return;
-    };
-    let bk = istr(scope, b"pointerBeforeReferenceNode");
-    let rk = istr(scope, b"referenceNode");
-    let cnk = istr(scope, b"_candNode");
-    let cbk = istr(scope, b"_candBefore");
-    let ifk = istr(scope, b"_inFlight");
-    let mut before = st
-        .get(scope, bk.into())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NI_STATE) else { illegal_invocation(scope); return; };
+    let (Some(root), Some(mut node)) = (prop_node(scope, st, "root"), prop_node(scope, st, "referenceNode")) else { rv.set_null(); return; };
+    let (bk, rk, cnk, cbk, ifk) = (istr(scope, b"pointerBeforeReferenceNode"), istr(scope, b"referenceNode"), istr(scope, b"_candNode"), istr(scope, b"_candBefore"), istr(scope, b"_inFlight"));
+    let mut before = st.get(scope, bk.into()).map(|v| v.boolean_value(scope)).unwrap_or(true);
     let global = scope.get_current_context().global(scope);
-    let fl = v8::Boolean::new(scope, false);
-    let tr = v8::Boolean::new(scope, true);
+    let (fl, tr) = (v8::Boolean::new(scope, false), v8::Boolean::new(scope, true));
     let accepted_node;
     loop {
         if forward == before {
             before = !before;
         } else {
-            let op = if forward {
-                "next_in_subtree"
-            } else {
-                "prev_in_subtree"
-            };
-            let Some(next) = call_dom_walk(scope, global, op, root, node) else {
+            let Some(next) = call_dom_walk(scope, global, if forward { "next_in_subtree" } else { "prev_in_subtree" }, root, node) else {
                 let _ = st.set(scope, ifk.into(), fl.into());
                 rv.set_null();
                 return;
@@ -1081,22 +1111,15 @@ webidl_cb!(fn cb_ni_traverse(scope, args, mut rv) {
         let _ = st.set(scope, cnk.into(), node.into());
         let _ = st.set(scope, cbk.into(), v8::Boolean::new(scope, before).into());
         let _ = st.set(scope, ifk.into(), tr.into());
-        let Some(v) = node_verdict(scope, st, node) else {
-            return;
-        };
+        let Some(v) = node_verdict(scope, st, node) else { return; };
         let cand_node = prop_node(scope, st, "_candNode").unwrap_or(node);
-        let cand_before = st
-            .get(scope, cbk.into())
-            .map(|x| x.boolean_value(scope))
-            .unwrap_or(before);
+        let cand_before = st.get(scope, cbk.into()).map(|x| x.boolean_value(scope)).unwrap_or(before);
         if v == 1 {
             accepted_node = node;
-            node = cand_node;
-            before = cand_before;
+            (node, before) = (cand_node, cand_before);
             break;
         }
-        node = cand_node;
-        before = cand_before;
+        (node, before) = (cand_node, cand_before);
     }
     let _ = st.set(scope, ifk.into(), fl.into());
     let _ = st.set(scope, rk.into(), node.into());
@@ -1146,28 +1169,21 @@ fn parse_create_args<'s>(
 webidl_cb!(fn cb_doc_create_tw(scope, args, mut rv) -> Option<()> {
     let (root, wts, filter) = parse_create_args(scope, &args, "createTreeWalker")?;
     let global = scope.get_current_context().global(scope);
-    let alloc = priv_get_obj(scope, global, b"diting#s:tw_alloc")
-        .and_then(as_fn)
-        .or_else(|| {
-            let tp = priv_get_obj(scope, global, b"diting#s:tw_proto")?;
-            let tmpl = v8::FunctionTemplate::builder_raw(crate::dom_wrapper::cb_dom_alloc)
-                .build(scope);
-            tmpl.instance_template(scope)
-                .set_internal_field_count(TW_PACKED_FIELD_COUNT);
-            let f = tmpl.get_function(scope)?;
-            let pk = istr(scope, b"prototype");
-            f.set(scope, pk.into(), tp.into());
-            priv_set(scope, global, b"diting#s:tw_alloc", f.into());
-            Some(f)
-        })?;
+    let alloc = priv_get_obj(scope, global, b"diting#s:tw_alloc").and_then(as_fn).or_else(|| {
+        let tp = priv_get_obj(scope, global, b"diting#s:tw_proto")?;
+        let tmpl = v8::FunctionTemplate::builder_raw(crate::dom_wrapper::cb_dom_alloc).build(scope);
+        tmpl.instance_template(scope).set_internal_field_count(TW_PACKED_FIELD_COUNT);
+        let f = tmpl.get_function(scope)?;
+        f.set(scope, istr(scope, b"prototype").into(), tp.into());
+        priv_set(scope, global, b"diting#s:tw_alloc", f.into());
+        Some(f)
+    })?;
     let w = alloc.new_instance(scope, &[])?;
-    let root_nid = as_obj(root)
-        .and_then(|o| {
-            crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
-                .map(|(n, _)| n)
-                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, o))
-        })
-        .unwrap_or(-1);
+    let root_nid = as_obj(root).and_then(|o| {
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, o))
+    }).unwrap_or(-1);
     let flags = if filter.is_null_or_undefined() { 0 } else { TW_FLAG_HAS_FILTER };
     tw_set_aligned(w, 0, tw_pack_nid(root_nid, flags));
     tw_set_aligned(w, 1, tw_pack_nid(root_nid, 0));
@@ -1185,14 +1201,12 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) -> Option<()> {
     let it = object_create(scope, np)?;
     let st = v8::Object::new(scope);
     for (k, v) in [
-        ("root", root),
-        ("referenceNode", root),
+        ("root", root), ("referenceNode", root),
         ("pointerBeforeReferenceNode", v8::Boolean::new(scope, true).into()),
         ("whatToShow", v8::Integer::new_from_unsigned(scope, wts).into()),
         ("filter", filter),
     ] {
-        let ks = istr(scope, k.as_bytes());
-        let _ = st.set(scope, ks.into(), v);
+        let _ = st.set(scope, istr(scope, k.as_bytes()).into(), v);
     }
     priv_set(scope, it, PRIV_NI_STATE, st.into());
     let list = priv_get_arr(scope, global, b"diting#g:activeNodeIters").unwrap_or_else(|| {
@@ -1200,98 +1214,14 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) -> Option<()> {
         priv_set(scope, global, b"diting#g:activeNodeIters", a.into());
         a
     });
-    let wr_k = istr(scope, b"WeakRef");
-    let entry: Local<v8::Value> = global
-        .get(scope, wr_k.into())
-        .and_then(as_fn)
-        .and_then(|wr| wr.new_instance(scope, &[st.into()]))
-        .map(Into::into)
-        .unwrap_or_else(|| st.into());
+    let entry: Local<v8::Value> = global.get(scope, istr(scope, b"WeakRef").into())
+        .and_then(as_fn).and_then(|wr| wr.new_instance(scope, &[st.into()]))
+        .map(Into::into).unwrap_or_else(|| st.into());
     let len = list.length();
     list.set_index(scope, len, entry);
     rv.set(it.into());
 });
 
-fn node_is_inclusive_ancestor(
-    scope: &mut v8::PinScope<'_, '_>,
-    anc: Local<'_, v8::Object>,
-    node: Local<'_, v8::Object>,
-) -> bool {
-    if anc.strict_equals(node.into()) {
-        return true;
-    }
-    let ck = istr(scope, b"contains");
-    anc.get(scope, ck.into())
-        .and_then(as_fn)
-        .and_then(|f| f.call(scope, anc.into(), &[node.into()]))
-        .is_some_and(|v| v.boolean_value(scope))
-}
-
-fn adjust_iter_pair(
-    scope: &mut v8::PinScope<'_, '_>,
-    st: Local<'_, v8::Object>,
-    root: Local<'_, v8::Object>,
-    removed: Local<'_, v8::Object>,
-    node_key: &str,
-    before_key: &str,
-) {
-    let Some(ref_node) = prop_node(scope, st, node_key) else {
-        return;
-    };
-    if !node_is_inclusive_ancestor(scope, removed, ref_node) {
-        return;
-    }
-    let rk = v8::String::new(scope, node_key).unwrap();
-    let bk = v8::String::new(scope, before_key).unwrap();
-    let before = st
-        .get(scope, bk.into())
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
-    if before {
-        // Find first node following the last inclusive descendant of `removed` within `root`.
-        let mut cur = removed;
-        let mut next_opt: Option<Local<v8::Object>> = None;
-        for _ in 0..4096 {
-            if let Some(sib) = prop_node(scope, cur, "nextSibling") {
-                next_opt = Some(sib);
-                break;
-            }
-            let Some(p) = prop_node(scope, cur, "parentNode") else {
-                break;
-            };
-            if p.strict_equals(root.into()) {
-                break;
-            }
-            cur = p;
-        }
-        if let Some(next) = next_opt {
-            let _ = st.set(scope, rk.into(), next.into());
-            return;
-        }
-        let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
-    }
-    // `before` is false (or fell through when no following node existed):
-    // move referenceNode to previousSibling's last inclusive descendant, or parentNode.
-    let new_ref = if let Some(mut prev) = prop_node(scope, removed, "previousSibling") {
-        for _ in 0..4096 {
-            let Some(lc) = prop_node(scope, prev, "lastChild") else {
-                break;
-            };
-            prev = lc;
-        }
-        Some(prev)
-    } else {
-        prop_node(scope, removed, "parentNode")
-    };
-    if let Some(nr) = new_ref {
-        let _ = st.set(scope, rk.into(), nr.into());
-    }
-}
-
-/// WHATWG DOM §6.1 NodeIterator pre-removing steps: adjust `referenceNode`
-/// and `pointerBeforeReferenceNode` (plus any in-flight traversal candidate)
-/// for any live iterator whose target node is an inclusive descendant of
-/// `removed` (while `removed` is a strict descendant of `root`).
 pub(crate) fn pre_remove_node_iterators(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1304,10 +1234,8 @@ pub(crate) fn pre_remove_node_iterators(
     if len == 0 {
         return;
     }
-    let deref_k = istr(scope, b"deref");
-    let ifk = istr(scope, b"_inFlight");
-    let mut alive: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
-    let mut pruned = false;
+    let (deref_k, ifk) = (istr(scope, b"deref"), istr(scope, b"_inFlight"));
+    let (mut alive, mut pruned) = (Vec::with_capacity(len as usize), false);
     for i in 0..len {
         let Some(entry) = list.get_index(scope, i) else {
             continue;
@@ -1356,10 +1284,6 @@ pub(crate) fn pre_remove_node_iterators(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Installer
-// ---------------------------------------------------------------------------
-
 #[rustfmt::skip]
 const NODE_FILTER_CONSTS: &[&str] = &[
     "FILTER_ACCEPT", "FILTER_REJECT", "FILTER_SKIP", "SHOW_ALL", "SHOW_ELEMENT",
@@ -1386,26 +1310,54 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
             let gf = make_native_fn(scope, cb_tw_prop_get, &format!("get {prop}"), 0, Some(iv));
             let sf = (prop == "currentNode")
-                .then(|| make_native_fn(scope, cb_tw_current_set, "set currentNode", 1, None))
+                .then(|| {
+                    make_native_fn_fast(
+                        scope,
+                        cb_tw_current_set,
+                        std::slice::from_ref(&FAST_TW_CURRENT_SET.0),
+                        "set currentNode",
+                        1,
+                        None,
+                    )
+                })
                 .flatten();
-            let fk: Local<Name> = istr(scope, prop.as_bytes()).into();
-            define_accessor(scope, &h, tp, fk, gf, sf, true, true);
+            define_accessor(
+                scope,
+                &h,
+                tp,
+                istr(scope, prop.as_bytes()).into(),
+                gf,
+                sf,
+                true,
+                true,
+            );
         }
         define_method_on(scope, tp, "parentNode", 0, cb_tw_parent_node, None);
         for (name, flag) in [("firstChild", 0), ("lastChild", 1)] {
-            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
-            define_method_on(scope, tp, name, 0, cb_tw_traverse_children, Some(fv));
+            define_method_on(
+                scope,
+                tp,
+                name,
+                0,
+                cb_tw_traverse_children,
+                Some(v8::Integer::new(scope, flag).into()),
+            );
         }
         for (name, flag) in [("previousSibling", 0), ("nextSibling", 1)] {
-            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
-            define_method_on(scope, tp, name, 0, cb_tw_traverse_siblings, Some(fv));
+            define_method_on(
+                scope,
+                tp,
+                name,
+                0,
+                cb_tw_traverse_siblings,
+                Some(v8::Integer::new(scope, flag).into()),
+            );
         }
         define_method_on(scope, tp, "previousNode", 0, cb_tw_prev_node, None);
         define_method_on(scope, tp, "nextNode", 0, cb_tw_next_node, None);
         seal_iface(scope, ctor_obj, tp);
         tp
     });
-
     let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     let ni_proto = build_iface(
         scope,
@@ -1421,19 +1373,32 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             if let Some(gf) =
                 make_native_fn(scope, cb_ni_prop_get, &format!("get {prop}"), 0, Some(iv))
             {
-                let fk: Local<Name> = istr(scope, prop.as_bytes()).into();
-                define_accessor(scope, &h, np, fk, Some(gf), None, true, true);
+                define_accessor(
+                    scope,
+                    &h,
+                    np,
+                    istr(scope, prop.as_bytes()).into(),
+                    Some(gf),
+                    None,
+                    true,
+                    true,
+                );
             }
         }
         define_method_on(scope, np, "detach", 0, cb_ni_detach, None);
         for (name, flag) in [("nextNode", 1), ("previousNode", 0)] {
-            let fv: Local<v8::Value> = v8::Integer::new(scope, flag).into();
-            define_method_on(scope, np, name, 0, cb_ni_traverse, Some(fv));
+            define_method_on(
+                scope,
+                np,
+                name,
+                0,
+                cb_ni_traverse,
+                Some(v8::Integer::new(scope, flag).into()),
+            );
         }
         seal_iface(scope, ctor_obj, np);
         np
     });
-
     if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
         if let Some(tp) = tw_proto {
             priv_set(scope, global, b"diting#s:tw_proto", tp.into());
@@ -1458,7 +1423,6 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             );
         }
     }
-
     let nfk = istr(scope, b"NodeFilter");
     let old_nf = global.get(scope, nfk.into()).and_then(as_obj);
     if let Some(nf_fn) = make_native_fn(
@@ -1490,5 +1454,153 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             nf_obj.into(),
             PropertyAttribute::DONT_ENUM,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn v8_turbofan_treewalker_current_node_fast_api_and_bad_receivers() {
+        use super::install_treewalker_api;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        let tree = diting_dom::parse_html(
+            "<!doctype html><body><div id='r'><span></span><!--lit$1--><b></b><!--lit$2--></div></body>",
+        );
+        let root_id = tree.get_element_by_id("r").expect("root div");
+        let root_nid = root_id.raw() as i32;
+        let first_el_nid = tree
+            .with_node(root_id, |n| n.first_child)
+            .flatten()
+            .expect("span")
+            .raw() as i32;
+        crate::set_dom_tree(&mut vm, Some(tree));
+
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+            let prep = v8::String::new(
+                scope,
+                r#"
+                globalThis.Node = function Node() {};
+                globalThis.Document = function Document() {};
+                globalThis.__spanProto = Object.create(Node.prototype);
+                __spanProto.__kind = 'span';
+                globalThis.__bProto = Object.create(Node.prototype);
+                __bProto.__kind = 'b';
+                globalThis.__commentProto = Object.create(Node.prototype);
+                __commentProto.__kind = 'comment';
+                globalThis.__divProto = Object.create(Node.prototype);
+                __divProto.__kind = 'div';
+                "#,
+            )
+            .unwrap();
+            v8::Script::compile(scope, prep, None).unwrap().run(scope).unwrap();
+            install_treewalker_api(scope, global);
+
+            fn get_proto<'s>(
+                sc: &mut v8::PinScope<'s, '_>,
+                global: v8::Local<'_, v8::Object>,
+                name: &str,
+            ) -> v8::Local<'s, v8::Object> {
+                let k = v8::String::new(sc, name).unwrap();
+                global
+                    .get(sc, k.into())
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    .unwrap()
+            }
+            let div_proto = get_proto(scope, global, "__divProto");
+            let span_proto = get_proto(scope, global, "__spanProto");
+            let b_proto = get_proto(scope, global, "__bProto");
+            let cmt_proto = get_proto(scope, global, "__commentProto");
+
+            let (cmt_t, cmt_f) = crate::dom_wrapper::build_dom_obj_template(scope, cmt_proto).unwrap();
+            crate::dom_wrapper::store_leaf_dom_template(scope, 0, cmt_t, cmt_f);
+            for (tag, proto) in [("div", div_proto), ("span", span_proto), ("b", b_proto)] {
+                let tid = crate::dom_wrapper::known_html_tag_id(tag);
+                let (t, f) = crate::dom_wrapper::build_dom_obj_template(scope, proto).unwrap();
+                crate::dom_wrapper::store_html_tag_template(scope, tid, t, f);
+            }
+
+            let div_tid = crate::dom_wrapper::known_html_tag_id("div");
+            let span_tid = crate::dom_wrapper::known_html_tag_id("span");
+            let root_tmpl = crate::dom_wrapper::cached_html_tag_template(scope, div_tid).unwrap();
+            let span_tmpl = crate::dom_wrapper::cached_html_tag_template(scope, span_tid).unwrap();
+            let root_el = crate::dom_wrapper::alloc_dom_node_from_template(
+                scope,
+                root_tmpl,
+                root_nid,
+                crate::dom_wrapper::dom_brand_with_tag(
+                    crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                    div_tid,
+                ),
+            )
+            .unwrap();
+            let span_el = crate::dom_wrapper::alloc_dom_node_from_template(
+                scope,
+                span_tmpl,
+                first_el_nid,
+                crate::dom_wrapper::dom_brand_with_tag(
+                    crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                    span_tid,
+                ),
+            )
+            .unwrap();
+            crate::dom_wrapper::wrapper_insert_strong(scope, root_nid, root_el);
+            crate::dom_wrapper::wrapper_insert_strong(scope, first_el_nid, span_el);
+            let rk = v8::String::new(scope, "__root").unwrap();
+            let sk = v8::String::new(scope, "__span").unwrap();
+            let _ = global.set(scope, rk.into(), root_el.into());
+            let _ = global.set(scope, sk.into(), span_el.into());
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                (() => {
+                    const doc = new Document();
+                    const tw = doc.createTreeWalker(__root, 129);
+                    function hotReset(n) {
+                        for (let i = 0; i < n; i++) {
+                            tw.currentNode = (i & 1) ? __span : __root;
+                        }
+                    }
+                    // Exceed TurboFan tier-up threshold (15,000 iterations).
+                    hotReset(15000);
+                    tw.currentNode = __root;
+                    if (tw.currentNode !== __root) throw new Error('currentNode mismatch');
+
+                    // Single-borrow fast wrap must resolve cached span, Comment, b, and Comment via templates.
+                    const seen = [];
+                    let cur;
+                    while ((cur = tw.nextNode())) {
+                        seen.push(cur.__kind);
+                    }
+                    if (seen.join(',') !== 'span,comment,b,comment') {
+                        throw new Error('walk=' + seen.join(','));
+                    }
+
+                    // Bad receiver and non-Node value must throw TypeError after TurboFan tier-up.
+                    const set = Object.getOwnPropertyDescriptor(TreeWalker.prototype, 'currentNode').set;
+                    let badRecvThrew = false;
+                    try { set.call({}, __root); } catch (e) { badRecvThrew = e instanceof TypeError; }
+                    if (!badRecvThrew) throw new Error('bad receiver did not throw');
+
+                    let nonNodeThrew = false;
+                    try { tw.currentNode = { nodeType: 1 }; } catch (e) { nonNodeThrew = e instanceof TypeError; }
+                    if (!nonNodeThrew) throw new Error('non-Node did not throw');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+            let out = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(out, "ok");
+        });
     }
 }

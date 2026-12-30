@@ -246,6 +246,22 @@ impl MatchDirty {
         self.roots.push(root);
     }
 
+    #[inline]
+    pub(crate) fn inserted_slice(&mut self, roots: &[NodeId]) {
+        if roots.is_empty() {
+            return;
+        }
+        self.structure = true;
+        if self.full {
+            return;
+        }
+        if self.roots.len().saturating_add(roots.len()) > DIRTY_NODE_VEC_CAP {
+            self.overflow_to_full();
+            return;
+        }
+        self.roots.extend_from_slice(roots);
+    }
+
     pub(crate) fn detached(&mut self, root: NodeId) {
         self.structure = true;
         if self.full {
@@ -256,6 +272,22 @@ impl MatchDirty {
             return;
         }
         self.purge_roots.push(root);
+    }
+
+    #[inline]
+    pub(crate) fn detached_slice(&mut self, roots: &[NodeId]) {
+        if roots.is_empty() {
+            return;
+        }
+        self.structure = true;
+        if self.full {
+            return;
+        }
+        if self.purge_roots.len().saturating_add(roots.len()) > DIRTY_NODE_VEC_CAP {
+            self.overflow_to_full();
+            return;
+        }
+        self.purge_roots.extend_from_slice(roots);
     }
 
     /// Anchor the element zone at a written element and the parent zone at
@@ -515,10 +547,174 @@ fn finish_state_reach(
     }
 }
 
+/// Precomputed 8-byte summary of a rule's state-kind and live-control
+/// dependencies so scoped state/live syncs classify reach in O(1) bitwise ops
+/// instead of re-walking Servo `SelectorList` ASTs on every toggle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StateRuleInfo {
+    /// Per-state-kind (`0..5`: FOCUS, HOVER, ACTIVE, OTHER, LIVE) 4-bit
+    /// combinator reach mask (`SELF | DESC | SIB | SIB_DESC`).
+    reach_by_kind: [u8; 5],
+    /// 5-bit mask of which state kinds have an ancestor-propagating pseudo.
+    anc_kinds: u8,
+    /// Bit 7 (`0x80`): unconditionally `Wide` (`zone_unsafe`, `:has`, `::part`, `::slotted`).
+    /// Bit 4 (`STATE_KIND_LIVE`): `Wide` when `LIVE` is active (`:host-context`, `:host-has`).
+    force_wide_mask: u8,
+    /// True iff [`rule_depends_on_live_control`] is true for this rule.
+    live_control: bool,
+}
+
+impl StateRuleInfo {
+    const FORCE_WIDE_ALWAYS: u8 = 0x80;
+
+    #[inline]
+    pub(super) fn reach_for(self, active_kinds: u8, ancestors_changed: bool) -> StateRuleReach {
+        if (self.force_wide_mask & (Self::FORCE_WIDE_ALWAYS | active_kinds)) != 0 {
+            return StateRuleReach::Wide;
+        }
+        let mut bits = 0u8;
+        let mut mask = active_kinds & 0x1F;
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            bits |= self.reach_by_kind[b];
+            mask &= mask - 1;
+        }
+        if bits == 0 {
+            return StateRuleReach::None;
+        }
+        let needs_anc = ancestors_changed && (self.anc_kinds & active_kinds) != 0;
+        finish_state_reach(false, true, needs_anc, bits)
+    }
+
+    #[inline]
+    pub(super) fn depends_on_live(self) -> bool {
+        self.live_control
+    }
+}
+
+/// Precompute [`StateRuleInfo`] once at rule-index compilation time.
+/// Guaranteed identical to [`classify_state_rule_for_kinds`] and
+/// [`rule_depends_on_live_control`] across every `(active_kinds, ancestors_changed)`.
+pub(super) fn compute_state_rule_info(rule: &CompiledRule) -> StateRuleInfo {
+    if rule.dep_flags.zone_unsafe() {
+        return StateRuleInfo {
+            reach_by_kind: [0; 5],
+            anc_kinds: 0,
+            force_wide_mask: StateRuleInfo::FORCE_WIDE_ALWAYS,
+            live_control: true,
+        };
+    }
+    struct Acc {
+        info: StateRuleInfo,
+    }
+    impl Acc {
+        fn visit_list(&mut self, list: &SelectorList<DitingSelector>, reach: CombReach) {
+            for sel in list.slice() {
+                self.visit_sel(sel, reach);
+            }
+        }
+        fn visit_sel(&mut self, sel: &Selector<DitingSelector>, mut reach: CombReach) {
+            for c in sel.iter_raw_match_order() {
+                match c {
+                    Component::Combinator(comb) => match comb {
+                        Combinator::Child | Combinator::Descendant => reach = reach.step_desc(),
+                        Combinator::NextSibling | Combinator::LaterSibling => {
+                            reach = reach.step_sib()
+                        }
+                        Combinator::PseudoElement => {}
+                        Combinator::SlotAssignment | Combinator::Part => {
+                            self.info.force_wide_mask |= StateRuleInfo::FORCE_WIDE_ALWAYS;
+                        }
+                    },
+                    Component::Has(_) => {
+                        self.info.force_wide_mask |= StateRuleInfo::FORCE_WIDE_ALWAYS;
+                        self.info.live_control = true;
+                    }
+                    Component::Negation(l) | Component::Is(l) | Component::Where(l) => {
+                        self.visit_list(l, reach);
+                    }
+                    Component::NthOf(nth) => {
+                        let sib_reach = reach.step_sib();
+                        for s in nth.selectors() {
+                            self.visit_sel(s, sib_reach);
+                        }
+                    }
+                    Component::NonTSPseudoClass(pc) => {
+                        match pc {
+                            PseudoClass::HostContext(l) => {
+                                self.info.force_wide_mask |= MatchDirty::STATE_KIND_LIVE;
+                                if list_reads_live_only(l) {
+                                    self.info.live_control = true;
+                                }
+                            }
+                            PseudoClass::HostHas(_) => {
+                                self.info.force_wide_mask |= MatchDirty::STATE_KIND_LIVE;
+                                self.info.live_control = true;
+                            }
+                            _ => {}
+                        }
+                        let (kind, anc) = state_pseudo_kind_and_anc(pc);
+                        if kind != 0 {
+                            let rbit = reach.bit();
+                            let mut m = kind & 0x1F;
+                            while m != 0 {
+                                let b = m.trailing_zeros() as usize;
+                                self.info.reach_by_kind[b] |= rbit;
+                                m &= m - 1;
+                            }
+                            if anc {
+                                self.info.anc_kinds |= kind;
+                            }
+                            if (kind & MatchDirty::STATE_KIND_LIVE) != 0 {
+                                self.info.live_control = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn list_reads_live_only(list: &SelectorList<DitingSelector>) -> bool {
+        list.slice().iter().any(sel_reads_live_only)
+    }
+    fn sel_reads_live_only(sel: &Selector<DitingSelector>) -> bool {
+        for c in sel.iter_raw_match_order() {
+            match c {
+                Component::NonTSPseudoClass(pc) => match pc {
+                    PseudoClass::HostContext(l) if list_reads_live_only(l) => return true,
+                    PseudoClass::HostHas(_) => return true,
+                    _ if (state_pseudo_kind_and_anc(pc).0 & MatchDirty::STATE_KIND_LIVE) != 0 => {
+                        return true;
+                    }
+                    _ => {}
+                },
+                Component::Negation(l) | Component::Is(l) | Component::Where(l)
+                    if list_reads_live_only(l) =>
+                {
+                    return true;
+                }
+                Component::NthOf(nth) if nth.selectors().iter().any(sel_reads_live_only) => {
+                    return true;
+                }
+                Component::Has(_) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut acc = Acc {
+        info: StateRuleInfo::default(),
+    };
+    rule.for_each_selector_list(|list| acc.visit_list(list, CombReach::SelfOnly));
+    acc.info
+}
+
 /// True iff `rule` can flip when a form control's live state (`live_value`,
 /// `live_checked`, `live_indeterminate`) changes. Excludes static attribute-only
 /// `wild` pseudos (`:disabled`, `:enabled`, `:read-only`, `:read-write`, `:lang`,
 /// `:link`, `:visited`, `:root`, `:required`, `:optional`, `:default`).
+#[cfg(test)]
 pub(super) fn rule_depends_on_live_control(rule: &CompiledRule) -> bool {
     if rule.dep_flags.zone_unsafe() {
         return true;
@@ -577,6 +773,7 @@ pub(super) fn rule_depends_on_live_control(rule: &CompiledRule) -> bool {
 /// Classify the minimal re-probe zone required for a non-`zone_unsafe` rule
 /// when only scoped `dirty.state_nodes` (with bitmask `active_kinds` and
 /// `ancestors_changed`) flipped.
+#[cfg(test)]
 pub(super) fn classify_state_rule_for_kinds(
     rule: &CompiledRule,
     active_kinds: u8,
@@ -1159,8 +1356,10 @@ pub(super) struct RoutedRules {
 }
 
 /// Partition `affected` rules into wide, scoped-state, and attr/struct buckets.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn route_affected_rules(
     rules: &[CompiledRule],
+    deps: &super::rule_deps::RuleDepTables,
     dirty: &MatchDirty,
     affected: &[usize],
     fired_subj: &[bool],
@@ -1176,16 +1375,24 @@ pub(super) fn route_affected_rules(
     for &r in affected {
         let rule = &rules[r];
         let flags = rule.dep_flags;
+        let state_info = if flags.state() || flags.wild() {
+            deps.state_rule_info(r)
+        } else {
+            None
+        };
         if flags.zone_unsafe()
             || (dirty.state && flags.state())
-            || (live_wide && flags.wild() && rule_depends_on_live_control(rule))
+            || (live_wide && flags.wild() && state_info.is_some_and(StateRuleInfo::depends_on_live))
         {
             out.wide.push(r);
             continue;
         }
         let mut routed_state = false;
-        if scoped_state && (flags.state() || (scoped_live && flags.wild())) {
-            match classify_state_rule_for_kinds(rule, dirty.state_kinds, dirty.state_ancestors) {
+        if scoped_state
+            && (flags.state() || (scoped_live && flags.wild()))
+            && let Some(info) = state_info
+        {
+            match info.reach_for(dirty.state_kinds, dirty.state_ancestors) {
                 StateRuleReach::Wide => {
                     out.wide.push(r);
                     continue;
@@ -1272,6 +1479,55 @@ pub(super) fn extend_rule_match_sets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_rule_info_matches_classify_and_live_control_exact() {
+        let selectors = [
+            "a:hover",
+            ".btn:focus .lbl",
+            "input:checked ~ .menu",
+            "input:checked ~ .lbl div span:nth-child(2)",
+            "form:valid .ok",
+            "form:invalid ~ .err span",
+            "input:checked:hover",
+            ".a:not(:checked) + .b",
+            ":is(input:checked, .x:focus-within) .c",
+            ":where(.x:active) ~ .y",
+            "li:nth-child(2n of input:checked)",
+            "div:has(input:checked)",
+            ":host-context(.dark) .item",
+            ":host-context(:checked) .item",
+            "custom-el::part(btn):hover",
+            "slot::slotted(input:checked)",
+            "details:open > summary",
+            "input:placeholder-shown + label",
+            "input:in-range",
+            "div:dir(rtl) span",
+            "a:visited",
+            "input:disabled",
+            "button:focus-visible",
+            "video:muted",
+            ".box:target",
+        ];
+        for sel in selectors {
+            let (rule, _) = super::super::rule_compile::compile_rule(sel);
+            let info = compute_state_rule_info(&rule);
+            assert_eq!(
+                info.depends_on_live(),
+                rule_depends_on_live_control(&rule),
+                "depends_on_live mismatch for `{sel}`"
+            );
+            for kinds in 0u8..32u8 {
+                for anc in [false, true] {
+                    assert_eq!(
+                        info.reach_for(kinds, anc),
+                        classify_state_rule_for_kinds(&rule, kinds, anc),
+                        "reach_for mismatch for `{sel}` kinds={kinds:#x} anc={anc}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn dirty_vec_overflow_degrades_to_full_and_releases_vecs() {

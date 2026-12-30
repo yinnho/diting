@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use diting_css::WhiteSpace;
 use diting_dom::tree::{DomTree, NodeId};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::composed::render_children;
 use crate::element_build::{RunOwner, RunSeg, build_flow_children, flush_run_into};
@@ -29,9 +30,9 @@ pub(crate) fn build_flow_column<S: StyleLookup>(
     images: &HashMap<NodeId, DecodedImage>,
     fonts: &FontBook,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
-    flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    node_map: &mut FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    flattened: &mut FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     font_size: f32,
     lh_elem: f32,

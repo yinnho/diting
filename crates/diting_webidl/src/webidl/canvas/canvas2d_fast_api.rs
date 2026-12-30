@@ -12,8 +12,13 @@
 
 use v8::Local;
 
-use super::canvas_api::set_hot_style_val;
-pub(super) use super::canvas2d_circle::blend::{c2d_restore_impl, c2d_save_impl};
+use super::canvas_api::{
+    COMPOSITE_OPS, LINE_CAP_VALS, LINE_JOIN_VALS, TEXT_ALIGN_VALS, TEXT_BASELINE_VALS,
+    set_hot_style_val,
+};
+pub(super) use super::canvas2d_circle::blend::{
+    c2d_restore_impl, c2d_save_impl, try_fast_restore_native, try_fast_save_native,
+};
 use super::canvas2d_circle::{
     fill_native_path_into, stroke_native_path_into, stroke_subs_ref, try_fast_clear_rect_native,
     try_fast_fill_native, try_fast_fill_native_rule, try_fast_fill_rect_native,
@@ -897,6 +902,11 @@ unsafe extern "C" fn fast_c2d_save(
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && try_fast_save_native(c2d_id)
+        {
+            return;
+        }
         exec_c2d_noarg_draw_op(recv, 19, unsafe { &*options });
     });
 }
@@ -906,6 +916,22 @@ unsafe extern "C" fn fast_c2d_restore(
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && let Some((fill_ch, stroke_ch)) = try_fast_restore_native(c2d_id)
+        {
+            if fill_ch || stroke_ch {
+                let opts = unsafe { &*options };
+                v8::callback_scope!(unsafe scope, opts);
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                if fill_ch {
+                    recv.set_internal_field(3, undef.into());
+                }
+                if stroke_ch {
+                    recv.set_internal_field(4, undef.into());
+                }
+            }
+            return;
+        }
         exec_c2d_noarg_draw_op(recv, 20, unsafe { &*options });
     });
 }
@@ -1002,11 +1028,160 @@ unsafe extern "C" fn fast_c2d_line_width_set(
     });
 }
 
+#[inline]
+fn fast_c2d_enum_style_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    idx: u32,
+    allowed: &'static [&'static str],
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) {
+    if let Some(id) = c2d_id_fast(recv)
+        && let Ok(s) = Local::<v8::String>::try_from(val)
+    {
+        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+        let isolate = unsafe { opts.isolate_unchecked() };
+        let mut buf = [0u8; 32];
+        if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
+            if let Some(matched) = allowed.iter().copied().find(|&op| op == ascii) {
+                let _ = with_c2d_native_mut(id, |ns| match idx {
+                    4 => {
+                        ns.global_composite_op = matched;
+                        ns.global_composite_default = matched == "source-over";
+                    }
+                    5 => ns.text_align = matched,
+                    6 => ns.text_baseline = matched,
+                    7 => ns.line_cap = matched,
+                    _ => ns.line_join = matched,
+                });
+            }
+            return;
+        }
+    }
+    fast_c2d_style_set_slow(recv, val, idx, opts);
+}
+
+unsafe extern "C" fn fast_c2d_global_comp_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_enum_style_set(recv, val, 4, COMPOSITE_OPS, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_text_align_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_enum_style_set(recv, val, 5, TEXT_ALIGN_VALS, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_text_baseline_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_enum_style_set(recv, val, 6, TEXT_BASELINE_VALS, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_line_cap_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_enum_style_set(recv, val, 7, LINE_CAP_VALS, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_line_join_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        fast_c2d_enum_style_set(recv, val, 8, LINE_JOIN_VALS, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_font_set(
+    recv: Local<v8::Object>,
+    val: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let opts = unsafe { &*options };
+        if let Some(id) = c2d_id_fast(recv)
+            && let Ok(s) = Local::<v8::String>::try_from(val)
+        {
+            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+            let isolate = unsafe { opts.isolate_unchecked() };
+            let mut buf = [0u8; 64];
+            if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                && super::canvas2d_raster::try_fast_set_font_from_lru(id, ascii)
+            {
+                return;
+            }
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        let global = scope.get_current_context().global(scope);
+        super::canvas2d_elem::set_c2d_font_val(scope, global, recv, val);
+    });
+}
+
+unsafe extern "C" fn fast_c2d_fill_text(
+    recv: Local<v8::Object>,
+    text: Local<v8::Value>,
+    x: f64,
+    y: f64,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let opts = unsafe { &*options };
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && let Ok(s) = Local::<v8::String>::try_from(text)
+        {
+            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+            let isolate = unsafe { opts.isolate_unchecked() };
+            let mut buf = [0u8; 128];
+            if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                && super::canvas2d_text::try_fast_fill_text_native(c2d_id, ascii, x, y)
+            {
+                return;
+            }
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        super::canvas2d_text::fill_text_core(scope, recv, text, x, y);
+    });
+}
+
 static INFO_1VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
     v8::fast_api::Type::Void.as_info(),
     &[
         v8::fast_api::Type::V8Value.as_info(),
         v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::CallbackOptions.as_info(),
+    ],
+    v8::fast_api::Int64Representation::Number,
+));
+
+static INFO_1VAL_2F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+    v8::fast_api::Type::Void.as_info(),
+    &[
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::Float64.as_info(),
+        v8::fast_api::Type::Float64.as_info(),
         v8::fast_api::Type::CallbackOptions.as_info(),
     ],
     v8::fast_api::Int64Representation::Number,
@@ -1171,6 +1346,30 @@ pub(crate) static FAST_C2D_LINE_WIDTH_SET: SyncCFunction = SyncCFunction::new(
     fast_c2d_line_width_set as *const std::ffi::c_void,
     &INFO_1F64,
 );
+pub(crate) static FAST_C2D_GLOBAL_COMP_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_global_comp_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_TEXT_ALIGN_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_text_align_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_TEXT_BASELINE_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_text_baseline_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_LINE_CAP_SET: SyncCFunction =
+    SyncCFunction::new(fast_c2d_line_cap_set as *const std::ffi::c_void, &INFO_1VAL);
+pub(crate) static FAST_C2D_LINE_JOIN_SET: SyncCFunction = SyncCFunction::new(
+    fast_c2d_line_join_set as *const std::ffi::c_void,
+    &INFO_1VAL,
+);
+pub(crate) static FAST_C2D_FONT_SET: SyncCFunction =
+    SyncCFunction::new(fast_c2d_font_set as *const std::ffi::c_void, &INFO_1VAL);
+pub(crate) static FAST_C2D_FILL_TEXT: SyncCFunction = SyncCFunction::new(
+    fast_c2d_fill_text as *const std::ffi::c_void,
+    &INFO_1VAL_2F64,
+);
 
 #[inline]
 pub(super) fn hot_style_set_fast_cfunc(idx: usize) -> Option<&'static SyncCFunction> {
@@ -1179,6 +1378,11 @@ pub(super) fn hot_style_set_fast_cfunc(idx: usize) -> Option<&'static SyncCFunct
         1 => Some(&FAST_C2D_STROKE_STYLE_SET),
         2 => Some(&FAST_C2D_GLOBAL_ALPHA_SET),
         3 => Some(&FAST_C2D_LINE_WIDTH_SET),
+        4 => Some(&FAST_C2D_GLOBAL_COMP_SET),
+        5 => Some(&FAST_C2D_TEXT_ALIGN_SET),
+        6 => Some(&FAST_C2D_TEXT_BASELINE_SET),
+        7 => Some(&FAST_C2D_LINE_CAP_SET),
+        8 => Some(&FAST_C2D_LINE_JOIN_SET),
         _ => None,
     }
 }
@@ -1242,12 +1446,23 @@ pub(crate) fn push_canvas2d_fast_api_refs(refs: &mut Vec<RawCb>) {
         &FAST_C2D_STROKE_STYLE_SET,
         &FAST_C2D_GLOBAL_ALPHA_SET,
         &FAST_C2D_LINE_WIDTH_SET,
+        &FAST_C2D_GLOBAL_COMP_SET,
+        &FAST_C2D_TEXT_ALIGN_SET,
+        &FAST_C2D_TEXT_BASELINE_SET,
+        &FAST_C2D_LINE_CAP_SET,
+        &FAST_C2D_LINE_JOIN_SET,
+        &FAST_C2D_FONT_SET,
+        &FAST_C2D_FILL_TEXT,
     ] {
         push_fast_cfunc_refs(refs, cf);
     }
-    for cfunc in &FAST_C2D_ARC_OVERLOADS.0 {
+    for cfunc in [
+        &FAST_C2D_ARC_OVERLOADS.0[0],
+        &FAST_C2D_ARC_OVERLOADS.0[1],
+        crate::webidl::dom::treewalker_api::tw_current_set_cfunc(),
+    ] {
         // SAFETY: Identical to `push_fast_cfunc_refs`: registers `&CFunction`,
-        // `address()`, and `type_info()` for each overload in the static pair.
+        // `address()`, and `type_info()` for each static CFunction.
         unsafe {
             refs.push(
                 std::mem::transmute::<*const v8::fast_api::CFunction, RawCb>(
@@ -1264,5 +1479,144 @@ pub(crate) fn push_canvas2d_fast_api_refs(refs: &mut Vec<RawCb>) {
                 cfunc.type_info() as *const v8::fast_api::CFunctionInfo
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn v8_turbofan_wave13_canvas2d_fast_apis_text_metrics_and_bad_receivers() {
+        use crate::webidl::canvas::canvas_api::install_canvas_api;
+        use crate::webidl::canvas::canvas_font::install_canvas_font;
+        use crate::webidl::canvas::canvas2d_elem::install_canvas2d;
+        use crate::webidl::core::v8_util::priv_get_fn;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            install_canvas_font(scope, global);
+            install_canvas2d(scope, global);
+            install_canvas_api(scope, global);
+            let get_ctx = priv_get_fn(scope, global, b"diting#g:canvasGetContext")
+                .expect("canvasGetContext installed");
+            let canvas = v8::Object::new(scope);
+            let wk = v8::String::new(scope, "width").unwrap();
+            let hk = v8::String::new(scope, "height").unwrap();
+            let _ = canvas.set(scope, wk.into(), v8::Integer::new(scope, 128).into());
+            let _ = canvas.set(scope, hk.into(), v8::Integer::new(scope, 64).into());
+            let mode = v8::String::new(scope, "2d").unwrap();
+            let ctx = get_ctx.call(scope, canvas.into(), &[mode.into()]).unwrap();
+            let ck = v8::String::new(scope, "__ctx").unwrap();
+            let _ = global.set(scope, ck.into(), ctx);
+
+            let src = v8::String::new(
+                scope,
+                r#"
+                (() => {
+                    let opCalls = 0;
+                    globalThis._OPS = {
+                        op_canvas_text(txt, fs, b, m, rgba) {
+                            opCalls++;
+                            const w = 12, h = 8;
+                            const data = new Uint8Array(w * h * 4);
+                            for (let i = 0; i < w * h; i++) {
+                                data[i * 4] = rgba[0];
+                                data[i * 4 + 1] = rgba[1];
+                                data[i * 4 + 2] = rgba[2];
+                                data[i * 4 + 3] = 200;
+                            }
+                            return { width: w, height: h, baseline: 6, data };
+                        },
+                    };
+                    const c = __ctx;
+                    function hotLoop(n) {
+                        for (let i = 0; i < n; i++) {
+                            c.save();
+                            c.lineJoin = (i & 1) ? 'round' : 'miter';
+                            c.lineCap = (i & 1) ? 'square' : 'butt';
+                            c.textAlign = (i & 1) ? 'center' : 'left';
+                            c.textBaseline = (i & 1) ? 'middle' : 'top';
+                            c.globalCompositeOperation = 'source-over';
+                            c.font = (i & 1) ? '12px sans-serif' : '10px sans-serif';
+                            c.fillStyle = '#336699';
+                            c.fillText('123', 10, 20);
+                            c.restore();
+                        }
+                    }
+                    // Exceed TurboFan tier-up threshold (15,000 iterations).
+                    hotLoop(15000);
+                    if (opCalls !== 2) throw new Error('expected 2 cached glyph tile fills, got ' + opCalls);
+
+                    // Verify save/restore restored defaults cleanly.
+                    if (c.lineJoin !== 'miter') throw new Error('lineJoin=' + c.lineJoin);
+                    if (c.lineCap !== 'butt') throw new Error('lineCap=' + c.lineCap);
+                    if (c.textAlign !== 'start') throw new Error('textAlign=' + c.textAlign);
+                    if (c.textBaseline !== 'alphabetic') throw new Error('textBaseline=' + c.textBaseline);
+                    if (c.font !== '10px sans-serif') throw new Error('font=' + c.font);
+
+                    // Verify non-default font persists across save/restore and invalid values ignored.
+                    c.font = 'bold 16px sans-serif';
+                    c.lineJoin = 'bevel';
+                    c.save();
+                    c.font = '20px monospace';
+                    c.lineJoin = 'round';
+                    c.font = 'not-a-valid-font';
+                    if (c.font !== '20px monospace') throw new Error('invalid font mutated: ' + c.font);
+                    c.restore();
+                    if (c.font !== 'bold 16px sans-serif') throw new Error('restored font=' + c.font);
+                    if (c.lineJoin !== 'bevel') throw new Error('restored lineJoin=' + c.lineJoin);
+
+                    // Verify fillText rendered non-zero pixels.
+                    const img = c.getImageData(0, 0, 40, 32);
+                    let lit = 0;
+                    for (let i = 3; i < img.data.length; i += 4) if (img.data[i] > 0) lit++;
+                    if (lit === 0) throw new Error('fillText drew 0 pixels');
+
+                    // Verify packed TextMetrics getters & bad-receiver throw.
+                    c.font = '14px sans-serif';
+                    c.textAlign = 'center';
+                    c.textBaseline = 'middle';
+                    const tm = c.measureText('Hello');
+                    if (!(tm.width > 0)) throw new Error('tm.width=' + tm.width);
+                    for (const k of [
+                        'actualBoundingBoxLeft', 'actualBoundingBoxRight',
+                        'actualBoundingBoxAscent', 'actualBoundingBoxDescent',
+                        'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
+                        'alphabeticBaseline', 'hangingBaseline', 'ideographicBaseline',
+                    ]) {
+                        if (typeof tm[k] !== 'number' || Number.isNaN(tm[k])) {
+                            throw new Error('tm.' + k + '=' + tm[k]);
+                        }
+                    }
+                    let tmBadThrew = false;
+                    try {
+                        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(tm), 'width').get.call({});
+                    } catch (e) { tmBadThrew = e instanceof TypeError; }
+                    if (!tmBadThrew) throw new Error('TextMetrics bad receiver did not throw TypeError');
+
+                    // Verify bad-receiver safety on every newly added Fast API setter/method after tier-up.
+                    const proto = Object.getPrototypeOf(c);
+                    for (const prop of ['lineJoin', 'lineCap', 'textAlign', 'textBaseline', 'globalCompositeOperation', 'font']) {
+                        const set = Object.getOwnPropertyDescriptor(proto, prop).set;
+                        let threw = false;
+                        try { set.call({}, 'round'); } catch (e) { threw = e instanceof TypeError; }
+                        if (!threw) throw new Error(prop + ' bad receiver did not throw');
+                    }
+                    let ftThrew = false;
+                    try { proto.fillText.call({}, 'x', 0, 0); } catch (e) { ftThrew = e instanceof TypeError; }
+                    if (!ftThrew) throw new Error('fillText bad receiver did not throw');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+            let out = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap()
+                .to_rust_string_lossy(scope);
+            assert_eq!(out, "ok");
+        });
     }
 }

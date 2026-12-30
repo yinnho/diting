@@ -6,8 +6,28 @@ use std::cell::Cell;
 use super::canvas2d_clip::C2dClip;
 use crate::webidl::core::v8_helpers::js_round;
 
+#[inline(always)]
+fn blend_rgba_onto_cell_u8_exact(dp: &[Cell<u8>; 4], sr: u8, sg: u8, sb: u8, sa: u8) {
+    // Exact 8-bit fixed-point source-over identical to `js_round((s*a + d*(255-a))/255.0)`
+    // for all `s, d in 0..=255`, `a in 1..=254`.
+    let a = u16::from(sa);
+    let inv = 255u16 - a;
+    let r = u16::from(sr) * a + u16::from(dp[0].get()) * inv + 128;
+    let g = u16::from(sg) * a + u16::from(dp[1].get()) * inv + 128;
+    let b = u16::from(sb) * a + u16::from(dp[2].get()) * inv + 128;
+    let al = a * a + u16::from(dp[3].get()) * inv + 128;
+    dp[0].set(((r + (r >> 8)) >> 8) as u8);
+    dp[1].set(((g + (g >> 8)) >> 8) as u8);
+    dp[2].set(((b + (b >> 8)) >> 8) as u8);
+    dp[3].set(((al + (al >> 8)) >> 8) as u8);
+}
+
 #[inline]
 fn blend_rgba_onto_cell(dp: &[Cell<u8>; 4], sr: u8, sg: u8, sb: u8, sa: u8, ga: f64) {
+    if ga >= 1.0 && sa > 0 && sa < 255 {
+        blend_rgba_onto_cell_u8_exact(dp, sr, sg, sb, sa);
+        return;
+    }
     let alpha = if sa == 255 {
         ga
     } else {
@@ -528,4 +548,156 @@ pub(crate) fn c2d_blit_rgba_u8_tile(
         }
     }
     wrote
+}
+
+// Packed 11-field native TextMetrics layout (disjoint from all other packed
+// field counts 1..10, 18): F0=magic|flags|vmet (aligned pointer, DOM_PTR_TAG),
+// F1=width (v8::Number), F2=size (v8::Number). Avoids 80-byte ArrayBuffer
+// allocation and 9 unused `r4` computations when callers only read `.width`.
+pub(super) const TM_PACKED_FIELD_COUNT: usize = 11;
+const TM_MAGIC: usize = 0x54D;
+const TM_MAGIC_SHIFT: u32 = 36;
+
+#[inline]
+pub(super) fn r4(n: f64) -> f64 {
+    (js_round(n * 1e4) / 1e4) + 0.0
+}
+
+#[inline(always)]
+pub(super) fn tm_pack_meta(
+    fam_class: &str,
+    baseline: &str,
+    align: &str,
+    ink: bool,
+    has_desc: bool,
+    vmet: Option<[i32; 2]>,
+) -> Option<usize> {
+    let fc: usize = match fam_class {
+        "mono" => 1,
+        "times" => 2,
+        _ => 0,
+    };
+    let bl: usize = match baseline {
+        "top" => 1,
+        "hanging" => 2,
+        "middle" => 3,
+        "ideographic" => 4,
+        "bottom" => 5,
+        _ => 0,
+    };
+    let al: usize = match align {
+        "center" => 1,
+        "right" | "end" => 2,
+        _ => 0,
+    };
+    let (has_v, va, vd) = match vmet {
+        Some([a, d]) if (0..=4095).contains(&a) && (0..=4095).contains(&d) => {
+            (1usize, a as usize, d as usize)
+        }
+        Some(_) => return None,
+        None => (0usize, 0usize, 0usize),
+    };
+    let bits = fc
+        | (bl << 2)
+        | (al << 5)
+        | (usize::from(ink) << 7)
+        | (usize::from(has_desc) << 8)
+        | (has_v << 9)
+        | (va << 10)
+        | (vd << 22);
+    Some((TM_MAGIC << TM_MAGIC_SHIFT) | (bits << 1))
+}
+
+#[inline(always)]
+pub(super) fn tm_read_packed_meta(obj: v8::Local<'_, v8::Object>) -> Option<usize> {
+    if obj.internal_field_count() != TM_PACKED_FIELD_COUNT {
+        return None;
+    }
+    // SAFETY: `TM_PACKED_FIELD_COUNT` (11) is exclusive to packed `TextMetrics`
+    // stamped with `DOM_PTR_TAG`.
+    let f0 = unsafe {
+        obj.get_aligned_pointer_from_internal_field(0, crate::dom_wrapper::DOM_PTR_TAG) as usize
+    };
+    ((f0 >> TM_MAGIC_SHIFT) == TM_MAGIC).then_some((f0 >> 1) & ((1usize << 35) - 1))
+}
+
+#[inline]
+pub(super) fn tm_compute_metric(bits: usize, idx: u32, width: f64, size: f64) -> f64 {
+    let (r0, r1) = match bits & 3 {
+        1 => (0.928, 0.236),
+        2 => (0.891, 0.216),
+        _ => (0.905, 0.212),
+    };
+    let (a, d) = if ((bits >> 9) & 1) != 0 {
+        (((bits >> 10) & 0xFFF) as f64, ((bits >> 22) & 0xFFF) as f64)
+    } else {
+        (js_round(size * r0), js_round(size * r1))
+    };
+    let hang = 0.8 * a;
+    let shift = match (bits >> 2) & 7 {
+        1 => 0.77539 * size,
+        2 => hang,
+        3 => 0.77539 * size / 2.0 - (d + 0.03711 * size) / 2.0,
+        4 => -d,
+        5 => -(d + 0.03711 * size),
+        _ => 0.0,
+    };
+    let ink = ((bits >> 7) & 1) != 0;
+    let base = match (bits >> 5) & 3 {
+        1 => width / 2.0,
+        2 => width,
+        _ => 0.0,
+    };
+    match idx {
+        1 => {
+            if ink {
+                r4(base - 0.08008 * size)
+            } else {
+                0.0
+            }
+        }
+        2 => {
+            if ink {
+                r4(width - base - 0.03711 * size)
+            } else {
+                0.0
+            }
+        }
+        3 => r4(a - shift),
+        4 => r4(d + shift),
+        5 => {
+            if ink {
+                r4(0.71582 * size - shift)
+            } else {
+                0.0
+            }
+        }
+        6 => {
+            if ink {
+                let desc = if ((bits >> 8) & 1) != 0 {
+                    0.21045 * size
+                } else {
+                    0.01172 * size
+                };
+                r4(desc + shift)
+            } else {
+                0.0
+            }
+        }
+        7 => {
+            if size > 0.0 {
+                r4(hang - shift)
+            } else {
+                0.0
+            }
+        }
+        8 => r4(-shift),
+        _ => {
+            if size > 0.0 {
+                r4(-d - shift)
+            } else {
+                0.0
+            }
+        }
+    }
 }

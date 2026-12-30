@@ -2,6 +2,7 @@
 
 use diting_css::{TextAlign, WhiteSpace};
 use diting_dom::tree::NodeId;
+use rustc_hash::FxHashSet;
 
 use crate::element_build::RunSeg;
 use crate::float_flow;
@@ -20,7 +21,7 @@ fn flush_pre_line(
     fonts: &FontBook,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
 ) {
     if ls.is_empty() {
         return;
@@ -110,7 +111,7 @@ pub(crate) fn flush_pre_multiline_run(
     fonts: &FontBook,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut FxHashSet<diting_taffy::tree::NodeId>,
 ) {
     let mut line_segs: Vec<RunSeg> = Vec::new();
     let mut line_nodes: Vec<NodeId> = Vec::new();

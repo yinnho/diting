@@ -7,6 +7,9 @@ use std::sync::OnceLock;
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
 use super::canvas_font::PRIV_C2D_FONT;
+use super::canvas2d_blit::{
+    TM_PACKED_FIELD_COUNT, r4, tm_compute_metric, tm_pack_meta, tm_read_packed_meta,
+};
 use super::canvas2d_clip::C2dClip;
 use super::canvas2d_draw::{c2d_state, js_round};
 use super::canvas2d_elem::get_ops_obj;
@@ -66,12 +69,13 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 use crate::webidl::core::convert::throw_type_error as throw_type_err;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, priv_get_obj, priv_get_val, priv_set, prop_arr, prop_bool, prop_f64,
-    prop_i32, prop_obj, prop_str_lossy, webidl_cb,
+    as_arr, as_fn, as_obj, idx_obj, istr, priv_get_obj, priv_get_val, priv_set, prop_arr,
+    prop_bool, prop_f64, prop_i32, prop_obj, prop_str_lossy, webidl_cb,
 };
 
 const PRIV_C2D_TM: &[u8] = b"diting#c2d_tm";
 const PRIV_TM_PROTO: &[u8] = b"diting#tm_proto";
+const PRIV_TM_ALLOC: &[u8] = b"diting#tm_alloc";
 
 struct CachedGlyphTile {
     tw: i32,
@@ -209,6 +213,7 @@ pub(crate) fn unpack_font_slot(
     let sig = hash_cached_font(px, &fams, weight, weight_num, italic, bold, small_caps);
     CachedC2dFont {
         raw_input,
+        serial,
         px,
         fam_class,
         fams,
@@ -230,7 +235,8 @@ pub(crate) fn cache_parsed_font_slot(
     raw_input: String,
     sp: Local<'_, v8::Object>,
 ) {
-    let cf = unpack_font_slot(scope, raw_input, sp);
+    let cf = std::rc::Rc::new(unpack_font_slot(scope, raw_input, sp));
+    super::canvas2d_raster::c2d_font_lru_put(&cf);
     let _ = with_c2d_native_mut(c2d_id, |ns| ns.font = Some(cf));
 }
 
@@ -253,11 +259,6 @@ fn font_platform_cached(
     };
     let _ = with_c2d_native_mut(c2d_id, |ns| ns.font_platform = Some(plat));
     plat
-}
-
-#[inline]
-fn r4(n: f64) -> f64 {
-    (js_round(n * 1e4) / 1e4) + 0.0
 }
 
 fn is_js_ws(c: char) -> bool {
@@ -290,7 +291,29 @@ webidl_cb!(fn cb_tm_get(scope, args, mut rv) {
         throw_type_err(scope, "Illegal invocation");
         return;
     };
-    let this_val: Local<v8::Value> = args.this().into();
+    let this = args.this();
+    if let Some(bits) = tm_read_packed_meta(this) {
+        let Some(w_val) = this
+            .get_internal_field(scope, 1)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+        else {
+            throw_type_err(scope, "Illegal invocation");
+            return;
+        };
+        if idx == 0 {
+            rv.set(w_val);
+            return;
+        }
+        let width = w_val.number_value(scope).unwrap_or(0.0);
+        let size = this
+            .get_internal_field(scope, 2)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        rv.set_double(tm_compute_metric(bits, idx, width, size));
+        return;
+    }
+    let this_val: Local<v8::Value> = this.into();
     let Some(val) = priv_get_val(scope, this_val, PRIV_C2D_TM) else {
         throw_type_err(scope, "Illegal invocation");
         return;
@@ -344,6 +367,43 @@ pub(crate) fn mint_text_metrics<'s>(
             }
             Some(p)
         })?;
+    let ink = size > 0.0 && text.chars().any(|c| !is_js_ws(c));
+    if let Some(packed_f0) = tm_pack_meta(
+        family_class,
+        baseline,
+        align,
+        ink,
+        ink && has_descender_char(text),
+        vmet,
+    ) {
+        let alloc = priv_get_obj(scope, global, PRIV_TM_ALLOC)
+            .and_then(as_fn)
+            .or_else(|| {
+                let tmpl = v8::FunctionTemplate::builder_raw(crate::dom_wrapper::cb_dom_alloc)
+                    .build(scope);
+                tmpl.instance_template(scope)
+                    .set_internal_field_count(TM_PACKED_FIELD_COUNT);
+                let f = tmpl.get_function(scope)?;
+                let pk = istr(scope, b"prototype");
+                let _ = f.set(scope, pk.into(), tm_proto);
+                priv_set(scope, global, PRIV_TM_ALLOC, f.into());
+                Some(f)
+            });
+        if let Some(f) = alloc
+            && let Some(o) = f.new_instance(scope, &[])
+        {
+            o.set_aligned_pointer_in_internal_field(
+                0,
+                packed_f0 as *const std::ffi::c_void,
+                crate::dom_wrapper::DOM_PTR_TAG,
+            );
+            let wv: Local<v8::Value> = v8::Number::new(scope, width + 0.0).into();
+            let sv: Local<v8::Value> = v8::Number::new(scope, size).into();
+            o.set_internal_field(1, wv.into());
+            o.set_internal_field(2, sv.into());
+            return Some(o);
+        }
+    }
     let o = v8::Object::with_prototype_and_properties(scope, tm_proto, &[], &[]);
 
     let (r0, r1) = match family_class {
@@ -366,7 +426,6 @@ pub(crate) fn mint_text_metrics<'s>(
         "bottom" => -(d + 0.03711 * size),
         _ => 0.0,
     };
-    let ink = size > 0.0 && text.chars().any(|c| !is_js_ws(c));
     let base = match align {
         "center" => width / 2.0,
         "right" | "end" => width,
@@ -558,10 +617,10 @@ fn resolve_fallback_cached_font(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     c2d_id: u64,
-) -> CachedC2dFont {
+) -> std::rc::Rc<CachedC2dFont> {
     if let Some(sp) = priv_get_obj(scope, this, PRIV_C2D_FONT) {
-        let cf = unpack_font_slot(scope, String::new(), sp);
-        let _ = with_c2d_native_mut(c2d_id, |ns| ns.font = Some(cf.clone()));
+        let cf = std::rc::Rc::new(unpack_font_slot(scope, String::new(), sp));
+        let _ = with_c2d_native_mut(c2d_id, |ns| ns.font = Some(std::rc::Rc::clone(&cf)));
         return cf;
     }
     let font_s = prop_str_lossy(scope, this, "font").unwrap_or_default();
@@ -581,8 +640,14 @@ fn resolve_fallback_cached_font(
         || font_s.contains("900");
     let raster_mono = fl.contains("mono") || fl.contains("courier") || fl.contains("consol");
     let sig = hash_cached_font(px, &fams, weight, weight_num, italic, bold, small_caps);
-    CachedC2dFont {
+    let serial = if font_s.is_empty() {
+        "10px sans-serif".to_string()
+    } else {
+        font_s
+    };
+    std::rc::Rc::new(CachedC2dFont {
         raw_input: String::new(),
+        serial,
         px,
         fam_class,
         fams,
@@ -595,7 +660,7 @@ fn resolve_fallback_cached_font(
         raster_bold,
         raster_mono,
         sig,
-    }
+    })
 }
 
 webidl_cb!(pub(crate) fn cb_c2d_measure_text(scope, args, mut rv) -> Option<()> {
@@ -627,11 +692,16 @@ webidl_cb!(pub(crate) fn cb_c2d_measure_text(scope, args, mut rv) -> Option<()> 
         };
 
     let c2d_id = c2d_id_of(scope, this).unwrap_or(0);
-    let mut fallback_font: Option<CachedC2dFont> = None;
-    let (px, fam_class, font_sig) = if let Some(Some(meta)) =
-        with_c2d_native(c2d_id, |ns| {
-            ns.font.as_ref().map(|f| (f.px, f.fam_class, f.sig))
-        }) {
+    let mut fallback_font: Option<std::rc::Rc<CachedC2dFont>> = None;
+    let native_meta = with_c2d_native(c2d_id, |ns| {
+        (
+            ns.font.as_ref().map(|f| (f.px, f.fam_class, f.sig)),
+            ns.text_baseline,
+            ns.text_align,
+            ns.font_platform,
+        )
+    });
+    let (px, fam_class, font_sig) = if let Some((Some(meta), _, _, _)) = native_meta {
         meta
     } else {
         let cf = resolve_fallback_cached_font(scope, this, c2d_id);
@@ -641,15 +711,22 @@ webidl_cb!(pub(crate) fn cb_c2d_measure_text(scope, args, mut rv) -> Option<()> 
     };
 
     let mut bl_buf = [0u8; 32];
-    let baseline = read_ascii_prop_or(scope, this, b"textBaseline", &mut bl_buf, "alphabetic");
     let mut al_buf = [0u8; 32];
-    let align = read_ascii_prop_or(scope, this, b"textAlign", &mut al_buf, "start");
+    let (baseline, align, cached_plat) = if let Some((_, bl, al, plat)) = native_meta {
+        (bl, al, plat)
+    } else {
+        (
+            read_ascii_prop_or(scope, this, b"textBaseline", &mut bl_buf, "alphabetic"),
+            read_ascii_prop_or(scope, this, b"textAlign", &mut al_buf, "start"),
+            None,
+        )
+    };
 
     let zero = px <= 0.0;
     let (w, vmet) = if zero {
         (0.0, None)
     } else if let Some(host) = FONT_METRICS_HOST.get() {
-        let plat = font_platform_cached(scope, global, c2d_id);
+        let plat = cached_plat.unwrap_or_else(|| font_platform_cached(scope, global, c2d_id));
         let plat_mix = match plat.as_bytes().first().copied().unwrap_or(0) {
             b'w' => 1u64,
             b'm' => 2u64,
@@ -790,33 +867,92 @@ fn parse_px_size(font_s: &str) -> i32 {
     10
 }
 
-fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArguments<'_>) {
-    let global = scope.get_current_context().global(scope);
-    let this = args.this();
-    let Some(st) = c2d_state(scope, global, this) else {
-        return;
-    };
-    let Some(t_v8) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let Some(x) = args.get(1).number_value(scope) else {
-        return;
-    };
-    let Some(y) = args.get(2).number_value(scope) else {
-        return;
-    };
-    let c2d_id = c2d_id_of(scope, this).unwrap_or(0);
-    let (w, h, clip) =
-        with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.clip.clone())).unwrap_or_else(|| {
-            (
-                prop_i32(scope, st, "w").unwrap_or(300),
-                prop_i32(scope, st, "h").unwrap_or(150),
-                C2dClip::None,
-            )
-        });
-    if clip.is_empty() || w <= 0 || h <= 0 {
-        return;
+/// Zero-`CallbackScope` single-borrow fast path for `fillText`/`strokeText` when
+/// the swash glyph tile is already in `TEXT_CACHES` and the canvas is CPU-backed.
+#[inline]
+pub(super) fn try_fast_fill_text_native(c2d_id: u64, str_s: &str, x: f64, y: f64) -> bool {
+    if str_s.is_empty() || !x.is_finite() || !y.is_finite() {
+        return true;
     }
+    if str_s.len() > 96 {
+        return false;
+    }
+    with_c2d_native_mut(c2d_id, |ns| {
+        if ns.clip.is_empty() || ns.w <= 0 || ns.h <= 0 || ns.global_alpha <= 0.0 {
+            return true;
+        }
+        if ns.fill_rgba.is_some_and(|c| c[3] == 0) {
+            return true;
+        }
+        if ns.gpu_active || !ns.global_composite_default {
+            return false;
+        }
+        let (Some(rgba), Some(font), Some(store)) =
+            (ns.fill_rgba, ns.font.as_ref(), ns.backing_store.as_deref())
+        else {
+            return false;
+        };
+        let tile_style = GlyphTileStyle {
+            font_size: font.raster_size,
+            bold: font.raster_bold,
+            mono: font.raster_mono,
+            rgba,
+        };
+        let hit_and_wrote = TEXT_CACHES.with(|tc| {
+            let guard = tc.borrow();
+            let ct = guard.tiles.get(&tile_style)?.get(str_s)?;
+            if ct.tw <= 0 || ct.th <= 0 {
+                return Some(false);
+            }
+            let top = match ns.text_baseline {
+                "top" | "hanging" => y,
+                "middle" => y - ct.th as f64 / 2.0,
+                "bottom" | "ideographic" => y - ct.th as f64,
+                _ => y - ct.tbl,
+            };
+            let left = match ns.text_align {
+                "center" => x - ct.tw as f64 / 2.0,
+                "right" | "end" => x - ct.tw as f64,
+                _ => x,
+            };
+            let x0 = js_round(left) as i64;
+            let y0 = js_round(top) as i64;
+            Some(c2d_blit_rgba_u8_tile(
+                store,
+                &ns.clip,
+                ns.w,
+                ns.h,
+                &ct.rgba,
+                ct.tw,
+                ct.th,
+                x0,
+                y0,
+                ns.global_alpha,
+            ))
+        });
+        match hit_and_wrote {
+            Some(wrote) => {
+                if wrote {
+                    ns.bump_dirty();
+                }
+                true
+            }
+            None => false,
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn fill_text_core(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    text_val: Local<'_, v8::Value>,
+    x: f64,
+    y: f64,
+) {
+    let Some(t_v8) = text_val.to_string(scope) else {
+        return;
+    };
     let mut text_buf = [0u8; 128];
     let owned_str;
     let str_s: &str =
@@ -829,8 +965,42 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     if str_s.is_empty() {
         return;
     }
+    let c2d_id = c2d_id_of(scope, this).unwrap_or(0);
+    if c2d_id == 0 && !super::canvas_api::check_ctx_receiver(scope, this) {
+        return;
+    }
+    if c2d_id != 0 && try_fast_fill_text_native(c2d_id, str_s, x, y) {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(st) = c2d_state(scope, global, this) else {
+        return;
+    };
+    let (w, h, clip, native_ga, native_bl, native_al) = with_c2d_native(c2d_id, |ns| {
+        (
+            ns.w,
+            ns.h,
+            ns.clip.clone(),
+            Some(ns.global_alpha),
+            Some(ns.text_baseline),
+            Some(ns.text_align),
+        )
+    })
+    .unwrap_or_else(|| {
+        (
+            prop_i32(scope, st, "w").unwrap_or(300),
+            prop_i32(scope, st, "h").unwrap_or(150),
+            C2dClip::None,
+            None,
+            None,
+            None,
+        )
+    });
+    if clip.is_empty() || w <= 0 || h <= 0 {
+        return;
+    }
     let [r, g, b, a] = read_color_prop_cached(scope, this, b"fillStyle", c2d_id, true);
-    let g_alpha = read_f64_istr(scope, this, b"globalAlpha", 1.0);
+    let g_alpha = native_ga.unwrap_or_else(|| read_f64_istr(scope, this, b"globalAlpha", 1.0));
     if a == 0 || g_alpha <= 0.0 {
         return;
     }
@@ -876,8 +1046,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
         if let Some((tw, th, tbl)) = cached_dims {
             if tw > 0 && th > 0 {
                 let mut bl_buf = [0u8; 32];
-                let bl =
-                    read_ascii_prop_or(scope, this, b"textBaseline", &mut bl_buf, "alphabetic");
+                let bl = native_bl.unwrap_or_else(|| {
+                    read_ascii_prop_or(scope, this, b"textBaseline", &mut bl_buf, "alphabetic")
+                });
                 let top = match bl {
                     "top" | "hanging" => y,
                     "middle" => y - th as f64 / 2.0,
@@ -885,7 +1056,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                     _ => y - tbl,
                 };
                 let mut al_buf = [0u8; 32];
-                let al = read_ascii_prop_or(scope, this, b"textAlign", &mut al_buf, "start");
+                let al = native_al.unwrap_or_else(|| {
+                    read_ascii_prop_or(scope, this, b"textAlign", &mut al_buf, "start")
+                });
                 let left = match al {
                     "center" => x - tw as f64 / 2.0,
                     "right" | "end" => x - tw as f64,
@@ -1134,6 +1307,16 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     if wrote {
         mark_c2d_dirty_native(c2d_id);
     }
+}
+
+fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArguments<'_>) {
+    let Some(x) = args.get(1).number_value(scope) else {
+        return;
+    };
+    let Some(y) = args.get(2).number_value(scope) else {
+        return;
+    };
+    fill_text_core(scope, args.this(), args.get(0), x, y);
 }
 
 webidl_cb!(pub(crate) fn cb_c2d_fill_text(scope, args) {

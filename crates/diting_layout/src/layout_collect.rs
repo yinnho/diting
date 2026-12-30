@@ -319,6 +319,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
     dirty_visual_rects.clear();
     let had_prev_rects = !rects.is_empty();
     let is_cold = dirty_taffy.is_none();
+    let full_flattened_union = is_cold || !cache.flattened_index_ready;
     if is_cold {
         paint_order.clear();
         cache.entries.clear();
@@ -331,10 +332,10 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
             rects.reserve(est_flat.saturating_sub(rects.len()));
             local_geom.reserve(est.saturating_sub(local_geom.len()));
             paint_order.reserve(est);
-            cache.entries.reserve(est.saturating_mul(2));
-            if !solved.flattened.is_empty() {
-                cache.abs_by_node.reserve(est.saturating_mul(2));
+            if !had_prev_rects {
+                dirty_visual_rects.reserve(est);
             }
+            cache.entries.reserve(est.saturating_mul(2));
         }
     } else {
         std::mem::swap(&mut cache.prev_paint_order, paint_order);
@@ -354,20 +355,29 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         cache.clear();
         return (0.0, 0.0);
     };
-    if is_cold {
-        let cap = solved.node_map.len();
-        paint_order.reserve(cap);
-        if !had_prev_rects {
-            rects.reserve(cap);
-            local_geom.reserve(cap);
-            dirty_visual_rects.reserve(cap);
-            cache.entries.reserve(cap);
-            if !solved.flattened.is_empty() {
-                cache.abs_by_node.reserve(cap);
+    if full_flattened_union {
+        cache.kid_to_flattened.clear();
+        if !solved.flattened.is_empty() {
+            cache.kid_to_flattened.reserve(solved.flattened.len());
+            for (&dom, kids) in &solved.flattened {
+                for &k in kids {
+                    cache
+                        .kid_to_flattened
+                        .entry(k)
+                        .and_modify(|e| e.push_unique(dom))
+                        .or_insert(FlattenedOwners::One(dom));
+                }
             }
+            cache.abs_by_node.reserve(
+                cache
+                    .kid_to_flattened
+                    .len()
+                    .saturating_sub(cache.abs_by_node.len()),
+            );
         }
+        cache.flattened_index_ready = true;
     }
-    let track_touched = !is_cold && !solved.flattened.is_empty();
+    let track_touched = !full_flattened_union && !cache.kid_to_flattened.is_empty();
     let mut touched_abs: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let mut root_escapes: Vec<SharedZEscape> = Vec::new();
     let mut pseudo_hits_buf = solved.pseudo_hits.borrow_mut();
@@ -382,7 +392,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         baseline_shifts: &solved.baseline_shifts,
         viewport_width,
         compute_ink,
-        record_abs_by_node: !solved.flattened.is_empty(),
+        record_abs_by_node: !cache.kid_to_flattened.is_empty(),
         dirty_taffy,
         dirty_paint_dom,
     };
@@ -465,20 +475,10 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
                 }
             }
         };
-        if is_cold || !cache.flattened_index_ready {
-            cache.kid_to_flattened.clear();
-            cache.kid_to_flattened.reserve(solved.flattened.len());
+        if full_flattened_union {
             for (&dom, kids) in &solved.flattened {
-                for &k in kids {
-                    cache
-                        .kid_to_flattened
-                        .entry(k)
-                        .and_modify(|e| e.push_unique(dom))
-                        .or_insert(FlattenedOwners::One(dom));
-                }
                 union_one(dom, kids);
             }
-            cache.flattened_index_ready = true;
         } else {
             let mut affected: FxHashSet<NodeId> = FxHashSet::default();
             for k in &touched_abs {
@@ -502,9 +502,6 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
                 }
             }
         }
-    } else if is_cold {
-        cache.kid_to_flattened.clear();
-        cache.flattened_index_ready = true;
     }
     drop(dom_view);
 
@@ -598,7 +595,7 @@ fn union_flattened_rects<S: StyleLookup>(
     tree: &DomTree,
     styles: &S,
     fonts: &FontBook,
-    flattened: &HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
+    flattened: &FxHashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
     abs_by_node: &HashMap<diting_taffy::tree::NodeId, Rect>,
     rects: &mut HashMap<NodeId, Rect>,
 ) {
@@ -1259,10 +1256,10 @@ pub(crate) struct SharedZEscape {
 pub(crate) struct SharedGeomCtx<'a> {
     pub(crate) dom_view: &'a diting_dom::DomReadView<'a>,
     pub(crate) taffy_tree: &'a TaffyTree<TextLeaf>,
-    pub(crate) node_map: &'a HashMap<diting_taffy::tree::NodeId, NodeId>,
+    pub(crate) node_map: &'a FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) styles: &'a SharedStyleMap,
-    pub(crate) static_pos: &'a HashMap<NodeId, (f32, f32)>,
-    pub(crate) baseline_shifts: &'a HashMap<diting_taffy::tree::NodeId, f32>,
+    pub(crate) static_pos: &'a FxHashMap<NodeId, (f32, f32)>,
+    pub(crate) baseline_shifts: &'a FxHashMap<diting_taffy::tree::NodeId, f32>,
     pub(crate) viewport_width: f32,
     pub(crate) compute_ink: bool,
     pub(crate) record_abs_by_node: bool,

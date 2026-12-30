@@ -655,6 +655,9 @@ pub struct FontBook {
     /// `(ascent/upem, descent.abs()/upem, leading.abs()/upem)` so
     /// `FontBook::metrics` avoids re-parsing TTF tables on every text leaf.
     primary_metrics_norm: std::sync::OnceLock<[Option<(f32, f32, f32)>; 2]>,
+    /// Cached normal line-height ratios `[regular, bold]` directly on `FontBook`
+    /// (1 atomic load vs TLS `RefCell<FxHashMap>` lookup per `normal_line_height`).
+    normal_lh_ratios: std::sync::OnceLock<[f64; 2]>,
     /// Precomputed bit-exact ASCII shaping tables `[regular, bold, mono]`
     /// avoiding `diting_swash` + TLS cache overhead on printable ASCII words.
     ascii_fast: std::sync::OnceLock<[Option<AsciiFastTable>; 3]>,
@@ -683,10 +686,6 @@ thread_local! {
     /// Reused across calls as swash's docs recommend; shaping state is not
     /// thread-safe so it lives in a thread-local.
     static SHAPE_CTX: RefCell<ShapeContext> = RefCell::new(ShapeContext::new());
-    /// `line-height: normal` ratios (ascent+descent+line_gap at size 1) for
-    /// [regular, bold], keyed by book fingerprint — the same identity
-    /// contract as the raster cache (#16).
-    static NORMAL_LH_RATIOS: RefCell<FxHashMap<u64, [f64; 2]>> = RefCell::new(FxHashMap::default());
     /// Bounded thread-local shaped-advance cache for short repeated tokens
     /// (UI labels, spaces, CJK glyphs, digits), bucketed by
     /// `(book_fingerprint, font_size_bits, flags)` so lookups take `&str`
@@ -694,22 +693,16 @@ thread_local! {
     static ADVANCE_CACHE: RefCell<AdvanceCache> = RefCell::new(FxHashMap::default());
 }
 
-const NORMAL_LH_RATIOS_MAX: usize = 256;
 const ADVANCE_CACHE_BUCKET_MAX: usize = 16_384;
 const ADVANCE_CACHE_BUCKETS_MAX: usize = 128;
 
-/// Reset thread-local text shaping, outline scaling, web-font, line-height
-/// ratio, text-source, grid-track expression, and scrollbar scratch caches on
-/// the current thread so exited/idle session threads release their heap
-/// buffers before memory reclamation runs.
+/// Reset thread-local text shaping, outline scaling, web-font, text-source,
+/// grid-track expression, and scrollbar scratch caches on the current thread
+/// so exited/idle session threads release their heap buffers before memory
+/// reclamation runs.
 pub fn clear_thread_text_caches() {
     SHAPE_CTX.with(|ctx| {
         *ctx.borrow_mut() = ShapeContext::new();
-    });
-    NORMAL_LH_RATIOS.with(|memo| {
-        let mut m = memo.borrow_mut();
-        m.clear();
-        m.shrink_to_fit();
     });
     ADVANCE_CACHE.with(|cache| {
         let mut m = cache.borrow_mut();
@@ -770,6 +763,7 @@ impl FontBook {
             keys: std::sync::OnceLock::new(),
             ascii_caps: std::sync::OnceLock::new(),
             primary_metrics_norm: std::sync::OnceLock::new(),
+            normal_lh_ratios: std::sync::OnceLock::new(),
             ascii_fast: std::sync::OnceLock::new(),
         })
     }
@@ -809,6 +803,7 @@ impl FontBook {
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
         self.primary_metrics_norm = std::sync::OnceLock::new();
+        self.normal_lh_ratios = std::sync::OnceLock::new();
         self.ascii_fast = std::sync::OnceLock::new();
         self
     }
@@ -833,6 +828,7 @@ impl FontBook {
         self.keys = std::sync::OnceLock::new();
         self.ascii_caps = std::sync::OnceLock::new();
         self.primary_metrics_norm = std::sync::OnceLock::new();
+        self.normal_lh_ratios = std::sync::OnceLock::new();
         self.ascii_fast = std::sync::OnceLock::new();
         self
     }
@@ -1345,22 +1341,13 @@ impl FontBook {
     /// is memoized per book fingerprint — the same book-identity contract
     /// as the raster cache. Falls back to the legacy 1.2 when the face
     /// won't parse.
+    #[inline]
     pub fn normal_line_height(&self, font_size: f32, bold: bool) -> f32 {
-        let fp = self.fingerprint;
-        let ratios = NORMAL_LH_RATIOS.with(|memo| {
-            if let Some(r) = memo.borrow().get(&fp) {
-                return *r;
-            }
-            let r = [
+        let ratios = self.normal_lh_ratios.get_or_init(|| {
+            [
                 self.primary_normal_lh_ratio(false).unwrap_or(1.2),
                 self.primary_normal_lh_ratio(true).unwrap_or(1.2),
-            ];
-            let mut m = memo.borrow_mut();
-            if m.len() >= NORMAL_LH_RATIOS_MAX {
-                m.clear();
-            }
-            m.insert(fp, r);
-            r
+            ]
         });
         (f64::from(font_size) * ratios[usize::from(bold)]) as f32
     }
@@ -1496,17 +1483,17 @@ mod thread_cache_tests {
         let _held = super::tests::isolated();
         let book = crate::diting_fonts::font_book();
         let lh_before = book.normal_line_height(16.0, false);
-        let w_before = book.advance_width("hello world", 16.0, false, false, None);
+        let w_before = book.advance_width("café world", 16.0, false, false, None);
         let _ = book.rasterize("hello", 16.0, false, [0, 0, 0, 255], lh_before, false, None);
-        assert!(NORMAL_LH_RATIOS.with(|m| !m.borrow().is_empty()));
+        assert!(ADVANCE_CACHE.with(|m| !m.borrow().is_empty()));
 
         clear_thread_text_caches();
-        assert!(NORMAL_LH_RATIOS.with(|m| m.borrow().is_empty()));
+        assert!(ADVANCE_CACHE.with(|m| m.borrow().is_empty()));
 
         // Re-populating after clear yields identical metrics and advances.
         assert_eq!(book.normal_line_height(16.0, false), lh_before);
         assert_eq!(
-            book.advance_width("hello world", 16.0, false, false, None),
+            book.advance_width("café world", 16.0, false, false, None),
             w_before
         );
     }

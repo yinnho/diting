@@ -1147,7 +1147,11 @@ pub(super) fn clear_rect_into(
 #[inline]
 pub(super) fn try_fast_fill_native_rule(c2d_id: u64, evenodd: bool) -> bool {
     with_c2d_native_mut(c2d_id, |ns| {
-        if ns.clip.is_empty() || ns.global_alpha <= 0.0 || ns.fill_rgba.is_some_and(|c| c[3] == 0) {
+        if ns.clip.is_empty()
+            || ns.global_alpha <= 0.0
+            || ns.fill_rgba.is_some_and(|c| c[3] == 0)
+            || (ns.fast_circle.is_none() && ns.path.subs.is_empty() && !ns.p2d_deferred)
+        {
             return true;
         }
         if ns.gpu_active || ns.p2d_deferred || !ns.global_composite_default {
@@ -1177,7 +1181,10 @@ pub(super) fn try_fast_fill_native(c2d_id: u64) -> bool {
 #[inline]
 pub(super) fn try_fast_stroke_native(c2d_id: u64) -> bool {
     with_c2d_native_mut(c2d_id, |ns| {
-        if ns.clip.is_empty() || ns.global_alpha <= 0.0 || ns.stroke_rgba.is_some_and(|c| c[3] == 0)
+        if ns.clip.is_empty()
+            || ns.global_alpha <= 0.0
+            || ns.stroke_rgba.is_some_and(|c| c[3] == 0)
+            || (ns.fast_circle.is_none() && ns.path.subs.is_empty() && !ns.p2d_deferred)
         {
             return true;
         }
@@ -1396,6 +1403,8 @@ pub(crate) struct NativeStyleSnap {
     pub(super) global_composite_default: bool,
     pub(super) text_align: &'static str,
     pub(super) text_baseline: &'static str,
+    pub(super) line_cap: &'static str,
+    pub(super) line_join: &'static str,
 }
 
 #[inline]
@@ -1424,6 +1433,8 @@ pub(super) fn push_native_style_snap(ns: &mut NativeC2dState, depth: usize) {
         global_composite_default: ns.global_composite_default,
         text_align: ns.text_align,
         text_baseline: ns.text_baseline,
+        line_cap: ns.line_cap,
+        line_join: ns.line_join,
     };
     let v = &mut ns.style_stack;
     if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
@@ -1454,6 +1465,8 @@ pub(super) fn pop_restore_native_style_snap(
     ns.global_composite_default = ss.global_composite_default;
     ns.text_align = ss.text_align;
     ns.text_baseline = ss.text_baseline;
+    ns.line_cap = ss.line_cap;
+    ns.line_join = ss.line_join;
     let fill_changed = if !ss.fill_is_obj {
         let changed = ns.fill_is_obj || ns.last_fill_str.as_str() != ss.fill_str.as_str();
         ns.fill_is_obj = false;
