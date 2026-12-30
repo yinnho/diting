@@ -586,26 +586,23 @@ mod linux_export {
                         .layer_count(1),
                 );
             // SAFETY: `enc` is freshly created (never used with wgpu encoding API)
-            // and `raw_handle()` is in the recording state; `enc.finish()` closes it.
+            // and `hal_enc.raw_handle()` is an open Vulkan command buffer owned by
+            // `enc`; `barrier` targets a live `VkImage` on `raw_dev`, and
+            // `enc.finish()` closes recording.
             unsafe {
                 enc.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_enc| {
                     let Some(hal_enc) = hal_enc else {
                         return false;
                     };
-                    // SAFETY: `hal_enc.raw_handle()` is an open Vulkan command
-                    // buffer owned by `enc`, and `barrier` targets a live
-                    // `VkImage` on `raw_dev`.
-                    unsafe {
-                        raw_dev.cmd_pipeline_barrier(
-                            hal_enc.raw_handle(),
-                            src_stage,
-                            dst_stage,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &[barrier],
-                        );
-                    }
+                    raw_dev.cmd_pipeline_barrier(
+                        hal_enc.raw_handle(),
+                        src_stage,
+                        dst_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    );
                     true
                 })
             }

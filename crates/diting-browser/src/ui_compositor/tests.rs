@@ -3294,25 +3294,41 @@ async fn uds_rejects_oversized_line_and_bind_leaves_no_staging_dir() {
     let mut resp = String::new();
     let read_out = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp))
         .await
-        .expect("server must respond or close on oversized UDS line")
-        .expect("read ok");
-    if read_out > 0 {
-        let ev: Value = serde_json::from_str(&resp).expect("valid error JSON");
-        assert_eq!(ev["event"], "error");
-        assert!(
-            ev["message"].as_str().unwrap_or("").contains("exceeds"),
-            "expected size limit error message, got {ev}"
-        );
-        // Subsequent read must hit EOF because the server closes the connection.
-        resp.clear();
-        let eof = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp))
-            .await
-            .expect("EOF timeout")
-            .expect("EOF ok");
-        assert_eq!(
-            eof, 0,
-            "server must close UDS connection after oversized line"
-        );
+        .expect("server must respond or close on oversized UDS line");
+    match read_out {
+        Ok(0) => {}
+        Ok(_) => {
+            let ev: Value = serde_json::from_str(&resp).expect("valid error JSON");
+            assert_eq!(ev["event"], "error");
+            assert!(
+                ev["message"].as_str().unwrap_or("").contains("exceeds"),
+                "expected size limit error message, got {ev}"
+            );
+            // Subsequent read must hit EOF or ConnectionReset (Linux delivers
+            // ECONNRESET when the peer closes a Unix stream socket with unread
+            // bytes still queued in its kernel receive buffer).
+            resp.clear();
+            let eof = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut resp))
+                .await
+                .expect("EOF timeout");
+            match eof {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => {
+                    panic!("server must close UDS connection after oversized line, got {other:?}")
+                }
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        Err(e) => panic!("unexpected read error on oversized UDS line: {e}"),
     }
 
     // Server remains healthy for normal clients after rejecting the oversized peer.
