@@ -3163,14 +3163,17 @@ pub(crate) mod tests {
             max_dom_after_gc = max_dom_after_gc.max(dom.len());
         }
 
-        // Final normal major GC (NOT low_memory_notification) must reclaim synchronously
+        // Final normal major GCs (NOT low_memory_notification) must reclaim synchronously
         // via IsolateGcEpochs epilogue with zero leftover dead weak handles and >99% nodes freed.
-        vm.with_scope(|s| {
-            diting_runtime::vm::perform_current_microtask_checkpoint(s);
-            crate::dom_wrapper::drain_pending_gc(s);
-            let _ = super::super::iframe_context::trigger_normal_major_gc(s);
-            crate::dom_wrapper::drain_pending_gc(s);
-        });
+        // Two passes flush any concurrent incremental-marking floating garbage from the last cycle.
+        for _ in 0..2 {
+            vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                crate::dom_wrapper::drain_pending_gc(s);
+                let _ = super::super::iframe_context::trigger_normal_major_gc(s);
+                crate::dom_wrapper::drain_pending_gc(s);
+            });
+        }
         let diag_after_mc = vm.with_scope(|s| {
             crate::dom_wrapper::with_fast_realm(s, |st| st.dom_wrappers.borrow().diag_summary())
                 .unwrap()
