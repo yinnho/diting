@@ -366,14 +366,16 @@ fn get_prop_cached<'s>(
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    if name == "_OPS" {
-        return ops_obj(scope, obj).map(Into::into);
-    }
-    if let Some(pk) = internal_priv_key(name) {
-        return priv_get(scope, obj, pk);
-    }
-    if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
-        return priv_get(scope, obj, b"diting#iframeUrl");
+    if name.starts_with('_') {
+        if name == "_OPS" {
+            return ops_obj(scope, obj).map(Into::into);
+        }
+        if let Some(pk) = internal_priv_key(name) {
+            return priv_get(scope, obj, pk);
+        }
+        if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
+            return priv_get(scope, obj, b"diting#iframeUrl");
+        }
     }
     let k = prop_key_fast(scope, name);
     obj.get(scope, k.into())
@@ -386,13 +388,15 @@ fn set_prop_cached(
     name: &str,
     val: Local<'_, v8::Value>,
 ) {
-    if let Some(pk) = internal_priv_key(name) {
-        priv_set(scope, obj, pk, val);
-        return;
-    }
-    if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
-        priv_set(scope, obj, b"diting#iframeUrl", val);
-        return;
+    if name.starts_with('_') {
+        if let Some(pk) = internal_priv_key(name) {
+            priv_set(scope, obj, pk, val);
+            return;
+        }
+        if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
+            priv_set(scope, obj, b"diting#iframeUrl", val);
+            return;
+        }
     }
     let k = prop_key_fast(scope, name);
     let _ = obj.set(scope, k.into(), val);

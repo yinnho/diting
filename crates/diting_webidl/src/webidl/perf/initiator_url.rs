@@ -125,19 +125,39 @@ pub(crate) fn capture_task_schedule_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(live) = capture_live_js_initiator_url(scope, global) {
-        return Some(live);
-    }
     if !super::perf_entries::is_window_global(scope, global) {
         return None;
     }
-    let has_js_frame =
-        v8::StackTrace::current_stack_trace(scope, 1).is_some_and(|st| st.get_frame_count() > 0);
+    if let Some(task_url) = active_task_initiator_url() {
+        return Some(task_url);
+    }
+    let mut has_js_frame = false;
+    if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
+        let count = st.get_frame_count();
+        has_js_frame = count > 0;
+        for idx in (0..count).rev() {
+            if let Some(frame) = st.get_frame(scope, idx)
+                && let Some(sn) = frame.get_script_name(scope)
+            {
+                let s = sn.to_rust_string_lossy(scope);
+                let clean = strip_synthetic_inline_fragment(&s);
+                if is_http_url(clean) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    let doc = prop_obj(scope, global, "document");
+    if let Some(d) = doc
+        && let Some(cs) = prop_obj(scope, d, "currentScript")
+        && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
+    {
+        return Some(src);
+    }
     if !has_js_frame {
         return None;
     }
-    prop_obj(scope, global, "document")
-        .and_then(|d| prop_str(scope, d, "URL"))
+    doc.and_then(|d| prop_str(scope, d, "URL"))
         .filter(|s| is_http_url(s))
         .or_else(|| {
             prop_obj(scope, global, "location")

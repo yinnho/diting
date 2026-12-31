@@ -112,6 +112,7 @@ pub(crate) fn mt_depth_add(scope: &v8::PinScope<'_, '_>, delta: f64) -> bool {
     .is_some()
 }
 
+pub(crate) const SC_TID: u32 = 0;
 pub(crate) const SC_TIMER_NESTING: u32 = 1;
 const SC_TIMER_SEQ: u32 = 2;
 const SC_TIMER_BG: u32 = 8;
@@ -147,12 +148,21 @@ pub(crate) fn sc_set_idx_i32(
 }
 
 #[inline]
-fn sc_idx_f64(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, i: u32) -> f64 {
+pub(crate) fn sc_idx_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    sc: Local<'_, v8::Object>,
+    i: u32,
+) -> f64 {
     idx_f64(scope, sc, i).unwrap_or(0.0)
 }
 
 #[inline]
-fn sc_set_idx_f64(scope: &mut v8::PinScope<'_, '_>, sc: Local<'_, v8::Object>, i: u32, v: f64) {
+pub(crate) fn sc_set_idx_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    sc: Local<'_, v8::Object>,
+    i: u32,
+    v: f64,
+) {
     let nv = v8::Number::new(scope, v);
     sc.set_index(scope, i, nv.into());
 }
@@ -753,13 +763,13 @@ pub(crate) fn mt_compact(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Arr
     let Some(q) = st_vec(scope, st, ST_MT_QUEUE) else {
         return;
     };
-    let head = sc_f64(scope, sc, "mtHead") as u32;
+    let head = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
     let len = q.length();
     if head > 0 && head >= len.saturating_sub(head) {
         let z = v8::Integer::new(scope, 0);
         let hv = v8::Integer::new_from_unsigned(scope, head);
         let _ = call_method(scope, q.into(), "splice", &[z.into(), hv.into()]);
-        sc_set_f64(scope, sc, "mtHead", 0.0);
+        sc_set_idx_i32(scope, sc, SC_MT_HEAD, 0);
     }
 }
 
@@ -1078,12 +1088,17 @@ fn pump_one_macrotask(
     sc_set_idx_i32(scope, sc, SC_MT_BEATS, beats);
 
     let next_head = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
-    if q.length() <= next_head {
+    let qlen = q.length();
+    if qlen <= next_head {
         sc_set_bool(scope, sc, "mtArmed", false);
-        mt_compact(scope, st);
+        if next_head > 0 {
+            mt_compact(scope, st);
+        }
         realm.native_mt_pending.set(false);
     } else {
-        mt_compact(scope, st);
+        if next_head > 0 && next_head >= qlen.saturating_sub(next_head) {
+            mt_compact(scope, st);
+        }
         realm.native_mt_pending.set(true);
     }
     true

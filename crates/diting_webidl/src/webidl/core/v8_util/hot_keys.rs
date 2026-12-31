@@ -91,7 +91,7 @@ pub(crate) fn priv_key_hash(name: &[u8]) -> u64 {
         .wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
-pub(crate) const HOT_PRIV_KEY_COUNT: usize = 96;
+pub(crate) const HOT_PRIV_KEY_COUNT: usize = 97;
 pub(crate) const HOT_ISTR_COUNT: usize = 96;
 
 #[inline(always)]
@@ -192,6 +192,7 @@ pub(crate) fn hot_priv_key_slot(name: &[u8]) -> Option<usize> {
         20 => match name[9] {
             b'c' if name == b"diting#g:clickTarget" => Some(7),
             b'm' if name == b"diting#dom-exception" => Some(33),
+            b'm' if name == b"diting:timerBeltSlot" => Some(96),
             b'o' if name == b"diting:from_el_click" => Some(35),
             b'a' if name == b"diting#static-nl-len" => Some(44),
             b'd' if name == b"diting#g:domExcAlloc" => Some(58),

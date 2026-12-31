@@ -807,6 +807,9 @@ pub(crate) fn priv_has_val(
 /// per-element / per-iframe CSP markers).
 #[inline]
 pub(crate) fn internal_priv_key(name: &str) -> Option<&'static [u8]> {
+    if !name.starts_with('_') {
+        return None;
+    }
     match name {
         "_iframeDoc" => Some(b"diting#iframeDoc"),
         "_iframeWin" => Some(b"diting#iframeWin"),
@@ -1528,6 +1531,7 @@ mod tests {
             b"diting#nativeAlias",
             b"diting#iframeName",
             b"diting#iframeLoc",
+            b"diting:timerBeltSlot",
         ];
         let mut seen = [false; HOT_PRIV_KEY_COUNT];
         for (expected, &k) in hot_keys.iter().enumerate() {

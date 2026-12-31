@@ -2,10 +2,10 @@
 //! Replaces `crates/diting_js/js/timer_belt.js` (together with `timer_wheel_d1n.rs`).
 
 use super::timer_wheel::{
-    SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING, ST_HEAP, ST_INTERVALS,
+    SC_TID, SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING, ST_HEAP, ST_INTERVALS,
     ST_MT_QUEUE, ST_NOOP, ST_SCALARS, ST_SLOW_RING, mt_arm, mt_qlen, now_ms, run_as_macrotask,
-    sc_bool, sc_f64, sc_idx_i32, sc_set_bool, sc_set_f64, sc_set_idx_i32, schedule_after, st_arr,
-    st_obj, st_vec, timer_align, timer_arm_next, timer_pop,
+    sc_bool, sc_f64, sc_idx_f64, sc_idx_i32, sc_set_bool, sc_set_f64, sc_set_idx_f64,
+    sc_set_idx_i32, schedule_after, st_arr, st_obj, st_vec, timer_align, timer_arm_next, timer_pop,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -26,13 +26,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 );
 
 fn timer_belt_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting:timerBeltSlot",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    v8::Private::for_api(scope, Some(k))
+    crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting:timerBeltSlot")
 }
 
 pub(crate) fn lookup_timer_belt<'s>(
@@ -700,8 +694,15 @@ pub(crate) fn run_tb_payload(
         .get_index(scope, 5)
         .filter(|v| !v.is_undefined())
         .and_then(as_arr);
-    let init_url = idx_str_lossy(scope, cfg, 7).unwrap_or_default();
-    let _init_guard = super::initiator_url::TaskInitiatorGuard::enter(&init_url);
+    let init_url_opt = cfg
+        .get_index(scope, 7)
+        .filter(|v| v.is_string())
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .filter(|s| s.length() > 7)
+        .map(|s| s.to_rust_string_lossy(scope));
+    let _init_guard = init_url_opt
+        .as_deref()
+        .map(super::initiator_url::TaskInitiatorGuard::enter);
     let prev = sc_idx_i32(scope, sc, SC_TIMER_NESTING);
     sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, level);
     if let Some(ea) = extra_opt {
@@ -927,8 +928,8 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                     0.0
                 }
             };
-            let id = sc_f64(scope, sc, "tid") + 1.0;
-            sc_set_f64(scope, sc, "tid", id);
+            let id = sc_idx_f64(scope, sc, SC_TID) + 1.0;
+            sc_set_idx_f64(scope, sc, SC_TID, id);
             let id_v = v8::Number::new(scope, id);
             let Some(h) = handler else {
                 rv.set(id_v.into());
@@ -949,7 +950,7 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                     .map(|u| v8_str(scope, &u).into())
                     .unwrap_or_else(|| v8::undefined(scope).into());
             if op == 0 {
-                let level = (sc_f64(scope, sc, "timerNesting") as i32) + 1;
+                let level = sc_idx_i32(scope, sc, SC_TIMER_NESTING) + 1;
                 let fcfg = v8::Array::new(scope, 8);
                 let fl = v8::Boolean::new(scope, false);
                 let lv = v8::Integer::new(scope, level);
