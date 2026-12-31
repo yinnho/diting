@@ -60,6 +60,7 @@ fn link_child_at_end(
         parent.last_child = Some(child_id);
         parent.child_count = parent.child_count.saturating_add(1);
     }
+    inner.fast_aux.bump_link_topo();
 }
 
 impl DomTree {
@@ -246,6 +247,7 @@ impl DomTree {
             }
             parent.child_count = parent.child_count.saturating_add(1);
         }
+        inner.fast_aux.bump_link_topo();
 
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         super::dirty_bits::mark_dirty_inner(
@@ -352,6 +354,7 @@ impl DomTree {
             node.prev_sibling = None;
             node.next_sibling = None;
         }
+        inner.fast_aux.bump_link_topo();
 
         // Incremental match stamp: the detached subtree's hits must purge
         // (it may be re-inserted later, which carries its own insert
@@ -776,6 +779,7 @@ impl DomTree {
                         .is_some_and(|c| c.cached_nodes.contains(&id));
                 let idx = id.index();
                 inner.nodes[idx] = None;
+                inner.fast_aux.bump_link_topo();
                 super::dirty_bits::clear_slot(&mut inner, idx);
                 inner.live_nodes -= 1;
                 if has_subdoc {
@@ -1246,6 +1250,7 @@ impl DomTree {
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        inner.fast_aux.bump_link_topo();
         bf::on_fragment_spliced(&mut inner, parent_id, frag_id, first_k, anc.connected);
         true
     }
@@ -1340,6 +1345,7 @@ impl DomTree {
                 super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
             );
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+            inner.fast_aux.bump_link_topo();
         };
 
         // Case 0: no existing children (most common during fresh DOM construction).

@@ -7,60 +7,139 @@
 
 use super::*;
 
-#[inline]
-pub(super) fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInput {
-    let mut norm = *input;
-    let style = &n.style;
-    let is_plain_block = !n.children.is_empty()
-        && ((style.display == Display::Block && style.flex_wrap != FlexWrap::Wrap)
-            || style.display == Display::FlowRoot);
+pub(super) const STYLE_PLAIN_BLOCK: u8 = 1 << 0;
+pub(super) const STYLE_PCT_WIDTH: u8 = 1 << 1;
+pub(super) const STYLE_PCT_MIN_MAX_H: u8 = 1 << 2;
+pub(super) const STYLE_PCT_SIZE_H: u8 = 1 << 3;
+pub(super) const STYLE_IS_OOF: u8 = 1 << 4;
+pub(super) const STYLE_WORD_ROW_OK: u8 = 1 << 5;
 
-    // `compute_block_layout` never reads `inputs.available_space.height`
-    // (and never forwards it to children).
-    if is_plain_block && norm.known_dimensions.height.is_none() {
+#[inline]
+pub(super) fn compute_style_flags(s: &Style) -> u8 {
+    use diting_taffy::style::{
+        AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, FlexDirection,
+    };
+    let mut flags = 0u8;
+    if (s.display == Display::Block && s.flex_wrap != FlexWrap::Wrap)
+        || s.display == Display::FlowRoot
+    {
+        flags |= STYLE_PLAIN_BLOCK;
+    }
+    let width_tags = s.size.width.into_raw().tag()
+        | s.min_size.width.into_raw().tag()
+        | s.max_size.width.into_raw().tag()
+        | s.padding.left.into_raw().tag()
+        | s.padding.right.into_raw().tag()
+        | s.padding.top.into_raw().tag()
+        | s.padding.bottom.into_raw().tag()
+        | s.border.left.into_raw().tag()
+        | s.border.right.into_raw().tag()
+        | s.border.top.into_raw().tag()
+        | s.border.bottom.into_raw().tag()
+        | s.margin.top.into_raw().tag()
+        | s.margin.bottom.into_raw().tag();
+    if (width_tags & diting_taffy::style::CompactLength::PERCENTAGE_BIT) != 0 {
+        flags |= STYLE_PCT_WIDTH;
+    }
+    if s.min_size.height.into_raw().uses_percentage()
+        || s.max_size.height.into_raw().uses_percentage()
+    {
+        flags |= STYLE_PCT_MIN_MAX_H;
+    }
+    if s.size.height.into_raw().uses_percentage() {
+        flags |= STYLE_PCT_SIZE_H;
+    }
+    if s.position.is_out_of_flow() && s.display != Display::None {
+        flags |= STYLE_IS_OOF;
+    }
+    if s.flex_direction == FlexDirection::Row
+        && matches!(s.flex_wrap, FlexWrap::Wrap | FlexWrap::NoWrap)
+        && s.direction == Direction::Ltr
+        && s.aspect_ratio.is_none()
+        && s.contain == Contain::NONE
+        && s.overflow.x == Overflow::Visible
+        && s.overflow.y == Overflow::Visible
+        && s.gap.width.into_raw().is_zero()
+        && s.gap.height.into_raw().is_zero()
+        && s.padding.left.into_raw().is_zero()
+        && s.padding.right.into_raw().is_zero()
+        && s.padding.top.into_raw().is_zero()
+        && s.padding.bottom.into_raw().is_zero()
+        && s.border.left.into_raw().is_zero()
+        && s.border.right.into_raw().is_zero()
+        && s.border.top.into_raw().is_zero()
+        && s.border.bottom.into_raw().is_zero()
+        && s.size.width.is_auto()
+        && s.size.height.is_auto()
+        && s.min_size.width.is_auto()
+        && s.min_size.height.is_auto()
+        && s.max_size.width.is_auto()
+        && s.max_size.height.is_auto()
+        && matches!(
+            s.align_items.keyword,
+            AlignItemsKeyword::Normal
+                | AlignItemsKeyword::Stretch
+                | AlignItemsKeyword::FlexStart
+                | AlignItemsKeyword::Start
+        )
+        && matches!(
+            s.align_content.keyword,
+            AlignContentKeyword::Normal
+                | AlignContentKeyword::Stretch
+                | AlignContentKeyword::FlexStart
+                | AlignContentKeyword::Start
+        )
+        && matches!(
+            s.justify_content.keyword,
+            AlignContentKeyword::Normal
+                | AlignContentKeyword::FlexStart
+                | AlignContentKeyword::Start
+                | AlignContentKeyword::FlexEnd
+                | AlignContentKeyword::End
+                | AlignContentKeyword::Center
+        )
+        && !(matches!(s.justify_content.safety, AlignmentSafety::Safe)
+            && !matches!(
+                s.justify_content.keyword,
+                AlignContentKeyword::Normal
+                    | AlignContentKeyword::FlexStart
+                    | AlignContentKeyword::Start
+            ))
+    {
+        flags |= STYLE_WORD_ROW_OK;
+    }
+    flags
+}
+
+#[inline(always)]
+pub(super) fn normalize_cache_input_flags(
+    flags: u8,
+    has_children: bool,
+    input: &LayoutInput,
+) -> LayoutInput {
+    let mut norm = *input;
+    if has_children && (flags & STYLE_PLAIN_BLOCK) != 0 && norm.known_dimensions.height.is_none() {
         norm.available_space.height = AvailableSpace::MaxContent;
     }
-
-    // Drop `parent_size.width` whenever `style`'s horizontal/box-model sizing
-    // cannot depend on it (all 4 Taffy algorithms only read `parent_size.width`
-    // for `size.width`, `min_size.width`, `max_size.width`, `padding`, `border`,
-    // and block vertical `margin`).
-    if norm.parent_size.width.is_some() {
-        let width_tags = style.size.width.into_raw().tag()
-            | style.min_size.width.into_raw().tag()
-            | style.max_size.width.into_raw().tag()
-            | style.padding.left.into_raw().tag()
-            | style.padding.right.into_raw().tag()
-            | style.padding.top.into_raw().tag()
-            | style.padding.bottom.into_raw().tag()
-            | style.border.left.into_raw().tag()
-            | style.border.right.into_raw().tag()
-            | style.border.top.into_raw().tag()
-            | style.border.bottom.into_raw().tag()
-            | style.margin.top.into_raw().tag()
-            | style.margin.bottom.into_raw().tag();
-        if (width_tags & diting_taffy::style::CompactLength::PERCENTAGE_BIT) == 0 {
-            norm.parent_size.width = None;
-        }
+    if norm.parent_size.width.is_some() && (flags & STYLE_PCT_WIDTH) == 0 {
+        norm.parent_size.width = None;
     }
-
-    // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
-    // depend on it (all 4 Taffy algorithms only read `parent_size.height`
-    // for `size.height`, `min_size.height`, and `max_size.height`).
-    if norm.parent_size.height.is_some() {
-        let min_max_independent = !style.min_size.height.into_raw().uses_percentage()
-            && !style.max_size.height.into_raw().uses_percentage();
-        let size_independent = !style.size.height.into_raw().uses_percentage()
+    if norm.parent_size.height.is_some()
+        && (flags & STYLE_PCT_MIN_MAX_H) == 0
+        && ((flags & STYLE_PCT_SIZE_H) == 0
             || (norm.sizing_mode == SizingMode::ContentSize
                 && norm.known_dimensions.width.is_some()
                 && norm.known_dimensions.height.is_some()
-                && norm.vertical_margins_are_collapsible == Line::FALSE);
-        if min_max_independent && size_independent {
-            norm.parent_size.height = None;
-        }
+                && norm.vertical_margins_are_collapsible == Line::FALSE))
+    {
+        norm.parent_size.height = None;
     }
-
     norm
+}
+
+#[inline]
+pub(super) fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInput {
+    normalize_cache_input_flags(n.style_flags, !n.children.is_empty(), input)
 }
 
 impl<C, M> View<'_, C, M> {
@@ -104,80 +183,22 @@ impl<C, M> View<'_, C, M> {
         inputs: LayoutInput,
     ) -> Option<LayoutOutput> {
         use diting_taffy::RequestedAxis;
-        use diting_taffy::style::{
-            AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, FlexDirection,
-        };
+        use diting_taffy::style::AlignContentKeyword;
         use diting_taffy::tree::{
             Baselines, OofCandidates, OofPositioningArea, ScrollableOverflow,
         };
 
         let (is_wrap, justify_kw, align_content_stretch, child_count) = {
             let n = self.n(id);
-            // O(1) fast reject for regular element flex containers: almost all
-            // non-text flex boxes fail on the first child's `WORD` bit.
-            if n.children.is_empty()
+            // O(1) fast reject: precomputed `STYLE_WORD_ROW_OK` + first child `WORD` bit.
+            if (n.style_flags & STYLE_WORD_ROW_OK) == 0
+                || n.children.is_empty()
                 || word_index(n.children[0]).is_none()
                 || !n.children[1..].iter().all(|&c| word_index(c).is_some())
             {
                 return None;
             }
             let s = &n.style;
-            if s.flex_direction != FlexDirection::Row
-                || !matches!(s.flex_wrap, FlexWrap::Wrap | FlexWrap::NoWrap)
-                || s.direction != Direction::Ltr
-                || s.aspect_ratio.is_some()
-                || s.contain != Contain::NONE
-                || s.overflow.x != Overflow::Visible
-                || s.overflow.y != Overflow::Visible
-                || !s.gap.width.into_raw().is_zero()
-                || !s.gap.height.into_raw().is_zero()
-                || !s.padding.left.into_raw().is_zero()
-                || !s.padding.right.into_raw().is_zero()
-                || !s.padding.top.into_raw().is_zero()
-                || !s.padding.bottom.into_raw().is_zero()
-                || !s.border.left.into_raw().is_zero()
-                || !s.border.right.into_raw().is_zero()
-                || !s.border.top.into_raw().is_zero()
-                || !s.border.bottom.into_raw().is_zero()
-                || !s.size.width.is_auto()
-                || !s.size.height.is_auto()
-                || !s.min_size.width.is_auto()
-                || !s.min_size.height.is_auto()
-                || !s.max_size.width.is_auto()
-                || !s.max_size.height.is_auto()
-                || !matches!(
-                    s.align_items.keyword,
-                    AlignItemsKeyword::Normal
-                        | AlignItemsKeyword::Stretch
-                        | AlignItemsKeyword::FlexStart
-                        | AlignItemsKeyword::Start
-                )
-                || !matches!(
-                    s.align_content.keyword,
-                    AlignContentKeyword::Normal
-                        | AlignContentKeyword::Stretch
-                        | AlignContentKeyword::FlexStart
-                        | AlignContentKeyword::Start
-                )
-                || !matches!(
-                    s.justify_content.keyword,
-                    AlignContentKeyword::Normal
-                        | AlignContentKeyword::FlexStart
-                        | AlignContentKeyword::Start
-                        | AlignContentKeyword::FlexEnd
-                        | AlignContentKeyword::End
-                        | AlignContentKeyword::Center
-                )
-                || (matches!(s.justify_content.safety, AlignmentSafety::Safe)
-                    && !matches!(
-                        s.justify_content.keyword,
-                        AlignContentKeyword::Normal
-                            | AlignContentKeyword::FlexStart
-                            | AlignContentKeyword::Start
-                    ))
-            {
-                return None;
-            }
             (
                 s.flex_wrap == FlexWrap::Wrap,
                 s.justify_content.keyword,
@@ -672,8 +693,7 @@ impl<C> FlowTree<C> {
                             .get(usize::from(child))
                             .and_then(|n| n.as_ref())
                             .expect("live child");
-                        let oof =
-                            cn.style.position.is_out_of_flow() && cn.style.display != Display::None;
+                        let oof = (cn.style_flags & STYLE_IS_OOF) != 0;
                         if !oof
                             && (cn.round_subtree_dirty
                                 || cn.last_round_origin.0.to_bits() != cx_bits

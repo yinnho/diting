@@ -12,7 +12,7 @@ pub(crate) use fast::{
     FAST_EL_SET_ATTR, cached_ns_uri_str, elem_doc_realm_id_fast, record_attr_realm_from_root_info,
     set_element_attr_ns_direct, set_element_attr_ns_vals, try_fast_plain_attr_write_iso,
 };
-use fast::{write_plain_attr_str_with_realm, write_plain_attr_with_realm};
+use fast::{v8_str_ref_ascii, write_plain_attr_str_with_realm, write_plain_attr_with_realm};
 
 use crate::webidl::core::v8_util::{priv_call, priv_get, priv_get_obj, priv_set, webidl_cb};
 use std::borrow::Cow;
@@ -27,7 +27,7 @@ use crate::dom_core::mutate::{fmt_i32_ascii, with_v8_str_fast};
 use crate::dom_wrapper::{
     DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_SVG, dom_node_nid_and_brand,
     dom_node_nid_and_brand_fast, has_creation_realms, has_surrogate_attrs,
-    remove_attr_creation_realm, v8_str_ascii_fast,
+    remove_attr_creation_realm,
 };
 use crate::layout_host::DomAttrWrite;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
@@ -560,6 +560,36 @@ pub(crate) fn finish_class_name_write(
 }
 
 #[inline]
+pub(super) fn is_special_set_attr_for_brand(n: &str, has_upper: bool, brand: i32) -> bool {
+    if (brand & DOM_BRAND_SVG) != 0 {
+        let b = n.as_bytes();
+        if b.len() <= 1 {
+            return false;
+        }
+        let b0 = b[0] | 32;
+        if !has_upper {
+            return match b0 {
+                b'c' => n == "class",
+                b'h' => n == "href",
+                b'i' => n == "id",
+                b'n' => n == "name" || n == "nonce",
+                b'o' => b[1] == b'n',
+                b's' => n == "style",
+                b'x' => n == "xlink:href",
+                _ => false,
+            };
+        }
+        return match b0 {
+            b'o' => (b[1] | 32) == b'n',
+            b'i' => n.eq_ignore_ascii_case("id"),
+            b's' => n.eq_ignore_ascii_case("style"),
+            _ => false,
+        };
+    }
+    is_special_set_attr_checked(n, has_upper)
+}
+
+#[inline]
 pub(super) fn is_special_set_attr_checked(n: &str, has_upper: bool) -> bool {
     let b = n.as_bytes();
     if b.len() <= 1 {
@@ -676,7 +706,8 @@ fn normalize_html_attr_name_cow<'b>(
     buf: &'b mut [MaybeUninit<u8>; 128],
 ) -> Option<(Cow<'b, str>, bool, bool)> {
     let raw_s = v8_arg_to_str(scope, name_arg)?;
-    let ascii_len = v8_str_ascii_fast(scope, raw_s, a_buf).map(str::len);
+    let raw_ref: &v8::String = &raw_s;
+    let ascii_len = v8_str_ref_ascii(scope, raw_ref, a_buf).map(str::len);
     if let Some(n) = ascii_len {
         let mut has_upper = false;
         let mut is_valid = n > 0;
@@ -691,24 +722,27 @@ fn normalize_html_attr_name_cow<'b>(
             }
         }
         if !has_upper {
+            // SAFETY: `a_buf[..n]` is verified ASCII.
             return Some((
-                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
-                false,
-                is_valid,
-            ));
-        }
-        if (brand & DOM_BRAND_HTML) != 0 {
-            a_buf[..n].make_ascii_lowercase();
-            return Some((
-                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&a_buf[..n]) }),
                 false,
                 is_valid,
             ));
         }
         if (brand & (DOM_BRAND_SVG | DOM_BRAND_MATHML)) != 0 {
+            // SAFETY: `a_buf[..n]` is verified ASCII.
             return Some((
-                Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&a_buf[..n]) }),
                 true,
+                is_valid,
+            ));
+        }
+        if (brand & DOM_BRAND_HTML) != 0 {
+            a_buf[..n].make_ascii_lowercase();
+            // SAFETY: `a_buf[..n]` is verified ASCII.
+            return Some((
+                Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&a_buf[..n]) }),
+                false,
                 is_valid,
             ));
         }
@@ -716,20 +750,20 @@ fn normalize_html_attr_name_cow<'b>(
             return if with_dom_tree_fast(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
                 a_buf[..n].make_ascii_lowercase();
                 Some((
-                    Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                    Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&a_buf[..n]) }),
                     false,
                     is_valid,
                 ))
             } else {
                 Some((
-                    Cow::Borrowed(std::str::from_utf8(&a_buf[..n]).unwrap()),
+                    Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&a_buf[..n]) }),
                     true,
                     is_valid,
                 ))
             };
         }
     } else {
-        let raw = raw_s.to_rust_cow_lossy(scope, buf);
+        let raw = raw_ref.to_rust_cow_lossy(scope, buf);
         let mut has_upper = false;
         let mut is_valid = !raw.is_empty();
         for &b in raw.as_bytes() {
@@ -851,12 +885,44 @@ pub(super) fn set_element_attr_impl(
         );
         return;
     }
-    if !is_special_set_attr_checked(n_s, has_upper) || n_s == "class" {
+    if !is_special_set_attr_for_brand(n_s, has_upper, brand) || n_s == "class" {
         let Some(nid) = nid_opt else {
             let _ = v8_arg_to_str(scope, val_arg);
             return;
         };
-        let w_opt = if let Ok(val_i) = Local::<v8::Int32>::try_from(val_arg) {
+        let w_opt = if let Ok(val_s) = Local::<v8::String>::try_from(val_arg) {
+            let s_ref: &v8::String = &val_s;
+            let is_onebyte = s_ref.is_onebyte();
+            if (!is_onebyte && !s_ref.contains_only_onebyte()) || any_surrogate_attr_ever() {
+                sync_raw_attr_surrogate(scope, this, n_s, val_s);
+            }
+            let len = s_ref.length();
+            if len == 0 {
+                write_plain_attr_str_with_realm(scope, this, nid, n_s, "", true)
+            } else if is_onebyte && len <= 256 {
+                let mut small = [0u8; 256];
+                s_ref.write_one_byte_v2(scope, 0, &mut small[..len], v8::WriteFlags::empty());
+                if small[..len].is_ascii() {
+                    // SAFETY: verified ASCII.
+                    let vs = unsafe { std::str::from_utf8_unchecked(&small[..len]) };
+                    write_plain_attr_str_with_realm(scope, this, nid, n_s, vs, true)
+                } else {
+                    write_plain_attr_with_realm(scope, this, nid, n_s, val_s, true)
+                }
+            } else if is_onebyte && len <= 1024 {
+                let mut med = [0u8; 1024];
+                s_ref.write_one_byte_v2(scope, 0, &mut med[..len], v8::WriteFlags::empty());
+                if med[..len].is_ascii() {
+                    // SAFETY: verified ASCII.
+                    let vs = unsafe { std::str::from_utf8_unchecked(&med[..len]) };
+                    write_plain_attr_str_with_realm(scope, this, nid, n_s, vs, true)
+                } else {
+                    write_plain_attr_with_realm(scope, this, nid, n_s, val_s, true)
+                }
+            } else {
+                write_plain_attr_with_realm(scope, this, nid, n_s, val_s, true)
+            }
+        } else if let Ok(val_i) = Local::<v8::Int32>::try_from(val_arg) {
             if any_surrogate_attr_ever() {
                 clear_raw_attr_surrogate(scope, this, n_s);
             }

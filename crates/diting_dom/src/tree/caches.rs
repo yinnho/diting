@@ -540,7 +540,8 @@ impl DomTree {
                 || name.eq_ignore_ascii_case("id"));
         let is_named_item_attr = name == "name" || is_id_attr;
         let (unchanged, old, parent, added_inline_style, is_ss_elem, is_svg_desc, named_item_state) = {
-            let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
+            let d = &mut *inner;
+            let Some(Some(node)) = d.nodes.get_mut(id.index()) else {
                 return (None, false);
             };
             let parent = node.parent;
@@ -758,7 +759,14 @@ impl DomTree {
             else {
                 return (false, true, false, false, None);
             };
-            let found_idx = attrs.iter().position(|a| a.qualified_name_eq(name));
+            let found_idx = if !name.as_bytes().contains(&b':') {
+                attrs.iter().position(|a| {
+                    a.name.local.as_str() == name
+                        && a.name.prefix.as_deref().is_none_or(str::is_empty)
+                })
+            } else {
+                attrs.iter().position(|a| a.qualified_name_eq(name))
+            };
             if let Some(idx) = found_idx
                 && attrs[idx].value == value
             {
@@ -788,43 +796,19 @@ impl DomTree {
             || is_ss_elem
             || need_within_check
             || has_match_cache;
-        // Single fused ancestor walk computing both `conn` and `root_info`
-        // (avoids walking the entire chain twice for new attributes inside iframes).
+        // O(1) topology-cached parent-root lookup computing both `conn` and `root_info`
+        // (avoids walking 10+ SVG/iframe ancestors on every `setAttribute` under shared `<g>`).
         let (conn, root_info) = if need_conn || need_root_info {
             let doc = inner.document;
-            let has_shadow = !inner.shadow_roots.is_empty();
-            let nodes = inner.nodes.as_slice();
-            let cap = nodes.len();
-            let mut cur = match parent {
-                Some(p) => p,
-                None if has_shadow => inner.shadow_roots.get(&id).map_or(id, |sr| sr.host),
+            let cur = match parent {
+                Some(p) => super::alloc_pool::root_of_parent_cached(&inner, p),
+                None if !inner.shadow_roots.is_empty() => {
+                    inner.shadow_roots.get(&id).map_or(id, |sr| {
+                        super::alloc_pool::root_of_parent_cached(&inner, sr.host)
+                    })
+                }
                 None => id,
             };
-            if cur != doc && cur != id {
-                let mut steps = 0usize;
-                while steps <= cap {
-                    steps += 1;
-                    if let Some(p) = nodes
-                        .get(cur.index())
-                        .and_then(Option::as_ref)
-                        .and_then(|n| n.parent)
-                    {
-                        cur = p;
-                        if cur == doc {
-                            break;
-                        }
-                        continue;
-                    }
-                    if has_shadow && let Some(sr) = inner.shadow_roots.get(&cur) {
-                        cur = sr.host;
-                        if cur == doc {
-                            break;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-            }
             let c = cur == doc;
             let ri = if need_root_info {
                 if c {
@@ -850,7 +834,8 @@ impl DomTree {
                     && (name.as_bytes()[0] | 0x20) == b'c'
                     && name.eq_ignore_ascii_case("class")));
         let old_for_class = {
-            let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
+            let d = &mut *inner;
+            let Some(Some(node)) = d.nodes.get_mut(id.index()) else {
                 return (false, existed, false, conn, root_info);
             };
             let NodeData::Element { attrs, .. } = &mut node.data else {

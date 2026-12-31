@@ -212,6 +212,30 @@ impl NodeRuleStore {
     }
 
     fn entry_mut(&mut self, slot: usize) -> &mut Vec<(usize, u32)> {
+        self.entry_mut_with_extra(slot, 0)
+    }
+
+    fn reserve_overrides(&mut self, extra_slots: usize) {
+        if extra_slots == 0 {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                *self = Self::Sparse(FxHashMap::with_capacity_and_hasher(
+                    extra_slots,
+                    Default::default(),
+                ));
+            }
+            Self::ShiftedCsr { overrides, .. } => {
+                overrides.reserve(extra_slots);
+            }
+            Self::Sparse(map) => {
+                map.reserve(extra_slots);
+            }
+        }
+    }
+
+    fn entry_mut_with_extra(&mut self, slot: usize, extra: usize) -> &mut Vec<(usize, u32)> {
         if matches!(self, Self::Empty) {
             *self = Self::Sparse(FxHashMap::default());
         }
@@ -225,12 +249,17 @@ impl NodeRuleStore {
                 if slot >= *base {
                     let rel = slot - *base;
                     if rel + 1 < offsets.len() {
-                        return entries[offsets[rel] as usize..offsets[rel + 1] as usize].to_vec();
+                        let slice = &entries[offsets[rel] as usize..offsets[rel + 1] as usize];
+                        let mut v = Vec::with_capacity(slice.len() + extra);
+                        v.extend_from_slice(slice);
+                        return v;
                     }
                 }
-                Vec::new()
+                Vec::with_capacity(extra)
             }),
-            Self::Sparse(map) => map.entry(slot as u32).or_default(),
+            Self::Sparse(map) => map
+                .entry(slot as u32)
+                .or_insert_with(|| Vec::with_capacity(extra)),
             Self::Empty => unreachable!(),
         }
     }
@@ -397,7 +426,8 @@ impl CachedNodeBuckets {
         }
         match opcode {
             1 => {
-                let mut expanded = Vec::with_capacity(arg1.len());
+                let cap: usize = arg1.iter().map(|&ci| compact.group_for(ci).len()).sum();
+                let mut expanded = Vec::with_capacity(cap);
                 for &ci in arg1 {
                     expanded.extend_from_slice(compact.group_for(ci));
                 }
@@ -405,7 +435,11 @@ impl CachedNodeBuckets {
                 self.apply_patch_op(1, &expanded, arg2, &[], rules);
             }
             2..=4 => {
-                let mut expanded = Vec::with_capacity(triples.len());
+                let cap: usize = triples
+                    .iter()
+                    .map(|&(_, ci, _)| compact.group_for(ci).len())
+                    .sum();
+                let mut expanded = Vec::with_capacity(cap);
                 for &(slot, ci, spec) in triples {
                     for &ri in compact.group_for(ci) {
                         expanded.push((slot, ri, spec));
@@ -454,6 +488,19 @@ impl CachedNodeBuckets {
             }
             // 2: AddNormal((slot, ri, spec))
             2 => {
+                if triples.len() >= 32 {
+                    let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
+                    for &(slot, _, _) in triples {
+                        *counts.entry(slot as u32).or_insert(0) += 1;
+                    }
+                    self.node_rules.reserve_overrides(counts.len());
+                    for (&slot_u32, &extra) in &counts {
+                        let v = self
+                            .node_rules
+                            .entry_mut_with_extra(slot_u32 as usize, extra as usize);
+                        v.reserve(extra as usize);
+                    }
+                }
                 for &(slot, ri, spec) in triples {
                     let v = self.node_rules.entry_mut(slot);
                     if v.last().is_some_and(|&(prev, _)| prev >= ri) {
@@ -464,11 +511,14 @@ impl CachedNodeBuckets {
             }
             // 3 / 4: AddPseudoBefore / AddPseudoAfter
             3 | 4 => {
+                if triples.is_empty() {
+                    return;
+                }
+                if self.pseudo_content_rule.is_empty() {
+                    self.pseudo_content_rule = vec![false; rules.len()];
+                }
                 let kind = usize::from(opcode == 4);
                 for &(slot, ri, spec) in triples {
-                    if self.pseudo_content_rule.is_empty() {
-                        self.pseudo_content_rule = vec![false; rules.len()];
-                    }
                     if ri < rules.len() && !self.pseudo_content_rule[ri] {
                         self.pseudo_content_rule[ri] =
                             rule_declares_content_or_counter_memo(&rules[ri]);

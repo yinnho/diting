@@ -98,6 +98,7 @@ pub(crate) fn clear_style_tree(st: &mut StyleTree) {
     st.compact_map = CompactRuleMap::default();
     st.sheet_has_relative_url = false;
     st.tree_has_inline_url = false;
+    st.return_share_cache_to_lru();
     st.share_cache = None;
     st.share_cache_env = None;
     st.canon_hashes.clear();

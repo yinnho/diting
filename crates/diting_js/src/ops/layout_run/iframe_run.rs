@@ -465,10 +465,13 @@ fn iframe_font_hint_key_from(
 
 #[cfg(feature = "screenshot")]
 pub(super) fn iframe_font_hint_key(gs: &JsState, dom: &DomTree, root: NodeId) -> u64 {
-    let ext = gs.ext_sheets.borrow();
-    let ext_fp = sheet_cache::ext_sheets_fingerprint(&ext);
-    drop(ext);
-    let style_text_len = sheet_cache::iframe_style_text_len(dom, root);
+    let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
+    let ext_fp = if has_links {
+        let ext = gs.ext_sheets.borrow();
+        sheet_cache::ext_sheets_fingerprint(&ext)
+    } else {
+        (0, 0, 0)
+    };
     let doc_url = gs.document.url();
     iframe_font_hint_key_from(
         dom.tree_id(),
@@ -490,7 +493,7 @@ fn iframe_resolve_sheet_fast(
 ) -> (u64, u64, super::super::state::ParsedShadowSheet) {
     let tree_id = dom.tree_id();
     let within_ss_epoch = dom.within_stylesheet_epoch();
-    let style_text_len = sheet_cache::iframe_style_text_len(dom, root);
+    let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
     let doc_url = gs.document.url();
     let media_hash = iframe_media_hash(gs);
     let ext_fp = {
@@ -521,7 +524,7 @@ fn iframe_resolve_sheet_fast(
         key.root,
         key.within_ss_epoch,
         key.style_text_len,
-        key.ext_fp,
+        if has_links { key.ext_fp } else { (0, 0, 0) },
         &key.doc_url,
     );
     let css = {
@@ -564,7 +567,7 @@ pub(crate) fn iframe_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree, root: 
     let root = canonical_iframe_root(dom, root);
     let tree_id = dom.tree_id();
     let within_ss_epoch = dom.within_stylesheet_epoch();
-    let style_text_len = sheet_cache::iframe_style_text_len(dom, root);
+    let (style_text_len, _) = sheet_cache::iframe_style_text_meta(dom, root);
     let ext_fp = {
         let ext = gs.ext_sheets.borrow();
         sheet_cache::ext_sheets_fingerprint(&ext)

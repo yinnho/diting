@@ -158,6 +158,13 @@ impl PersistentLayoutSession {
         self.clear_keep_capacity();
     }
 
+    /// Release persisted layout/Taffy/collect state while keeping `StyleTree`
+    /// (`Arc<ComputedStyle>`) warm (used when only font/scrollbar layout inputs
+    /// change and cascaded styles are unaffected).
+    pub fn clear_layout_keep_styles(&mut self) {
+        self.clear_layout_keep_styles_inner();
+    }
+
     pub fn within_root(&self) -> Option<NodeId> {
         self.within_root
     }
@@ -2580,7 +2587,7 @@ mod tests {
             "news-cold",
         );
         assert!(
-            !session.collect_cache.entries.is_empty(),
+            session.collect_cache.has_entries(),
             "SubtreeCollectCache must populate entries even with flattened inlines and pseudos"
         );
         assert!(

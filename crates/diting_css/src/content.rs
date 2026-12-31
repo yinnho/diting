@@ -150,9 +150,17 @@ pub struct PseudoPair {
 /// (None — no box). Unsupported function forms fail closed.
 pub fn parse_content_value(value: &str) -> Option<ContentValue> {
     let v = value.trim();
-    let lower = v.to_ascii_lowercase();
-    if lower == "none" || lower == "normal" || v.is_empty() {
+    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("normal") {
         return None;
+    }
+    let b = v.as_bytes();
+    // Zero-alloc fast path for single quoted string without escapes (e.g. `""`, `" "`, `"•"`).
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+        let q = b[0];
+        let inner = &b[1..b.len() - 1];
+        if !inner.iter().any(|&c| c == q || c == b'\\') {
+            return Some(ContentValue::Str(v[1..v.len() - 1].into()));
+        }
     }
     let parts = parse_content_list(v)?;
     match parts.len() {

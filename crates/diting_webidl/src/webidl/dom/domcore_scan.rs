@@ -10,12 +10,51 @@
 pub(super) mod frag_fast;
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, istr, priv_call, priv_get_bool, priv_get_i32, prop_bool, prop_obj,
+    as_arr, as_obj, istr, priv_call, priv_get_bool, prop_bool, prop_obj,
 };
 use v8::Local;
 
 use super::domcore_node::{nid_val, sr_slot_arr};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
+
+struct SmallStack<T: Copy> {
+    inline: [T; 64],
+    len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy> SmallStack<T> {
+    #[inline(always)]
+    fn with_one(first: T) -> Self {
+        Self {
+            inline: [first; 64],
+            len: 1,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, v: T) {
+        if self.len < 64 {
+            self.inline[self.len] = v;
+            self.len += 1;
+        } else {
+            self.overflow.push(v);
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(v) = self.overflow.pop() {
+            Some(v)
+        } else if self.len > 0 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            None
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn ce_ever_fast(
@@ -40,9 +79,9 @@ pub(crate) fn ce_ever_fast(
 #[inline]
 pub(super) fn has_iframe_docs_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
 ) -> bool {
-    priv_get_i32(scope, global, b"diting#g:iframeDocCount").unwrap_or(0) > 0
+    crate::dom_wrapper::has_child_iframes(scope)
 }
 
 #[inline]
@@ -167,8 +206,7 @@ fn subtree_frame_and_ce_flags(
             check_el(&root_node.data, &mut has_frame, &mut has_ce);
             return Some((has_frame, has_ce));
         }
-        let mut stack = Vec::with_capacity(16);
-        stack.push(root);
+        let mut stack = SmallStack::with_one(root);
         let mut steps = 0usize;
         while let Some(id) = stack.pop() {
             steps += 1;
@@ -822,8 +860,7 @@ fn subtree_has_frame_or_ce_by_nid(scope: &mut v8::PinScope<'_, '_>, nid: i32) ->
             check_el(&root_node.data, &mut hf, &mut hc);
             return (hf, hc);
         }
-        let mut stack = Vec::with_capacity(16);
-        stack.push(root);
+        let mut stack = SmallStack::with_one(root);
         let mut steps = 0usize;
         while let Some(id) = stack.pop() {
             steps += 1;
@@ -865,6 +902,142 @@ pub(crate) enum IframeInsertClass {
     NeedsFullScan,
 }
 
+#[inline(always)]
+fn is_iframe_special_tag(loc: &str) -> bool {
+    (4..=6).contains(&loc.len())
+        && (loc.eq_ignore_ascii_case("iframe")
+            || loc.eq_ignore_ascii_case("frame")
+            || loc.eq_ignore_ascii_case("script")
+            || loc.eq_ignore_ascii_case("link")
+            || loc.eq_ignore_ascii_case("style")
+            || loc.eq_ignore_ascii_case("object")
+            || loc.eq_ignore_ascii_case("embed"))
+}
+
+/// Zero-allocation single-pass classification for non-connected single-node
+/// inserts inside iframes, optionally also reporting whether the light
+/// non-`<template>` subtree contains any HTML Document named-item candidate
+/// (`<embed|form|iframe|img|object>` with non-empty `name`/`id`).
+///
+/// Using an inline 64-slot stack avoids `mi_malloc_aligned` on virtually all
+/// DOM subtrees and fuses `classify_iframe_insert` + `subtree_has_doc_named_candidate`
+/// into one `DomReadView` walk.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn classify_iframe_insert_and_named_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cnid: i32,
+    cbrand: i32,
+    check_named: bool,
+) -> (IframeInsertClass, bool) {
+    if cnid < 0 {
+        return (IframeInsertClass::NeedsFullScan, check_named);
+    }
+    if (cbrand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+    {
+        return (IframeInsertClass::Plain, false);
+    }
+    let check_frames = crate::dom_wrapper::has_child_iframes(scope);
+    let check_ce = ce_ever_fast(scope, global);
+    if !check_frames && !check_ce && !check_named {
+        return (IframeInsertClass::Plain, false);
+    }
+    let check_is = check_ce && super::custom_elements_core::ce_extends_ever(scope, global);
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let has_shadow = rv.has_shadow_roots();
+        let root = diting_dom::NodeId::new(cnid as u32);
+        let Some(rn) = rv.get(root) else {
+            return (IframeInsertClass::Plain, false);
+        };
+        let mut saw_ce = false;
+        let mut saw_named = false;
+        let check_node = |node: &diting_dom::tree::Node,
+                          in_light_non_tpl: bool,
+                          saw_ce: &mut bool,
+                          saw_named: &mut bool|
+         -> (bool, bool) {
+            let mut is_html_tpl = false;
+            if let diting_dom::NodeData::Element { name, attrs, .. } = &node.data {
+                let loc = name.local.as_str();
+                if check_frames && is_iframe_special_tag(loc) {
+                    return (true, false);
+                }
+                if check_ce
+                    && (loc.as_bytes().contains(&b'-')
+                        || (check_is && attrs.iter().any(|a| a.name.local.as_str() == "is")))
+                {
+                    *saw_ce = true;
+                }
+                if in_light_non_tpl {
+                    if check_named
+                        && !*saw_named
+                        && super::named_access::dom_node_is_doc_named_candidate(node, false)
+                            .is_some()
+                    {
+                        *saw_named = true;
+                    }
+                    if loc == "template" && name.ns == diting_dom::diting_html5ever::ns!(html) {
+                        is_html_tpl = true;
+                    }
+                }
+            }
+            (false, is_html_tpl)
+        };
+        if rn.first_child.is_none() && !(has_shadow && rv.shadow_root(root).is_some()) {
+            let (needs_full, _) = check_node(rn, check_named, &mut saw_ce, &mut saw_named);
+            if needs_full {
+                return (IframeInsertClass::NeedsFullScan, check_named);
+            }
+            return (
+                if saw_ce {
+                    IframeInsertClass::CeOnly
+                } else {
+                    IframeInsertClass::Plain
+                },
+                saw_named,
+            );
+        }
+        let cap = rv.node_slot_count().min(65_536);
+        let mut stack = SmallStack::with_one((root, check_named));
+        let mut steps = 0usize;
+        while let Some((id, in_light_non_tpl)) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                return (IframeInsertClass::NeedsFullScan, check_named);
+            }
+            if let Some(node) = rv.get(id) {
+                let (needs_full, is_html_tpl) =
+                    check_node(node, in_light_non_tpl, &mut saw_ce, &mut saw_named);
+                if needs_full {
+                    return (IframeInsertClass::NeedsFullScan, check_named);
+                }
+                let child_in_light = in_light_non_tpl && !is_html_tpl;
+                let mut ch = node.first_child;
+                while let Some(cid) = ch {
+                    if cid == id {
+                        break;
+                    }
+                    stack.push((cid, child_in_light));
+                    ch = rv.get(cid).and_then(|n| n.next_sibling);
+                }
+            }
+            if has_shadow && let Some(sr) = rv.shadow_root(id) {
+                stack.push((sr, false));
+            }
+        }
+        (
+            if saw_ce {
+                IframeInsertClass::CeOnly
+            } else {
+                IframeInsertClass::Plain
+            },
+            saw_named,
+        )
+    })
+    .unwrap_or((IframeInsertClass::NeedsFullScan, check_named))
+}
+
 /// Fast pure-Rust classification for non-connected single-node inserts inside
 /// iframes (`finish_single_insert_native`), traversing light children and
 /// shadow roots in a single `DomReadView` pass so plain and CE-only subtrees
@@ -880,93 +1053,7 @@ pub(crate) fn classify_iframe_insert(
     else {
         return IframeInsertClass::NeedsFullScan;
     };
-    if cnid < 0 {
-        return IframeInsertClass::NeedsFullScan;
-    }
-    let check_frames = has_iframe_docs_fast(scope, global);
-    let check_ce = ce_ever_fast(scope, global);
-    if !check_frames && !check_ce {
-        return IframeInsertClass::Plain;
-    }
-    if (cbrand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
-    {
-        return IframeInsertClass::Plain;
-    }
-    let check_is = check_ce && super::custom_elements_core::ce_extends_ever(scope, global);
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        let rv = h.0.read_view();
-        let has_shadow = rv.has_shadow_roots();
-        let root = diting_dom::NodeId::new(cnid as u32);
-        let Some(rn) = rv.get(root) else {
-            return IframeInsertClass::Plain;
-        };
-        let mut saw_ce = false;
-        let check_node = |node: &diting_dom::tree::Node, saw_ce: &mut bool| -> bool {
-            if let diting_dom::NodeData::Element { name, attrs, .. } = &node.data {
-                let loc = name.local.as_str();
-                if check_frames
-                    && (loc.eq_ignore_ascii_case("iframe")
-                        || loc.eq_ignore_ascii_case("frame")
-                        || loc.eq_ignore_ascii_case("script")
-                        || loc.eq_ignore_ascii_case("link")
-                        || loc.eq_ignore_ascii_case("style")
-                        || loc.eq_ignore_ascii_case("object")
-                        || loc.eq_ignore_ascii_case("embed"))
-                {
-                    return true;
-                }
-                if check_ce
-                    && (loc.contains('-')
-                        || (check_is && attrs.iter().any(|a| a.name.local.as_str() == "is")))
-                {
-                    *saw_ce = true;
-                }
-            }
-            false
-        };
-        if rn.first_child.is_none() && !(has_shadow && rv.shadow_root(root).is_some()) {
-            if check_node(rn, &mut saw_ce) {
-                return IframeInsertClass::NeedsFullScan;
-            }
-            return if saw_ce {
-                IframeInsertClass::CeOnly
-            } else {
-                IframeInsertClass::Plain
-            };
-        }
-        let cap = rv.node_slot_count().min(65_536);
-        let mut stack = Vec::with_capacity(16);
-        stack.push(root);
-        let mut steps = 0usize;
-        while let Some(id) = stack.pop() {
-            steps += 1;
-            if steps > cap {
-                return IframeInsertClass::NeedsFullScan;
-            }
-            if let Some(node) = rv.get(id) {
-                if check_node(node, &mut saw_ce) {
-                    return IframeInsertClass::NeedsFullScan;
-                }
-                let mut ch = node.first_child;
-                while let Some(cid) = ch {
-                    if cid == id {
-                        break;
-                    }
-                    stack.push(cid);
-                    ch = rv.get(cid).and_then(|n| n.next_sibling);
-                }
-            }
-            if has_shadow && let Some(sr) = rv.shadow_root(id) {
-                stack.push(sr);
-            }
-        }
-        if saw_ce {
-            IframeInsertClass::CeOnly
-        } else {
-            IframeInsertClass::Plain
-        }
-    })
-    .unwrap_or(IframeInsertClass::NeedsFullScan)
+    classify_iframe_insert_and_named_nid(scope, global, cnid, cbrand, false).0
 }
 
 /// True iff at least one live `Range` is registered in `sr_arr[6]`.

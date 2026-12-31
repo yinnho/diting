@@ -2,7 +2,8 @@
 //! `SVGTransform`, `SVGPreserveAspectRatio`).
 
 use crate::webidl::core::v8_util::{
-    as_obj, istr, priv_install_fn0, prop_bool, prop_obj, prop_to_str, webidl_cb,
+    as_obj, istr, priv_get_fn, priv_install_fn0, priv_set, prop_bool, prop_obj, prop_to_str,
+    webidl_cb,
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyDescriptor};
 
@@ -26,7 +27,85 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_svg_xf_set_skew_x, cb_svg_xf_set_skew_y, cb_svg_par_dispatch,
 );
 
-// ---------- SVGPoint --------------------------------------------------------
+// ---------- SVGPoint (4-internal-field fast standalone storage) --------------
+
+const SVG_PT_FIELD_COUNT: usize = 4; // == safe_non_packed_field_count(4)
+const SVG_PT_MAGIC_RW: i32 = 0x1556_4750;
+const SVG_PT_MAGIC_RO: i32 = 0x1556_4751;
+const PRIV_SVG_PT_ALLOC: &[u8] = b"diting#g:svgPtAlloc";
+
+const SVG_MAT_FIELD_COUNT: usize = 9; // == safe_non_packed_field_count(7)
+const SVG_MAT_MAGIC: i32 = 0x1556_474D;
+const PRIV_SVG_MAT_ALLOC: &[u8] = b"diting#g:svgMatAlloc";
+
+fn get_or_build_svg_alloc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    priv_key: &[u8],
+    iface: &'static str,
+    requested_fields: usize,
+) -> Option<Local<'s, v8::Function>> {
+    if let Some(f) = priv_get_fn(scope, global, priv_key) {
+        return Some(f);
+    }
+    let (_, proto) = svg_proto(scope, global, iface)?;
+    let safe_fields = crate::webidl::core::install::safe_non_packed_field_count(requested_fields);
+    let tmpl =
+        v8::FunctionTemplate::builder_raw(crate::webidl::core::v8_util::cb_noop).build(scope);
+    let cn = istr(scope, iface.as_bytes());
+    tmpl.set_class_name(cn);
+    tmpl.instance_template(scope)
+        .set_internal_field_count(safe_fields);
+    let f = tmpl.get_function(scope)?;
+    let pk = istr(scope, b"prototype");
+    let _ = f.set(scope, pk.into(), proto.into());
+    priv_set(scope, global, priv_key, f.into());
+    Some(f)
+}
+
+#[inline]
+fn mk_svg_point_xy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+    ro: bool,
+) -> Local<'s, v8::Object> {
+    if let Some(alloc_fn) = get_or_build_svg_alloc(scope, global, PRIV_SVG_PT_ALLOC, "SVGPoint", 4)
+        && let Some(o) = alloc_fn.new_instance(scope, &[])
+    {
+        let o_ref: &v8::Object = &o;
+        let tag = v8::Integer::new(scope, if ro { SVG_PT_MAGIC_RO } else { SVG_PT_MAGIC_RW });
+        let xv = v8::Number::new(scope, x);
+        let yv = v8::Number::new(scope, y);
+        o_ref.set_internal_field(0, tag.into());
+        o_ref.set_internal_field(1, xv.into());
+        o_ref.set_internal_field(2, yv.into());
+        return o;
+    }
+    let o = new_with_proto(scope, global, "SVGPoint");
+    let bag = svg_bag_ensure(scope, global, o.into());
+    let d = v8::Object::new(scope);
+    set_num(scope, d, "x", x);
+    set_num(scope, d, "y", y);
+    set_prop(scope, bag, "ps", d.into());
+    if ro {
+        set_bool(scope, bag, "ro", true);
+    }
+    o
+}
+
+#[inline(always)]
+fn fast_pt_tag(scope: &mut v8::PinScope<'_, '_>, o_ref: &v8::Object) -> i32 {
+    if o_ref.internal_field_count() != SVG_PT_FIELD_COUNT {
+        return 0;
+    }
+    o_ref
+        .get_internal_field(scope, 0)
+        .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+}
 
 pub(crate) fn mk_svg_point<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -34,14 +113,11 @@ pub(crate) fn mk_svg_point<'s>(
     store: Option<Local<'_, v8::Object>>,
     ro: bool,
 ) -> Local<'s, v8::Object> {
+    let Some(ps) = store else {
+        return mk_svg_point_xy(scope, global, 0.0, 0.0, ro);
+    };
     let o = new_with_proto(scope, global, "SVGPoint");
     let bag = svg_bag_ensure(scope, global, o.into());
-    let ps = store.unwrap_or_else(|| {
-        let d = v8::Object::new(scope);
-        set_num(scope, d, "x", 0.0);
-        set_num(scope, d, "y", 0.0);
-        d
-    });
     set_prop(scope, bag, "ps", ps.into());
     if ro {
         set_bool(scope, bag, "ro", true);
@@ -54,6 +130,33 @@ pub(crate) fn svg_point_store<'s>(
     global: Local<'_, v8::Object>,
     pt: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
+    if let Some(o) = as_obj(pt) {
+        let o_ref: &v8::Object = &o;
+        let tag = fast_pt_tag(scope, o_ref);
+        if tag == SVG_PT_MAGIC_RW || tag == SVG_PT_MAGIC_RO {
+            let x = o_ref
+                .get_internal_field(scope, 1)
+                .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let y = o_ref
+                .get_internal_field(scope, 2)
+                .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let d = v8::Object::new(scope);
+            set_num(scope, d, "x", x);
+            set_num(scope, d, "y", y);
+            let bag = svg_bag_ensure(scope, global, pt);
+            set_prop(scope, bag, "ps", d.into());
+            if tag == SVG_PT_MAGIC_RO {
+                set_bool(scope, bag, "ro", true);
+            }
+            let zero = v8::Integer::new(scope, 0);
+            o_ref.set_internal_field(0, zero.into());
+            return Some(d);
+        }
+    }
     if let Some(bag) = svg_bag_get(scope, global, pt)
         && let Some(ps) = prop_obj(scope, bag, "ps")
     {
@@ -64,13 +167,51 @@ pub(crate) fn svg_point_store<'s>(
         .and_then(as_obj)
 }
 
+#[inline]
 fn pt_set_coord(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     args: &FunctionCallbackArguments<'_>,
+    field_idx: usize,
     key: &str,
 ) {
-    let this_v: Local<v8::Value> = args.this().into();
+    let this_obj = args.this();
+    let this_ref: &v8::Object = &this_obj;
+    let tag = fast_pt_tag(scope, this_ref);
+    if tag == SVG_PT_MAGIC_RW {
+        let arg0 = args.get(0);
+        let num = match Local::<v8::Number>::try_from(arg0) {
+            Ok(n) => n,
+            Err(_) => {
+                let Some(n) = arg0.to_number(scope) else {
+                    return;
+                };
+                n
+            }
+        };
+        this_ref.set_internal_field(field_idx, num.into());
+        return;
+    }
+    if tag == SVG_PT_MAGIC_RO {
+        svg_throw_dom(
+            scope,
+            &format!("Failed to set the '{key}' property on 'SVGPoint': This object is read-only."),
+            "NoModificationAllowedError",
+        );
+        return;
+    }
+    pt_set_coord_slow(scope, this_obj, args.get(0), key);
+}
+
+#[cold]
+#[inline(never)]
+fn pt_set_coord_slow(
+    scope: &mut v8::PinScope<'_, '_>,
+    this_obj: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+    key: &str,
+) {
+    let global = scope.get_current_context().global(scope);
+    let this_v: Local<v8::Value> = this_obj.into();
     let ro = svg_bag_get(scope, global, this_v)
         .and_then(|b| get_prop(scope, b, "ro"))
         .map(|v| v.boolean_value(scope))
@@ -86,44 +227,108 @@ fn pt_set_coord(
     let Some(ps) = svg_point_store(scope, global, this_v) else {
         return;
     };
-    let Some(nv) = args.get(0).number_value(scope) else {
+    let Some(nv) = val.number_value(scope) else {
         return;
     };
     set_num(scope, ps, key, nv);
     pl_item_flush(scope, global, ps);
 }
 
-webidl_cb!(fn cb_svg_pt_x_get(scope, global, args, mut rv) {
-    let x = svg_point_store(scope, global, args.this().into())
-        .and_then(|ps| get_num(scope, ps, "x"))
+#[inline]
+fn pt_get_coord<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this_obj: Local<'_, v8::Object>,
+    field_idx: usize,
+    key: &str,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    let this_ref: &v8::Object = &this_obj;
+    let tag = fast_pt_tag(scope, this_ref);
+    if tag == SVG_PT_MAGIC_RW || tag == SVG_PT_MAGIC_RO {
+        if let Some(d) = this_ref.get_internal_field(scope, field_idx)
+            && let Ok(v) = Local::<v8::Value>::try_from(d)
+        {
+            rv.set(v);
+            return;
+        }
+        rv.set_double(0.0);
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let c = svg_point_store(scope, global, this_obj.into())
+        .and_then(|ps| get_num(scope, ps, key))
         .unwrap_or(0.0);
-    rv.set_double(x);
+    rv.set_double(c);
+}
+
+webidl_cb!(fn cb_svg_pt_x_get(scope, args, mut rv) {
+    pt_get_coord(scope, args.this(), 1, "x", &mut rv);
 });
 
-webidl_cb!(fn cb_svg_pt_x_set(scope, global, args) {
-    pt_set_coord(scope, global, &args, "x");
+webidl_cb!(fn cb_svg_pt_x_set(scope, args) {
+    pt_set_coord(scope, &args, 1, "x");
 });
 
-webidl_cb!(fn cb_svg_pt_y_get(scope, global, args, mut rv) {
-    let y = svg_point_store(scope, global, args.this().into())
-        .and_then(|ps| get_num(scope, ps, "y"))
-        .unwrap_or(0.0);
-    rv.set_double(y);
+webidl_cb!(fn cb_svg_pt_y_get(scope, args, mut rv) {
+    pt_get_coord(scope, args.this(), 2, "y", &mut rv);
 });
 
-webidl_cb!(fn cb_svg_pt_y_set(scope, global, args) {
-    pt_set_coord(scope, global, &args, "y");
+webidl_cb!(fn cb_svg_pt_y_set(scope, args) {
+    pt_set_coord(scope, &args, 2, "y");
 });
+
+#[inline]
+fn read_fast_svg_matrix(scope: &mut v8::PinScope<'_, '_>, o_ref: &v8::Object) -> Option<[f64; 6]> {
+    if o_ref.internal_field_count() != SVG_MAT_FIELD_COUNT {
+        return None;
+    }
+    let tag = o_ref
+        .get_internal_field(scope, 0)
+        .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+        .and_then(|v| v.int32_value(scope))?;
+    if tag != SVG_MAT_MAGIC {
+        return None;
+    }
+    let mut out = IDENT_M;
+    for (i, slot) in out.iter_mut().enumerate() {
+        if let Some(v) = o_ref
+            .get_internal_field(scope, 1 + i)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(|v| v.number_value(scope))
+        {
+            *slot = if v == 0.0 { 0.0 } else { v };
+        }
+    }
+    Some(out)
+}
 
 webidl_cb!(fn cb_svg_pt_matrix_transform(scope, global, args, mut rv) {
-    let (x, y) = svg_point_store(scope, global, args.this().into())
-        .map(|ps| {
-            (
-                get_num(scope, ps, "x").unwrap_or(0.0),
-                get_num(scope, ps, "y").unwrap_or(0.0),
-            )
-        })
-        .unwrap_or((0.0, 0.0));
+    let this_obj = args.this();
+    let this_ref: &v8::Object = &this_obj;
+    let tag = fast_pt_tag(scope, this_ref);
+    let (x, y) = if tag == SVG_PT_MAGIC_RW || tag == SVG_PT_MAGIC_RO {
+        (
+            this_ref
+                .get_internal_field(scope, 1)
+                .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0),
+            this_ref
+                .get_internal_field(scope, 2)
+                .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0),
+        )
+    } else {
+        svg_point_store(scope, global, this_obj.into())
+            .map(|ps| {
+                (
+                    get_num(scope, ps, "x").unwrap_or(0.0),
+                    get_num(scope, ps, "y").unwrap_or(0.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0))
+    };
     let arg0 = args.get(0);
     let m_obj = if arg0.is_null_or_undefined() {
         None
@@ -136,42 +341,46 @@ webidl_cb!(fn cb_svg_pt_matrix_transform(scope, global, args, mut rv) {
         );
         return;
     };
-    let read_comp = |sc: &mut v8::PinScope<'_, '_>, k: &str, default: f64| -> Option<f64> {
-        let Some(mo) = m_obj else {
-            return Some(default);
+    let [ma, mb, mc, md, me, mf] = if let Some(mo) = m_obj
+        && let Some(m6) = read_fast_svg_matrix(scope, &mo)
+    {
+        m6
+    } else {
+        let read_comp = |sc: &mut v8::PinScope<'_, '_>, k: &str, default: f64| -> Option<f64> {
+            let Some(mo) = m_obj else {
+                return Some(default);
+            };
+            let key = v8_str(sc, k);
+            let pv = mo.get(sc, key.into())?;
+            if pv.is_undefined() {
+                return Some(default);
+            }
+            let v = pv.number_value(sc)?;
+            Some(if v == 0.0 { 0.0 } else { v })
         };
-        let key = v8_str(sc, k);
-        let pv = mo.get(sc, key.into())?;
-        if pv.is_undefined() {
-            return Some(default);
-        }
-        let v = pv.number_value(sc)?;
-        Some(if v == 0.0 { 0.0 } else { v })
-    };
-    let Some(ma) = read_comp(scope, "a", 1.0) else {
-        return;
-    };
-    let Some(mb) = read_comp(scope, "b", 0.0) else {
-        return;
-    };
-    let Some(mc) = read_comp(scope, "c", 0.0) else {
-        return;
-    };
-    let Some(md) = read_comp(scope, "d", 1.0) else {
-        return;
-    };
-    let Some(me) = read_comp(scope, "e", 0.0) else {
-        return;
-    };
-    let Some(mf) = read_comp(scope, "f", 0.0) else {
-        return;
+        let Some(ma) = read_comp(scope, "a", 1.0) else {
+            return;
+        };
+        let Some(mb) = read_comp(scope, "b", 0.0) else {
+            return;
+        };
+        let Some(mc) = read_comp(scope, "c", 0.0) else {
+            return;
+        };
+        let Some(md) = read_comp(scope, "d", 1.0) else {
+            return;
+        };
+        let Some(me) = read_comp(scope, "e", 0.0) else {
+            return;
+        };
+        let Some(mf) = read_comp(scope, "f", 0.0) else {
+            return;
+        };
+        [ma, mb, mc, md, me, mf]
     };
     let nx = ma * x + mc * y + me;
     let ny = mb * x + md * y + mf;
-    let st = v8::Object::new(scope);
-    set_num(scope, st, "x", nx);
-    set_num(scope, st, "y", ny);
-    rv.set(mk_svg_point(scope, global, Some(st), false).into());
+    rv.set(mk_svg_point_xy(scope, global, nx, ny, false).into());
 });
 
 webidl_cb!(fn cb_mk_svg_point(scope, global, args, mut rv) {
@@ -180,7 +389,7 @@ webidl_cb!(fn cb_mk_svg_point(scope, global, args, mut rv) {
     rv.set(mk_svg_point(scope, global, st, ro).into());
 });
 
-// ---------- SVGMatrix -------------------------------------------------------
+// ---------- SVGMatrix (9-internal-field fast storage) -----------------------
 
 const MAT_KEYS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
 const IDENT_M: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -190,6 +399,19 @@ pub(crate) fn mk_svg_matrix<'s>(
     global: Local<'_, v8::Object>,
     m: [f64; 6],
 ) -> Local<'s, v8::Object> {
+    if let Some(alloc_fn) =
+        get_or_build_svg_alloc(scope, global, PRIV_SVG_MAT_ALLOC, "SVGMatrix", 7)
+        && let Some(o) = alloc_fn.new_instance(scope, &[])
+    {
+        let o_ref: &v8::Object = &o;
+        let tag = v8::Integer::new(scope, SVG_MAT_MAGIC);
+        o_ref.set_internal_field(0, tag.into());
+        for (i, &v) in m.iter().enumerate() {
+            let nv = v8::Number::new(scope, v);
+            o_ref.set_internal_field(1 + i, nv.into());
+        }
+        return o;
+    }
     let o = new_with_proto(scope, global, "SVGMatrix");
     let bag = svg_bag_ensure(scope, global, o.into());
     for (i, k) in MAT_KEYS.iter().enumerate() {
@@ -203,6 +425,11 @@ pub(crate) fn read_svg_matrix(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> [f64; 6] {
+    if let Some(o) = as_obj(val)
+        && let Some(m6) = read_fast_svg_matrix(scope, &o)
+    {
+        return m6;
+    }
     if let Some(bag) = svg_bag_get(scope, global, val)
         && get_prop(scope, bag, "a").is_some_and(|v| !v.is_undefined())
     {
@@ -233,17 +460,48 @@ fn num_or_zero(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> Opt
 
 webidl_cb!(fn cb_svg_mat_comp_get(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let this_obj = args.this();
+    let this_ref: &v8::Object = &this_obj;
+    if this_ref.internal_field_count() == SVG_MAT_FIELD_COUNT
+        && this_ref
+            .get_internal_field(scope, 0)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(|v| v.int32_value(scope))
+            == Some(SVG_MAT_MAGIC)
+        && let Some(d) = this_ref.get_internal_field(scope, 1 + idx)
+        && let Ok(v) = Local::<v8::Value>::try_from(d)
+    {
+        rv.set(v);
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    let m = read_svg_matrix(scope, global, args.this().into());
+    let m = read_svg_matrix(scope, global, this_obj.into());
     rv.set_double(m[idx]);
 });
 
 webidl_cb!(fn cb_svg_mat_comp_set(scope, args) -> Option<()> {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let this_obj = args.this();
+    let this_ref: &v8::Object = &this_obj;
+    if this_ref.internal_field_count() == SVG_MAT_FIELD_COUNT
+        && this_ref
+            .get_internal_field(scope, 0)
+            .and_then(|d| Local::<v8::Value>::try_from(d).ok())
+            .and_then(|v| v.int32_value(scope))
+            == Some(SVG_MAT_MAGIC)
+    {
+        let arg0 = args.get(0);
+        let num = match Local::<v8::Number>::try_from(arg0) {
+            Ok(n) => n,
+            Err(_) => arg0.to_number(scope)?,
+        };
+        this_ref.set_internal_field(1 + idx, num.into());
+        return None;
+    }
     let nv = args.get(0).number_value(scope)?;
     let global = scope.get_current_context().global(scope);
-    let cur = read_svg_matrix(scope, global, args.this().into());
-    let bag = svg_bag_ensure(scope, global, args.this().into());
+    let cur = read_svg_matrix(scope, global, this_obj.into());
+    let bag = svg_bag_ensure(scope, global, this_obj.into());
     for (i, k) in MAT_KEYS.iter().enumerate() {
         set_num(scope, bag, k, if i == idx { nv } else { cur[i] });
     }
@@ -962,4 +1220,90 @@ pub(crate) fn install_svg_point_illegal_ctor(
     gdesc.set_enumerable(false);
     gdesc.set_configurable(true);
     let _ = global.define_property(scope, gk, &gdesc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn wave20b_svg_point_and_matrix_fast_fields_and_store_migration() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::install_core_bootstrap(scope, global);
+            let setup = v8_str(
+                scope,
+                "if (typeof DOMException === 'undefined') { globalThis.DOMException = function DOMException(m, n) { this.message = m; this.name = n; }; } function SVGPoint() {} function SVGMatrix() {} function SVGRect() {} function SVGTransform() {} function SVGPreserveAspectRatio() {}",
+            );
+            v8::Script::compile(scope, setup, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            install_svg_geom(scope, global);
+            // 1. Standalone SVGPoint uses 4-internal-field fast path.
+            let pt = mk_svg_point(scope, global, None, false);
+            assert_eq!(pt.internal_field_count(), SVG_PT_FIELD_COUNT);
+            assert_eq!(fast_pt_tag(scope, &pt), SVG_PT_MAGIC_RW);
+            let k_pt = v8_str(scope, "__pt");
+            let _ = global.set(scope, k_pt.into(), pt.into());
+
+            // 2. Standalone SVGMatrix uses 9-internal-field fast path.
+            let mat = mk_svg_matrix(scope, global, [2.0, 0.0, 0.0, 3.0, 10.0, 20.0]);
+            assert_eq!(mat.internal_field_count(), SVG_MAT_FIELD_COUNT);
+            assert_eq!(
+                read_svg_matrix(scope, global, mat.into()),
+                [2.0, 0.0, 0.0, 3.0, 10.0, 20.0]
+            );
+            let k_mat = v8_str(scope, "__mat");
+            let _ = global.set(scope, k_mat.into(), mat.into());
+
+            // 3. Read-only SVGPoint throws NoModificationAllowedError on set.
+            let ro_pt = mk_svg_point_xy(scope, global, 7.0, 9.0, true);
+            assert_eq!(fast_pt_tag(scope, &ro_pt), SVG_PT_MAGIC_RO);
+            let k_ro = v8_str(scope, "__roPt");
+            let _ = global.set(scope, k_ro.into(), ro_pt.into());
+
+            let code = v8_str(
+                scope,
+                r#"(function() {
+                    __pt.x = 5;
+                    __pt.y = "6";
+                    const tp = __pt.matrixTransform(__mat);
+                    const tpPlain = __pt.matrixTransform({ a: 1, b: 0, c: 0, d: 1, e: 3, f: -2 });
+                    __mat.e = 100;
+                    const inv = __mat.inverse();
+                    let roErr = "";
+                    try { __roPt.x = 1; } catch (e) { roErr = e.name; }
+                    return [
+                        __pt instanceof SVGPoint,
+                        __mat instanceof SVGMatrix,
+                        __pt.x, __pt.y,
+                        tp.x, tp.y,
+                        tpPlain.x, tpPlain.y,
+                        __mat.e, inv.a, inv.e,
+                        __roPt.x, __roPt.y, roErr
+                    ].join("|");
+                })()"#,
+            );
+            let script = v8::Script::compile(scope, code, None).unwrap();
+            let res = script.run(scope).unwrap().to_rust_string_lossy(scope);
+            assert_eq!(
+                res,
+                "true|true|5|6|20|38|8|4|100|0.5|-50|7|9|NoModificationAllowedError"
+            );
+
+            // 4. Transparent migration when passed into `svg_point_store` (SVGPointList).
+            let store = svg_point_store(scope, global, pt.into()).expect("migrated store");
+            assert_eq!(fast_pt_tag(scope, &pt), 0, "magic tag cleared on migration");
+            assert_eq!(get_num(scope, store, "x"), Some(5.0));
+            assert_eq!(get_num(scope, store, "y"), Some(6.0));
+            let code2 = v8_str(scope, "(__pt.x = 42, __pt.x + ':' + __pt.y)");
+            let script2 = v8::Script::compile(scope, code2, None).unwrap();
+            let res2 = script2.run(scope).unwrap().to_rust_string_lossy(scope);
+            assert_eq!(res2, "42:6");
+            assert_eq!(get_num(scope, store, "x"), Some(42.0));
+        });
+    }
 }

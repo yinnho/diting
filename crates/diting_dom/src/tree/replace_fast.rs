@@ -928,6 +928,7 @@ impl DomTree {
         }
 
         // 4. Update counters, dirty bits, incremental match stamps, and epochs once.
+        inner.fast_aux.bump_link_topo();
         dirty_bits::mark_dirty_inner(
             &mut inner,
             parent_id,

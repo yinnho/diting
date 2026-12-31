@@ -261,7 +261,21 @@ fn collect_direct_roots_and_stats_view(
     let cap = view.node_slot_count().min(200_000);
     let mut det_roots = Vec::with_capacity(est_children.min(cap));
     let walk_descendants = need_inline || need_ss || need_id;
-    let has_shadow = walk_descendants && view.has_shadow_roots();
+    let mut top = Some(first_child);
+    if !walk_descendants {
+        let nodes = view.raw_nodes_slice();
+        while let Some(root) = top {
+            if det_roots.len() >= cap {
+                break;
+            }
+            det_roots.push(root.raw() as i32);
+            top = nodes
+                .get(root.index())
+                .and_then(|o| o.as_ref()?.next_sibling);
+        }
+        return (det_roots, Some((0, 0, true)));
+    }
+    let has_shadow = view.has_shadow_roots();
     let shadow_single = if has_shadow {
         view.shadow_host_single()
     } else {
@@ -275,10 +289,8 @@ fn collect_direct_roots_and_stats_view(
     let mut old_has_id = false;
     let mut touched_shadow = false;
     let mut truncated = false;
-    let mut done_stats = !walk_descendants;
+    let mut done_stats = false;
     let mut steps = 0usize;
-
-    let mut top = Some(first_child);
     if !need_inline && !need_id && !has_shadow && need_ss {
         // Ultra-tight hot path for detached/iframe `innerHTML` (e.g. TodoMVC-jQuery):
         // never touches `attrs` or shadow tables; skips leaf Text/Comment nodes
@@ -507,21 +519,10 @@ pub(crate) fn set_inner_html_impl(
     collect_detached_nids: bool,
 ) -> DomHtmlWrite {
     let is_contextual = contextual_ctx.is_some();
-    let (dom_has_inline, dom_has_ss, can_skip_old_id) = if !collect_detached_nids {
-        dom.inner_html_old_scan_hints()
-    } else {
-        (true, true, false)
-    };
-    let tree_id = dom.tree_id();
-    let skip_detached_ss_scan = !collect_detached_nids
-        && core.no_ss_target_matches(
-            tree_id,
-            target,
-            dom.within_stylesheet_epoch(),
-            dom.stylesheet_epoch(),
-        )
-        && !dom.subtree_has_shadow_roots(target);
     let (
+        tree_id,
+        is_xml,
+        skip_detached_ss_scan,
         target_connected,
         is_html_elem,
         is_style_elem,
@@ -532,6 +533,23 @@ pub(crate) fn set_inner_html_impl(
         old_style_summary,
     ) = {
         let view = dom.read_view();
+        let (
+            raw_has_inline,
+            raw_has_ss,
+            raw_can_skip_old_id,
+            tree_id,
+            within_ss_ep,
+            main_ss_ep,
+            is_xml,
+        ) = view.inner_html_scan_meta();
+        let (dom_has_inline, dom_has_ss, can_skip_old_id) = if !collect_detached_nids {
+            (raw_has_inline, raw_has_ss, raw_can_skip_old_id)
+        } else {
+            (true, true, false)
+        };
+        let skip_detached_ss_scan = !collect_detached_nids
+            && core.no_ss_target_matches(tree_id, target, within_ss_ep, main_ss_ep)
+            && !view.subtree_has_shadow_roots(target);
         let target_connected = view.is_connected(target);
         let has_shadow_before = view.has_shadow_roots();
         let target_node = view.get(target);
@@ -574,6 +592,9 @@ pub(crate) fn set_inner_html_impl(
                     stop_on_first_ss,
                 );
                 (
+                    tree_id,
+                    is_xml,
+                    skip_detached_ss_scan,
                     target_connected,
                     is_html_elem,
                     is_style_elem,
@@ -603,6 +624,9 @@ pub(crate) fn set_inner_html_impl(
                     target_connected,
                 );
                 (
+                    tree_id,
+                    is_xml,
+                    skip_detached_ss_scan,
                     target_connected,
                     is_html_elem,
                     is_style_elem,
@@ -615,6 +639,9 @@ pub(crate) fn set_inner_html_impl(
             }
         } else {
             (
+                tree_id,
+                is_xml,
+                skip_detached_ss_scan,
                 target_connected,
                 is_html_elem,
                 is_style_elem,
@@ -647,7 +674,7 @@ pub(crate) fn set_inner_html_impl(
         Vec::new()
     };
     let mut need_named_register = true;
-    let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && safe_fast_ctx {
+    let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !is_xml && safe_fast_ctx {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
             Some(&core.fast_parse_scratch),
             dom,
@@ -665,12 +692,14 @@ pub(crate) fn set_inner_html_impl(
             invalidate_style_elem_cssom(core, dom, host, target);
         }
         if !target_connected && (stats.html_flags & crate::dom_wrapper::HTML_HAS_STYLE) == 0 {
-            core.record_no_ss_target(
-                tree_id,
-                target,
-                dom.within_stylesheet_epoch(),
-                dom.stylesheet_epoch(),
-            );
+            if !skip_detached_ss_scan {
+                core.record_no_ss_target(
+                    tree_id,
+                    target,
+                    dom.within_stylesheet_epoch(),
+                    dom.stylesheet_epoch(),
+                );
+            }
         } else {
             core.clear_no_ss_target(tree_id, target);
         }

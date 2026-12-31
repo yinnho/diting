@@ -65,6 +65,7 @@ impl Xf {
 
     /// Whether the linear part is diagonal (translate/scale lineage
     /// only) — the collect walk pre-bakes geometry on that path.
+    #[inline(always)]
     pub(crate) fn is_diagonal(&self) -> bool {
         self.b == 0.0 && self.c == 0.0
     }
@@ -95,7 +96,7 @@ impl Xf {
     /// normalize (negative scales mirror); anything else maps all four
     /// corners and unions them — Chrome's gBCR bounding-box behavior
     /// under rotation.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn map_rect(&self, r: Rect) -> Rect {
         if self.is_identity() {
             return r;
@@ -103,6 +104,7 @@ impl Xf {
         map_rect_arr(self.to_array(), r)
     }
 
+    #[inline(always)]
     pub(crate) fn to_array(self) -> [f32; 6] {
         [self.a, self.b, self.c, self.d, self.e, self.f]
     }

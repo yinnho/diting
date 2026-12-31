@@ -90,6 +90,15 @@ fn fs_record_rt_once(
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
     }
+    let nl: Local<v8::Value> = v8::null(tc).into();
+    let _ = st.set_index(tc, FS_RT_META, nl);
+}
+
+fn fs_clear_ended_retainers(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Array>) {
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    for idx in [FS_SIGNAL, FS_RT_META, FS_CTRL, FS_ON_ABORT] {
+        let _ = st.set_index(scope, idx, nl);
+    }
 }
 
 fn fs_abort_reason<'s>(
@@ -146,9 +155,11 @@ fn fs_fire_abort_op(
     let _ = st.set_index(scope, FS_ENDED, tr.into());
     fs_record_rt_once(scope, global, st);
     let Some(ops) = idx_obj(scope, st, FS_OPS) else {
+        fs_clear_ended_retainers(scope, st);
         return;
     };
     let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url") else {
+        fs_clear_ended_retainers(scope, st);
         return;
     };
     let sid = st
@@ -178,6 +189,7 @@ fn fs_fire_abort_op(
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
     }
+    fs_clear_ended_retainers(tc, st);
 }
 
 fn fs_on_abort(
@@ -186,8 +198,9 @@ fn fs_on_abort(
     st: Local<'_, v8::Array>,
 ) {
     let err = fs_abort_reason(scope, global, st);
+    let ctrl_opt = idx_obj(scope, st, FS_CTRL);
     fs_fire_abort_op(scope, global, st);
-    if let Some(ctrl) = idx_obj(scope, st, FS_CTRL) {
+    if let Some(ctrl) = ctrl_opt {
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, ctrl, "error", &[err]);
         if tc.has_caught() {
@@ -260,6 +273,7 @@ webidl_cb!(fn cb_fs_pull_ok(scope, global, args) -> Option<()> {
         let _ = st.set_index(scope, FS_ENDED, tr.into());
         fs_remove_abort_listener(scope, st);
         fs_record_rt_once(scope, global, st);
+        fs_clear_ended_retainers(scope, st);
         let err_s = err_v
             .to_string(scope)
             .unwrap_or_else(|| v8_str(scope, "Fetch stream error"));
@@ -299,6 +313,7 @@ webidl_cb!(fn cb_fs_pull_ok(scope, global, args) -> Option<()> {
         let _ = st.set_index(scope, FS_ENDED, tr.into());
         fs_remove_abort_listener(scope, st);
         fs_record_rt_once(scope, global, st);
+        fs_clear_ended_retainers(scope, st);
         let _ = call_method(scope, ctrl, "close", &[]);
         if let Some(byob) = get_prop(scope, ctrl, "byobRequest").and_then(as_obj) {
             v8::tc_scope!(let tc, scope);
@@ -322,6 +337,7 @@ webidl_cb!(fn cb_fs_pull_err(scope, global, args) -> Option<()> {
     let _ = st.set_index(scope, FS_ENDED, tr.into());
     fs_remove_abort_listener(scope, st);
     fs_record_rt_once(scope, global, st);
+    fs_clear_ended_retainers(scope, st);
     let err = args.get(0);
     let _ = call_method(scope, ctrl, "error", &[err]);
 });
@@ -341,6 +357,7 @@ webidl_cb!(fn cb_fs_pull(scope, global, args, mut rv) -> Option<()> {
         let tr = v8::Boolean::new(scope, true);
         let _ = st.set_index(scope, FS_ENDED, tr.into());
         fs_record_rt_once(scope, global, st);
+        fs_clear_ended_retainers(scope, st);
         if let Some(co) = as_obj(ctrl) {
             let _ = call_method(scope, co, "close", &[]);
         }
@@ -350,6 +367,7 @@ webidl_cb!(fn cb_fs_pull(scope, global, args, mut rv) -> Option<()> {
         let tr = v8::Boolean::new(scope, true);
         let _ = st.set_index(scope, FS_ENDED, tr.into());
         fs_record_rt_once(scope, global, st);
+        fs_clear_ended_retainers(scope, st);
         if let Some(co) = as_obj(ctrl) {
             let _ = call_method(scope, co, "close", &[]);
         }

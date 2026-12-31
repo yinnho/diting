@@ -122,7 +122,13 @@ pub struct PseudoHit {
 /// backdrop-filter. The PAINT-order view; `collect` adds two walk-internal
 /// barriers on top — clipping (a hoisted range would escape its Clip pair)
 /// and sticky subtrees (their shift span must stay contiguous).
+#[inline]
 pub(crate) fn establishes_stacking_context(s: &ComputedStyle) -> bool {
+    establishes_stacking_context_with_xf(s, s.effective_transform().is_some())
+}
+
+#[inline]
+pub(crate) fn establishes_stacking_context_with_xf(s: &ComputedStyle, has_eff_xf: bool) -> bool {
     let positioned = matches!(
         s.position,
         Some(PositionMode::Relative)
@@ -131,7 +137,7 @@ pub(crate) fn establishes_stacking_context(s: &ComputedStyle) -> bool {
             | Some(PositionMode::Sticky)
     );
     (positioned && s.z_index.is_some())
-        || s.effective_transform().is_some()
+        || has_eff_xf
         || s.opacity.is_some_and(|o| o < 1.0)
         || s.backdrop_blur.is_some_and(|b| b > 0.0)
         // #222: a blended element composites its whole rendering as one

@@ -4,17 +4,23 @@
 
 use v8::Local;
 
-use super::canvas2d_circle::try_fast_stroke_rect_native;
-use super::canvas2d_clip::C2dClip;
-use super::canvas2d_fast_api::{
-    exec_fast_mat, exec_fast_path_cmd, read_color_prop_cached, read_f64_istr,
+use super::canvas2d_circle::{
+    try_fast_clear_rect_native, try_fast_fill_native, try_fast_fill_native_rule,
+    try_fast_fill_rect_native, try_fast_stroke_native, try_fast_stroke_rect_native,
 };
-use super::canvas2d_gpu::{ensure_cpu_synced, try_gpu_stroke_rect};
+use super::canvas2d_clip::{C2dClip, c2d_clip_native};
+use super::canvas2d_fast_api::{
+    INFO_0F64, INFO_1VAL, c2d_clip_impl, c2d_fill_impl, exec_fast_mat, exec_fast_path_cmd,
+    fast_c2d_clip, fast_c2d_fill, fast_c2d_set_transform, read_color_prop_cached, read_f64_istr,
+};
+use super::canvas2d_gpu::{
+    ensure_cpu_synced, materialize_deferred_p2d_native, try_gpu_stroke_rect,
+};
 use super::canvas2d_raster::{
     BlendStyle, c2d_ab_of, c2d_id_fast, c2d_id_of, c2d_state, js_round, mark_c2d_dirty_native,
-    stamp_seg, tp_pt, with_c2d_native,
+    mul_mat, stamp_seg, tp_pt, with_c2d_native, with_c2d_native_mut,
 };
-use super::path2d::C2dPathCmd;
+use super::path2d::{C2dPathCmd, is_path2d_like};
 use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::prop_i32;
 use crate::webidl::finalize::finalize_window::{
@@ -122,6 +128,23 @@ unsafe extern "C" fn fast_c2d_ellipse(
     });
 }
 
+/// Zero-`CallbackScope` JS boolean coercion for `undefined`/`false`/`null`/`true`
+/// optional Fast API parameters (e.g. `arc(..., ccw)` / `ellipse(..., ccw)`).
+#[inline(always)]
+pub(super) fn fast_v8_bool(
+    val: Local<v8::Value>,
+    opts: &v8::fast_api::FastApiCallbackOptions,
+) -> bool {
+    if val.is_undefined() || val.is_false() || val.is_null() {
+        return false;
+    }
+    if val.is_true() {
+        return true;
+    }
+    v8::callback_scope!(unsafe scope, opts);
+    val.boolean_value(scope)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn fast_c2d_ellipse8(
     recv: Local<v8::Object>,
@@ -132,12 +155,472 @@ unsafe extern "C" fn fast_c2d_ellipse8(
     rot: f64,
     s: f64,
     e: f64,
-    ccw: bool,
+    ccw_val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
-        fast_c2d_ellipse_inner(recv, x, y, rx, ry, rot, s, e, ccw, unsafe { &*options });
+        let opts = unsafe { &*options };
+        let ccw = fast_v8_bool(ccw_val, opts);
+        fast_c2d_ellipse_inner(recv, x, y, rx, ry, rot, s, e, ccw, opts);
     });
+}
+
+unsafe extern "C" fn fast_c2d_set_transform0(
+    recv: Local<v8::Object>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    #[cfg(test)]
+    super::canvas2d_fast_api::C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        exec_fast_mat(recv, None, unsafe { &*options });
+    });
+}
+
+unsafe extern "C" fn fast_c2d_fill1(
+    recv: Local<v8::Object>,
+    arg0: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    #[cfg(test)]
+    super::canvas2d_fast_api::C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let opts = unsafe { &*options };
+        if let Some(c2d_id) = c2d_id_fast(recv) {
+            if arg0.is_undefined() {
+                if try_fast_fill_native(c2d_id) {
+                    return;
+                }
+            } else if let Ok(s) = Local::<v8::String>::try_from(arg0) {
+                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                let isolate = unsafe { opts.isolate_unchecked() };
+                let mut buf = [0u8; 16];
+                let evenodd = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                    .is_some_and(|r| r == "evenodd");
+                if try_fast_fill_native_rule(c2d_id, evenodd) {
+                    return;
+                }
+            }
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        let global = scope.get_current_context().global(scope);
+        let Some(st) = c2d_state(scope, global, recv) else {
+            return;
+        };
+        let c2d_id = c2d_id_of(scope, recv).unwrap_or(0);
+        let (w, h, m) = with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.mat)).unwrap_or_else(|| {
+            (
+                prop_i32(scope, st, "w").unwrap_or(300),
+                prop_i32(scope, st, "h").unwrap_or(150),
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            )
+        });
+        let (path_opt, evenodd) = if let Ok(o) = Local::<v8::Object>::try_from(arg0)
+            && is_path2d_like(scope, o)
+        {
+            (Some(o), false)
+        } else {
+            (
+                None,
+                arg0.is_string() && arg0.to_rust_string_lossy(scope) == "evenodd",
+            )
+        };
+        c2d_fill_impl(scope, recv, st, c2d_id, w, h, m, path_opt, evenodd);
+    });
+}
+
+unsafe extern "C" fn fast_c2d_clip1(
+    recv: Local<v8::Object>,
+    arg0: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    #[cfg(test)]
+    super::canvas2d_fast_api::C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let opts = unsafe { &*options };
+        if let Some(c2d_id) = c2d_id_fast(recv) {
+            if arg0.is_undefined() {
+                if with_c2d_native_mut(c2d_id, |ns| {
+                    if ns.p2d_deferred {
+                        materialize_deferred_p2d_native(ns);
+                    }
+                    c2d_clip_native(ns, None, false);
+                })
+                .is_some()
+                {
+                    return;
+                }
+            } else if let Ok(s) = Local::<v8::String>::try_from(arg0) {
+                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                let isolate = unsafe { opts.isolate_unchecked() };
+                let mut buf = [0u8; 16];
+                let evenodd = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                    .is_some_and(|r| r == "evenodd");
+                if with_c2d_native_mut(c2d_id, |ns| {
+                    if ns.p2d_deferred {
+                        materialize_deferred_p2d_native(ns);
+                    }
+                    c2d_clip_native(ns, None, evenodd);
+                })
+                .is_some()
+                {
+                    return;
+                }
+            }
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        let c2d_id = c2d_id_of(scope, recv).unwrap_or(0);
+        let (path_opt, evenodd) = if let Ok(o) = Local::<v8::Object>::try_from(arg0)
+            && is_path2d_like(scope, o)
+        {
+            (Some(o), false)
+        } else {
+            (
+                None,
+                arg0.is_string() && arg0.to_rust_string_lossy(scope) == "evenodd",
+            )
+        };
+        c2d_clip_impl(scope, c2d_id, path_opt, evenodd);
+    });
+}
+
+/// Zero-`CallbackScope` fast path for `cb_c2d_path_fwd` during Ignition/Sparkplug/Maglev
+/// warmup or polymorphic calls: skips `CallbackScope::init` and `scope_owner::OWNER` TLS.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn try_path_fwd_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> bool {
+    let Ok(raw_i) = Local::<v8::Int32>::try_from(args.data()) else {
+        return false;
+    };
+    let raw_op = raw_i.value();
+    if raw_op < 0 {
+        return false;
+    }
+    let op = raw_op & 31;
+    const MIN_ARGS: [i32; 10] = [0, 2, 2, 0, 6, 4, 5, 5, 7, 4];
+    let Some(&min_args) = MIN_ARGS.get(op as usize) else {
+        return false;
+    };
+    let argc = args.length();
+    if argc < min_args {
+        return false;
+    }
+    let Some(c2d_id) = c2d_id_fast(args.this()) else {
+        return false;
+    };
+    #[inline(always)]
+    fn num(args: &v8::FunctionCallbackArguments<'_>, idx: i32) -> Option<f64> {
+        Local::<v8::Number>::try_from(args.get(idx))
+            .ok()
+            .map(|n| n.value())
+    }
+    let cmd = match op {
+        0 => C2dPathCmd::Clear,
+        3 => C2dPathCmd::ClosePath,
+        1 | 2 => {
+            let (Some(x), Some(y)) = (num(args, 0), num(args, 1)) else {
+                return false;
+            };
+            if !(x.is_finite() && y.is_finite()) {
+                return true;
+            }
+            if op == 1 {
+                C2dPathCmd::MoveTo(x, y)
+            } else {
+                C2dPathCmd::LineTo(x, y)
+            }
+        }
+        4 => {
+            let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                num(args, 0),
+                num(args, 1),
+                num(args, 2),
+                num(args, 3),
+                num(args, 4),
+                num(args, 5),
+            ) else {
+                return false;
+            };
+            if !(a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && d.is_finite()
+                && e.is_finite()
+                && f.is_finite())
+            {
+                return true;
+            }
+            C2dPathCmd::BezierTo(a, b, c, d, e, f)
+        }
+        5 | 9 => {
+            let (Some(a), Some(b), Some(c), Some(d)) =
+                (num(args, 0), num(args, 1), num(args, 2), num(args, 3))
+            else {
+                return false;
+            };
+            if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+                return true;
+            }
+            if op == 5 {
+                C2dPathCmd::QuadTo(a, b, c, d)
+            } else {
+                C2dPathCmd::Rect(a, b, c, d)
+            }
+        }
+        6 => {
+            let (Some(x), Some(y), Some(r), Some(s), Some(e)) = (
+                num(args, 0),
+                num(args, 1),
+                num(args, 2),
+                num(args, 3),
+                num(args, 4),
+            ) else {
+                return false;
+            };
+            if !(x.is_finite() && y.is_finite() && r.is_finite() && s.is_finite() && e.is_finite())
+            {
+                return true;
+            }
+            if r < 0.0 {
+                return false;
+            }
+            let ccw = if argc <= 5 {
+                false
+            } else {
+                let v = args.get(5);
+                if v.is_undefined() || v.is_false() || v.is_null() {
+                    false
+                } else if v.is_true() {
+                    true
+                } else {
+                    return false;
+                }
+            };
+            C2dPathCmd::Arc(x, y, r, s, e, ccw)
+        }
+        7 => {
+            let (Some(x1), Some(y1), Some(x2), Some(y2), Some(r)) = (
+                num(args, 0),
+                num(args, 1),
+                num(args, 2),
+                num(args, 3),
+                num(args, 4),
+            ) else {
+                return false;
+            };
+            if !(x1.is_finite()
+                && y1.is_finite()
+                && x2.is_finite()
+                && y2.is_finite()
+                && r.is_finite())
+            {
+                return true;
+            }
+            if r < 0.0 {
+                return false;
+            }
+            C2dPathCmd::ArcTo(x1, y1, x2, y2, r)
+        }
+        8 => {
+            let (Some(x), Some(y), Some(rx), Some(ry), Some(rot), Some(s), Some(e)) = (
+                num(args, 0),
+                num(args, 1),
+                num(args, 2),
+                num(args, 3),
+                num(args, 4),
+                num(args, 5),
+                num(args, 6),
+            ) else {
+                return false;
+            };
+            if !(x.is_finite()
+                && y.is_finite()
+                && rx.is_finite()
+                && ry.is_finite()
+                && rot.is_finite()
+                && s.is_finite()
+                && e.is_finite())
+            {
+                return true;
+            }
+            if rx < 0.0 || ry < 0.0 {
+                return false;
+            }
+            let ccw = if argc <= 7 {
+                false
+            } else {
+                let v = args.get(7);
+                if v.is_undefined() || v.is_false() || v.is_null() {
+                    false
+                } else if v.is_true() {
+                    true
+                } else {
+                    return false;
+                }
+            };
+            C2dPathCmd::Ellipse(x, y, rx, ry, rot, s, e, ccw)
+        }
+        _ => return false,
+    };
+    with_c2d_native_mut(c2d_id, |ns| {
+        if ns.gpu_active || ns.p2d_deferred {
+            return false;
+        }
+        ns.exec_path_cmd(cmd);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Zero-`CallbackScope` fast path for `cb_c2d_draw_op` during Ignition/Sparkplug/Maglev
+/// warmup for void numeric/no-arg ops (`fillRect`, `clearRect`, `strokeRect`, `translate`,
+/// `scale`, `rotate`, `transform`, `setTransform`, `resetTransform`, `fill`, `stroke`,
+/// `clip`, `save`, `restore`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn try_draw_op_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> bool {
+    let Ok(raw_i) = Local::<v8::Int32>::try_from(args.data()) else {
+        return false;
+    };
+    let raw_op = raw_i.value();
+    if raw_op < 0 {
+        return false;
+    }
+    let op = raw_op & 31;
+    let Some(c2d_id) = c2d_id_fast(args.this()) else {
+        return false;
+    };
+    let argc = args.length();
+    #[inline(always)]
+    fn num(args: &v8::FunctionCallbackArguments<'_>, idx: i32) -> Option<f64> {
+        Local::<v8::Number>::try_from(args.get(idx))
+            .ok()
+            .map(|n| n.value())
+    }
+    match op {
+        0..=2 if argc >= 4 => {
+            let (Some(x), Some(y), Some(rw), Some(rh)) =
+                (num(args, 0), num(args, 1), num(args, 2), num(args, 3))
+            else {
+                return false;
+            };
+            if !(x.is_finite() && y.is_finite() && rw.is_finite() && rh.is_finite()) {
+                return true;
+            }
+            match op {
+                0 => try_fast_fill_rect_native(c2d_id, x, y, rw, rh),
+                1 => try_fast_clear_rect_native(c2d_id, x, y, rw, rh),
+                _ => try_fast_stroke_rect_native(c2d_id, x, y, rw, rh),
+            }
+        }
+        7 | 8 if argc >= 2 => {
+            let (Some(x), Some(y)) = (num(args, 0), num(args, 1)) else {
+                return false;
+            };
+            if x.is_finite() && y.is_finite() {
+                let m = if op == 7 {
+                    [1.0, 0.0, 0.0, 1.0, x, y]
+                } else {
+                    [x, 0.0, 0.0, y, 0.0, 0.0]
+                };
+                let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = mul_mat(ns.mat, m));
+            }
+            true
+        }
+        9 if argc >= 1 => {
+            let Some(a) = num(args, 0) else {
+                return false;
+            };
+            if a.is_finite() {
+                let (s, c) = a.sin_cos();
+                let _ = with_c2d_native_mut(c2d_id, |ns| {
+                    ns.mat = mul_mat(ns.mat, [c, s, -s, c, 0.0, 0.0]);
+                });
+            }
+            true
+        }
+        10 | 11 if argc >= 6 => {
+            let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                num(args, 0),
+                num(args, 1),
+                num(args, 2),
+                num(args, 3),
+                num(args, 4),
+                num(args, 5),
+            ) else {
+                return false;
+            };
+            if a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && d.is_finite()
+                && e.is_finite()
+                && f.is_finite()
+            {
+                let o = [a, b, c, d, e, f];
+                let _ = with_c2d_native_mut(c2d_id, |ns| {
+                    ns.mat = if op == 10 { mul_mat(ns.mat, o) } else { o };
+                });
+            }
+            true
+        }
+        11 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
+            let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            true
+        }
+        12 => {
+            let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            true
+        }
+        14 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
+            try_fast_fill_native(c2d_id)
+        }
+        15 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
+            try_fast_stroke_native(c2d_id)
+        }
+        16 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
+            with_c2d_native_mut(c2d_id, |ns| {
+                if ns.p2d_deferred {
+                    materialize_deferred_p2d_native(ns);
+                }
+                c2d_clip_native(ns, None, false);
+            })
+            .is_some()
+        }
+        19 => super::canvas2d_fast_api::try_fast_save_native(c2d_id),
+        20 => {
+            // Only complete with zero-CallbackScope when paint slots 3/4 don't need invalidating.
+            let peek = with_c2d_native(c2d_id, |ns| {
+                let d = ns.mat_stack.len();
+                if d == 0 {
+                    return 0u8;
+                }
+                let ok_ver = ns
+                    .attr_ver_stack
+                    .last()
+                    .is_some_and(|&v| v == 0 && v == ns.attr_ver);
+                if !ok_ver {
+                    return 2u8;
+                }
+                let Some(ss) = ns.style_stack.last().filter(|e| e.depth == d) else {
+                    return 2u8;
+                };
+                if ss.fill_is_obj
+                    || ss.stroke_is_obj
+                    || ns.fill_is_obj
+                    || ns.stroke_is_obj
+                    || ns.last_fill_str.as_str() != ss.fill_str.as_str()
+                    || ns.last_stroke_str.as_str() != ss.stroke_str.as_str()
+                {
+                    return 2u8;
+                }
+                1u8
+            });
+            match peek {
+                Some(0) => true,
+                Some(1) => super::canvas2d_fast_api::try_fast_restore_native(c2d_id).is_some(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,7 +815,7 @@ static INFO_7F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionI
     v8::fast_api::Int64Representation::Number,
 ));
 
-static INFO_7F64_BOOL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+static INFO_7F64_VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
     v8::fast_api::Type::Void.as_info(),
     &[
         v8::fast_api::Type::V8Value.as_info(),
@@ -343,7 +826,7 @@ static INFO_7F64_BOOL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunc
         v8::fast_api::Type::Float64.as_info(),
         v8::fast_api::Type::Float64.as_info(),
         v8::fast_api::Type::Float64.as_info(),
-        v8::fast_api::Type::Bool.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
         v8::fast_api::Type::CallbackOptions.as_info(),
     ],
     v8::fast_api::Int64Representation::Number,
@@ -364,7 +847,25 @@ pub(super) static FAST_C2D_ELLIPSE_OVERLOADS: SyncCFunctionPair = SyncCFunctionP
     v8::fast_api::CFunction::new(fast_c2d_ellipse as *const std::ffi::c_void, &INFO_7F64.0),
     v8::fast_api::CFunction::new(
         fast_c2d_ellipse8 as *const std::ffi::c_void,
-        &INFO_7F64_BOOL.0,
+        &INFO_7F64_VAL.0,
+    ),
+]);
+pub(super) static FAST_C2D_FILL_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
+    v8::fast_api::CFunction::new(fast_c2d_fill as *const std::ffi::c_void, &INFO_0F64.0),
+    v8::fast_api::CFunction::new(fast_c2d_fill1 as *const std::ffi::c_void, &INFO_1VAL.0),
+]);
+pub(super) static FAST_C2D_CLIP_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
+    v8::fast_api::CFunction::new(fast_c2d_clip as *const std::ffi::c_void, &INFO_0F64.0),
+    v8::fast_api::CFunction::new(fast_c2d_clip1 as *const std::ffi::c_void, &INFO_1VAL.0),
+]);
+pub(super) static FAST_C2D_SET_TRANSFORM_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
+    v8::fast_api::CFunction::new(
+        fast_c2d_set_transform0 as *const std::ffi::c_void,
+        &INFO_0F64.0,
+    ),
+    v8::fast_api::CFunction::new(
+        fast_c2d_set_transform as *const std::ffi::c_void,
+        &INFO_6F64.0,
     ),
 ]);
 
@@ -380,6 +881,12 @@ pub(super) fn push_wave15b_fast_api_refs(refs: &mut Vec<RawCb>) {
     for cfunc in [
         &FAST_C2D_ELLIPSE_OVERLOADS.0[0],
         &FAST_C2D_ELLIPSE_OVERLOADS.0[1],
+        &FAST_C2D_FILL_OVERLOADS.0[0],
+        &FAST_C2D_FILL_OVERLOADS.0[1],
+        &FAST_C2D_CLIP_OVERLOADS.0[0],
+        &FAST_C2D_CLIP_OVERLOADS.0[1],
+        &FAST_C2D_SET_TRANSFORM_OVERLOADS.0[0],
+        &FAST_C2D_SET_TRANSFORM_OVERLOADS.0[1],
     ] {
         // SAFETY: Identical to `push_fast_cfunc_refs`: registers `&CFunction`,
         // `address()`, and `type_info()` for each static CFunction.
@@ -400,6 +907,7 @@ pub(super) fn push_wave15b_fast_api_refs(refs: &mut Vec<RawCb>) {
             ));
         }
     }
+    super::canvas2d_cold_attrs::push_cold_attr_fast_api_refs(refs);
 }
 
 /// Shared argument parser for slow-path Canvas2D & Path2D path commands.
@@ -664,13 +1172,13 @@ pub(super) fn ensure_child_c2d_fast_apis(
         ("save", 0, 19),
         ("restore", 0, 20),
     ] {
-        if let Some(cf) = super::canvas2d_fast_api::draw_fast_cfunc(op) {
+        if let Some(cfs) = super::canvas2d_fast_api::draw_fast_cfuncs(op) {
             replace_method_if_unpatched(
                 cscope,
                 name,
                 arity,
                 super::canvas2d_draw::cb_c2d_draw_op,
-                cf.as_slice(),
+                cfs,
                 Some(op),
             );
         }
@@ -682,6 +1190,14 @@ pub(super) fn ensure_child_c2d_fast_apis(
         3,
         super::canvas2d_text::cb_c2d_fill_text,
         super::canvas2d_fast_api::FAST_C2D_FILL_TEXT.as_slice(),
+        None,
+    );
+    replace_method_if_unpatched(
+        cscope,
+        "setLineDash",
+        1,
+        super::canvas_api::cb_ctx_set_line_dash,
+        super::canvas2d_cold_attrs::FAST_C2D_SET_LINE_DASH.as_slice(),
         None,
     );
 
@@ -735,6 +1251,17 @@ pub(super) fn ensure_child_c2d_fast_apis(
                 cscope,
                 name,
                 super::canvas_api::cb_ctx_hot_style_set,
+                cf.as_slice(),
+                i as i32,
+            );
+        }
+    }
+    for (i, &name) in super::canvas_api::STATE_ATTRS.iter().enumerate() {
+        if let Some(cf) = super::canvas2d_cold_attrs::cold_attr_set_fast_cfunc(i) {
+            replace_setter_if_unpatched(
+                cscope,
+                name,
+                super::canvas_api::cb_ctx_state_set,
                 cf.as_slice(),
                 i as i32,
             );

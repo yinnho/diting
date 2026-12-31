@@ -612,6 +612,7 @@ impl DomTreeInner {
     }
 }
 
+mod alloc_pool;
 mod bulk_free;
 mod caches;
 mod dirty_bits;
@@ -1112,26 +1113,9 @@ impl DomTree {
         !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&node)
     }
 
+    #[inline(always)]
     pub(crate) fn is_connected_inner(inner: &DomTreeInner, node: NodeId) -> bool {
-        let doc = inner.document;
-        let mut current = node;
-        for _ in 0..=inner.nodes.len() {
-            if current == doc {
-                return true;
-            }
-            let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref())
-            else {
-                return false;
-            };
-            if let Some(parent) = current_node.parent {
-                current = parent;
-            } else if let Some(root) = inner.shadow_roots.get(&current) {
-                current = root.host;
-            } else {
-                return false;
-            }
-        }
-        false
+        alloc_pool::is_connected_cached(inner, node)
     }
 
     /// True iff `node` reaches `self.document()` through parent and
@@ -1363,8 +1347,11 @@ impl DomTree {
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
         let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest, now_parent) =
             snap(inner.nodes.get(id.index())?.as_ref()?);
-        if was_parent != now_parent && !inner.shadow_roots.is_empty() {
-            shadow::on_shadow_anc_node_moved(&mut inner, id);
+        if was_parent != now_parent {
+            inner.fast_aux.bump_link_topo();
+            if !inner.shadow_roots.is_empty() {
+                shadow::on_shadow_anc_node_moved(&mut inner, id);
+            }
         }
         let pure_check_toggle = matches!(
             (was_check_digest, now_check_digest),

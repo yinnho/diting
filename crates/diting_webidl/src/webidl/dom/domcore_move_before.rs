@@ -1381,11 +1381,44 @@ pub(crate) fn finish_single_insert_native(
     payload: &DomScanPayload,
     kind: i32,
 ) {
+    let _ = finish_single_insert_native_packed(
+        scope, global, sr_arr, this, c, None, c_is_elem, payload, kind, false,
+    );
+}
+
+/// Packed variant of [`finish_single_insert_native`] that reuses pre-unpacked
+/// `(cnid, cbrand)` and fuses `classify_iframe_insert` + `subtree_has_doc_named_candidate`
+/// into a single zero-allocation `DomReadView` walk. Returns `true` iff the caller
+/// still needs to invoke `sync_node_non_main_doc_for_children`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_single_insert_native_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    c: Local<'_, v8::Object>,
+    cnid_brand: Option<(i32, i32)>,
+    c_is_elem: bool,
+    payload: &DomScanPayload,
+    kind: i32,
+    check_named: bool,
+) -> bool {
     let c_v: Local<v8::Value> = c.into();
+    let mut need_named = check_named;
     if !payload.has_post_reactions() {
         let iframe_cls =
             if payload.conn || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE) {
                 super::domcore_scan::IframeInsertClass::Plain
+            } else if let Some((cnid, cbrand)) = cnid_brand {
+                let (cls, has_named) = super::domcore_scan::classify_iframe_insert_and_named_nid(
+                    scope,
+                    global,
+                    cnid,
+                    cbrand,
+                    check_named,
+                );
+                need_named = has_named;
+                cls
             } else {
                 super::domcore_scan::classify_iframe_insert(scope, global, c)
             };
@@ -1404,14 +1437,21 @@ pub(crate) fn finish_single_insert_native(
             } else if iframe_cls == super::domcore_scan::IframeInsertClass::CeOnly {
                 super::domcore_scan::handle_foreign_doc_ce_insert(scope, global, c);
             }
-            crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
-            if c_is_elem
+            if c_is_elem && super::domcore_scan::ce_ever_fast(scope, global) {
+                crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, c_v);
+            }
+            let c_may_be_input = c_is_elem
+                && cnid_brand.is_none_or(|(_, cb)| {
+                    let tid = crate::dom_wrapper::dom_brand_tag_id(cb);
+                    tid == 0 || tid == crate::dom_wrapper::HTML_TAG_INPUT
+                });
+            if c_may_be_input
                 && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
                     == super::domcore_node::ELEM_KIND_INPUT
             {
                 crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, c);
             }
-            return;
+            return need_named;
         }
     }
     let scan_v = super::dom_tokens_life::encode_dom_scan_payload(scope, payload, kind);
@@ -1442,4 +1482,5 @@ pub(crate) fn finish_single_insert_native(
     if (bits & 0x1000) != 0 {
         super::domcore_node_tree::sync_doc_base_uri(scope, global);
     }
+    need_named
 }

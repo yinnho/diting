@@ -16,6 +16,11 @@
 
 #[path = "fast_html_attrs.rs"]
 mod attrs;
+#[path = "fast_html_parse_pool.rs"]
+mod pool_attrs;
+// `pool_attrs::parse_tag_attrs_pooled` supersedes `simd::parse_tag_attrs_{fast,cold}`
+// while `fast_html_simd.rs` stays unchanged for its SIMD scanner helpers and tests.
+#[allow(dead_code)]
 #[path = "fast_html_simd.rs"]
 mod simd;
 
@@ -27,16 +32,16 @@ use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use self::attrs::{match_hot_start_tag, read_u64_le_at};
-use self::simd::{
-    HoistedByteScanner, find_special_lemire, parse_tag_attrs_cold, parse_tag_attrs_fast,
+use self::pool_attrs::{
+    parse_quoted_attr_val, parse_tag_attrs_cold_masked, parse_tag_attrs_masked,
 };
+use self::simd::{HoistedByteScanner, find_special_lemire};
 use super::fast_html_tables::{
     SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
     TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
     TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, contains_amp_cr_or_nul,
-    copy_str_fast, decode_html_text_known_special, find_bogus_comment_end, find_byte_fast,
-    find_comment_end, find_stop_or_nul, is_safe_context_tag, lookup_start_tag,
-    lookup_svg_start_tag,
+    copy_str_fast, decode_html_text_known_special, find_bogus_comment_end, find_comment_end,
+    find_stop_or_nul, is_safe_context_tag, lookup_start_tag, lookup_svg_start_tag,
 };
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
@@ -195,51 +200,6 @@ fn ascii_bounded_str(html: &str, start: usize, end: usize) -> &str {
     debug_assert!(html.is_char_boundary(start) && html.is_char_boundary(end));
     // SAFETY: `start <= end <= html.len()` and both boundaries lie on ASCII bytes or endpoints.
     unsafe { html.get_unchecked(start..end) }
-}
-
-/// Parse a quoted HTML attribute value starting just after the opening quote `q`.
-#[inline(always)]
-fn parse_quoted_attr_val<const NO_SPECIAL: bool>(
-    html: &str,
-    bytes: &[u8],
-    start: usize,
-    q: u8,
-) -> Option<(String, usize)> {
-    let len = bytes.len();
-    // Ultra-fast 0-byte empty quoted value shortcut (e.g. `class=""`, `value=""`),
-    // bypassing SIMD setup and lane-mask transfer completely.
-    if start < len && bytes[start] == q {
-        return Some((String::new(), start + 1));
-    }
-    if NO_SPECIAL {
-        let hit = find_byte_fast(bytes, start, q);
-        if hit >= len {
-            return None;
-        }
-        return Some((copy_str_fast(ascii_bounded_str(html, start, hit)), hit + 1));
-    }
-    let hit = find_special_lemire(bytes, start, q);
-    if hit >= len {
-        return None;
-    }
-    let b = bytes[hit];
-    let (v_end, v_special) = if b == q {
-        (hit, false)
-    } else if b == 0 {
-        return None;
-    } else {
-        let end = find_stop_or_nul(bytes, hit + 1, q);
-        if end >= len || bytes[end] == 0 {
-            return None;
-        }
-        (end, true)
-    };
-    let val = if v_special {
-        decode_html_text_known_special(ascii_bounded_str(html, start, v_end))?
-    } else {
-        copy_str_fast(ascii_bounded_str(html, start, v_end))
-    };
-    Some((val, v_end + 1))
 }
 
 const NONE_IDX: u32 = BATCH_NONE;
@@ -813,7 +773,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 (Vec::new(), false)
             } else {
                 i += 1; // `match_hot_start_tag` only returns `b' '` or `b'>'`.
-                let (v, next_i, sc) = parse_tag_attrs_fast::<NO_SPECIAL, false>(
+                let (v, next_i, sc) = parse_tag_attrs_masked::<NO_SPECIAL, false>(
                     html,
                     bytes,
                     i,
@@ -1052,7 +1012,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 i += 1;
             }
             let (v, next_i, sc) = if in_svg {
-                parse_tag_attrs_cold::<NO_SPECIAL, true>(
+                parse_tag_attrs_cold_masked::<NO_SPECIAL, true>(
                     html,
                     bytes,
                     i,
@@ -1066,7 +1026,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     &scratch.atom_focusable,
                 )?
             } else {
-                parse_tag_attrs_cold::<NO_SPECIAL, false>(
+                parse_tag_attrs_cold_masked::<NO_SPECIAL, false>(
                     html,
                     bytes,
                     i,
@@ -1242,10 +1202,10 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     old_style_summary: Option<(usize, usize, bool)>,
     ctx_verified_safe: bool,
 ) -> Option<FastParseStats> {
-    if dom.is_xml_document() {
-        return None;
-    }
     if !ctx_verified_safe {
+        if dom.is_xml_document() {
+            return None;
+        }
         let ok_ctx = dom
             .with_node(target, is_safe_fast_context_node)
             .unwrap_or(false);
@@ -2086,5 +2046,55 @@ mod tests {
             real_html.len(),
             scratch.nodes.len()
         );
+    }
+
+    #[test]
+    fn wave20b_todomvc_jquery_seen_mask_fast_parse_parity() {
+        let mut real_html = String::with_capacity(40_000);
+        for i in 0..100 {
+            let cls = if i % 2 == 0 { " completed" } else { "" };
+            let chk = if i % 2 == 0 { "checked" } else { "" };
+            let prio = i % 3;
+            real_html.push_str(&format!(
+                "\n            <li class=\"{cls}\" data-id=\"da727230-2bc8-4f73-b0df-bfe6697a07{i:02}\" data-priority=\"{prio}\">\n                <div class=\"view\">\n                    <input class=\"toggle\" type=\"checkbox\" {chk}>\n                    <label>Something to do {i}</label>\n                    <button class=\"destroy\"></button>\n                </div>\n                <input class=\"edit\" value=\"Something to do {i}\">\n            </li>"
+            ));
+        }
+
+        // Duplicate hot/cold attribute rejection via `seen_mask` + `HAS_COLD_ATTR`.
+        assert_fragment_parity(r#"<div class="a" class="b"></div>"#, false);
+        assert_fragment_parity(r#"<div class='a' class="b"></div>"#, false);
+        assert_fragment_parity(r#"<div class="a" CLASS="b"></div>"#, false);
+        assert_fragment_parity(r#"<input type="checkbox" checked checked>"#, false);
+
+        // Steady-state 100-item replace + bulk-free cycles hit masked fast path.
+        let dom =
+            diting_dom::parse_html("<!doctype html><html><body><ul id='u'></ul></body></html>");
+        let u = dom.get_element_by_id("u").unwrap();
+        let scratch = RefCell::new(FastParseScratch::new());
+        let mut last_roots: Vec<NodeId> = Vec::new();
+        for iter in 0..6 {
+            let stats = try_fast_replace_fragment_into_with_old_summary(
+                Some(&scratch),
+                &dom,
+                u,
+                &real_html,
+                iter > 0,
+                Some((0, 0, true)),
+                true,
+            )
+            .expect("100-item TodoMVC HTML must hit masked fast path");
+            assert_eq!(stats.html_flags, HTML_HAS_ANY_TAG | HTML_HAS_INPUT);
+            if !last_roots.is_empty() {
+                dom.free_detached_subtrees_bulk(&last_roots);
+            }
+            last_roots = dom.children(u);
+        }
+
+        // Exact DOM parity against html5ever after 6 churn iterations.
+        let ref_dom = diting_dom::parse_html(&format!(
+            "<!doctype html><html><body><ul id='u'>{real_html}</ul></body></html>"
+        ));
+        let u_ref = ref_dom.get_element_by_id("u").unwrap();
+        assert_eq!(dom.inner_html(u), ref_dom.inner_html(u_ref));
     }
 }

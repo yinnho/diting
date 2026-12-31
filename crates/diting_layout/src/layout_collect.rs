@@ -322,7 +322,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
     let full_flattened_union = is_cold || !cache.flattened_index_ready;
     if is_cold {
         paint_order.clear();
-        cache.entries.clear();
+        cache.clear_entries();
         cache.prev_paint_order.clear();
         cache.prev_pseudo_hits.clear();
         cache.abs_by_node.clear();
@@ -335,7 +335,10 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
             if !had_prev_rects {
                 dirty_visual_rects.reserve(est);
             }
-            cache.entries.reserve(est.saturating_add(est / 4));
+        }
+        let slots = solved.taffy_tree.node_slot_count();
+        if cache.entries.len() < slots {
+            cache.entries.resize(slots, SubtreeCollectEntry::EMPTY);
         }
     } else {
         std::mem::swap(&mut cache.prev_paint_order, paint_order);
@@ -1113,7 +1116,33 @@ pub(crate) struct SubtreeCollectEntry {
     pub(crate) pseudo_len: u32,
     pub(crate) pending_pseudo_delta: i32,
     pub(crate) ink_extent: (f32, f32),
-    pub(crate) can_skip: bool,
+    pub(crate) entry_gen: u32,
+    /// Cached child stacking classification: `0` = plain, `1` = floated (`z=0`),
+    /// `2` = positioned (`z=0`), `3` = special (`z!=0`, table-row-group, or pseudo).
+    pub(crate) paint_kind: u8,
+}
+
+impl SubtreeCollectEntry {
+    pub(crate) const EMPTY: Self = Self {
+        in_offset: (0.0, 0.0),
+        in_raw_offset: (0.0, 0.0),
+        in_xf: [0.0; 6],
+        loc: (0.0, 0.0),
+        size: (0.0, 0.0),
+        ul_loc: (0.0, 0.0),
+        ul_size: (0.0, 0.0),
+        baseline_shift: 0.0,
+        static_pos: None,
+        order_start: 0,
+        order_len: 0,
+        pending_order_delta: 0,
+        pseudo_start: 0,
+        pseudo_len: 0,
+        pending_pseudo_delta: 0,
+        ink_extent: (0.0, 0.0),
+        entry_gen: 0,
+        paint_kind: 3,
+    };
 }
 
 /// Inline-allocated reverse map value for `kid_to_flattened`: 99%+ of hoisted
@@ -1185,9 +1214,9 @@ impl FlattenedOwners {
 
 /// Per-Taffy-node geometry collect cache enabling O(dirty) subtree skipping
 /// during incremental geometry updates (`PersistentLayoutSession`).
-#[derive(Default)]
 pub(crate) struct SubtreeCollectCache {
-    pub(crate) entries: FxHashMap<diting_taffy::tree::NodeId, SubtreeCollectEntry>,
+    pub(crate) entries: Vec<SubtreeCollectEntry>,
+    pub(crate) entry_gen: u32,
     pub(crate) prev_paint_order: Vec<NodeId>,
     pub(crate) prev_pseudo_hits: Vec<PseudoHit>,
     pub(crate) abs_by_node: FxHashMap<diting_taffy::tree::NodeId, Rect>,
@@ -1195,9 +1224,73 @@ pub(crate) struct SubtreeCollectCache {
     pub(crate) flattened_index_ready: bool,
 }
 
+impl Default for SubtreeCollectCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            entry_gen: 1,
+            prev_paint_order: Vec::new(),
+            prev_pseudo_hits: Vec::new(),
+            abs_by_node: FxHashMap::default(),
+            kid_to_flattened: FxHashMap::default(),
+            flattened_index_ready: false,
+        }
+    }
+}
+
 impl SubtreeCollectCache {
+    #[inline]
+    pub(crate) fn clear_entries(&mut self) {
+        self.entry_gen = self.entry_gen.wrapping_add(1);
+        if self.entry_gen == 0 {
+            self.entry_gen = 1;
+            self.entries.clear();
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_entry_ref(
+        &self,
+        id: diting_taffy::tree::NodeId,
+    ) -> Option<&SubtreeCollectEntry> {
+        let idx = usize::from(id);
+        let g = self.entry_gen;
+        self.entries.get(idx).filter(|e| e.entry_gen == g)
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_entry(
+        &mut self,
+        id: diting_taffy::tree::NodeId,
+        mut entry: SubtreeCollectEntry,
+    ) {
+        let idx = usize::from(id);
+        if idx >= (1usize << 28) {
+            return;
+        }
+        if idx >= self.entries.len() {
+            self.entries.resize(idx + 1, SubtreeCollectEntry::EMPTY);
+        }
+        entry.entry_gen = self.entry_gen;
+        self.entries[idx] = entry;
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove_entry(&mut self, id: diting_taffy::tree::NodeId) {
+        let idx = usize::from(id);
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.entry_gen = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_entries(&self) -> bool {
+        let g = self.entry_gen;
+        self.entries.iter().any(|e| e.entry_gen == g)
+    }
+
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.clear_entries();
         self.prev_paint_order.clear();
         self.prev_pseudo_hits.clear();
         self.abs_by_node.clear();
@@ -1206,7 +1299,7 @@ impl SubtreeCollectCache {
     }
 
     pub(crate) fn remove(&mut self, id: diting_taffy::tree::NodeId) {
-        self.entries.remove(&id);
+        self.remove_entry(id);
         self.abs_by_node.remove(&id);
         if self.flattened_index_ready {
             self.kid_to_flattened.remove(&id);

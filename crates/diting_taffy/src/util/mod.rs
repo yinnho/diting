@@ -5,6 +5,7 @@ pub(crate) mod sys;
 
 pub use math::MaybeMath;
 pub use resolve::{MaybeResolve, ResolveOrZero};
+pub(crate) use resolve::{resolve_rect_lp_or_zero, resolve_rect_lpa_or_zero};
 
 #[cfg(feature = "grid")]
 mod front_back_vec_builder;

@@ -349,11 +349,13 @@ unsafe extern "C" fn fast_c2d_arc6(
     r: f64,
     s: f64,
     e: f64,
-    ccw: bool,
+    ccw_val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
-        fast_c2d_arc_inner(recv, x, y, r, s, e, ccw, unsafe { &*options });
+        let opts = unsafe { &*options };
+        let ccw = super::canvas2d_path_fast::fast_v8_bool(ccw_val, opts);
+        fast_c2d_arc_inner(recv, x, y, r, s, e, ccw, opts);
     });
 }
 
@@ -414,7 +416,7 @@ unsafe extern "C" fn fast_c2d_reset_transform(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "C" fn fast_c2d_set_transform(
+pub(super) unsafe extern "C" fn fast_c2d_set_transform(
     recv: Local<v8::Object>,
     a: f64,
     b: f64,
@@ -829,7 +831,7 @@ unsafe extern "C" fn fast_c2d_clear_rect(
 }
 
 #[inline]
-fn exec_c2d_noarg_draw_op(
+pub(super) fn exec_c2d_noarg_draw_op(
     recv: Local<v8::Object>,
     op: i32,
     opts: &v8::fast_api::FastApiCallbackOptions,
@@ -875,7 +877,7 @@ fn exec_c2d_noarg_draw_op(
     }
 }
 
-unsafe extern "C" fn fast_c2d_fill(
+pub(super) unsafe extern "C" fn fast_c2d_fill(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
@@ -907,7 +909,7 @@ unsafe extern "C" fn fast_c2d_stroke(
     });
 }
 
-unsafe extern "C" fn fast_c2d_clip(
+pub(super) unsafe extern "C" fn fast_c2d_clip(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
@@ -1199,15 +1201,16 @@ unsafe extern "C" fn fast_c2d_fill_text(
     });
 }
 
-static INFO_1VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-    v8::fast_api::Type::Void.as_info(),
-    &[
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::CallbackOptions.as_info(),
-    ],
-    v8::fast_api::Int64Representation::Number,
-));
+pub(super) static INFO_1VAL: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
 
 static INFO_1VAL_2F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
     v8::fast_api::Type::Void.as_info(),
@@ -1225,14 +1228,15 @@ static INFO_1VAL_2F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunc
 // Static CFunctionInfo / SyncCFunction descriptors (ALL Type::Void)
 // ---------------------------------------------------------------------------
 
-static INFO_0F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-    v8::fast_api::Type::Void.as_info(),
-    &[
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::CallbackOptions.as_info(),
-    ],
-    v8::fast_api::Int64Representation::Number,
-));
+pub(super) static INFO_0F64: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
 
 static INFO_1F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
     v8::fast_api::Type::Void.as_info(),
@@ -1282,7 +1286,7 @@ static INFO_5F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionI
     v8::fast_api::Int64Representation::Number,
 ));
 
-static INFO_5F64_BOOL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+static INFO_5F64_VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
     v8::fast_api::Type::Void.as_info(),
     &[
         v8::fast_api::Type::V8Value.as_info(),
@@ -1291,7 +1295,7 @@ static INFO_5F64_BOOL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunc
         v8::fast_api::Type::Float64.as_info(),
         v8::fast_api::Type::Float64.as_info(),
         v8::fast_api::Type::Float64.as_info(),
-        v8::fast_api::Type::Bool.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
         v8::fast_api::Type::CallbackOptions.as_info(),
     ],
     v8::fast_api::Int64Representation::Number,
@@ -1304,7 +1308,7 @@ unsafe impl Sync for SyncCFunctionPair {}
 
 static FAST_C2D_ARC_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
     v8::fast_api::CFunction::new(fast_c2d_arc as *const std::ffi::c_void, &INFO_5F64.0),
-    v8::fast_api::CFunction::new(fast_c2d_arc6 as *const std::ffi::c_void, &INFO_5F64_BOOL.0),
+    v8::fast_api::CFunction::new(fast_c2d_arc6 as *const std::ffi::c_void, &INFO_5F64_VAL.0),
 ]);
 
 static INFO_6F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
@@ -1422,22 +1426,22 @@ pub(super) fn hot_style_set_fast_cfunc(idx: usize) -> Option<&'static SyncCFunct
 }
 
 #[inline]
-pub(super) fn draw_fast_cfunc(op: i32) -> Option<&'static SyncCFunction> {
+pub(super) fn draw_fast_cfuncs(op: i32) -> Option<&'static [v8::fast_api::CFunction]> {
     match op {
-        0 => Some(&FAST_C2D_FILL_RECT),
-        1 => Some(&FAST_C2D_CLEAR_RECT),
-        2 => Some(&super::canvas2d_path_fast::FAST_C2D_STROKE_RECT),
-        7 => Some(&FAST_C2D_TRANSLATE),
-        8 => Some(&FAST_C2D_SCALE),
-        9 => Some(&FAST_C2D_ROTATE),
-        10 => Some(&super::canvas2d_path_fast::FAST_C2D_TRANSFORM),
-        11 => Some(&FAST_C2D_SET_TRANSFORM),
-        12 => Some(&FAST_C2D_RESET_TRANSFORM),
-        14 => Some(&FAST_C2D_FILL),
-        15 => Some(&FAST_C2D_STROKE),
-        16 => Some(&FAST_C2D_CLIP),
-        19 => Some(&FAST_C2D_SAVE),
-        20 => Some(&FAST_C2D_RESTORE),
+        0 => Some(FAST_C2D_FILL_RECT.as_slice()),
+        1 => Some(FAST_C2D_CLEAR_RECT.as_slice()),
+        2 => Some(super::canvas2d_path_fast::FAST_C2D_STROKE_RECT.as_slice()),
+        7 => Some(FAST_C2D_TRANSLATE.as_slice()),
+        8 => Some(FAST_C2D_SCALE.as_slice()),
+        9 => Some(FAST_C2D_ROTATE.as_slice()),
+        10 => Some(super::canvas2d_path_fast::FAST_C2D_TRANSFORM.as_slice()),
+        11 => Some(&super::canvas2d_path_fast::FAST_C2D_SET_TRANSFORM_OVERLOADS.0),
+        12 => Some(FAST_C2D_RESET_TRANSFORM.as_slice()),
+        14 => Some(&super::canvas2d_path_fast::FAST_C2D_FILL_OVERLOADS.0),
+        15 => Some(FAST_C2D_STROKE.as_slice()),
+        16 => Some(&super::canvas2d_path_fast::FAST_C2D_CLIP_OVERLOADS.0),
+        19 => Some(FAST_C2D_SAVE.as_slice()),
+        20 => Some(FAST_C2D_RESTORE.as_slice()),
         _ => None,
     }
 }

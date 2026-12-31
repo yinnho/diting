@@ -56,10 +56,11 @@ struct ParsedSheetFontFace {
 type SheetFontCacheKey = (u64, usize, u64);
 
 #[cfg(feature = "screenshot")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FontCacheKey {
-    LayoutHint(u64),
-    DocSheets(u64),
+struct CachedLayoutFaces {
+    last_hint: Option<u64>,
+    font_sheets_hash: u64,
+    sync_gen: u64,
+    faces: Arc<Vec<WebFontFace>>,
 }
 
 #[derive(Default)]
@@ -89,7 +90,7 @@ pub(crate) struct WebFontRegistry {
     sheet_rules_order: VecDeque<SheetFontCacheKey>,
     /// Per-document memoized active `WebFontFace` list keyed by `doc_nid`.
     #[cfg(feature = "screenshot")]
-    layout_faces_cache: HashMap<u32, (FontCacheKey, u64, Arc<Vec<WebFontFace>>)>,
+    layout_faces_cache: HashMap<u32, CachedLayoutFaces>,
     /// Last validated `(dom_epoch, layout_rev, hint_key)` for `doc_nid == 0`
     /// so lazy paint upgrades hit `layout_faces_cache` in O(1).
     #[cfg(feature = "screenshot")]
@@ -409,12 +410,46 @@ fn contains_font_keyword_ci(css: &str) -> bool {
 }
 
 #[cfg(feature = "screenshot")]
+#[inline]
+fn style_text_cow<'d>(
+    view: &'d diting_dom::DomReadView<'_>,
+    dom: &DomTree,
+    el: NodeId,
+) -> Cow<'d, str> {
+    let Some(node) = view.get(el) else {
+        return Cow::Borrowed("");
+    };
+    let Some(first) = node.first_child else {
+        return Cow::Borrowed("");
+    };
+    if node.last_child == Some(first)
+        && let Some(cn) = view.get(first)
+        && let diting_dom::NodeData::Text { contents } = &cn.data
+    {
+        return Cow::Borrowed(contents.as_str());
+    }
+    Cow::Owned(dom.text_content(el))
+}
+
+#[cfg(feature = "screenshot")]
 fn collect_doc_sheets<'a>(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
     base_url_hint: &str,
     ext: &'a HashMap<String, String>,
+) -> Vec<(String, String, Cow<'a, str>, bool)> {
+    collect_doc_sheets_inner(gs, dom, doc_nid, base_url_hint, ext, false)
+}
+
+#[cfg(feature = "screenshot")]
+fn collect_doc_sheets_inner<'a>(
+    gs: &JsState,
+    dom: &DomTree,
+    doc_nid: u32,
+    base_url_hint: &str,
+    ext: &'a HashMap<String, String>,
+    only_font_face: bool,
 ) -> Vec<(String, String, Cow<'a, str>, bool)> {
     let mut out = Vec::new();
     let doc_url = gs.document.url();
@@ -424,73 +459,81 @@ fn collect_doc_sheets<'a>(
             .unwrap_or_else(|| doc_url.clone());
         let base_parsed = Url::parse(&base_str).ok();
         let els = super::layout_run::sheet_cache::collect_style_and_link_elements(dom);
+        let view = dom.read_view();
         for el in els {
-            let meta = dom.with_node(el, |n| {
-                let tag = n.as_element()?.local.to_ascii_lowercase();
-                if &*tag == "link" && n.get_attribute("disabled").is_some() {
-                    return None;
-                }
-                Some((
-                    tag,
-                    n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
-                    n.get_attribute("href").map(|v| v.to_string()),
-                ))
-            });
-            let Some((tag, rel, href)) = meta.flatten() else {
+            let Some(n) = view.get(el) else { continue };
+            let Some(tag_el) = n.as_element() else {
                 continue;
             };
-            match &*tag {
-                "style" => {
-                    let edited = ext
-                        .get(&format!("\u{0}style:{}", el.raw()))
-                        .and_then(|v| v.strip_prefix('\u{2}'));
-                    let body = match edited {
-                        Some(ed) => Cow::Borrowed(ed),
-                        None => match ext.get(&format!("\u{0}style_imp:{}", el.raw())) {
-                            Some(exp) => Cow::Borrowed(exp.as_str()),
-                            None => Cow::Owned(dom.text_content(el)),
-                        },
-                    };
-                    out.push((format!("style:{}", el.raw()), base_str.clone(), body, true));
-                }
-                "link" => {
-                    let is_sheet = rel.as_deref().is_some_and(|r| {
-                        let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
-                        let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
-                        has_sheet && !is_alt
-                    });
-                    if !is_sheet {
+            let local = tag_el.local.as_str();
+            if local.eq_ignore_ascii_case("style") {
+                let edited = ext
+                    .get(&format!("\u{0}style:{}", el.raw()))
+                    .and_then(|v| v.strip_prefix('\u{2}'));
+                let body = match edited {
+                    Some(ed) => {
+                        if only_font_face && !contains_font_face_ci(ed) {
+                            continue;
+                        }
+                        Cow::Borrowed(ed)
+                    }
+                    None => match ext.get(&format!("\u{0}style_imp:{}", el.raw())) {
+                        Some(exp) => {
+                            if only_font_face && !contains_font_face_ci(exp) {
+                                continue;
+                            }
+                            Cow::Borrowed(exp.as_str())
+                        }
+                        None => {
+                            let txt = style_text_cow(&view, dom, el);
+                            if only_font_face && !contains_font_face_ci(&txt) {
+                                continue;
+                            }
+                            Cow::Owned(txt.into_owned())
+                        }
+                    },
+                };
+                out.push((format!("style:{}", el.raw()), base_str.clone(), body, true));
+            } else if local.eq_ignore_ascii_case("link")
+                && n.get_attribute("disabled").is_none()
+                && let Some(rel) = n.get_attribute("rel")
+                && rel
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                && !rel
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("alternate"))
+                && let Some(href) = n.get_attribute("href")
+                && !href.is_empty()
+            {
+                let abs = base_parsed
+                    .as_ref()
+                    .and_then(|b| b.join(href).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| href.to_string());
+                let edited = ext
+                    .get(&format!("\u{0}link:{}", el.raw()))
+                    .and_then(|v| v.strip_prefix('\u{2}'));
+                let body = edited
+                    .or_else(|| ext.get(&format!("\u{0}expanded:{abs}")).map(String::as_str))
+                    .or_else(|| ext.get(&abs).map(String::as_str));
+                if let Some(body) = body {
+                    if only_font_face && !contains_font_face_ci(body) {
                         continue;
                     }
-                    let Some(href) = href.filter(|h| !h.is_empty()) else {
-                        continue;
-                    };
-                    let abs = base_parsed
-                        .as_ref()
-                        .and_then(|b| b.join(&href).ok())
-                        .map(|u| u.to_string())
-                        .unwrap_or(href);
-                    let edited = ext
-                        .get(&format!("\u{0}link:{}", el.raw()))
-                        .and_then(|v| v.strip_prefix('\u{2}'));
-                    let body = edited
-                        .or_else(|| ext.get(&format!("\u{0}expanded:{abs}")).map(String::as_str))
-                        .or_else(|| ext.get(&abs).map(String::as_str));
                     let origin_clean = !ext.contains_key(&format!("\u{0}dirty_sheet:{abs}"));
-                    if let Some(body) = body {
-                        out.push((
-                            format!("link:{}:{}", el.raw(), abs),
-                            abs,
-                            Cow::Borrowed(body),
-                            origin_clean,
-                        ));
-                    }
+                    out.push((
+                        format!("link:{}:{}", el.raw(), abs),
+                        abs,
+                        Cow::Borrowed(body),
+                        origin_clean,
+                    ));
                 }
-                _ => {}
             }
         }
         if let Some(adopted) = ext.get("\u{0}adopted")
             && !adopted.is_empty()
+            && (!only_font_face || contains_font_face_ci(adopted))
         {
             out.push((
                 "adopted".to_string(),
@@ -500,76 +543,56 @@ fn collect_doc_sheets<'a>(
             ));
         }
     } else {
-        // Pre-order walk of iframe subtree preserving document order.
+        // Cached pre-order `<style>` / `<link>` scan of iframe subtree (zero per-node Vec allocs).
         let eff_url = if !base_url_hint.is_empty() {
             base_url_hint
         } else {
             &doc_url
         };
         let base_parsed = Url::parse(eff_url).ok();
-        let root = NodeId(doc_nid);
-        let mut stack: Vec<NodeId> = dom.children(root).into_iter().rev().collect();
-        while let Some(cur) = stack.pop() {
-            let mut kids = dom.children(cur);
-            kids.reverse();
-            stack.extend(kids);
-            let meta = dom.with_node(cur, |n| {
-                let tag = n.as_element()?.local.to_ascii_lowercase();
-                if &*tag == "style" {
-                    return Some((tag, None, None));
-                }
-                if &*tag == "link" && n.get_attribute("disabled").is_none() {
-                    return Some((
-                        tag,
-                        n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
-                        n.get_attribute("href").map(|v| v.to_string()),
-                    ));
-                }
-                None
-            });
-            let Some((tag, rel, href)) = meta.flatten() else {
-                continue;
-            };
-            if &*tag == "style" {
-                let body = dom.text_content(cur);
-                out.push((
-                    format!("style:{}", cur.raw()),
-                    eff_url.to_string(),
-                    Cow::Owned(body),
-                    true,
-                ));
-            } else if &*tag == "link" {
-                let is_sheet = rel.as_deref().is_some_and(|r| {
-                    let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
-                    let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
-                    has_sheet && !is_alt
-                });
-                if !is_sheet {
-                    continue;
-                }
-                let Some(href) = href.filter(|h| !h.is_empty()) else {
-                    continue;
-                };
-                let abs = base_parsed
-                    .as_ref()
-                    .and_then(|b| b.join(&href).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or(href);
-                let body = ext
-                    .get(&format!("\u{0}expanded:{abs}"))
-                    .or_else(|| ext.get(&abs))
-                    .map(String::as_str);
-                let origin_clean = !ext.contains_key(&format!("\u{0}dirty_sheet:{abs}"));
-                if let Some(body) = body {
-                    out.push((
-                        format!("link:{}:{}", cur.raw(), abs),
-                        abs,
-                        Cow::Borrowed(body),
-                        origin_clean,
-                    ));
+        super::layout_run::sheet_cache::with_iframe_sheet_refs(dom, NodeId(doc_nid), |refs| {
+            let view = dom.read_view();
+            for entry in refs {
+                match entry {
+                    super::layout_run::sheet_cache::IframeSheetRef::Style(cur) => {
+                        let txt = style_text_cow(&view, dom, *cur);
+                        if only_font_face && !contains_font_face_ci(&txt) {
+                            continue;
+                        }
+                        out.push((
+                            format!("style:{}", cur.raw()),
+                            eff_url.to_string(),
+                            Cow::Owned(txt.into_owned()),
+                            true,
+                        ));
+                    }
+                    super::layout_run::sheet_cache::IframeSheetRef::Link(cur, href) => {
+                        let abs = base_parsed
+                            .as_ref()
+                            .and_then(|b| b.join(href).ok())
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| href.clone());
+                        let body = ext
+                            .get(&format!("\u{0}expanded:{abs}"))
+                            .or_else(|| ext.get(&abs))
+                            .map(String::as_str);
+                        if let Some(body) = body {
+                            if only_font_face && !contains_font_face_ci(body) {
+                                continue;
+                            }
+                            let origin_clean =
+                                !ext.contains_key(&format!("\u{0}dirty_sheet:{abs}"));
+                            out.push((
+                                format!("link:{}:{}", cur.raw(), abs),
+                                abs,
+                                Cow::Borrowed(body),
+                                origin_clean,
+                            ));
+                        }
+                    }
                 }
             }
-        }
+        });
     }
     out
 }
@@ -1292,20 +1315,21 @@ pub(crate) fn active_faces_for_layout_keyed(
 ) -> Arc<Vec<WebFontFace>> {
     if let Some(hkey) = layout_hint_key {
         let reg = gs.web_fonts.borrow();
-        if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid)
-            && *stored_key == FontCacheKey::LayoutHint(hkey)
-            && *stored_gen == reg.sync_gen
+        if let Some(entry) = reg.layout_faces_cache.get(&doc_nid)
+            && entry.last_hint == Some(hkey)
+            && entry.sync_gen == reg.sync_gen
         {
-            return Arc::clone(faces);
+            return Arc::clone(&entry.faces);
         }
     }
 
     let ext = gs.ext_sheets.borrow();
-    let sheets = collect_doc_sheets(gs, dom, doc_nid, "", &ext);
+    let sheets = collect_doc_sheets_inner(gs, dom, doc_nid, "", &ext, true);
     let mut reg = gs.web_fonts.borrow_mut();
 
     let mut sheet_hashes: Vec<(u64, u64)> = Vec::with_capacity(sheets.len());
     let mut doc_hasher = std::collections::hash_map::DefaultHasher::new();
+    sheets.len().hash(&mut doc_hasher);
     for (sheet_id, base_url, css_text, _) in &sheets {
         let css_hash = hash_str(css_text);
         let base_hash = hash_str(base_url);
@@ -1315,15 +1339,16 @@ pub(crate) fn active_faces_for_layout_keyed(
         css_hash.hash(&mut doc_hasher);
         sheet_hashes.push((css_hash, base_hash));
     }
-    let cache_key = match layout_hint_key {
-        Some(hkey) => FontCacheKey::LayoutHint(hkey),
-        None => FontCacheKey::DocSheets(doc_hasher.finish()),
-    };
-    if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid)
-        && *stored_key == cache_key
-        && *stored_gen == reg.sync_gen
+    let font_sheets_hash = doc_hasher.finish();
+    let sync_gen = reg.sync_gen;
+    if let Some(entry) = reg.layout_faces_cache.get_mut(&doc_nid)
+        && entry.font_sheets_hash == font_sheets_hash
+        && entry.sync_gen == sync_gen
     {
-        return Arc::clone(faces);
+        if let Some(hkey) = layout_hint_key {
+            entry.last_hint = Some(hkey);
+        }
+        return Arc::clone(&entry.faces);
     }
 
     let synced_doc = reg.per_doc.get(&doc_nid).cloned().unwrap_or_default();
@@ -1430,8 +1455,15 @@ pub(crate) fn active_faces_for_layout_keyed(
         reg.layout_faces_cache.clear();
     }
     let sync_gen = reg.sync_gen;
-    reg.layout_faces_cache
-        .insert(doc_nid, (cache_key, sync_gen, Arc::clone(&arc)));
+    reg.layout_faces_cache.insert(
+        doc_nid,
+        CachedLayoutFaces {
+            last_hint: layout_hint_key,
+            font_sheets_hash,
+            sync_gen,
+            faces: Arc::clone(&arc),
+        },
+    );
     arc
 }
 
@@ -1649,5 +1681,44 @@ mod tests {
         assert!(!reg.decoded.contains_key(&2));
         assert!(reg.decoded.contains_key(&1));
         assert!(reg.sheet_rules_cache.len() <= 64);
+    }
+
+    #[test]
+    fn wave20d_iframe_non_font_style_edits_reuse_cached_layout_faces() {
+        let dom = diting_dom::parse_html("<html><body></body></html>");
+        let iframe_root = dom.new_plain_html_element("html".into(), false);
+        let head = dom.new_plain_html_element("head".into(), false);
+        let style_el = dom.new_plain_html_element("style".into(), false);
+        dom.append_text(style_el, ".card { color: #111; }");
+        dom.append_child(head, style_el);
+        dom.append_child(iframe_root, head);
+        let gs = JsState::new();
+        gs.document.set_url("https://example.test/");
+
+        let f1 = active_faces_for_layout_keyed(&gs, &dom, iframe_root.raw(), Some(101));
+        assert!(f1.is_empty());
+        assert_eq!(gs.web_fonts.borrow().sheet_parse_misses, 0);
+
+        // Mutating a non-@font-face <style> with a new hint key must reuse the
+        // cached Arc<Vec<WebFontFace>> without re-parsing or allocating faces.
+        dom.append_text(style_el, " .card { color: #222; padding: 8px; }");
+        let f2 = active_faces_for_layout_keyed(&gs, &dom, iframe_root.raw(), Some(202));
+        assert!(Arc::ptr_eq(&f1, &f2));
+        assert_eq!(gs.web_fonts.borrow().sheet_parse_misses, 0);
+
+        // A `None` hint query must also hit without clobbering `last_hint = Some(202)`.
+        let f3 = active_faces_for_layout_keyed(&gs, &dom, iframe_root.raw(), None);
+        assert!(Arc::ptr_eq(&f1, &f3));
+        let f4 = active_faces_for_layout_keyed(&gs, &dom, iframe_root.raw(), Some(202));
+        assert!(Arc::ptr_eq(&f1, &f4));
+
+        // Adding a @font-face rule invalidates cleanly and parses once.
+        dom.append_text(
+            style_el,
+            " @font-face { font-family: 'SubFace'; src: url('sub.woff2'); }",
+        );
+        let f5 = active_faces_for_layout_keyed(&gs, &dom, iframe_root.raw(), Some(303));
+        assert!(!Arc::ptr_eq(&f1, &f5));
+        assert_eq!(gs.web_fonts.borrow().sheet_parse_misses, 1);
     }
 }

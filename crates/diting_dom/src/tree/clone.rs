@@ -101,6 +101,7 @@ fn link_fresh_child_inner(dest: &mut DomTreeInner, parent_id: NodeId, child_id: 
         parent.last_child = Some(child_id);
         parent.child_count = parent.child_count.saturating_add(1);
     }
+    dest.fast_aux.bump_link_topo();
 }
 
 #[inline]

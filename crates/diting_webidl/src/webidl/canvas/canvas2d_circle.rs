@@ -148,7 +148,7 @@ struct CircleGeom {
     r_outer: f64,
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
     base_ptr: *mut u8,
@@ -163,53 +163,55 @@ fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
     let mut row_ptr = unsafe { base_ptr.add((py0 as usize) * stride) };
     let (mut touched, mut py, mut dy) = (false, py0, dy0);
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let (v_r2, v_tcx_m, v_zero, v_two) = (
-            vdupq_n_f64(r2),
-            vdupq_n_f64(tcx_m),
-            vdupq_n_f64(0.0),
-            vdupq_n_f64(2.0),
-        );
-        let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
-        let dy_pair = [dy, dy + 1.0];
-        let mut v_dy = vld1q_f64(dy_pair.as_ptr());
-        while py < py1 {
-            let v_rem = vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy));
-            v_dy = vaddq_f64(v_dy, v_two);
-            let v_dx = vsqrtq_f64(vmaxq_f64(v_rem, v_zero));
-            let v_lo = vsubq_f64(v_tcx_m, v_dx);
-            let v_hi = vaddq_f64(v_tcx_m, v_dx);
-            let (i0, i1) = if UNCLIPPED {
-                (vcvtpq_s64_f64(v_lo), vcvtpq_s64_f64(v_hi))
-            } else {
-                let c0 = vminq_f64(vmaxq_f64(vrndpq_f64(v_lo), v_bx0), v_bx1);
-                let c1 = vminq_f64(vmaxq_f64(vrndpq_f64(v_hi), v_bx0), v_bx1);
-                (vcvtq_s64_f64(c0), vcvtq_s64_f64(c1))
-            };
-            let (px0a, px1a) = (
-                vgetq_lane_s64::<0>(i0) as i32,
-                vgetq_lane_s64::<0>(i1) as i32,
+    if py < py1 {
+        unsafe {
+            use std::arch::aarch64::*;
+            let (v_r2, v_tcx_m, v_zero, v_two) = (
+                vdupq_n_f64(r2),
+                vdupq_n_f64(tcx_m),
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(2.0),
             );
-            if px0a < px1a {
-                painter.paint_span(row_ptr.add((px0a as usize) * 4), (px1a - px0a) as usize);
-                touched = true;
+            let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
+            let dy_pair = [dy, dy + 1.0];
+            let mut v_dy = vld1q_f64(dy_pair.as_ptr());
+            while py < py1 {
+                let v_rem = vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy));
+                v_dy = vaddq_f64(v_dy, v_two);
+                let v_dx = vsqrtq_f64(vmaxq_f64(v_rem, v_zero));
+                let v_lo = vsubq_f64(v_tcx_m, v_dx);
+                let v_hi = vaddq_f64(v_tcx_m, v_dx);
+                let (i0, i1) = if UNCLIPPED {
+                    (vcvtpq_s64_f64(v_lo), vcvtpq_s64_f64(v_hi))
+                } else {
+                    let c0 = vminq_f64(vmaxq_f64(vrndpq_f64(v_lo), v_bx0), v_bx1);
+                    let c1 = vminq_f64(vmaxq_f64(vrndpq_f64(v_hi), v_bx0), v_bx1);
+                    (vcvtq_s64_f64(c0), vcvtq_s64_f64(c1))
+                };
+                let packed = vreinterpretq_u64_s32(vuzp1q_s32(
+                    vreinterpretq_s32_s64(i0),
+                    vreinterpretq_s32_s64(i1),
+                ));
+                let lo_pair = vgetq_lane_u64::<0>(packed);
+                let hi_pair = vgetq_lane_u64::<1>(packed);
+                let (px0a, px0b) = (lo_pair as i32, (lo_pair >> 32) as i32);
+                let (px1a, px1b) = (hi_pair as i32, (hi_pair >> 32) as i32);
+                if px0a < px1a {
+                    painter.paint_span(row_ptr.add((px0a as usize) * 4), (px1a - px0a) as usize);
+                    touched = true;
+                }
+                if px0b < px1b {
+                    painter.paint_span(
+                        row_ptr.add(stride + (px0b as usize) * 4),
+                        (px1b - px0b) as usize,
+                    );
+                    touched = true;
+                }
+                row_ptr = row_ptr.add(stride * 2);
+                py += 2;
             }
-            let (px0b, px1b) = (
-                vgetq_lane_s64::<1>(i0) as i32,
-                vgetq_lane_s64::<1>(i1) as i32,
-            );
-            if px0b < px1b {
-                painter.paint_span(
-                    row_ptr.add(stride + (px0b as usize) * 4),
-                    (px1b - px0b) as usize,
-                );
-                touched = true;
-            }
-            row_ptr = row_ptr.add(stride * 2);
-            py += 2;
+            dy = vgetq_lane_f64::<0>(v_dy);
         }
-        dy = vgetq_lane_f64::<0>(v_dy);
     }
     while py <= py1 {
         let rem = r2 - dy * dy;
@@ -231,7 +233,7 @@ fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
     touched
 }
 
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
     base_ptr: *mut u8,
     g: &CircleGeom,
@@ -288,83 +290,69 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
     let mut py = mid0;
     let mut dy = g.dy + (mid0 - g.py0) as f64;
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let r2_pair = [r_outer2, r_inner2];
-        let (v_r2, v_tcx_m) = (vld1q_f64(r2_pair.as_ptr()), vdupq_n_f64(tcx_m));
-        let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
-        while py < mid1 {
-            let dy0 = dy;
-            let dy1 = dy + 1.0;
-            dy += 2.0;
-            // Issue both 2-lane sqrts back-to-back to overlap FP sqrt latency.
-            let v_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_n_f64(dy0 * dy0)));
-            let v_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_n_f64(dy1 * dy1)));
-            let (il0, ir0) = if UNCLIPPED {
-                (
-                    vcvtpq_s64_f64(vsubq_f64(v_tcx_m, v_dx0)),
-                    vcvtpq_s64_f64(vaddq_f64(v_tcx_m, v_dx0)),
-                )
-            } else {
-                (
-                    vcvtq_s64_f64(vminq_f64(
-                        vmaxq_f64(vrndpq_f64(vsubq_f64(v_tcx_m, v_dx0)), v_bx0),
-                        v_bx1,
-                    )),
-                    vcvtq_s64_f64(vminq_f64(
-                        vmaxq_f64(vrndpq_f64(vaddq_f64(v_tcx_m, v_dx0)), v_bx0),
-                        v_bx1,
-                    )),
-                )
-            };
-            let (lo0, li0, ri0, ro0) = (
-                vgetq_lane_s64::<0>(il0) as i32,
-                vgetq_lane_s64::<1>(il0) as i32,
-                vgetq_lane_s64::<1>(ir0) as i32,
-                vgetq_lane_s64::<0>(ir0) as i32,
+    if py < mid1 {
+        unsafe {
+            use std::arch::aarch64::*;
+            let r2_pair = [r_outer2, r_inner2];
+            let (v_r2, v_tcx_m, v_two) = (
+                vld1q_f64(r2_pair.as_ptr()),
+                vdupq_n_f64(tcx_m),
+                vdupq_n_f64(2.0),
             );
-            if lo0 < li0 {
-                painter.paint_span(row_ptr.add((lo0 as usize) * 4), (li0 - lo0) as usize);
-                touched = true;
-            }
-            if ri0 < ro0 {
-                painter.paint_span(row_ptr.add((ri0 as usize) * 4), (ro0 - ri0) as usize);
-                touched = true;
-            }
-            let (il1, ir1) = if UNCLIPPED {
-                (
-                    vcvtpq_s64_f64(vsubq_f64(v_tcx_m, v_dx1)),
-                    vcvtpq_s64_f64(vaddq_f64(v_tcx_m, v_dx1)),
-                )
-            } else {
-                (
-                    vcvtq_s64_f64(vminq_f64(
-                        vmaxq_f64(vrndpq_f64(vsubq_f64(v_tcx_m, v_dx1)), v_bx0),
-                        v_bx1,
-                    )),
-                    vcvtq_s64_f64(vminq_f64(
-                        vmaxq_f64(vrndpq_f64(vaddq_f64(v_tcx_m, v_dx1)), v_bx0),
-                        v_bx1,
-                    )),
-                )
+            let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
+            let dy_init = [dy, dy + 1.0];
+            let mut v_dy = vld1q_f64(dy_init.as_ptr());
+            let mut v_dy2 = vmulq_f64(v_dy, v_dy);
+            let mut v_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2)));
+            let mut v_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2)));
+            let to_i64 = |v: float64x2_t| -> int64x2_t {
+                if UNCLIPPED {
+                    vcvtpq_s64_f64(v)
+                } else {
+                    vcvtq_s64_f64(vminq_f64(vmaxq_f64(vrndpq_f64(v), v_bx0), v_bx1))
+                }
             };
-            let row1 = row_ptr.add(stride);
-            let (lo1, li1, ri1, ro1) = (
-                vgetq_lane_s64::<0>(il1) as i32,
-                vgetq_lane_s64::<1>(il1) as i32,
-                vgetq_lane_s64::<1>(ir1) as i32,
-                vgetq_lane_s64::<0>(ir1) as i32,
-            );
-            if lo1 < li1 {
-                painter.paint_span(row1.add((lo1 as usize) * 4), (li1 - lo1) as usize);
-                touched = true;
+            let paint_row = |row: *mut u8, v_dx: float64x2_t, touched: &mut bool| {
+                let il = to_i64(vsubq_f64(v_tcx_m, v_dx));
+                let ir = to_i64(vaddq_f64(v_tcx_m, v_dx));
+                let p = vreinterpretq_u64_s32(vuzp1q_s32(
+                    vreinterpretq_s32_s64(il),
+                    vreinterpretq_s32_s64(ir),
+                ));
+                let (lp, rp) = (vgetq_lane_u64::<0>(p), vgetq_lane_u64::<1>(p));
+                let (lo, li, ro, ri) = (lp as i32, (lp >> 32) as i32, rp as i32, (rp >> 32) as i32);
+                if lo < li {
+                    painter.paint_span(row.add((lo as usize) * 4), (li - lo) as usize);
+                    *touched = true;
+                }
+                if ri < ro {
+                    painter.paint_span(row.add((ri as usize) * 4), (ro - ri) as usize);
+                    *touched = true;
+                }
+            };
+            loop {
+                v_dy = vaddq_f64(v_dy, v_two);
+                let has_next = py + 2 < mid1;
+                let (next_dx0, next_dx1) = if has_next {
+                    v_dy2 = vmulq_f64(v_dy, v_dy);
+                    (
+                        vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2))),
+                        vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2))),
+                    )
+                } else {
+                    (v_dx0, v_dx1)
+                };
+                paint_row(row_ptr, v_dx0, &mut touched);
+                paint_row(row_ptr.add(stride), v_dx1, &mut touched);
+                row_ptr = row_ptr.add(stride * 2);
+                py += 2;
+                if !has_next {
+                    break;
+                }
+                v_dx0 = next_dx0;
+                v_dx1 = next_dx1;
             }
-            if ri1 < ro1 {
-                painter.paint_span(row1.add((ri1 as usize) * 4), (ro1 - ri1) as usize);
-                touched = true;
-            }
-            row_ptr = row_ptr.add(stride * 2);
-            py += 2;
+            dy = vgetq_lane_f64::<0>(v_dy);
         }
     }
     while py <= mid1 {

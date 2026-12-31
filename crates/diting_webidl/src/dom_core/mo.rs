@@ -53,6 +53,10 @@ pub struct MoRegistry {
     pub(crate) observers: Vec<(u32, MoObserver)>,
     next_id: Cell<u32>,
     seq: Cell<u64>,
+    has_attr_mo: bool,
+    has_child_mo: bool,
+    has_chardata_mo: bool,
+    has_pending_records: bool,
 }
 
 impl Default for MoRegistry {
@@ -67,7 +71,41 @@ impl MoRegistry {
             observers: Vec::new(),
             next_id: Cell::new(1),
             seq: Cell::new(1),
+            has_attr_mo: false,
+            has_child_mo: false,
+            has_chardata_mo: false,
+            has_pending_records: false,
         }
+    }
+
+    pub(crate) fn recompute_flags(&mut self) {
+        let mut attr = false;
+        let mut child = false;
+        let mut chardata = false;
+        let mut pending = false;
+        for (_, obs) in &self.observers {
+            if !obs.queue.is_empty() {
+                pending = true;
+            }
+            if obs.signal_only && obs.dirty {
+                continue;
+            }
+            for t in &obs.targets {
+                if t.options.attributes {
+                    attr = true;
+                }
+                if t.options.child_list || (!obs.signal_only && t.options.subtree) {
+                    child = true;
+                }
+                if t.options.character_data {
+                    chardata = true;
+                }
+            }
+        }
+        self.has_attr_mo = attr;
+        self.has_child_mo = child;
+        self.has_chardata_mo = chardata;
+        self.has_pending_records = pending;
     }
 
     pub fn len(&self) -> usize {
@@ -164,6 +202,7 @@ pub(crate) fn mo_observe(core: &DomCore, moid: u32, target: u32, opts: DomMoObse
             source_nid: None,
         });
     }
+    reg.recompute_flags();
     core.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
@@ -171,6 +210,7 @@ pub(crate) fn mo_observe(core: &DomCore, moid: u32, target: u32, opts: DomMoObse
 pub(crate) fn mo_disconnect(core: &DomCore, moid: u32) -> i32 {
     let mut reg = core.mo_registry.borrow_mut();
     reg.observers.retain(|(id, _)| *id != moid);
+    reg.recompute_flags();
     core.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
 }
@@ -206,6 +246,7 @@ pub(crate) fn mo_prune_subtree_and_ids(
         }
         true
     });
+    reg.recompute_flags();
     core.has_mo.set(!reg.observers.is_empty());
     (removed, reg.observers.len() as i32)
 }
@@ -248,15 +289,9 @@ pub(crate) fn mo_has_observer_on_chain(core: &DomCore, dom: &DomTree, target: No
 /// O(1) check whether any active `MutationObserver` in `core` watches
 /// `"attributes"` mutations (allowing same-value `setAttribute` no-ops even
 /// when a `childList`-only observer is registered).
-#[inline]
+#[inline(always)]
 pub(crate) fn mo_has_attribute_observer(core: &DomCore) -> bool {
-    if !core.has_mo.get() {
-        return false;
-    }
-    let reg = core.mo_registry.borrow();
-    reg.observers.iter().any(|(_, obs)| {
-        !(obs.signal_only && obs.dirty) && obs.targets.iter().any(|t| t.options.attributes)
-    })
+    core.has_mo.get() && core.mo_registry.borrow().has_attr_mo
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -336,6 +371,7 @@ pub(crate) fn mo_emit(
     )
 }
 
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mo_emit_with_ns(
     core: &DomCore,
@@ -353,6 +389,48 @@ pub(crate) fn mo_emit_with_ns(
     if !core.has_mo.get() {
         return false;
     }
+    let want = {
+        let reg = core.mo_registry.borrow();
+        match kind_static.as_bytes().first().copied() {
+            Some(b'a') => reg.has_attr_mo,
+            Some(b'c') if kind_static == "childList" => reg.has_child_mo,
+            _ => reg.has_chardata_mo,
+        }
+    };
+    if !want {
+        return false;
+    }
+    mo_emit_with_ns_slow(
+        core,
+        dom,
+        kind_static,
+        target,
+        added,
+        removed,
+        attr_name,
+        attr_ns,
+        old,
+        prev,
+        next,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn mo_emit_with_ns_slow(
+    core: &DomCore,
+    dom: &DomTree,
+    kind_static: &'static str,
+    target: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    attr_name: Option<&str>,
+    attr_ns: Option<&str>,
+    old: Option<String>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+) -> bool {
     let mut reg = core.mo_registry.borrow_mut();
     if reg.observers.is_empty() {
         return false;
@@ -361,7 +439,7 @@ pub(crate) fn mo_emit_with_ns(
     let is_child_list = kind_static == "childList";
     let is_attrs = kind_static == "attributes";
     let mut chain_ready = false;
-    let mut chain_stack = [target; 64];
+    let mut chain_stack = [std::mem::MaybeUninit::<NodeId>::uninit(); 64];
     let mut chain_len = 0usize;
     let mut chain_overflow: Option<Vec<NodeId>> = None;
     let mut matched_any = false;
@@ -407,7 +485,7 @@ pub(crate) fn mo_emit_with_ns(
                             break;
                         }
                         if chain_len < chain_stack.len() {
-                            chain_stack[chain_len] = p;
+                            chain_stack[chain_len].write(p);
                             chain_len += 1;
                         } else {
                             chain_overflow.get_or_insert_with(Vec::new).push(p);
@@ -416,7 +494,11 @@ pub(crate) fn mo_emit_with_ns(
                         cur = rv.get(p).and_then(|n| n.parent);
                     }
                 }
-                chain_stack[..chain_len].contains(&t.nid)
+                // SAFETY: `chain_stack[..chain_len]` was initialized above.
+                let init_chain = unsafe {
+                    std::slice::from_raw_parts(chain_stack.as_ptr() as *const NodeId, chain_len)
+                };
+                init_chain.contains(&t.nid)
                     || chain_overflow.as_ref().is_some_and(|v| v.contains(&t.nid))
             } else {
                 false
@@ -483,6 +565,9 @@ pub(crate) fn mo_emit_with_ns(
     if matched_any {
         reg.seq.set(seq + 1);
     }
+    if matched_any || any_transients {
+        reg.recompute_flags();
+    }
     matched_any || any_transients
 }
 
@@ -515,17 +600,18 @@ fn flush_drain_reg(reg: &mut MoRegistry) -> Vec<DomMoBatch> {
             records,
         });
     }
+    reg.recompute_flags();
     out
 }
 
+#[inline(always)]
 pub(crate) fn mo_has_pending_records(core: &DomCore) -> bool {
     if !core.has_mo.get() {
         return false;
     }
-    let Ok(reg) = core.mo_registry.try_borrow() else {
-        return true;
-    };
-    reg.observers.iter().any(|(_, obs)| !obs.queue.is_empty())
+    core.mo_registry
+        .try_borrow()
+        .map_or(true, |reg| reg.has_pending_records)
 }
 
 pub(crate) fn mo_has_full_child_list_observer(core: &DomCore) -> bool {
@@ -582,12 +668,15 @@ pub(crate) fn mo_take_records(core: &DomCore, moid: u32) -> Vec<DomMoRecord> {
     };
     if obs.signal_only {
         obs.dirty = false;
+        reg.recompute_flags();
         return Vec::new();
     }
-    std::mem::take(&mut obs.queue)
+    let out = std::mem::take(&mut obs.queue)
         .into_iter()
         .map(into_dom_record)
-        .collect()
+        .collect();
+    reg.recompute_flags();
+    out
 }
 
 #[cfg(test)]
@@ -648,6 +737,7 @@ mod tests {
                     dirty: false,
                 },
             ));
+            reg.recompute_flags();
         }
 
         assert!(mo_emit(
@@ -729,5 +819,108 @@ mod tests {
                 records: Vec::new(),
             }]
         );
+    }
+
+    #[test]
+    fn wave20b_mo_o1_kind_flags_gate_emit_and_reset_on_disconnect() {
+        let core = DomCore::new();
+        let dom = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
+        let div = dom.query_selector("#a").unwrap().unwrap();
+
+        // No observers -> all O(1) kind flags false, emit short-circuits cleanly.
+        assert!(!mo_has_attribute_observer(&core));
+        assert!(!mo_has_pending_records(&core));
+        assert!(!mo_emit(
+            &core,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("d"),
+            None,
+            None,
+            None
+        ));
+
+        // Observe childList only -> `has_attr_mo` stays false, `has_child_mo` true.
+        mo_observe(
+            &core,
+            10,
+            div.raw(),
+            DomMoObserve {
+                child_list: true,
+                attributes: false,
+                character_data: false,
+                subtree: false,
+                attribute_old_value: false,
+                character_data_old_value: false,
+                attribute_filter: None,
+                signal_only: false,
+            },
+        );
+        assert!(!mo_has_attribute_observer(&core));
+        assert!(!mo_emit(
+            &core,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("d"),
+            None,
+            None,
+            None
+        ));
+        assert!(mo_emit(
+            &core,
+            &dom,
+            "childList",
+            div,
+            &[div],
+            &[],
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(mo_has_pending_records(&core));
+        assert!(!mo_take_records(&core, 10).is_empty());
+        assert!(!mo_has_pending_records(&core));
+
+        // Add attribute observer -> `has_attr_mo` flips true, disconnect flips false.
+        mo_observe(
+            &core,
+            11,
+            div.raw(),
+            DomMoObserve {
+                child_list: false,
+                attributes: true,
+                character_data: false,
+                subtree: false,
+                attribute_old_value: false,
+                character_data_old_value: false,
+                attribute_filter: None,
+                signal_only: false,
+            },
+        );
+        assert!(mo_has_attribute_observer(&core));
+        assert!(mo_emit(
+            &core,
+            &dom,
+            "attributes",
+            div,
+            &[],
+            &[],
+            Some("d"),
+            None,
+            None,
+            None
+        ));
+        mo_disconnect(&core, 11);
+        assert!(!mo_has_attribute_observer(&core));
+        assert!(!mo_has_pending_records(&core));
+        mo_disconnect(&core, 10);
+        assert!(!core.mo_registry.borrow().has_child_mo);
     }
 }

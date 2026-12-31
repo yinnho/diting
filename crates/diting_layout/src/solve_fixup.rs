@@ -956,6 +956,7 @@ pub(crate) fn repair_box_sizes<S: StyleLookup>(
         .collect();
     fixups.sort_by_key(|(depth, _, _)| *depth);
     let mut float_fixups = false;
+    let mut any_changed = false;
     for (_, tnid, dom_id) in fixups {
         let Some(st) = styles.get_style(&dom_id) else {
             continue;
@@ -980,35 +981,64 @@ pub(crate) fn repair_box_sizes<S: StyleLookup>(
         } else {
             (0.0, 0.0, 0.0, 0.0)
         };
+        let Ok(ts_ref) = taffy_tree.style(tnid) else {
+            continue;
+        };
+        let (orig_w, orig_h, orig_min_w, orig_max_w, orig_min_h, orig_max_h) = (
+            ts_ref.size.width,
+            ts_ref.size.height,
+            ts_ref.min_size.width,
+            ts_ref.max_size.width,
+            ts_ref.min_size.height,
+            ts_ref.max_size.height,
+        );
+        let (mut new_w, mut new_h, mut new_min_w, mut new_max_w, mut new_min_h, mut new_max_h) = (
+            orig_w, orig_h, orig_min_w, orig_max_w, orig_min_h, orig_max_h,
+        );
         if let Some(diting_css::Length::Px(w)) = st.width {
             repaired.insert(tnid, w);
+            new_w = Dimension::length(w + pl + pr + bl + br);
         }
-        let _ = taffy_tree.with_style_mut(tnid, |ts| {
-            if let Some(diting_css::Length::Px(w)) = st.width {
-                ts.size.width = Dimension::length(w + pl + pr + bl + br);
-            }
-            if let Some(diting_css::Length::Px(h)) = st.height {
-                ts.size.height = Dimension::length(h + pt + pb + bt + bb);
-            }
-            if let Some(diting_css::Length::Px(w)) = st.min_width {
-                ts.min_size.width = LengthPercentageAuto::length(w + pl + pr + bl + br);
-            }
-            if let Some(diting_css::Length::Px(w)) = st.max_width {
-                ts.max_size.width = LengthPercentageAuto::length(w + pl + pr + bl + br);
-            }
-            if let Some(diting_css::Length::Px(h)) = st.min_height {
-                ts.min_size.height = LengthPercentageAuto::length(h + pt + pb + bt + bb);
-            }
-            if let Some(diting_css::Length::Px(h)) = st.max_height {
-                ts.max_size.height = LengthPercentageAuto::length(h + pt + pb + bt + bb);
-            }
-        });
+        if let Some(diting_css::Length::Px(h)) = st.height {
+            new_h = Dimension::length(h + pt + pb + bt + bb);
+        }
+        if let Some(diting_css::Length::Px(w)) = st.min_width {
+            new_min_w = LengthPercentageAuto::length(w + pl + pr + bl + br);
+        }
+        if let Some(diting_css::Length::Px(w)) = st.max_width {
+            new_max_w = LengthPercentageAuto::length(w + pl + pr + bl + br);
+        }
+        if let Some(diting_css::Length::Px(h)) = st.min_height {
+            new_min_h = LengthPercentageAuto::length(h + pt + pb + bt + bb);
+        }
+        if let Some(diting_css::Length::Px(h)) = st.max_height {
+            new_max_h = LengthPercentageAuto::length(h + pt + pb + bt + bb);
+        }
+        if new_w != orig_w
+            || new_h != orig_h
+            || new_min_w != orig_min_w
+            || new_max_w != orig_max_w
+            || new_min_h != orig_min_h
+            || new_max_h != orig_max_h
+        {
+            let _ = taffy_tree.with_style_mut(tnid, |ts| {
+                ts.size.width = new_w;
+                ts.size.height = new_h;
+                ts.min_size.width = new_min_w;
+                ts.max_size.width = new_max_w;
+                ts.min_size.height = new_min_h;
+                ts.max_size.height = new_max_h;
+            });
+            any_changed = true;
+        }
     }
-    if float_fixups {
-        bust_subtree_cache(icb_node, taffy_tree);
+    if any_changed {
+        if float_fixups {
+            bust_subtree_cache(icb_node, taffy_tree);
+        }
+        re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
     }
-    re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
-    Ok(true)
+    Ok(any_changed)
 }
 
 /// #315 intrinsic repair of `layout_solve_rooted`: content-sized wrap hosts

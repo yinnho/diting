@@ -9,9 +9,9 @@ mod fast;
 
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
 use fast::{
-    is_clean_tt_insert_arg, is_clean_tt_insert_parent, is_non_script_zero_tid_elem,
-    scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend, try_fast_tt_node_append_child,
-    try_fast_tt_node_insert_before, tt_slow_item_may_be_subresource, tt_slow_parent_may_be_head,
+    is_non_script_zero_tid_elem, scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend,
+    try_fast_tt_node_append_child, try_fast_tt_node_insert_before, tt_slow_item_may_be_subresource,
+    tt_slow_parent_may_be_head,
 };
 pub(super) use fast::{
     is_tt_el_inner_html_unrestricted, scan_head_meta_csp, tt_zero_tid_pair_clean,
@@ -1048,13 +1048,7 @@ webidl_cb!(
             return;
         }
         let tag = data_v.int32_value(scope).unwrap_or(0) >> 20;
-        let nargs = args.length();
-        if tag == 1
-            && (nargs == 1 || (nargs == 2 && !args.get(1).is_object()))
-            && is_clean_tt_insert_parent(scope, this)
-            && is_clean_tt_insert_arg(scope, args.get(0))
-        {
-            crate::webidl::dom::domcore_node_tree::node_append_child_direct(scope, &args, &mut rv);
+        if tag == 1 && try_fast_tt_node_append_child(scope, &args, &mut rv) {
             return;
         }
         if tag == 2 && try_fast_tt_node_insert_before(scope, &args, &mut rv) {

@@ -79,6 +79,7 @@ pub(crate) fn bump_shadow_topo(inner: &mut DomTreeInner) {
     inner.connected_shadow_cache.set(None);
     inner.subtree_shadow_cache.set([None, None]);
     inner.fast_aux.shadow_topo_gen = inner.fast_aux.shadow_topo_gen.wrapping_add(1);
+    inner.fast_aux.bump_link_topo();
 }
 
 #[inline]

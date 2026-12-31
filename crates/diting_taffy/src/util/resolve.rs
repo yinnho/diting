@@ -103,18 +103,83 @@ impl<In, Out, T: MaybeResolve<In, Out>> MaybeResolve<Size<In>, Size<Out>> for Si
 
 impl ResolveOrZero<Option<f32>, f32> for LengthPercentage {
     /// Will return a default value of result is evaluated to `None`
-    #[inline]
+    #[inline(always)]
     fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
-        self.maybe_resolve(context, calc).unwrap_or(0.0)
+        match self.0.tag() {
+            CompactLength::LENGTH_TAG => self.0.value(),
+            CompactLength::PERCENT_TAG => match context {
+                Some(dim) => dim * self.0.value(),
+                None => 0.0,
+            },
+            #[cfg(feature = "calc")]
+            _ if self.0.is_plain_calc() => match context {
+                Some(dim) => calc(self.0.calc_value(), dim),
+                None => 0.0,
+            },
+            _ => unreachable!(),
+        }
     }
 }
 
 impl ResolveOrZero<Option<f32>, f32> for LengthPercentageAuto {
     /// Will return a default value of result is evaluated to `None`
-    #[inline]
+    #[inline(always)]
     fn resolve_or_zero(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> f32 {
-        self.maybe_resolve(context, calc).unwrap_or(0.0)
+        match self.0.tag() {
+            CompactLength::LENGTH_TAG => self.0.value(),
+            CompactLength::AUTO_TAG => 0.0,
+            CompactLength::PERCENT_TAG => match context {
+                Some(dim) => dim * self.0.value(),
+                None => 0.0,
+            },
+            #[cfg(feature = "calc")]
+            _ if self.0.is_plain_calc() => match context {
+                Some(dim) => calc(self.0.calc_value(), dim),
+                None => 0.0,
+            },
+            _ => unreachable!(),
+        }
     }
+}
+
+/// Fast single-check resolution for `Rect<LengthPercentage>` when all 4 sides
+/// are plain lengths (bit-exact with `Rect::resolve_or_zero`).
+#[inline(always)]
+pub(crate) fn resolve_rect_lp_or_zero(
+    r: Rect<LengthPercentage>,
+    context: Option<f32>,
+    calc: impl Fn(*const (), f32) -> f32,
+) -> Rect<f32> {
+    if ((r.left.0.tag() | r.right.0.tag() | r.top.0.tag() | r.bottom.0.tag()) & CompactLength::PERCENTAGE_BIT) == 0 {
+        return Rect {
+            left: r.left.0.value(),
+            right: r.right.0.value(),
+            top: r.top.0.value(),
+            bottom: r.bottom.0.value(),
+        };
+    }
+    r.resolve_or_zero(context, calc)
+}
+
+/// Fast single-check resolution for `Rect<LengthPercentageAuto>` when all 4 sides
+/// are plain lengths or `auto` (`CompactLength::auto().value()` is `+0.0`,
+/// bit-exact with `Rect::resolve_or_zero`).
+#[inline(always)]
+pub(crate) fn resolve_rect_lpa_or_zero(
+    r: Rect<LengthPercentageAuto>,
+    context: Option<f32>,
+    calc: impl Fn(*const (), f32) -> f32,
+) -> Rect<f32> {
+    if ((r.left.0.tag() | r.right.0.tag() | r.top.0.tag() | r.bottom.0.tag()) & CompactLength::PERCENTAGE_BIT) == 0 {
+        debug_assert_eq!(CompactLength::auto().value().to_bits(), 0.0f32.to_bits());
+        return Rect {
+            left: r.left.0.value(),
+            right: r.right.0.value(),
+            top: r.top.0.value(),
+            bottom: r.bottom.0.value(),
+        };
+    }
+    r.resolve_or_zero(context, calc)
 }
 
 impl ResolveOrZero<Option<f32>, f32> for Dimension {

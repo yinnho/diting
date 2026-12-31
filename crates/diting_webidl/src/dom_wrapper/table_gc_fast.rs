@@ -417,10 +417,14 @@ impl DomWrapperTable {
                 dom_rid
             };
             if rid != 0 {
+                let single_ctx = self.single_v8_ctx_fast();
                 let c = self.hot_iframe_tmpls.get_mut();
                 if c.root_nid == root_nid && c.rid == rid && !c.ctx_ptr.is_null() {
                     let p = c.ptrs[tag_id as usize];
                     if !p.is_null() {
+                        if single_ctx {
+                            return Some((p, true));
+                        }
                         let cur_ctx = scope.get_current_context();
                         // SAFETY: `c.ctx_ptr` points to `c.ctx_owner`, live in this isolate.
                         if unsafe { &*c.ctx_ptr } == &*cur_ctx {
@@ -623,9 +627,9 @@ fn demote_dense_slot_inline(
     idx: usize,
     n: i32,
 ) -> (bool, bool) {
-    let Some(cell) = dense.get_mut(idx) else {
-        return (false, false);
-    };
+    debug_assert!(idx < dense.len() && (idx >> 6) < live_bits.len());
+    // SAFETY: Caller verified `live_bits` bit `idx` is set, which guarantees `idx < dense.len()`.
+    let cell = unsafe { dense.get_unchecked_mut(idx) };
     let Some((sn, slot)) = cell.as_mut() else {
         return (false, false);
     };
@@ -641,7 +645,10 @@ fn demote_dense_slot_inline(
         WrapperSlot::Weak(w) => {
             if w.is_empty() {
                 *cell = None;
-                live_bits[idx >> 6] &= !(1u64 << (idx & 63));
+                // SAFETY: `(idx >> 6) < live_bits.len()`.
+                unsafe {
+                    *live_bits.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
+                }
                 (false, false)
             } else {
                 (true, true)
@@ -650,7 +657,10 @@ fn demote_dense_slot_inline(
         WrapperSlot::WeakArmed(w) => {
             if w.is_empty() {
                 *cell = None;
-                live_bits[idx >> 6] &= !(1u64 << (idx & 63));
+                // SAFETY: `(idx >> 6) < live_bits.len()`.
+                unsafe {
+                    *live_bits.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
+                }
                 (false, false)
             } else {
                 (true, false)
@@ -833,6 +843,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
     let live_words = t.live_bits.len();
     let single_if = t.single_iframe_root;
     let single_doc = t.single_doc_root;
+    let nodes = view.raw_nodes_slice();
     let mut u_vec = u_guard.as_deref_mut();
     let mut uw_vec = uw_guard.as_deref_mut();
     let mut uwn_vec = uwn_guard.as_deref_mut();
@@ -890,16 +901,11 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                 }
             } else if unarmed {
                 need_sentinel = true;
-                if root_plain_no_st
-                    && let Some(uw) = uw_vec.as_deref_mut()
-                    && let Some(uwn) = uwn_vec.as_deref_mut()
-                {
-                    let watch_start = uwn.len();
-                    uwn.push(r);
+                if root_plain_no_st && let Some(uw) = uw_vec.as_deref_mut() {
                     uw.push(UnarmedRootWatch {
                         root: r,
-                        start: watch_start as u32,
-                        len: 1,
+                        start: 0,
+                        len: 0,
                         scav_age: 0,
                         major_age: 0,
                         wrap_epoch,
@@ -922,6 +928,8 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
         let watch_start = uwn_vec.as_deref().map_or(0, Vec::len);
 
         // Split-borrow `dense` and `live_bits` across the entire subtree walk.
+        // Only strict live descendants are pushed into `uwn` (since `w.root` is
+        // already stored on `UnarmedRootWatch` and checked first on drain).
         {
             let dense = t.dense.as_mut_slice();
             let live_bits = t.live_bits.as_mut_slice();
@@ -937,9 +945,6 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                 if live {
                     root_has_live = true;
                     root_needs_unarmed |= unarmed;
-                    if let Some(uwn) = uwn_push.as_deref_mut() {
-                        uwn.push(r);
-                    }
                 }
             }
 
@@ -968,7 +973,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                             }
                         }
                     }
-                    let next_opt = if let Some(cn) = view.get(cur) {
+                    let next_opt = if let Some(Some(cn)) = nodes.get(idx) {
                         step_dfs_buf(cur, cn, &mut dfs_buf, &mut sp, &mut dfs_overflow)
                     } else {
                         pop_dfs_buf(&dfs_buf, &mut sp, &mut dfs_overflow)
@@ -986,7 +991,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                 need_sentinel = true;
                 if root_plain_no_st
                     && steps <= cap
-                    && wn_len > 0
+                    && uwn_vec.is_some()
                     && let Some(uw) = uw_vec.as_deref_mut()
                 {
                     uw.push(UnarmedRootWatch {
@@ -1123,7 +1128,7 @@ fn demote_general_one_node<const FAST_DENSE: bool>(
     raw_u: u32,
     fl: &GeneralSubtreeFlags,
     root_plain_detached: bool,
-    root_plain_no_st: bool,
+    push_uwn: bool,
     root_has_live: &mut bool,
     root_needs_unarmed: &mut bool,
     cr_buf: &mut Vec<i32>,
@@ -1146,7 +1151,7 @@ fn demote_general_one_node<const FAST_DENSE: bool>(
     if live {
         *root_has_live = true;
         *root_needs_unarmed |= unarmed;
-        if root_plain_no_st && let Some(uwn) = uwn_guard.as_mut() {
+        if push_uwn && let Some(uwn) = uwn_guard.as_mut() {
             uwn.push(n);
         }
     } else if fl.has_cr && root_plain_detached && !*root_has_live {
@@ -1198,7 +1203,7 @@ fn walk_demote_general_subtree<const FAST_DENSE: bool>(
             sub_root.raw(),
             fl,
             *root_plain_detached,
-            *root_plain_no_st,
+            *root_plain_no_st && sub_root != root_id,
             root_has_live,
             root_needs_unarmed,
             cr_buf,
@@ -1374,16 +1379,11 @@ pub(super) fn wrapper_demote_subtrees_general(
                 }
             } else if unarmed {
                 need_sentinel = true;
-                if root_plain_no_st
-                    && let Some(uw) = uw_guard.as_mut()
-                    && let Some(uwn) = uwn_guard.as_mut()
-                {
-                    let watch_start = uwn.len();
-                    uwn.push(r);
+                if root_plain_no_st && let Some(uw) = uw_guard.as_mut() {
                     uw.push(UnarmedRootWatch {
                         root: r,
-                        start: watch_start as u32,
-                        len: 1,
+                        start: 0,
+                        len: 0,
                         scav_age: 0,
                         major_age: 0,
                         wrap_epoch,
@@ -1444,7 +1444,7 @@ pub(super) fn wrapper_demote_subtrees_general(
                 need_sentinel = true;
                 if root_plain_no_st
                     && steps <= cap
-                    && wn_len > 0
+                    && uwn_guard.is_some()
                     && let Some(uw) = uw_guard.as_mut()
                 {
                     uw.push(UnarmedRootWatch {

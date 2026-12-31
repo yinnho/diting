@@ -1326,6 +1326,7 @@ pub(crate) fn pre_replace_iframe_win(
                 }
             }
         }
+        crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(inner, global, old_win);
         crate::webidl::perf::dom_ua::revoke_blobs_for_window(inner, global, old_win);
         crate::webidl::perf::navigator_subs::release_locks_for_window(inner, global, old_win);
         crate::webidl::streams::websocket::close_iframe_owned_websockets(inner, old_win);
@@ -3215,6 +3216,165 @@ pub(crate) mod tests {
         assert_eq!(
             act_realms, 0,
             "zero active iframe creation realms after final GC (tracked={tracked}, max_weak_armed={max_weak_armed})"
+        );
+    }
+
+    #[test]
+    fn navigated_or_detached_iframe_inflight_xhr_releases_stop_hook_and_realm() {
+        let (mut vm, dom, _core) = boot_iframe_vm();
+        let baseline_nodes = dom.len();
+
+        // Mock `_OPS.op_fetch_url` with a never-settling promise so every iframe
+        // XHR remains genuinely in-flight across iframe navigation replacement
+        // (`pre_replace_iframe_win`) and detachment (`f.remove()`).
+        let setup = r#"
+            (() => {
+                globalThis._OPS = { op_fetch_url: () => new Promise(() => {}) };
+                globalThis.__xhrErrorCount = 0;
+                globalThis.__xhrLoadEndCount = 0;
+                globalThis.__xhrWrefs = [];
+                return true;
+            })()
+        "#;
+        assert_eq!(vm.eval_string(setup).unwrap(), "true");
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        for iter in 0..8 {
+            let step1 = format!(
+                r#"
+                (() => {{
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    const fw1 = f.contentWindow;
+                    const fd1 = f.contentDocument;
+                    globalThis.__xhrWrefs.push(new WeakRef(fd1), new WeakRef(fw1.Object));
+                    fw1.eval(`
+                        const xhr = new XMLHttpRequest();
+                        xhr.addEventListener('error', () => {{ parent.__xhrErrorCount++; }});
+                        xhr.addEventListener('loadend', () => {{ parent.__xhrLoadEndCount++; }});
+                        xhr.open('GET', 'https://speedometer.test/pending-{iter}.json', true);
+                        xhr.send();
+                    `);
+                    globalThis.__xhrTestF = f;
+                    return true;
+                }})()
+                "#
+            );
+            assert_eq!(vm.eval_string(&step1).unwrap(), "true");
+            let in_flight_stop = vm.with_scope(|s| {
+                let g = s.get_current_context().global(s);
+                super::priv_get_set(s, g, b"diting#g:onStop").map_or(0, |set| set.size())
+            });
+            assert_eq!(
+                in_flight_stop, 1,
+                "iter {iter}: in-flight iframe XHR must register 1 stop hook"
+            );
+
+            // Replace the browsing context via srcdoc navigation (`pre_replace_iframe_win`)
+            // while the XHR is still in-flight, and pump the event loop so navigation commits.
+            let step2 = format!(
+                r#"
+                (() => {{
+                    globalThis.__xhrTestF.srcdoc = '<!doctype html><html><body><p>nav-{iter}</p></body></html>';
+                    return true;
+                }})()
+                "#
+            );
+            assert_eq!(vm.eval_string(&step2).unwrap(), "true");
+            for _ in 0..8 {
+                let _ = vm.poll_event_loop(&mut cx);
+            }
+            let after_nav_stop = vm.with_scope(|s| {
+                let g = s.get_current_context().global(s);
+                super::priv_get_set(s, g, b"diting#g:onStop").map_or(0, |set| set.size())
+            });
+            assert_eq!(
+                after_nav_stop, 0,
+                "iter {iter}: navigating away from an iframe must clear its in-flight XHR stop hook"
+            );
+
+            // Start a second in-flight XHR in the navigated document, then detach the iframe.
+            let step3 = format!(
+                r#"
+                (() => {{
+                    const f = globalThis.__xhrTestF;
+                    delete globalThis.__xhrTestF;
+                    const fw2 = f.contentWindow;
+                    const fd2 = f.contentDocument;
+                    globalThis.__xhrWrefs.push(new WeakRef(fd2), new WeakRef(fw2.Object));
+                    fw2.eval(`
+                        const xhr2 = new XMLHttpRequest();
+                        xhr2.open('GET', 'https://speedometer.test/pending-detach-{iter}.json', true);
+                        xhr2.send();
+                    `);
+                    f.remove();
+                    return true;
+                }})()
+                "#
+            );
+            assert_eq!(vm.eval_string(&step3).unwrap(), "true");
+            vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+            });
+        }
+
+        // Verify `diting#g:onStop` was completely cleared (no dangling XHR stop hooks
+        // pinning dead iframe `_IframeWindow`s).
+        let on_stop_size = vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            super::priv_get_set(s, g, b"diting#g:onStop").map_or(0, |set| set.size())
+        });
+        assert_eq!(
+            on_stop_size, 0,
+            "diting#g:onStop must have 0 entries after iframe navigation + detach, got {on_stop_size}"
+        );
+
+        let err_count: i32 = vm
+            .eval_string("String(__xhrErrorCount)")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let le_count: i32 = vm
+            .eval_string("String(__xhrLoadEndCount)")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            err_count, 8,
+            "navigated iframe in-flight XHR must fire error"
+        );
+        assert_eq!(
+            le_count, 8,
+            "navigated iframe in-flight XHR must fire loadend"
+        );
+
+        for _ in 0..3 {
+            vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                s.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(s);
+            });
+        }
+        let alive_refs: usize = vm
+            .eval_string("String(__xhrWrefs.filter(r => r.deref() !== undefined).length)")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            alive_refs, 0,
+            "all navigated & detached iframe windows/documents with in-flight XHRs must be GC'd, {alive_refs} still alive"
+        );
+        let (act_realms, tracked) = vm.with_scope(|s| crate::dom_wrapper::creation_realm_stats(s));
+        assert_eq!(
+            act_realms, 0,
+            "zero active iframe creation realms after XHR navigation/detach GC (tracked={tracked})"
+        );
+        assert!(
+            dom.len() <= baseline_nodes + 16,
+            "DOM nodes must be reclaimed: baseline={baseline_nodes}, final={}",
+            dom.len()
         );
     }
 }

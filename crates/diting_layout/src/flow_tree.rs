@@ -83,22 +83,26 @@ impl<T> Chunked<T> {
 const NO_CACHE: u32 = u32::MAX;
 
 struct Node<C> {
-    style: Style,
-    ctx: Option<C>,
-    children: Vec<NodeId>,
-    parent: Option<NodeId>,
     /// Index into [`FlowTree::caches`], or [`NO_CACHE`] when none is allocated.
     /// Contiguous pool cleared in `drop_caches` so finished trees hold zero
     /// cache weight without per-node `Box<Cache>` malloc/free churn.
     cache_idx: u32,
-    /// Always unrounded; rounding reads this so it never rounds twice.
-    unrounded: Layout,
-    final_layout: Layout,
+    /// Precomputed hot style classification bits (`round::STYLE_*`) so
+    /// `View::compute` cache hits and incremental rounding skip loading the
+    /// 500-byte `Style` struct completely.
+    style_flags: u8,
     /// True if this node or any descendant needs its `final_layout` recomputed.
     round_subtree_dirty: bool,
     /// Parent cumulative `(x, y)` origin used when `final_layout` was computed.
     last_round_origin: (f32, f32),
+    children: Vec<NodeId>,
+    parent: Option<NodeId>,
     hoisted: Vec<NodeId>,
+    /// Always unrounded; rounding reads this so it never rounds twice.
+    unrounded: Layout,
+    final_layout: Layout,
+    style: Style,
+    ctx: Option<C>,
     detailed: DetailedLayoutInfo,
 }
 
@@ -169,6 +173,11 @@ impl<C> FlowTree<C> {
         word_index(id).is_some()
     }
 
+    #[inline(always)]
+    pub(crate) fn node_slot_count(&self) -> usize {
+        self.nodes.len
+    }
+
     /// Size `node`'s max-content like its min-content (a table caption).
     pub fn mark_min_as_max(&mut self, node: NodeId) {
         self.min_as_max.insert(node);
@@ -191,17 +200,19 @@ impl<C> FlowTree<C> {
     }
 
     fn push(&mut self, style: Style, ctx: Option<C>, children: Vec<NodeId>) -> NodeId {
+        let style_flags = round::compute_style_flags(&style);
         let node = Node {
-            style,
-            ctx,
-            children,
-            parent: None,
             cache_idx: NO_CACHE,
-            unrounded: Layout::new(),
-            final_layout: Layout::new(),
+            style_flags,
             round_subtree_dirty: true,
             last_round_origin: (f32::NAN, f32::NAN),
+            children,
+            parent: None,
             hoisted: Vec::new(),
+            unrounded: Layout::new(),
+            final_layout: Layout::new(),
+            style,
+            ctx,
             detailed: DetailedLayoutInfo::None,
         };
         let i = if let Some(slot) = self.free_nodes.pop() {
@@ -478,14 +489,19 @@ impl<C> FlowTree<C> {
     }
 
     pub fn set_style(&mut self, node: NodeId, style: Style) -> Res<()> {
-        self.get_mut(node)?.style = style;
+        let flags = round::compute_style_flags(&style);
+        let n = self.get_mut(node)?;
+        n.style = style;
+        n.style_flags = flags;
         self.mark_round_dirty(node);
         self.mark_dirty(node)
     }
 
     /// Mutate a node's style in place without cloning `Style`, then invalidate.
     pub fn with_style_mut(&mut self, node: NodeId, f: impl FnOnce(&mut Style)) -> Res<()> {
-        f(&mut self.get_mut(node)?.style);
+        let n = self.get_mut(node)?;
+        f(&mut n.style);
+        n.style_flags = round::compute_style_flags(&n.style);
         self.mark_round_dirty(node);
         self.mark_dirty(node)
     }
@@ -856,7 +872,7 @@ impl<C> FlowTree<C> {
 mod oof;
 #[path = "flow_tree_round.rs"]
 mod round;
-use round::{layout_bits_eq, normalize_cache_input_node};
+use round::{layout_bits_eq, normalize_cache_input_flags, normalize_cache_input_node};
 
 /// A node's style as the algorithms read it: a full node's own, or a zero-alloc
 /// lightweight descriptor for a fixed-size word node backed by `FlowTree::blank`.
@@ -1091,19 +1107,15 @@ where
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             return compute_hidden_layout(self, id);
         }
-        // Single lookup: check cache, extract dispatch metadata, and normalize
-        // cache key ONCE instead of 4× `n(id)` + 2× `normalize_cache_input_node`.
-        let (cache_idx, norm, display, has_children, flow, justify) = {
+        // Cache-line-0 fast probe: `cache_idx`, `style_flags`, and `children.is_empty()`
+        // sit in Cache Line 0 of `Node<C>`, so cache hits return without touching `n.style` (500 B).
+        let (cache_idx, norm, has_children) = {
             let n = self.n(id);
-            let d = n.style.display;
             let hc = !n.children.is_empty();
             (
                 n.cache_idx,
-                normalize_cache_input_node(n, &inputs),
-                d,
+                normalize_cache_input_flags(n.style_flags, hc, &inputs),
                 hc,
-                hc && d == Display::Block && n.style.flex_wrap == FlexWrap::Wrap,
-                n.style.justify_content,
             )
         };
         if cache_idx != NO_CACHE
@@ -1111,6 +1123,15 @@ where
         {
             return cached;
         }
+        let (display, flow, justify) = {
+            let n = self.n(id);
+            let d = n.style.display;
+            (
+                d,
+                has_children && d == Display::Block && n.style.flex_wrap == FlexWrap::Wrap,
+                n.style.justify_content,
+            )
+        };
         let mut out = match (display, has_children) {
             (Display::None, _) => compute_hidden_layout(self, id),
             (Display::Block, true) if flow => block_ctx

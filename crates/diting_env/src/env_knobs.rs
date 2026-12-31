@@ -18,12 +18,78 @@ pub fn parse_env_bool(raw: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// Cache a process-lifetime env knob in a `OnceLock` in release builds only
+/// (keeps debug builds and cross-crate `#[cfg(test)]` suites live when tests
+/// dynamically mutate `DITING_*` env vars while eliminating `__findenv_locked`
+/// in release).
+macro_rules! cached_env_copy {
+    ($ty:ty, $init:expr) => {{
+        #[cfg(all(not(test), not(debug_assertions)))]
+        {
+            static CACHE: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            *CACHE.get_or_init(|| $init)
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            $init
+        }
+    }};
+}
+
+macro_rules! cached_env_clone {
+    ($ty:ty, $init:expr) => {{
+        #[cfg(all(not(test), not(debug_assertions)))]
+        {
+            static CACHE: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            CACHE.get_or_init(|| $init).clone()
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            $init
+        }
+    }};
+}
+
+/// Cache a process-lifetime env knob in release builds only (knobs mutated dynamically
+/// via `std::env::set_var` in other workspace crates' `#[cfg(test)]` suites stay live
+/// under debug test builds while eliminating `__findenv_locked` in release).
+macro_rules! cached_env_release_copy {
+    ($ty:ty, $init:expr) => {{
+        #[cfg(all(not(test), not(debug_assertions)))]
+        {
+            static CACHE: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            *CACHE.get_or_init(|| $init)
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            $init
+        }
+    }};
+}
+
+macro_rules! cached_env_release_clone {
+    ($ty:ty, $init:expr) => {{
+        #[cfg(all(not(test), not(debug_assertions)))]
+        {
+            static CACHE: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+            CACHE.get_or_init(|| $init).clone()
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            $init
+        }
+    }};
+}
+
 /// Chrome emulation on the wire (TLS/H2 handshake + default headers),
 /// default on. `DITING_STEALTH=0` is the diagnostic backdoor: the same
 /// transport with BoringSSL's stock handshake, for telling a site's
 /// fingerprint gate apart from everything else.
 pub fn stealth_enabled() -> bool {
-    parse_env_bool(std::env::var("DITING_STEALTH").ok().as_deref(), true)
+    cached_env_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_STEALTH").ok().as_deref(), true)
+    )
 }
 
 /// Default local SOCKS5 stunnel (`aginx-proxy`) probed when `DITING_PROXY` is
@@ -146,7 +212,7 @@ fn resolve_proxy_with(
 /// 3. Local default SOCKS5 stunnel at [`DEFAULT_LOCAL_SOCKS_ADDR`] when
 ///    listening (30s cached TCP probe).
 pub fn resolve_proxy() -> Option<(String, ProxySource)> {
-    let env_val = std::env::var("DITING_PROXY").ok();
+    let env_val = cached_env_release_clone!(Option<String>, std::env::var("DITING_PROXY").ok());
     let std_val = first_standard_proxy_env().map(|(_, v)| v);
     resolve_proxy_with(env_val.as_deref(), std_val.as_deref(), || {
         local_socks_proxy_up(DEFAULT_LOCAL_SOCKS_ADDR)
@@ -167,11 +233,14 @@ pub fn proxy_from_env() -> Option<String> {
 /// outlive a multi-hop sync request, and the timeout must be shrinkable
 /// to test the row without a two-minute test.
 pub fn sync_xhr_timeout_ms() -> u64 {
-    std::env::var("DITING_SYNC_XHR_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&v| v >= 50)
-        .unwrap_or(120_000)
+    cached_env_copy!(
+        u64,
+        std::env::var("DITING_SYNC_XHR_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v >= 50)
+            .unwrap_or(120_000)
+    )
 }
 
 /// True when the unified router currently routes `url` via the upstream proxy
@@ -212,7 +281,11 @@ pub fn en_variant_language(url: &str) -> bool {
         "espn.com",
     ];
     for domain in EN_VARIANT_DOMAINS {
-        if host == *domain || host.ends_with(&format!(".{}", domain)) {
+        if host == *domain
+            || (host.len() > domain.len()
+                && host.ends_with(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+        {
             return true;
         }
     }
@@ -220,22 +293,26 @@ pub fn en_variant_language(url: &str) -> bool {
 }
 
 fn first_standard_proxy_env() -> Option<(&'static str, String)> {
-    for name in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ] {
-        if let Ok(v) = std::env::var(name) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some((name, trimmed.to_string()));
+    cached_env_clone!(Option<(&'static str, String)>, {
+        let mut found = None;
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            if let Ok(v) = std::env::var(name) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    found = Some((name, trimmed.to_string()));
+                    break;
+                }
             }
         }
-    }
-    None
+        found
+    })
 }
 
 /// First standard proxy env var that is set, as `"NAME=value"`. Transport
@@ -252,11 +329,14 @@ pub fn standard_proxy_env() -> Option<String> {
 /// see diting_js::runtime). Minified SPA bundles recurse past defaults —
 /// override for constrained hosts via `DITING_JS_STACK_MB` (1..=1024).
 pub fn js_stack_mb() -> usize {
-    std::env::var("DITING_JS_STACK_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&mb| (1..=1024).contains(&mb))
-        .unwrap_or(32)
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_JS_STACK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| (1..=1024).contains(&mb))
+            .unwrap_or(32)
+    )
 }
 
 /// #224: per-isolate V8 old-space ceiling (MB), applied process-wide via
@@ -269,11 +349,14 @@ pub fn js_stack_mb() -> usize {
 /// climbs the ceiling gets the #224 pressure-GC escalation instead of an
 /// instant kill. 0 = keep V8's default.
 pub fn js_heap_mb() -> usize {
-    std::env::var("DITING_JS_HEAP_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&mb| mb <= 16_384)
-        .unwrap_or(3_072)
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_JS_HEAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&mb| mb <= 16_384)
+            .unwrap_or(3_072)
+    )
 }
 
 /// Initial per-isolate V8 old-space size (MB), applied process-wide via
@@ -281,10 +364,13 @@ pub fn js_heap_mb() -> usize {
 /// initial old-space floor tight while [`js_heap_mb`] preserves full burst
 /// headroom for heavy commerce SPAs. `0` disables the flag (capped at 4096).
 pub fn js_initial_old_space_mb() -> usize {
-    parse_usize_knob_with(
-        std::env::var("DITING_JS_INITIAL_HEAP_MB").ok().as_deref(),
-        4_096,
-        32,
+    cached_env_copy!(
+        usize,
+        parse_usize_knob_with(
+            std::env::var("DITING_JS_INITIAL_HEAP_MB").ok().as_deref(),
+            4_096,
+            32,
+        )
     )
 }
 
@@ -295,12 +381,15 @@ pub fn js_initial_old_space_mb() -> usize {
 /// stalling in Ignition/Sparkplug). `0` keeps V8's built-in default (capped
 /// at 100_000).
 pub fn js_maglev_invocation_count() -> usize {
-    parse_usize_knob_with(
-        std::env::var("DITING_JS_MAGLEV_INVOCATION_COUNT")
-            .ok()
-            .as_deref(),
-        100_000,
-        400,
+    cached_env_copy!(
+        usize,
+        parse_usize_knob_with(
+            std::env::var("DITING_JS_MAGLEV_INVOCATION_COUNT")
+                .ok()
+                .as_deref(),
+            100_000,
+            400,
+        )
     )
 }
 
@@ -310,10 +399,13 @@ pub fn js_maglev_invocation_count() -> usize {
 /// desktop sizing — capping lower shrinks young gen and hurts allocation-heavy
 /// SPAs; operators on memory-constrained hosts can set `8`/`16`, capped at 64).
 pub fn js_max_semi_space_mb() -> usize {
-    parse_usize_knob_with(
-        std::env::var("DITING_JS_MAX_SEMI_SPACE_MB").ok().as_deref(),
-        64,
-        0,
+    cached_env_copy!(
+        usize,
+        parse_usize_knob_with(
+            std::env::var("DITING_JS_MAX_SEMI_SPACE_MB").ok().as_deref(),
+            64,
+            0,
+        )
     )
 }
 
@@ -331,7 +423,7 @@ fn parse_usize_knob_with(raw: Option<&str>, max: usize, default: usize) -> usize
 /// thread and logs code events from the JIT regardless. V8 itself logs
 /// rejected flags to stderr; unknown flags never abort the other ones.
 pub fn v8_extra_flags() -> String {
-    std::env::var("DITING_V8_FLAGS").unwrap_or_default()
+    cached_env_clone!(String, std::env::var("DITING_V8_FLAGS").unwrap_or_default())
 }
 
 /// #66 busy-storm freeze window (seconds; 0 disables). The watchdog family
@@ -349,11 +441,14 @@ pub fn v8_extra_flags() -> String {
 /// dispatch latency is paid (measured), so a peak-shaped threshold never
 /// fires on the storm it exists for — the honest signal is sustained duty.
 pub fn js_busy_limit_secs() -> u64 {
-    std::env::var("DITING_JS_BUSY_LIMIT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s <= 3600)
-        .unwrap_or(30)
+    cached_env_release_copy!(
+        u64,
+        std::env::var("DITING_JS_BUSY_LIMIT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s <= 3600)
+            .unwrap_or(30)
+    )
 }
 
 /// Test lock for env-var mutations (see the 1f7486c precedent): tests that
@@ -369,7 +464,10 @@ pub static EPHEMERAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// restores the old retain-across-commands posture: the emergency revert,
 /// and the A/B baseline for the N-session soak.
 pub fn layout_release() -> bool {
-    parse_env_bool(std::env::var("DITING_LAYOUT_RELEASE").ok().as_deref(), true)
+    cached_env_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_LAYOUT_RELEASE").ok().as_deref(), true)
+    )
 }
 
 /// When set, no credential-bearing state touches the disk: the shared
@@ -379,7 +477,10 @@ pub fn layout_release() -> bool {
 /// session that flows through it also lands in that file, which is not a
 /// trade every deployment wants to make).
 pub fn ephemeral() -> bool {
-    parse_env_bool(std::env::var("DITING_EPHEMERAL").ok().as_deref(), false)
+    cached_env_release_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_EPHEMERAL").ok().as_deref(), false)
+    )
 }
 
 /// Canonical on-disk shared cookie store filename (`cookie-store.json`).
@@ -392,13 +493,16 @@ pub const LEGACY_COOKIES_FILENAME: &str = "cookies.json";
 /// wins over `DITING_STORAGE_DIR` (and platform `app_data_dir()`), falling back
 /// to `.` only when no platform anchor exists.
 pub fn cookie_store_dir() -> std::path::PathBuf {
-    std::env::var("DITING_COOKIE_STORE_DIR")
-        .ok()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(storage_data_dir)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    cached_env_release_clone!(
+        std::path::PathBuf,
+        std::env::var("DITING_COOKIE_STORE_DIR")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(storage_data_dir)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    )
 }
 
 /// Canonical path to the shared on-disk cookie store (`cookie-store.json`).
@@ -408,11 +512,14 @@ pub fn cookie_store_path() -> std::path::PathBuf {
 
 /// Explicit download root configured via `DITING_DOWNLOAD_DIR` (non-empty).
 pub fn download_dir_override() -> Option<std::path::PathBuf> {
-    std::env::var("DITING_DOWNLOAD_DIR")
-        .ok()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
+    cached_env_clone!(
+        Option<std::path::PathBuf>,
+        std::env::var("DITING_DOWNLOAD_DIR")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+    )
 }
 
 /// Default per-page navigation deadline (ms) for interactive/session pages.
@@ -430,7 +537,10 @@ pub fn parse_nav_timeout_ms(raw: Option<&str>) -> Option<u64> {
 
 /// Explicit `DITING_NAV_TIMEOUT_MS` override from the environment, if valid.
 pub fn nav_timeout_ms_override() -> Option<u64> {
-    parse_nav_timeout_ms(std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref())
+    cached_env_copy!(
+        Option<u64>,
+        parse_nav_timeout_ms(std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref())
+    )
 }
 
 /// Resolved navigation timeout in milliseconds (`DITING_NAV_TIMEOUT_MS` when
@@ -442,25 +552,35 @@ pub fn nav_timeout_ms(default_ms: u64) -> u64 {
 /// Maximum concurrent stateless V8 page executions (`DITING_MAX_PAGES`,
 /// default `max(4, 2 × logical CPUs)`).
 pub fn max_stateless_pages() -> usize {
-    std::env::var("DITING_MAX_PAGES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get() * 2)
-                .unwrap_or(8)
-                .max(4)
-        })
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_MAX_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() * 2)
+                    .unwrap_or(8)
+                    .max(4)
+            })
+    )
 }
 
 /// Unified persistent data root from `DITING_DATA_DIR` (trimmed, non-empty).
 pub fn diting_data_dir_env() -> Option<std::path::PathBuf> {
-    std::env::var("DITING_DATA_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
+    cached_env_copy_or_clone_path()
+}
+
+fn cached_env_copy_or_clone_path() -> Option<std::path::PathBuf> {
+    cached_env_clone!(
+        Option<std::path::PathBuf>,
+        std::env::var("DITING_DATA_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    )
 }
 
 /// Explicit per-instance data directory override from `DITING_STORAGE_DIR`,
@@ -468,30 +588,39 @@ pub fn diting_data_dir_env() -> Option<std::path::PathBuf> {
 /// the route table, localStorage/IDB buckets, SQLite cache, and cookie store
 /// so isolated instances never read or write the shared default directory.
 pub fn data_dir_override() -> Option<std::path::PathBuf> {
-    std::env::var("DITING_STORAGE_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .or_else(|| {
-            std::env::var("DITING_COOKIE_STORE_DIR")
-                .ok()
-                .filter(|d| !d.is_empty())
-        })
-        .map(std::path::PathBuf::from)
-        .or_else(diting_data_dir_env)
+    cached_env_release_clone!(
+        Option<std::path::PathBuf>,
+        std::env::var("DITING_STORAGE_DIR")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .or_else(|| {
+                std::env::var("DITING_COOKIE_STORE_DIR")
+                    .ok()
+                    .filter(|d| !d.is_empty())
+            })
+            .map(std::path::PathBuf::from)
+            .or_else(diting_data_dir_env)
+    )
 }
 
 /// Resolved persistent data directory: [`data_dir_override`] when set,
 /// otherwise [`app_data_dir`].
 pub fn storage_data_dir() -> Option<std::path::PathBuf> {
-    data_dir_override().or_else(app_data_dir)
+    cached_env_release_clone!(
+        Option<std::path::PathBuf>,
+        data_dir_override().or_else(app_data_dir)
+    )
 }
 
 /// Explicit `DITING_UA` override from the environment (trimmed, non-empty).
 pub fn user_agent_override() -> Option<String> {
-    std::env::var("DITING_UA")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    cached_env_release_clone!(
+        Option<String>,
+        std::env::var("DITING_UA")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    )
 }
 
 /// Resolved default `User-Agent`: `DITING_UA` when non-empty, otherwise
@@ -502,7 +631,7 @@ pub fn default_user_agent() -> String {
 
 /// True when the operator explicitly pinned `DITING_ACCEPT_LANGUAGE` in the environment.
 pub fn accept_language_pinned() -> bool {
-    std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()
+    cached_env_copy!(bool, std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some())
 }
 
 /// Default non-CDP response-body retention caps shared by `diting_js` and `diting_page`.
@@ -515,48 +644,72 @@ pub const NON_CDP_NETWORK_BODY_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 /// corresponding `DITING_NETWORK_BODY_BUFFER_*` env override is set, otherwise
 /// the tighter non-CDP caps.
 pub fn effective_network_body_limits(cdp_enabled: bool) -> (usize, usize, usize) {
-    let entries = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some()
-    {
-        network_body_entry_limit()
+    let (cdp_limits, non_cdp_limits) =
+        cached_env_release_copy!(((usize, usize, usize), (usize, usize, usize)), {
+            let e_set = std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some();
+            let b_set = std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some();
+            let t_set = std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some();
+            let e = network_body_entry_limit();
+            let b = network_body_byte_limit();
+            let t = network_body_total_byte_limit();
+            (
+                (e, b, t),
+                (
+                    if e_set {
+                        e
+                    } else {
+                        NON_CDP_NETWORK_BODY_ENTRY_LIMIT
+                    },
+                    if b_set {
+                        b
+                    } else {
+                        NON_CDP_NETWORK_BODY_BYTE_LIMIT
+                    },
+                    if t_set {
+                        t
+                    } else {
+                        NON_CDP_NETWORK_BODY_TOTAL_BYTE_LIMIT
+                    },
+                ),
+            )
+        });
+    if cdp_enabled {
+        cdp_limits
     } else {
-        NON_CDP_NETWORK_BODY_ENTRY_LIMIT
-    };
-    let max_bytes = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some()
-    {
-        network_body_byte_limit()
-    } else {
-        NON_CDP_NETWORK_BODY_BYTE_LIMIT
-    };
-    let max_total =
-        if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some() {
-            network_body_total_byte_limit()
-        } else {
-            NON_CDP_NETWORK_BODY_TOTAL_BYTE_LIMIT
-        };
-    (entries, max_bytes, max_total)
+        non_cdp_limits
+    }
 }
 /// Maximum number of retained CDP/HAR network response bodies per page.
 pub fn network_body_entry_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(128)
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128)
+    )
 }
 
 /// Maximum byte size of a single retained CDP/HAR network response body.
 pub fn network_body_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2 * 1024 * 1024)
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_NETWORK_BODY_BUFFER_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2 * 1024 * 1024)
+    )
 }
 
 /// Total byte budget for retained CDP/HAR network response bodies per page.
 pub fn network_body_total_byte_limit() -> usize {
-    std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8 * 1024 * 1024)
+    cached_env_release_copy!(
+        usize,
+        std::env::var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8 * 1024 * 1024)
+    )
 }
 
 /// Default on-disk home for credential-bearing state (the shared cookie
@@ -566,36 +719,40 @@ pub fn network_body_total_byte_limit() -> usize {
 /// application-data location instead. `DITING_COOKIE_STORE_DIR` /
 /// `DITING_STORAGE_DIR` still override, and files are written 0600.
 pub fn app_data_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = diting_data_dir_env() {
-        return Some(dir);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/diting"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // %LOCALAPPDATA%\diting. HOME is absent when the server runs
-        // from PowerShell/cmd (only git-bash sets it), and falling back to
-        // the working directory is the exact leak this function exists to
-        // prevent.
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|d| !d.is_empty())
-            .map(|d| std::path::PathBuf::from(d).join("diting"))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            return Some(std::path::PathBuf::from(xdg).join("diting"));
+    cached_env_clone!(Option<std::path::PathBuf>, {
+        if let Some(dir) = diting_data_dir_env() {
+            Some(dir)
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/diting"))
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // %LOCALAPPDATA%\diting. HOME is absent when the server runs
+                // from PowerShell/cmd (only git-bash sets it), and falling back to
+                // the working directory is the exact leak this function exists to
+                // prevent.
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|d| !d.is_empty())
+                    .map(|d| std::path::PathBuf::from(d).join("diting"))
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+                    && !xdg.is_empty()
+                {
+                    Some(std::path::PathBuf::from(xdg).join("diting"))
+                } else {
+                    std::env::var_os("HOME")
+                        .filter(|h| !h.is_empty())
+                        .map(|h| std::path::PathBuf::from(h).join(".local/share/diting"))
+                }
+            }
         }
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join(".local/share/diting"))
-    }
+    })
 }
 
 /// `DITING_REALM_SHRINK` (default ON, `0` opts out): the idle shrink
@@ -611,14 +768,20 @@ pub fn app_data_dir() -> Option<std::path::PathBuf> {
 /// (30s → 1Hz, 60s → 1/min for chained timers); 0 keeps every session at
 /// foreground speed forever.
 pub fn background_after_secs() -> u64 {
-    std::env::var("DITING_BACKGROUND_AFTER_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(30)
+    cached_env_copy!(
+        u64,
+        std::env::var("DITING_BACKGROUND_AFTER_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30)
+    )
 }
 
 pub fn realm_shrink() -> bool {
-    parse_env_bool(std::env::var("DITING_REALM_SHRINK").ok().as_deref(), true)
+    cached_env_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_REALM_SHRINK").ok().as_deref(), true)
+    )
 }
 
 /// `DITING_CONTEXTS_PER_ISOLATE` (default `4`, clamped `1..=32`): maximum
@@ -627,20 +790,26 @@ pub fn realm_shrink() -> bool {
 /// dedicated 1:1 Isolate-per-session mode.
 pub fn contexts_per_isolate() -> usize {
     const DEFAULT: usize = 4;
-    std::env::var("DITING_CONTEXTS_PER_ISOLATE")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| (1..=32).contains(&n))
-        .unwrap_or(DEFAULT)
+    cached_env_copy!(
+        usize,
+        std::env::var("DITING_CONTEXTS_PER_ISOLATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=32).contains(&n))
+            .unwrap_or(DEFAULT)
+    )
 }
 
 /// `DITING_REALM_HEAP_STATS`: log each realm's V8 heap statistics at
 /// two points (post snapshot restore, post realm init) so the per-isolate
 /// memory cost can be decomposed (#276 memory work). Off by default.
 pub fn realm_heap_stats() -> bool {
-    parse_env_bool(
-        std::env::var("DITING_REALM_HEAP_STATS").ok().as_deref(),
-        false,
+    cached_env_copy!(
+        bool,
+        parse_env_bool(
+            std::env::var("DITING_REALM_HEAP_STATS").ok().as_deref(),
+            false,
+        )
     )
 }
 
@@ -652,39 +821,50 @@ pub fn realm_heap_stats() -> bool {
 /// that decide what lazy/context-reuse work is worth. Off by default;
 /// the clocks are a handful of `Instant::now()` calls either way.
 pub fn realm_timing() -> bool {
-    parse_env_bool(std::env::var("DITING_REALM_TIMING").ok().as_deref(), false)
+    cached_env_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_REALM_TIMING").ok().as_deref(), false)
+    )
 }
 
 /// `DITING_PROXY_RULES`: optional file path or inline JSON array for host proxy rules.
 pub fn proxy_rules_env() -> Option<String> {
-    std::env::var("DITING_PROXY_RULES")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    cached_env_clone!(
+        Option<String>,
+        std::env::var("DITING_PROXY_RULES")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    )
 }
 
 /// `DITING_FETCH_BODY_LIMIT`: hard cap in bytes on a single buffered HTTP or
 /// `file://` response body (`0` disables the cap, default 64 MiB). Returns
 /// `(effective_limit, explicitly_set)`.
 pub fn fetch_body_limit_bytes() -> (usize, bool) {
-    match std::env::var("DITING_FETCH_BODY_LIMIT") {
-        Ok(v) => {
-            let limit = v
-                .trim()
-                .parse::<usize>()
-                .map(|n| if n == 0 { usize::MAX } else { n })
-                .unwrap_or(64 * 1024 * 1024);
-            (limit, true)
+    cached_env_release_copy!((usize, bool), {
+        match std::env::var("DITING_FETCH_BODY_LIMIT") {
+            Ok(v) => {
+                let limit = v
+                    .trim()
+                    .parse::<usize>()
+                    .map(|n| if n == 0 { usize::MAX } else { n })
+                    .unwrap_or(64 * 1024 * 1024);
+                (limit, true)
+            }
+            Err(_) => (64 * 1024 * 1024, false),
         }
-        Err(_) => (64 * 1024 * 1024, false),
-    }
+    })
 }
 
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR`: optional custom CA trust overrides.
 pub fn ssl_cert_overrides() -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
-    (
-        std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
-        std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+    cached_env_clone!(
+        (Option<std::ffi::OsString>, Option<std::ffi::OsString>),
+        (
+            std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
+            std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+        )
     )
 }
 
@@ -693,7 +873,10 @@ pub fn ssl_cert_overrides() -> (Option<std::ffi::OsString>, Option<std::ffi::OsS
 /// collect, realm build, script execution, network-idle wait). Off by
 /// default.
 pub fn nav_timing() -> bool {
-    parse_env_bool(std::env::var("DITING_NAV_TIMING").ok().as_deref(), false)
+    cached_env_copy!(
+        bool,
+        parse_env_bool(std::env::var("DITING_NAV_TIMING").ok().as_deref(), false)
+    )
 }
 
 #[cfg(test)]

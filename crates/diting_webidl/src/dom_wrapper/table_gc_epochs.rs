@@ -549,19 +549,31 @@ impl PendingGcQueue {
                 && let Ok(mut m1) = self.major1_roots.try_borrow_mut()
                 && !m1.is_empty()
             {
-                q.extend(m1.drain(..));
+                if q.is_empty() {
+                    std::mem::swap(&mut *q, &mut *m1);
+                } else {
+                    q.extend(m1.drain(..));
+                }
                 flushed = true;
             }
             queue_arm_end = q.len();
             if !u.is_empty() {
-                q.extend(u.drain(..));
+                if q.is_empty() {
+                    std::mem::swap(&mut *q, &mut *u);
+                } else {
+                    q.extend(u.drain(..));
+                }
                 flushed = true;
             }
             if include_old
                 && let Ok(mut old) = self.old_gen_roots.try_borrow_mut()
                 && !old.is_empty()
             {
-                q.extend(old.drain(..));
+                if q.is_empty() {
+                    std::mem::swap(&mut *q, &mut *old);
+                } else {
+                    q.extend(old.drain(..));
+                }
                 flushed = true;
             }
         }
@@ -572,14 +584,19 @@ impl PendingGcQueue {
             self.watch_nids_queue.try_borrow_mut(),
         ) {
             if !uw.is_empty() {
-                let base = wnq.len() as u32;
-                wnq.extend(uwn.drain(..));
-                if uwn.capacity() > 16_384 {
-                    uwn.shrink_to(2048);
-                }
-                for mut w in uw.drain(..) {
-                    w.start = w.start.saturating_add(base);
-                    wq.push(w);
+                if wq.is_empty() && wnq.is_empty() {
+                    std::mem::swap(&mut *wq, &mut *uw);
+                    std::mem::swap(&mut *wnq, &mut *uwn);
+                } else {
+                    let base = wnq.len() as u32;
+                    wnq.extend(uwn.drain(..));
+                    if uwn.capacity() > 16_384 {
+                        uwn.shrink_to(2048);
+                    }
+                    for mut w in uw.drain(..) {
+                        w.start = w.start.saturating_add(base);
+                        wq.push(w);
+                    }
                 }
                 flushed = true;
             }
@@ -590,14 +607,19 @@ impl PendingGcQueue {
                 )
                 && !ow.is_empty()
             {
-                let base = wnq.len() as u32;
-                wnq.extend(own.drain(..));
-                if own.capacity() > 16_384 {
-                    own.shrink_to(2048);
-                }
-                for mut w in ow.drain(..) {
-                    w.start = w.start.saturating_add(base);
-                    wq.push(w);
+                if wq.is_empty() && wnq.is_empty() {
+                    std::mem::swap(&mut *wq, &mut *ow);
+                    std::mem::swap(&mut *wnq, &mut *own);
+                } else {
+                    let base = wnq.len() as u32;
+                    wnq.extend(own.drain(..));
+                    if own.capacity() > 16_384 {
+                        own.shrink_to(2048);
+                    }
+                    for mut w in ow.drain(..) {
+                        w.start = w.start.saturating_add(base);
+                        wq.push(w);
+                    }
                 }
                 flushed = true;
             }
@@ -672,6 +694,51 @@ impl PendingGcQueue {
         if arm_old_survivors {
             self.needs_arm.set(true);
             self.auto_drain_ready.set(true);
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn return_drained_bufs(
+        &self,
+        mut q: Vec<i32>,
+        mut w: Vec<UnarmedRootWatch>,
+        mut wn: Vec<i32>,
+    ) {
+        if q.capacity() > 0 {
+            q.clear();
+            if q.capacity() > 16_384 {
+                q.shrink_to(2048);
+            }
+            if let Ok(mut dst) = self.queue.try_borrow_mut()
+                && dst.is_empty()
+                && dst.capacity() < q.capacity()
+            {
+                *dst = q;
+            }
+        }
+        if w.capacity() > 0 {
+            w.clear();
+            if w.capacity() > 8_192 {
+                w.shrink_to(1024);
+            }
+            if let Ok(mut dst) = self.watch_queue.try_borrow_mut()
+                && dst.is_empty()
+                && dst.capacity() < w.capacity()
+            {
+                *dst = w;
+            }
+        }
+        if wn.capacity() > 0 {
+            wn.clear();
+            if wn.capacity() > 16_384 {
+                wn.shrink_to(2048);
+            }
+            if let Ok(mut dst) = self.watch_nids_queue.try_borrow_mut()
+                && dst.is_empty()
+                && dst.capacity() < wn.capacity()
+            {
+                *dst = wn;
+            }
         }
     }
 
@@ -829,6 +896,44 @@ impl super::DomWrapperTable {
     #[inline(never)]
     pub(super) fn store_overflow_cold(&mut self, nid: i32, slot: super::WrapperSlot) {
         self.overflow.insert(nid, slot);
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_creation_realm_override(&self, nid: i32) -> u32 {
+        self.creation_realms.node_realm(nid)
+    }
+
+    #[inline(always)]
+    pub(crate) fn iframe_root_realm_cached(&self, root_nid: i32) -> Option<u32> {
+        self.iframe_root_realms.get(&root_nid).copied()
+    }
+
+    /// Fast-path immutable dense lookup when the caller already verified
+    /// `self.has_live_bit(idx)` (which guarantees `idx < self.dense.len()`).
+    #[inline(always)]
+    pub(crate) fn get_ref_dense_live<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        idx: usize,
+        nid: i32,
+    ) -> Result<Option<v8::Local<'s, v8::Object>>, ()> {
+        debug_assert!(idx < self.dense.len());
+        // SAFETY: `live_bits` bits are only ever set for `idx < self.dense.len()`.
+        let Some((stored_nid, slot)) = (unsafe { self.dense.get_unchecked(idx) }).as_ref() else {
+            return Ok(None);
+        };
+        if *stored_nid != nid {
+            return Ok(None);
+        }
+        match slot {
+            super::WrapperSlot::Strong(g) => Ok(Some(v8::Local::new(scope, g))),
+            super::WrapperSlot::Weak(w) | super::WrapperSlot::WeakArmed(w) => {
+                match w.to_local(scope) {
+                    Some(local) => Ok(Some(local)),
+                    None => Err(()),
+                }
+            }
+        }
     }
 
     #[inline(always)]

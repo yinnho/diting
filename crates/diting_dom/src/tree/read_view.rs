@@ -49,6 +49,45 @@ impl DomReadView<'_> {
         self.0.nodes.len()
     }
 
+    /// Direct immutable slice view of the node arena for verified live-child
+    /// walks inside a single `DomReadView` borrow (skips per-child `generations`
+    /// lookups after validating the root).
+    #[inline(always)]
+    pub fn raw_nodes_slice(&self) -> &[Option<Node>] {
+        self.0.nodes.as_slice()
+    }
+
+    /// Fast O(1)-cached shadow-including root of `id` (returns `id` itself when
+    /// it is a detached root).
+    #[inline(always)]
+    pub fn root_of_fast(&self, id: NodeId) -> NodeId {
+        super::alloc_pool::root_of_node_cached(&self.0, id)
+    }
+
+    /// Single-borrow metadata snapshot for `set_inner_html_impl`:
+    /// `(has_inline_style, has_ss_elem, can_skip_old_id, tree_id, within_ss_ep, main_ss_ep, is_xml)`.
+    #[inline]
+    pub fn inner_html_scan_meta(&self) -> (bool, bool, bool, u64, u64, u64, bool) {
+        let (has_inline, has_ss, can_skip_id) =
+            super::id_index::inner_html_old_scan_hints_inner(&self.0);
+        (
+            has_inline,
+            has_ss,
+            can_skip_id,
+            self.0.tree_id,
+            self.0.within_stylesheet_epoch_gen,
+            self.0.stylesheet_epoch_gen,
+            DomTree::is_xml_document_inner(&self.0),
+        )
+    }
+
+    /// Zero-borrow subtree shadow-root presence check under the already-held view.
+    #[inline]
+    pub fn subtree_has_shadow_roots(&self, root: NodeId) -> bool {
+        !self.0.shadow_roots.is_empty()
+            && super::shadow::sac_subtree_has_shadow_roots(&self.0, root)
+    }
+
     #[inline]
     pub fn attr_rev(&self, id: NodeId) -> u32 {
         if self.0.generations.get(id.index()).copied() != Some(id.generation()) {

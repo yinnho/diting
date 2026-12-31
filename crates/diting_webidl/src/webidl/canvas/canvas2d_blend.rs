@@ -651,6 +651,18 @@ impl CircleSpanPainter for OpaqueSpanPainter {
             }
             return;
         }
+        if n == 4 {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                std::arch::aarch64::vst1q_u8(ptr, self.v);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            unsafe {
+                ptr.cast::<u64>().write_unaligned(self.px64);
+                ptr.add(8).cast::<u64>().write_unaligned(self.px64);
+            }
+            return;
+        }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::vst1q_u8;
@@ -771,9 +783,22 @@ impl CircleSpanPainter for FastBlend255SpanPainter {
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            if n == 2 {
-                self.blend2(ptr);
-                return;
+            match n {
+                2 => {
+                    self.blend2(ptr);
+                    return;
+                }
+                3 => {
+                    self.blend2(ptr);
+                    let cell = ptr.add(8).cast::<Cell<u32>>();
+                    (*cell).set(self.blend1_swar((*cell).get()));
+                    return;
+                }
+                4 => {
+                    self.blend4(ptr);
+                    return;
+                }
+                _ => {}
             }
             let mut ptr = ptr;
             let mut rem = n;
@@ -905,6 +930,7 @@ pub(crate) fn try_fast_save_native(c2d_id: u64) -> bool {
         ns.attr_ver_stack.push(0);
         ns.has_line_dash_stack.push(ns.has_line_dash);
         ns.font_stack.push(ns.font.clone());
+        ns.cold_attrs_stack.push(ns.cold_attrs.clone());
         let depth = ns.mat_stack.len();
         push_native_style_snap(ns, depth);
         true
@@ -913,7 +939,7 @@ pub(crate) fn try_fast_save_native(c2d_id: u64) -> bool {
 }
 
 /// Zero-`CallbackScope` pure-Rust `restore()` fast path when the saved state has
-/// no object paint styles and no slow `STATE_ATTRS` changes (`attr_ver == saved_ver == 0`).
+/// no object paint styles and no legacy V8 `STATE_ATTRS` changes (`attr_ver == saved_ver == 0`).
 /// Returns `Some((fill_changed, stroke_changed))` if handled natively (including empty stack),
 /// or `None` when the full V8 path (`c2d_restore_impl`) is required.
 #[inline]
@@ -946,6 +972,9 @@ pub(crate) fn try_fast_restore_native(c2d_id: u64) -> Option<(bool, bool)> {
         let _ = ns.attr_ver_stack.pop();
         if let Some(saved_font) = ns.font_stack.pop() {
             ns.font = saved_font;
+        }
+        if let Some(saved_cold) = ns.cold_attrs_stack.pop() {
+            ns.cold_attrs = saved_cold;
         }
         let (_, _, fill_ch, stroke_ch) =
             pop_restore_native_style_snap(ns, expected_depth).unwrap_or((false, false, true, true));
@@ -985,6 +1014,7 @@ pub(crate) fn c2d_save_impl(
         ns.attr_ver_stack.push(ns.attr_ver);
         ns.has_line_dash_stack.push(ns.has_line_dash);
         ns.font_stack.push(ns.font.clone());
+        ns.cold_attrs_stack.push(ns.cold_attrs.clone());
         let depth = ns.mat_stack.len();
         push_native_style_snap(ns, depth);
         (
@@ -1093,6 +1123,9 @@ pub(crate) fn c2d_restore_impl(
         }
         if let Some(saved_font) = ns.font_stack.pop() {
             ns.font = saved_font;
+        }
+        if let Some(saved_cold) = ns.cold_attrs_stack.pop() {
+            ns.cold_attrs = saved_cold;
         }
         let saved_ver = ns.attr_ver_stack.pop();
         let attrs_ok = saved_ver.is_some_and(|v| v == ns.attr_ver);

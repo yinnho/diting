@@ -166,10 +166,15 @@ fn initiator(kind: &str) -> Value {
     }
 }
 
+#[inline]
+fn is_internal_header(name: &str) -> bool {
+    name.len() >= 9 && name.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_")
+}
+
 pub(super) fn headers(map: &std::collections::HashMap<String, String>) -> Value {
     Value::Object(
         map.iter()
-            .filter(|(name, _)| !name.to_ascii_lowercase().starts_with("__diting_"))
+            .filter(|(name, _)| !is_internal_header(name))
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect::<Map<_, _>>(),
     )
@@ -180,10 +185,7 @@ pub(super) fn browser_visible_request_headers(
 ) -> Value {
     Value::Object(
         map.iter()
-            .filter(|(name, _)| {
-                let low = name.to_ascii_lowercase();
-                !low.starts_with("__diting_") && low != "cookie"
-            })
+            .filter(|(name, _)| !is_internal_header(name) && !name.eq_ignore_ascii_case("cookie"))
             .map(|(name, value)| (name.clone(), json!(value)))
             .collect::<Map<_, _>>(),
     )
@@ -220,7 +222,37 @@ pub(super) fn network_frames(
     rows: &[NetworkEvent],
     out: &mut Out,
 ) {
+    if rows.is_empty() {
+        return;
+    }
     let target = page.target_id.as_str();
+    let any_page_network = hub
+        .sessions
+        .values()
+        .any(|slot| slot.on(target) && slot.network_on);
+    let any_log = hub
+        .sessions
+        .values()
+        .any(|slot| slot.on(target) && slot.log_on);
+    // Zero-alloc fast skip when no session subscribes to Network events on this
+    // page (and none of the rows are worker requests, failures, or HTTP >=400
+    // log entries): avoids `loader_of` String formatting, `BTreeMap` headers,
+    // `associated_cookies_json`, and every `serde_json::Value` allocation.
+    if !any_page_network
+        && rows.iter().all(|row| {
+            row.url.starts_with("ws://")
+                || row.url.starts_with("wss://")
+                || (row.error.is_none()
+                    && row.status != 0
+                    && row.status < 400
+                    && !row
+                        .headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("__diting_worker_wid")))
+        })
+    {
+        return;
+    }
     let loader = loader_of(page);
     let primary_doc_req_id = page.doc_rows.get(&loader).map(String::as_str);
     let fallback_primary_idx = if primary_doc_req_id.is_none() && page.announced.contains(&loader) {
@@ -232,6 +264,125 @@ pub(super) fn network_frames(
         // WebSocket handshakes use their own `Network.webSocket*` event family
         // rather than `Network.requestWillBeSent`/`responseReceived`.
         if row.url.starts_with("ws://") || row.url.starts_with("wss://") {
+            continue;
+        }
+        let worker_wid = row
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
+            .map(|(_, v)| v.as_str());
+        let worker_sessions = worker_wid
+            .map(|wid| super::workers::worker_network_sessions(hub, target, wid))
+            .unwrap_or_default();
+        let to_worker = !worker_sessions.is_empty();
+        if !any_page_network && !to_worker {
+            if row.error.is_none() && row.status != 0 && row.status < 400 {
+                continue;
+            }
+            let kind = resource_type(row);
+            let is_primary_doc = kind == "Document"
+                && match primary_doc_req_id {
+                    Some(id) => row.request_id == id,
+                    None => fallback_primary_idx == Some(idx),
+                };
+            let wire_id = if is_primary_doc {
+                loader.as_str()
+            } else {
+                row.request_id.as_str()
+            };
+            if row.error.is_some() || row.status == 0 {
+                if any_log {
+                    let why = failed(row.failure.as_ref().unwrap_or(&NetFailure::Other));
+                    let base_error_text = if matches!(row.failure, None | Some(NetFailure::Other)) {
+                        if kind != "Document"
+                            && row.url.trim().to_ascii_lowercase().starts_with("file:")
+                        {
+                            ""
+                        } else {
+                            row.error
+                                .as_deref()
+                                .and_then(extract_net_err_code)
+                                .unwrap_or(&why.error_text)
+                        }
+                    } else {
+                        &why.error_text
+                    };
+                    let error_text =
+                        if kind == "Font" && base_error_text == "net::ERR_BLOCKED_BY_CLIENT" {
+                            "net::ERR_BLOCKED_BY_CLIENT.Inspector"
+                        } else {
+                            base_error_text
+                        };
+                    to_sessions(
+                        hub,
+                        out,
+                        local,
+                        target,
+                        |slot| slot.log_on,
+                        "Log.entryAdded",
+                        || {
+                            json!({
+                                "entry": {
+                                    "source": "network",
+                                    "level": "error",
+                                    "text": format!("Failed to load resource: {error_text}"),
+                                    "timestamp": row.timestamp * 1000.0,
+                                    "url": row.url,
+                                    "networkRequestId": wire_id,
+                                }
+                            })
+                        },
+                    );
+                }
+                continue;
+            }
+            if row.status >= 400 {
+                let landed = if row.final_url.is_empty() {
+                    &row.url
+                } else {
+                    &row.final_url
+                };
+                let reason = http_status_reason(row.status);
+                let text = if reason.is_empty() {
+                    format!(
+                        "Failed to load resource: the server responded with a status of {}",
+                        row.status
+                    )
+                } else {
+                    format!(
+                        "Failed to load resource: the server responded with a status of {} ({})",
+                        row.status, reason
+                    )
+                };
+                let ts_ms = super::now_secs() * 1000.0;
+                let entry = json!({
+                    "source": "network",
+                    "level": "error",
+                    "text": text,
+                    "timestamp": ts_ms,
+                    "url": landed,
+                    "networkRequestId": wire_id,
+                });
+                if let Ok(mut logs) = page.log_entries.lock() {
+                    const MAX_LOG_ENTRIES: usize = 2048;
+                    if logs.len() >= MAX_LOG_ENTRIES {
+                        let drop_n = logs.len() - MAX_LOG_ENTRIES + 1;
+                        logs.drain(..drop_n);
+                    }
+                    logs.push(entry.clone());
+                }
+                if any_log {
+                    to_sessions(
+                        hub,
+                        out,
+                        local,
+                        target,
+                        |s| s.log_on,
+                        "Log.entryAdded",
+                        || json!({ "entry": entry }),
+                    );
+                }
+            }
             continue;
         }
         let mut kind = resource_type(row);
@@ -268,15 +419,6 @@ pub(super) fn network_frames(
             row.request_id.as_str()
         };
         let started = row.started.unwrap_or(row.timestamp);
-        let worker_wid = row
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("__diting_worker_wid"))
-            .map(|(_, v)| v.as_str());
-        let worker_sessions = worker_wid
-            .map(|wid| super::workers::worker_network_sessions(hub, target, wid))
-            .unwrap_or_default();
-        let to_worker = !worker_sessions.is_empty();
         let effective_loader = if to_worker { "" } else { loader.as_str() };
         let mut send = |method: &str, params: Value| {
             if to_worker {
@@ -415,8 +557,6 @@ pub(super) fn network_frames(
         for (hop_idx, (hop_url, hop_method, hop_req_hdrs, hop_pd, redirect_info)) in
             hops.into_iter().enumerate()
         {
-            let extra_headers = extra_request_headers(hop_url, hop_req_hdrs, already_announced);
-            let assoc_cookies = associated_cookies_json(hub, page, hop_url);
             let has_redirect = redirect_info.is_some();
             if let Some((_, hop_status, ref hop_headers)) = redirect_info
                 && hop_idx.saturating_sub(1) >= resp_extra_count
@@ -472,6 +612,8 @@ pub(super) fn network_frames(
                 || hop_idx >= req_sent_count
                 || (row.error.is_none() && row.status != 0);
             if hop_went_to_wire && hop_idx >= req_extra_count {
+                let extra_headers = extra_request_headers(hop_url, hop_req_hdrs, already_announced);
+                let assoc_cookies = associated_cookies_json(hub, page, hop_url);
                 send(
                     "Network.requestWillBeSentExtraInfo",
                     json!({
@@ -1069,5 +1211,26 @@ mod tests {
             navigation_error(&NetFailure::ConnectionRefused),
             "net::ERR_CONNECTION_REFUSED"
         );
+    }
+
+    #[test]
+    fn wave20c_headers_strip_internal_and_cookie_case_insensitively() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("Accept".to_string(), "application/json".to_string());
+        map.insert("Cookie".to_string(), "sid=abc".to_string());
+        map.insert("__DITING_raw_status".to_string(), "304".to_string());
+        map.insert("__diting_worker_wid".to_string(), "w1".to_string());
+        let vis = browser_visible_request_headers(&map);
+        let obj = vis.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(
+            obj.get("Accept").and_then(Value::as_str),
+            Some("application/json")
+        );
+        let all = headers(&map);
+        let all_obj = all.as_object().unwrap();
+        assert_eq!(all_obj.len(), 2);
+        assert!(all_obj.contains_key("Cookie"));
+        assert!(!all_obj.contains_key("__diting_worker_wid"));
     }
 }

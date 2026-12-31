@@ -584,7 +584,8 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
 
 type NamedItemGroup<'s> = (String, Vec<(Local<'s, v8::Object>, bool)>);
 
-fn dom_node_is_doc_named_candidate(
+#[inline]
+pub(super) fn dom_node_is_doc_named_candidate(
     n: &diting_dom::tree::Node,
     numeric_only: bool,
 ) -> Option<(&'static str, bool)> {
@@ -593,7 +594,9 @@ fn dom_node_is_doc_named_candidate(
         return None;
     }
     let tag: &str = name.local.as_ref();
-    if !matches!(tag, "embed" | "form" | "iframe" | "img" | "object") {
+    if !(3..=6).contains(&tag.len())
+        || !matches!(tag, "embed" | "form" | "iframe" | "img" | "object")
+    {
         return None;
     }
     let valid = |s: &str| !s.is_empty() && (!numeric_only || s.bytes().all(|b| b.is_ascii_digit()));
@@ -609,10 +612,16 @@ fn dom_node_is_doc_named_candidate(
 
 #[inline]
 fn elem_is_doc_named_tag(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, el))
+        .filter(|&(n, _)| n >= 0)
+    else {
         return true;
     };
-    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
             n.as_element().is_some_and(|name| {
                 name.ns == diting_dom::diting_html5ever::ns!(html)
@@ -633,10 +642,16 @@ fn subtree_has_doc_named_candidate(
     node: Local<'_, v8::Object>,
     numeric_only: bool,
 ) -> bool {
-    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0) else {
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(node)
+        .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, node))
+        .filter(|&(n, _)| n >= 0)
+    else {
         return true;
     };
-    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0 {
+        return false;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let view = h.0.read_view();
         let root = diting_dom::NodeId::new(nid as u32);
         let Some(rn) = view.get(root) else {
@@ -645,17 +660,36 @@ fn subtree_has_doc_named_candidate(
         if dom_node_is_doc_named_candidate(rn, numeric_only).is_some() {
             return true;
         }
+        if rn.as_element().is_some_and(|name| {
+            name.local.as_str() == "template" && name.ns == diting_dom::diting_html5ever::ns!(html)
+        }) {
+            return false;
+        }
         let mut c = rn.last_child;
         if c.is_none() {
             return false;
         }
-        let mut stack: Vec<diting_dom::NodeId> = Vec::with_capacity(8);
+        let mut inline_stack = [diting_dom::NodeId::new(0); 64];
+        let mut inline_len = 0usize;
+        let mut overflow: Vec<diting_dom::NodeId> = Vec::new();
         while let Some(cid) = c {
-            stack.push(cid);
+            if inline_len < inline_stack.len() {
+                inline_stack[inline_len] = cid;
+                inline_len += 1;
+            } else {
+                overflow.push(cid);
+            }
             c = view.get(cid).and_then(|cn| cn.prev_sibling);
         }
         let mut visited = 1usize;
-        while let Some(cur) = stack.pop() {
+        while let Some(cur) = if let Some(h_id) = overflow.pop() {
+            Some(h_id)
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            Some(inline_stack[inline_len])
+        } else {
+            None
+        } {
             visited += 1;
             if visited > 50_000 {
                 return true;
@@ -667,13 +701,18 @@ fn subtree_has_doc_named_candidate(
                 return true;
             }
             let is_tpl = n.as_element().is_some_and(|name| {
-                name.ns == diting_dom::diting_html5ever::ns!(html)
-                    && name.local.as_str() == "template"
+                name.local.as_str() == "template"
+                    && name.ns == diting_dom::diting_html5ever::ns!(html)
             });
             if !is_tpl {
                 let mut kc = n.last_child;
                 while let Some(cid) = kc {
-                    stack.push(cid);
+                    if inline_len < inline_stack.len() {
+                        inline_stack[inline_len] = cid;
+                        inline_len += 1;
+                    } else {
+                        overflow.push(cid);
+                    }
                     kc = view.get(cid).and_then(|cn| cn.prev_sibling);
                 }
             }

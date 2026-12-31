@@ -993,6 +993,7 @@ impl DomTree {
             p.last_child = top_roots_out.last().copied();
             p.child_count = top_roots_out.len() as u32;
         }
+        inner.fast_aux.bump_link_topo();
 
         inner.live_nodes += n;
         // Mark `target` dirty ONCE (propagating descendant flags to ancestors

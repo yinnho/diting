@@ -3,6 +3,7 @@
 pub(crate) mod canvas2d_blit;
 pub(crate) mod canvas2d_circle;
 pub(crate) mod canvas2d_clip;
+pub(crate) mod canvas2d_cold_attrs;
 pub(crate) mod canvas2d_draw;
 pub(crate) mod canvas2d_elem;
 pub(crate) mod canvas2d_fast_api;

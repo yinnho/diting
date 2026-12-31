@@ -752,6 +752,17 @@ pub(crate) fn xhr_register_stop_hook(
     .data(data.into())
     .build(scope)
     {
+        if let Some(aw) = prop_obj(scope, bag, "assocWin") {
+            let aw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, aw);
+            if !aw.strict_equals(global.into()) {
+                priv_set(
+                    scope,
+                    cb.into(),
+                    crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
+                    aw.into(),
+                );
+            }
+        }
         let _ = hooks.add(scope, cb.into());
         set_prop(scope, bag, "stopHook", cb.into());
     }
@@ -1018,6 +1029,7 @@ pub(crate) fn xhr_register_active_for_win(
     let Some(aw) = prop_obj(scope, bag, "assocWin") else {
         return;
     };
+    let aw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, aw);
     let set = match priv_get_set(scope, aw, b"diting#winActiveXhrs") {
         Some(s) => s,
         None => {
@@ -1037,6 +1049,7 @@ pub(crate) fn xhr_unregister_active_for_win(
     let Some(aw) = prop_obj(scope, bag, "assocWin") else {
         return;
     };
+    let aw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, aw);
     if let Some(set) = priv_get_set(scope, aw, b"diting#winActiveXhrs") {
         let _ = set.delete(scope, xhr.into());
     }
@@ -1049,6 +1062,8 @@ pub(crate) fn terminate_window_xhrs(
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) {
+    let win =
+        crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     let Some(set) = priv_get_set(scope, win, b"diting#winActiveXhrs") else {
         return;
     };

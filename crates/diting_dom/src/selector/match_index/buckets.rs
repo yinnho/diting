@@ -366,11 +366,16 @@ impl RuleBuckets {
         self.by_attr_local = attr_local;
 
         let mut tag_mask = 0u64;
-        let mut tag_local =
-            FxHashMap::with_capacity_and_hasher(self.by_tag.len(), Default::default());
+        let mut tag_local = if self.by_tag.len() > 4 {
+            FxHashMap::with_capacity_and_hasher(self.by_tag.len(), Default::default())
+        } else {
+            FxHashMap::default()
+        };
         for (k, v) in &self.by_tag {
             tag_mask |= 1u64 << k.len().min(63);
-            tag_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
+            if self.by_tag.len() > 4 {
+                tag_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
+            }
         }
         tag_local.shrink_to_fit();
         self.by_tag_len_mask = tag_mask;
@@ -402,6 +407,95 @@ impl RuleBuckets {
         } else {
             Box::default()
         };
+
+        let mut id_mask = 0u64;
+        let mut id_first = [0u64; 2];
+        for k in self.by_id.keys() {
+            id_mask |= 1u64 << k.len().min(63);
+            first_byte_mask_insert(&mut id_first, k);
+        }
+        self.by_id_len_mask = id_mask;
+        self.by_id_first_mask = id_first;
+    }
+
+    /// Lightweight compaction for temporary/MRU [`SubBuckets`]: deduplicates
+    /// bucket vectors without `shrink_to_fit()` reallocation churn and moves
+    /// small (`<= 4` keys) maps directly into `by_*_small` without retaining
+    /// duplicate `HashMap` allocations.
+    pub(in crate::selector) fn compact_sub(&mut self, quirks: bool) {
+        for v in self.by_id.values_mut() {
+            v.dedup();
+        }
+        for v in self.by_class.values_mut() {
+            v.dedup();
+        }
+        for v in self.by_attr.values_mut() {
+            v.dedup();
+        }
+        for v in self.by_tag.values_mut() {
+            v.dedup();
+        }
+        self.root_only.dedup();
+        self.unkeyed.dedup();
+
+        let mut attr_mask = 0u64;
+        self.by_attr_has_class = self.by_attr.contains_key("class");
+        self.by_attr_has_id = self.by_attr.contains_key("id");
+        if !self.by_attr.is_empty() && self.by_attr.len() <= 4 {
+            let mut small = Vec::with_capacity(self.by_attr.len());
+            for (k, v) in self.by_attr.drain() {
+                attr_mask |= 1u64 << k.len().min(63);
+                small.push((LocalName::from(k.as_str()), v.into_boxed_slice()));
+            }
+            self.by_attr_small = small.into_boxed_slice();
+        } else if !self.by_attr.is_empty() {
+            let mut attr_local =
+                FxHashMap::with_capacity_and_hasher(self.by_attr.len(), Default::default());
+            for (k, v) in &self.by_attr {
+                attr_mask |= 1u64 << k.len().min(63);
+                attr_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
+            }
+            self.by_attr_local = attr_local;
+        }
+        self.by_attr_len_mask = attr_mask;
+
+        let mut tag_mask = 0u64;
+        if !self.by_tag.is_empty() && self.by_tag.len() <= 4 {
+            let mut small = Vec::with_capacity(self.by_tag.len());
+            for (k, v) in self.by_tag.drain() {
+                tag_mask |= 1u64 << k.len().min(63);
+                small.push((LocalName::from(k.as_str()), v.into_boxed_slice()));
+            }
+            self.by_tag_small = small.into_boxed_slice();
+        } else if !self.by_tag.is_empty() {
+            let mut tag_local =
+                FxHashMap::with_capacity_and_hasher(self.by_tag.len(), Default::default());
+            for (k, v) in &self.by_tag {
+                tag_mask |= 1u64 << k.len().min(63);
+                tag_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
+            }
+            self.by_tag_local = tag_local;
+        }
+        self.by_tag_len_mask = tag_mask;
+
+        let mut class_mask = 0u64;
+        let mut class_first = [0u64; 2];
+        if !quirks && !self.by_class.is_empty() && self.by_class.len() <= 4 {
+            let mut small = Vec::with_capacity(self.by_class.len());
+            for (k, v) in self.by_class.drain() {
+                class_mask |= 1u64 << k.len().min(63);
+                first_byte_mask_insert(&mut class_first, &k);
+                small.push((k.into_boxed_str(), v.into_boxed_slice()));
+            }
+            self.by_class_small = small.into_boxed_slice();
+        } else {
+            for k in self.by_class.keys() {
+                class_mask |= 1u64 << k.len().min(63);
+                first_byte_mask_insert(&mut class_first, k);
+            }
+        }
+        self.by_class_len_mask = class_mask;
+        self.by_class_first_mask = class_first;
 
         let mut id_mask = 0u64;
         let mut id_first = [0u64; 2];
@@ -464,14 +558,20 @@ impl RuleBuckets {
             NodeData::Element { name, .. } if name.local.as_str() == local => name.local.clone(),
             _ => LocalName::from(local),
         };
-        self.probe_element_with_attrs(node, &local_name, quirks, is_root, candidates)
-            .0
+        self.probe_element_with_attrs(
+            &local_name,
+            node.attrs().unwrap_or(&[]),
+            quirks,
+            is_root,
+            candidates,
+        )
+        .0
     }
 
     pub(in crate::selector::match_index) fn probe_element_with_attrs<'n>(
         &self,
-        node: &'n Node,
         local_name: &LocalName,
+        attrs: &'n [crate::tree::Attribute],
         quirks: bool,
         is_root: bool,
         candidates: &mut Vec<usize>,
@@ -513,7 +613,7 @@ impl RuleBuckets {
         if is_root && !self.root_only.is_empty() {
             push_slice(&self.root_only, candidates, &mut need_sort);
         }
-        if !self.by_tag.is_empty() {
+        if !self.by_tag_small.is_empty() || !self.by_tag.is_empty() {
             let local = local_name.as_str();
             if self.by_tag_len_mask == 0
                 || (self.by_tag_len_mask & (1u64 << local.len().min(63))) != 0
@@ -541,13 +641,10 @@ impl RuleBuckets {
                 }
             }
         }
-        let check_attr = !self.by_attr.is_empty();
-        let check_class = !self.by_class.is_empty();
+        let check_attr = !self.by_attr_small.is_empty() || !self.by_attr.is_empty();
+        let check_class = !self.by_class_small.is_empty() || !self.by_class.is_empty();
         let check_id = !self.by_id.is_empty();
-        if (!candidates.is_empty() || check_attr || check_class || check_id)
-            && let Some(attrs) = node.attrs()
-            && !attrs.is_empty()
-        {
+        if !attrs.is_empty() && (!candidates.is_empty() || check_attr || check_class || check_id) {
             let attr_len_mask = self.by_attr_len_mask;
             for attr in attrs {
                 let al = &attr.name.local;

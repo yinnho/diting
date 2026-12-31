@@ -237,9 +237,12 @@ pub(super) static C2D_PATH_SLOW_HITS: std::sync::atomic::AtomicU64 =
 pub(super) static C2D_DRAW_SLOW_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
-    #[cfg(test)]
-    C2D_PATH_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+#[inline(never)]
+fn cb_c2d_path_fwd_slow(info: &v8::FunctionCallbackInfo) {
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
     let raw_op = args.data().int32_value(scope).unwrap_or(-1);
     let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
         "OffscreenCanvasRenderingContext2D"
@@ -252,7 +255,9 @@ webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
         ("beginPath", 0), ("moveTo", 2), ("lineTo", 2), ("closePath", 0), ("bezierCurveTo", 6),
         ("quadraticCurveTo", 4), ("arc", 5), ("arcTo", 5), ("ellipse", 7), ("rect", 4),
     ];
-    let &(mname, min_args) = PATH_ARITY.get(op as usize)?;
+    let Some(&(mname, min_args)) = PATH_ARITY.get(op as usize) else {
+        return;
+    };
     if min_args > 0
         && (args.length() as u32) < u32::from(min_args)
         && !crate::webidl::finalize::finalize_ladders::check_min_args(
@@ -263,18 +268,18 @@ webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
             mname,
         )
     {
-        return None;
+        return;
     }
     let this = args.this();
-    // Single-borrow CPU fast path for packed Canvas2D wrappers: skips `global`,
-    // `c2d_state`, and `GPU_CANVAS_NONEMPTY` TLS during Ignition/Sparkplug warmup.
     if let Some(c2d_id) = c2d_id_fast(this) {
         let cmd = match op {
             0 => Some(super::path2d::C2dPathCmd::Clear),
             3 => Some(super::path2d::C2dPathCmd::ClosePath),
             _ => parse_c2d_path_cmd(scope, iface, op, &args),
         };
-        let cmd = cmd?;
+        let Some(cmd) = cmd else {
+            return;
+        };
         let done = with_c2d_native_mut(c2d_id, |ns| {
             if ns.gpu_active || ns.p2d_deferred {
                 return false;
@@ -284,16 +289,22 @@ webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
         })
         .unwrap_or(false);
         if done {
-            return None;
+            return;
         }
     }
     let global = scope.get_current_context().global(scope);
-    let st = c2d_state(scope, global, this)?;
+    let Some(st) = c2d_state(scope, global, this) else {
+        return;
+    };
     if try_defer_path_op(scope, global, st, op, &args) {
-        return None;
+        return;
     }
-    let c2d_id = c2d_id_of(scope, this)?;
-    let cmd = parse_c2d_path_cmd(scope, iface, op, &args)?;
+    let Some(c2d_id) = c2d_id_of(scope, this) else {
+        return;
+    };
+    let Some(cmd) = parse_c2d_path_cmd(scope, iface, op, &args) else {
+        return;
+    };
     let _ = with_c2d_native_mut(c2d_id, |ns| {
         if ns.p2d_deferred {
             materialize_deferred_p2d_native(ns);
@@ -304,11 +315,39 @@ webidl_cb!(pub(super) fn cb_c2d_path_fwd(scope, args) -> Option<()> {
         }
         ns.exec_path_cmd(cmd);
     });
+}
+
+webidl_cb!(@entry pub(super) fn cb_c2d_path_fwd(info) {
+    #[cfg(test)]
+    C2D_PATH_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    if super::canvas2d_path_fast::try_path_fwd_no_scope(&args) {
+        return;
+    }
+    cb_c2d_path_fwd_slow(info);
 });
 
-webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
+webidl_cb!(@entry pub(super) fn cb_c2d_draw_op(info) {
     #[cfg(test)]
     C2D_DRAW_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    if super::canvas2d_path_fast::try_draw_op_no_scope(&args) {
+        return;
+    }
+    let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+    cb_c2d_draw_op_slow(scope, &args, &mut rv);
+});
+
+#[inline(never)]
+fn cb_c2d_draw_op_slow<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> Option<()> {
     let raw_op = args.data().int32_value(scope).unwrap_or(-1);
     let iface = if raw_op >= 0 && (raw_op & 32) != 0 {
         "OffscreenCanvasRenderingContext2D"
@@ -613,10 +652,11 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         let wv = v8::Number::new(scope, wu as f64);
         let hv = v8::Number::new(scope, hu as f64);
         if let Some(id_ctor) = prop_fn(scope, global, "ImageData")
-            && let Some(inst) = id_ctor.new_instance(scope, &[wv.into(), hv.into()]) {
-                rv.set(inst.into());
-                return None;
-            }
+            && let Some(inst) = id_ctor.new_instance(scope, &[wv.into(), hv.into()])
+        {
+            rv.set(inst.into());
+            return None;
+        }
         let ab = v8::ArrayBuffer::new(scope, blen);
         if let Some(data) = v8::Uint8ClampedArray::new(scope, ab, 0, blen) {
             let out = v8::Object::new(scope);
@@ -707,13 +747,31 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             ];
             let drew = with_c2d_native(c2d_id, |ns| {
                 for i in 0..4 {
-                    stamp_seg(&store, &ns.clip, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
+                    stamp_seg(
+                        &store,
+                        &ns.clip,
+                        w,
+                        h,
+                        pts[i],
+                        pts[(i + 1) % 4],
+                        rad,
+                        &style,
+                    );
                 }
                 true
             })
             .unwrap_or_else(|| {
                 for i in 0..4 {
-                    stamp_seg(&store, &C2dClip::None, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
+                    stamp_seg(
+                        &store,
+                        &C2dClip::None,
+                        w,
+                        h,
+                        pts[i],
+                        pts[(i + 1) % 4],
+                        rad,
+                        &style,
+                    );
                 }
                 true
             });
@@ -774,7 +832,8 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 return None;
             };
             ensure_cpu_synced(scope, st);
-            let src_ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+            let src_ab = get_prop(scope, st, "ab")
+                .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let dst_ab = v8::ArrayBuffer::new(scope, dst_len);
             {
                 let src = src_ab.get_backing_store();
@@ -805,10 +864,10 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 if let Some(id_ctor) = prop_fn(scope, global, "ImageData")
                     && let Some(inst) =
                         id_ctor.new_instance(scope, &[data.into(), wv.into(), hv.into()])
-                    {
-                        rv.set(inst.into());
-                        return None;
-                    }
+                {
+                    rv.set(inst.into());
+                    return None;
+                }
                 let out = v8::Object::new(scope);
                 set_prop(scope, out, "data", data.into());
                 set_prop(scope, out, "width", wv.into());
@@ -838,9 +897,9 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             {
                 s
             } else {
-                DrawImageSrc::Owned(
-                    crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, d_val),
-                )
+                DrawImageSrc::Owned(crate::webidl::fetch::fetch_helpers::read_bytes_from_val(
+                    scope, d_val,
+                ))
             };
             let dst = dst_ab.get_backing_store();
             let src_cells: &[Cell<u8>] = match &mut src {
@@ -973,22 +1032,8 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             };
             let touched = with_c2d_native(c2d_id, |ns| {
                 c2d_draw_image_blit(
-                    &dst,
-                    &ns.clip,
-                    w,
-                    h,
-                    src_cells,
-                    src_w,
-                    src_h,
-                    sx,
-                    sy,
-                    sw,
-                    sh,
-                    cap_dx,
-                    cap_dy,
-                    cap_dw,
-                    cap_dh,
-                    ga,
+                    &dst, &ns.clip, w, h, src_cells, src_w, src_h, sx, sy, sw, sh, cap_dx, cap_dy,
+                    cap_dw, cap_dh, ga,
                 )
             })
             .unwrap_or_else(|| {
@@ -1239,7 +1284,8 @@ webidl_cb!(pub(super) fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         _ => {}
     }
-});
+    None
+}
 
 pub(crate) fn install_c2d_draw_methods(
     scope: &mut v8::PinScope<'_, '_>,
@@ -1299,15 +1345,10 @@ pub(crate) fn install_c2d_draw_methods(
         ("restore", 0, 20),
     ] {
         let ov = v8::Integer::new(scope, op | flag);
-        let fn_opt = match super::canvas2d_fast_api::draw_fast_cfunc(op) {
-            Some(cf) => make_native_fn_fast(
-                scope,
-                cb_c2d_draw_op,
-                cf.as_slice(),
-                name,
-                len,
-                Some(ov.into()),
-            ),
+        let fn_opt = match super::canvas2d_fast_api::draw_fast_cfuncs(op) {
+            Some(cfs) => {
+                make_native_fn_fast(scope, cb_c2d_draw_op, cfs, name, len, Some(ov.into()))
+            }
             None => make_native_fn(scope, cb_c2d_draw_op, name, len, Some(ov.into())),
         };
         if let Some(f) = fn_opt {

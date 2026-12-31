@@ -9,8 +9,7 @@
 
 use super::canvas_font::PRIV_C2D_FONT;
 use crate::webidl::core::convert::{
-    boolean, dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception,
-    throw_range_error,
+    dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception, throw_range_error,
 };
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
 use crate::webidl::core::v8_util::{as_arr, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
@@ -466,7 +465,7 @@ pub(crate) fn fill_state_defaults(scope: &mut v8::PinScope<'_, '_>, s: Local<v8:
     let _ = s.set(scope, k_ld.into(), v8::Array::new(scope, 0).into());
 }
 
-fn get_or_init_ctx_state<'s>(
+pub(super) fn get_or_init_ctx_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -483,7 +482,7 @@ fn get_or_init_ctx_state<'s>(
     Some(s)
 }
 
-fn is_css_length(s: &str) -> bool {
+pub(super) fn is_css_length(s: &str) -> bool {
     let b = s.as_bytes();
     if b.is_empty() {
         return false;
@@ -532,7 +531,7 @@ fn is_css_length(s: &str) -> bool {
     )
 }
 
-fn is_valid_filter(s: &str) -> bool {
+pub(super) fn is_valid_filter(s: &str) -> bool {
     if s == "none" {
         return true;
     }
@@ -552,12 +551,20 @@ webidl_cb!(fn cb_ctx_state_get(scope, args, mut rv) -> Option<()> {
         illegal_invocation(scope);
         return None;
     };
-    let st = get_or_init_ctx_state(scope, args.this())?;
+    let this = args.this();
+    if let Some(id) = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this))
+        && let Some(v) = super::canvas2d_cold_attrs::get_cold_attr_native(scope, id, idx)
+    {
+        rv.set(v);
+        return None;
+    }
+    let st = get_or_init_ctx_state(scope, this)?;
     let k = istr(scope, name.as_bytes());
     rv_opt(&mut rv, st.get(scope, k.into()));
 });
 
-fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
+pub(super) fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "direction" => &["ltr", "rtl", "inherit"],
         "fontKerning" => &["auto", "normal", "none"],
@@ -592,105 +599,33 @@ fn enum_allowed(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
+webidl_cb!(pub(super) fn cb_ctx_state_set(scope, args) -> Option<()> {
     let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(&name) = STATE_ATTRS.get(idx) else {
         illegal_invocation(scope);
         return None;
     };
     let this = args.this();
-    let st = get_or_init_ctx_state(scope, this)?;
     let v = args.get(0);
-    let k = istr(scope, name.as_bytes());
-    if let Some(allowed) = enum_allowed(name) {
-        let s = v.to_string(scope)?;
-        let rs = s.to_rust_string_lossy(scope);
-        if allowed.contains(&rs.as_str()) {
-            let _ = st.set(scope, k.into(), s.into());
-            super::canvas2d_raster::bump_c2d_attr_ver(scope, this);
-        }
+    if let Some(id) = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this))
+        && super::canvas2d_cold_attrs::set_cold_attr_native(scope, id, idx, name, v)
+    {
         return None;
     }
-    let mut changed = false;
-    match name {
-        "lang" => {
-            if let Some(s) = v.to_string(scope) {
-                let _ = st.set(scope, k.into(), s.into());
-                changed = true;
-            }
-        }
-        "letterSpacing" | "wordSpacing" => {
-            let s = v.to_string(scope)?;
-            let rs = s.to_rust_string_lossy(scope);
-            if is_css_length(&rs) {
-                let _ = st.set(scope, k.into(), s.into());
-                changed = true;
-            }
-        }
-        "filter" => {
-            let s = v.to_string(scope)?;
-            let trimmed = s.to_rust_string_lossy(scope).trim().to_string();
-            if is_valid_filter(&trimmed) {
-                let _ = st.set(
-                    scope,
-                    k.into(),
-                    v8::String::new(scope, &trimmed).unwrap().into(),
-                );
-                changed = true;
-            }
-        }
-        "shadowColor" => {
-            let s = v.to_string(scope)?;
-            let trimmed = s.to_rust_string_lossy(scope).trim().to_string();
-            if !trimmed.is_empty() {
-                let _ = st.set(
-                    scope,
-                    k.into(),
-                    v8::String::new(scope, &trimmed).unwrap().into(),
-                );
-                changed = true;
-            }
-        }
-        "imageSmoothingEnabled" => {
-            let b = boolean(scope, v);
-            let _ = st.set(scope, k.into(), v8::Boolean::new(scope, b).into());
-            changed = true;
-        }
-        "shadowOffsetX" | "shadowOffsetY" | "lineDashOffset" => {
-            if let Some(n) = v.number_value(scope)
-                && n.is_finite()
-            {
-                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                changed = true;
-            }
-        }
-        "shadowBlur" => {
-            if let Some(n) = v.number_value(scope)
-                && n.is_finite()
-                && n >= 0.0
-            {
-                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                changed = true;
-            }
-        }
-        "miterLimit" => {
-            if let Some(n) = v.number_value(scope)
-                && n.is_finite()
-                && n > 0.0
-            {
-                let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
-                changed = true;
-            }
-        }
-        _ => {}
-    }
-    if changed {
-        super::canvas2d_raster::bump_c2d_attr_ver(scope, this);
-    }
+    let _ = super::canvas2d_cold_attrs::set_cold_attr_legacy(scope, this, name, v);
 });
 
 webidl_cb!(fn cb_ctx_get_line_dash(scope, args, mut rv) -> Option<()> {
-    let st = get_or_init_ctx_state(scope, args.this())?;
+    let this = args.this();
+    if let Some(id) = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this))
+        && let Some(out) = super::canvas2d_cold_attrs::get_line_dash_native(scope, id)
+    {
+        rv.set(out.into());
+        return None;
+    }
+    let st = get_or_init_ctx_state(scope, this)?;
     let lk = istr(scope, b"lineDash");
     let out = v8::Array::new(scope, 0);
     if let Some(arr) = st.get(scope, lk.into()).and_then(as_arr) {
@@ -703,13 +638,18 @@ webidl_cb!(fn cb_ctx_get_line_dash(scope, args, mut rv) -> Option<()> {
     rv.set(out.into());
 });
 
-webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
-    let st = get_or_init_ctx_state(scope, args.this())?;
-    const PRE: &str = "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D'";
-    if !require_args(scope, args.length(), 1, PRE) {
+pub(super) fn cb_ctx_set_line_dash_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    arg: Local<'_, v8::Value>,
+) -> Option<()> {
+    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    if id_opt.is_none() && !check_ctx_receiver(scope, this) {
         return None;
     }
-    let items = sequence(scope, args.get(0), PRE)?;
+    const PRE: &str = "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D'";
+    let items = sequence(scope, arg, PRE)?;
     let mut nums = Vec::with_capacity(items.len());
     for item in items {
         let n = item.number_value(scope)?;
@@ -718,6 +658,12 @@ webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
         }
         nums.push(n);
     }
+    if let Some(id) = id_opt
+        && super::canvas2d_cold_attrs::set_line_dash_native(id, nums.clone())
+    {
+        return None;
+    }
+    let st = get_or_init_ctx_state(scope, this)?;
     let total = if nums.len() % 2 == 1 {
         nums.len() * 2
     } else {
@@ -737,15 +683,22 @@ webidl_cb!(fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
         }
     }
     set_istr(scope, st, b"lineDash", out.into());
-    if let Some(id) = super::canvas2d_raster::c2d_id_of(scope, args.this()) {
-        let has_dash = !nums.is_empty();
-        let _ = super::canvas2d_raster::with_c2d_native_mut(id, |ns| {
-            ns.has_line_dash = has_dash;
-            ns.attr_ver = ns.attr_ver.wrapping_add(1);
-        });
-    } else {
-        super::canvas2d_raster::bump_c2d_attr_ver(scope, args.this());
+    super::canvas2d_raster::bump_c2d_attr_ver(scope, this);
+    None
+}
+
+webidl_cb!(pub(super) fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
+    let this = args.this();
+    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
+        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    if id_opt.is_none() && !check_ctx_receiver(scope, this) {
+        return None;
     }
+    const PRE: &str = "Failed to execute 'setLineDash' on 'CanvasRenderingContext2D'";
+    if !require_args(scope, args.length(), 1, PRE) {
+        return None;
+    }
+    let _ = cb_ctx_set_line_dash_impl(scope, this, args.get(0));
 });
 
 // ---------------------------------------------------------------------------
@@ -1111,8 +1064,13 @@ webidl_cb!(fn cb_ctx_draw_focus(scope, args) {
 
 webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
     let this = args.this();
-    let st = get_or_init_ctx_state(scope, this)?;
-    fill_state_defaults(scope, st);
+    if !check_ctx_receiver(scope, this) {
+        return None;
+    }
+    let holder = c2d_slot_holder(scope, this);
+    if let Some(st) = priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
+        fill_state_defaults(scope, st);
+    }
 
     let global = scope.get_current_context().global(scope);
     let undef = v8::undefined(scope);
@@ -1443,7 +1401,17 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         let gname = format!("get {name}");
         let sname = format!("set {name}");
         let gf = make_native_fn(scope, cb_ctx_state_get, &gname, 0, Some(idx_v));
-        let sf = make_native_fn(scope, cb_ctx_state_set, &sname, 1, Some(idx_v));
+        let sf = match super::canvas2d_cold_attrs::cold_attr_set_fast_cfunc(i) {
+            Some(cf) => make_native_fn_fast(
+                scope,
+                cb_ctx_state_set,
+                cf.as_slice(),
+                &sname,
+                1,
+                Some(idx_v),
+            ),
+            None => make_native_fn(scope, cb_ctx_state_set, &sname, 1, Some(idx_v)),
+        };
         let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, &h, ctx_proto, fk, gf, sf, true, true);
     }
@@ -1455,14 +1423,17 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         cb_ctx_get_line_dash,
         None,
     );
-    define_method_on(
+    if let Some(f) = make_native_fn_fast(
         scope,
-        ctx_proto,
+        cb_ctx_set_line_dash,
+        super::canvas2d_cold_attrs::FAST_C2D_SET_LINE_DASH.as_slice(),
         "setLineDash",
         1,
-        cb_ctx_set_line_dash,
         None,
-    );
+    ) {
+        let k: Local<Name> = istr(scope, b"setLineDash").into();
+        let _ = ctx_proto.define_own_property(scope, k, f.into(), v8::PropertyAttribute::NONE);
+    }
     define_method_on(scope, ctx_proto, "isContextLost", 0, cb_ctx_is_lost, None);
     define_method_on(
         scope,

@@ -6,14 +6,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use diting_selectors::matching::MatchingContext;
+use diting_selectors::context::QuirksMode;
+use diting_selectors::matching::{
+    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
+};
 use diting_selectors::parser::{Selector, SelectorList};
+use rustc_hash::FxHashMap;
 
 use super::super::super::bloom::AncestorBloom;
+use super::super::super::rule_compile::CompiledRule;
 use super::super::super::{DitingSelector, DomElement};
-use super::super::invalidation::{AncBlooms, FastAncestorBloom, SelectorBloomFilter};
+use super::super::invalidation::{AncBlooms, Bloom128, FastAncestorBloom, SelectorBloomFilter};
+use super::RuleMatchSets;
 use super::sibling_share::SiblingShareCache;
+use crate::tree::{DomTree, DomTreeInner, NodeId};
 
 pub(in crate::selector::match_index) fn compact_hit_maps(
     hits: &mut HashMap<usize, Vec<(usize, u32)>>,
@@ -112,16 +120,16 @@ impl Drop for ScratchGuard {
                 s.pseudo_by_rule[ri][1].clear();
                 s.pseudo_unsorted[ri] = [false, false];
             }
-            if s.hits_by_rule.len() > 4096 {
-                s.hits_by_rule.truncate(4096);
+            if s.hits_by_rule.len() > 16_384 {
+                s.hits_by_rule.truncate(16_384);
                 s.hits_by_rule.shrink_to_fit();
-                s.hits_unsorted.truncate(4096);
+                s.hits_unsorted.truncate(16_384);
                 s.hits_unsorted.shrink_to_fit();
-                s.pseudo_by_rule.truncate(4096);
+                s.pseudo_by_rule.truncate(16_384);
                 s.pseudo_by_rule.shrink_to_fit();
-                s.pseudo_unsorted.truncate(4096);
+                s.pseudo_unsorted.truncate(16_384);
                 s.pseudo_unsorted.shrink_to_fit();
-                s.seen_gen.truncate(4096);
+                s.seen_gen.truncate(16_384);
                 s.seen_gen.shrink_to_fit();
             }
             s.gated_hits.clear();
@@ -363,6 +371,216 @@ pub(super) fn is_in_shadow_tree(
         }
     }
     false
+}
+
+/// Cold out-of-line general Servo selector matcher extracted from
+/// `probe_elements_into_view_recording` so the hot fast-eval candidate loop
+/// keeps minimal stack pressure and I-cache footprint.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_fallback_general(
+    tree: &DomTree,
+    inner: &DomTreeInner,
+    desc_id: NodeId,
+    rules: &[CompiledRule],
+    ri: usize,
+    list_kind: u8,
+    blooms: &[SelectorBloomFilter],
+    common_mask: Bloom128,
+    common_parent: Bloom128,
+    common_gp: Bloom128,
+    needs_servo_bloom: bool,
+    common_state_mask: u8,
+    elem_state: u8,
+    recording: bool,
+    in_shadow_from_outer_doc: bool,
+    parent_elem: Option<NodeId>,
+    quirks_mode: QuirksMode,
+    elem_static_candidate: &mut bool,
+    fast_anc_bloom: &mut FastAncestorBloom,
+    fast_anc_opt: &mut Option<AncBlooms>,
+    anc_bloom: &mut AncestorBloom,
+    servo_bloom_parent: &mut Option<Option<NodeId>>,
+    servo_synced_for_elem: &mut bool,
+    caches: &mut diting_selectors::context::SelectorCaches,
+    used_selector_caches: &mut bool,
+) -> Option<u32> {
+    if !recording && (common_state_mask & !elem_state) != 0 {
+        return None;
+    }
+    let fa = if let Some(fa) = *fast_anc_opt {
+        fa
+    } else {
+        let fa = fast_anc_bloom.sync_to_parent_blooms(inner, parent_elem);
+        *fast_anc_opt = Some(fa);
+        fa
+    };
+    if !fa.matches(common_mask, common_parent, common_gp) {
+        return None;
+    }
+    let list = match list_kind {
+        0 => rules[ri].plain.as_ref(),
+        1 => rules[ri].routing.as_ref().and_then(|rt| rt.before.as_ref()),
+        _ => rules[ri].routing.as_ref().and_then(|rt| rt.after.as_ref()),
+    }?;
+    let start_idx = if blooms.len() == 1 {
+        if in_shadow_from_outer_doc && !blooms[0].has_part {
+            return None;
+        }
+        if recording {
+            *elem_static_candidate = true;
+            if (common_state_mask & !elem_state) != 0 {
+                return None;
+            }
+        }
+        0
+    } else {
+        let mut any_static = false;
+        let mut first_live: Option<usize> = None;
+        for (bi, b) in blooms.iter().enumerate() {
+            if in_shadow_from_outer_doc && !b.has_part {
+                continue;
+            }
+            if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
+                continue;
+            }
+            any_static = true;
+            if (b.req_state_mask & !elem_state) == 0 {
+                first_live = Some(bi);
+                break;
+            }
+        }
+        if recording && any_static {
+            *elem_static_candidate = true;
+        }
+        first_live?
+    };
+    let bloom_ref = if needs_servo_bloom {
+        if !*servo_synced_for_elem {
+            if *servo_bloom_parent != Some(parent_elem) {
+                anc_bloom.sync_to_parent_inner(inner, parent_elem);
+                *servo_bloom_parent = Some(parent_elem);
+            }
+            *servo_synced_for_elem = true;
+        }
+        Some(anc_bloom.filter())
+    } else {
+        None
+    };
+    *used_selector_caches = true;
+    let element = DomElement::new(tree, desc_id);
+    let mut context = MatchingContext::new(
+        MatchingMode::Normal,
+        bloom_ref,
+        caches,
+        quirks_mode,
+        NeedsSelectorFlags::No,
+        MatchingForInvalidation::No,
+    );
+    let slice = list.slice();
+    if slice.len() == 1 {
+        let bloom = &blooms[0];
+        if !bloom.any_anc_hashes.is_empty()
+            && let Some(bf) = context.bloom_filter
+            && !bloom
+                .any_anc_hashes
+                .iter()
+                .any(|&h| bf.might_contain_hash(h))
+        {
+            return None;
+        }
+        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
+        diting_selectors::matching::matches_selector(&slice[0], 0, anc_opt, element, &mut context)
+            .then_some(bloom.specificity)
+    } else {
+        matched_selector_specificity_fast(
+            &slice[start_idx..],
+            &blooms[start_idx..],
+            fa,
+            elem_state,
+            element,
+            &mut context,
+            in_shadow_from_outer_doc,
+        )
+    }
+}
+
+/// Move carried rule hit sets from `old_sets` into remapped `(hits, pseudo_hits)`
+/// without cloning when `old_sets` is uniquely owned (`Arc::try_unwrap`), and
+/// return the list of newly-added rule indices that require probing.
+#[allow(clippy::type_complexity)]
+pub(in crate::selector::match_index) fn remap_carried_sets(
+    old_sets: Arc<RuleMatchSets>,
+    old_pos: &HashMap<(u64, u64), usize>,
+    new_hashes: &[(u64, u64)],
+    skip_probe: bool,
+) -> (
+    HashMap<usize, Vec<(usize, u32)>>,
+    HashMap<usize, [Vec<(usize, u32)>; 2]>,
+    Vec<usize>,
+) {
+    let mut fresh: Vec<usize> = Vec::new();
+    if skip_probe {
+        for (j, h) in new_hashes.iter().enumerate() {
+            if !old_pos.contains_key(h) {
+                fresh.push(j);
+            }
+        }
+        return (HashMap::new(), HashMap::new(), fresh);
+    }
+    match Arc::try_unwrap(old_sets) {
+        Ok(mut owned) => {
+            let mut hits = HashMap::with_capacity(owned.hits.len());
+            let mut pseudo_hits = HashMap::with_capacity(owned.pseudo_hits.len());
+            let mut moved_hit: FxHashMap<usize, usize> = FxHashMap::default();
+            let mut moved_pseudo: FxHashMap<usize, usize> = FxHashMap::default();
+            for (j, h) in new_hashes.iter().enumerate() {
+                match old_pos.get(h) {
+                    Some(&i) => {
+                        if let Some(v) = owned.hits.remove(&i) {
+                            hits.insert(j, v);
+                            moved_hit.insert(i, j);
+                        } else if let Some(&prev_j) = moved_hit.get(&i)
+                            && let Some(v) = hits.get(&prev_j)
+                        {
+                            let cloned = v.clone();
+                            hits.insert(j, cloned);
+                        }
+                        if let Some(p) = owned.pseudo_hits.remove(&i) {
+                            pseudo_hits.insert(j, p);
+                            moved_pseudo.insert(i, j);
+                        } else if let Some(&prev_j) = moved_pseudo.get(&i)
+                            && let Some(p) = pseudo_hits.get(&prev_j)
+                        {
+                            let cloned = p.clone();
+                            pseudo_hits.insert(j, cloned);
+                        }
+                    }
+                    None => fresh.push(j),
+                }
+            }
+            (hits, pseudo_hits, fresh)
+        }
+        Err(shared) => {
+            let mut hits = HashMap::with_capacity(shared.hits.len());
+            let mut pseudo_hits = HashMap::with_capacity(shared.pseudo_hits.len());
+            for (j, h) in new_hashes.iter().enumerate() {
+                match old_pos.get(h) {
+                    Some(&i) => {
+                        if let Some(v) = shared.hits.get(&i) {
+                            hits.insert(j, v.clone());
+                        }
+                        if let Some(p) = shared.pseudo_hits.get(&i) {
+                            pseudo_hits.insert(j, p.clone());
+                        }
+                    }
+                    None => fresh.push(j),
+                }
+            }
+            (hits, pseudo_hits, fresh)
+        }
+    }
 }
 
 /// O(1) amortized outer-shadow check for `n.parent` using a 1-entry parent cache

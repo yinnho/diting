@@ -3,6 +3,8 @@
 //! Split out of `dom_wrapper/table.rs` to keep `table.rs` well below the
 //! 1,500-line cap while keeping all `RefCell` borrows strictly non-overlapping.
 
+#[path = "table_gc_drain.rs"]
+mod drain;
 #[path = "table_gc_fast.rs"]
 mod fast;
 pub(super) use fast::{FxIntMap, HotIframeTmplCache, wrapper_insert_fast};
@@ -13,7 +15,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use v8::Local;
 
-use super::table::gc_epochs::{PooledNodeIds, WatchRequeueGuards, arm_weak_finalizer};
+use super::table::gc_epochs::{PooledNodeIds, arm_weak_finalizer};
 use super::table::iframe_fast::with_fast_realm_mut;
 use super::table::{
     DENSE_SLOT_CAP, DomWrapperTable, PENDING_GC_AUTO_BATCH, PendingGcQueue, WrapperSlot,
@@ -757,128 +759,35 @@ fn drain_pending_gc_for_state_with_extra(
         let mut requeue_unarmed: Vec<i32> = Vec::new();
         let mut requeue_major1: Vec<i32> = Vec::new();
         if !watches.is_empty() {
-            let mut watch_requeue = WatchRequeueGuards::new(&pg);
-            for w in watches {
-                if w.root < 0 || w.root == doc_nid || tbl.is_iframe_root(w.root) {
-                    continue;
-                }
-                let root_id = diting_dom::NodeId::new(w.root as u32);
-                let start = w.start as usize;
-                let end = start.saturating_add(w.len as usize).min(watch_nids.len());
-                let Some(root_node) = view.get(root_id) else {
-                    tbl.clear_dead_weak(w.root);
-                    for &wnid in &watch_nids[start..end] {
-                        tbl.clear_dead_weak(wnid);
-                    }
-                    checked_roots.insert(w.root);
-                    continue;
-                };
-                let is_frag_or_doc = matches!(
-                    root_node.data,
-                    diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
-                );
-                if root_node.parent.is_some()
-                    || (is_frag_or_doc
-                        && ((has_shadow && view.shadow_host(root_id).is_some())
-                            || (has_tmpl && view.template_host(root_id).is_some())))
-                {
-                    continue;
-                }
-                if !checked_roots.insert(w.root) {
-                    continue;
-                }
-                let has_children = root_node.first_child.is_some();
-                let next_major_age = w.major_age.saturating_add(plan.major_delta);
-                let arm_w = if !epochs_hooked {
-                    true
-                } else if plan.major_delta > 0 {
-                    next_major_age >= 2
-                } else {
-                    plan.arm_old_survivors
-                };
-                if watch_fast_ok
-                    && w.wrap_epoch == cur_wrap_epoch
-                    && w.attach_epoch == cur_attach_epoch
-                {
-                    if tbl.is_live_or_arm(w.root, arm_w) {
-                        if !arm_w {
-                            watch_requeue.push(
-                                w.root,
-                                &watch_nids[start..end],
-                                w.wrap_epoch,
-                                w.attach_epoch,
-                                w.scav_age,
-                                next_major_age,
-                                plan.on_scavenge,
-                            );
-                        }
-                        continue;
-                    }
-                    let mut any_live = false;
-                    for (off, &wnid) in watch_nids[start..end].iter().enumerate() {
-                        if wnid == w.root {
-                            continue;
-                        }
-                        if tbl.is_live_or_arm(wnid, false)
-                            && dom_subtree_root_view(&view, wnid, has_shadow, has_tmpl) == w.root
-                        {
-                            if arm_w {
-                                let _ = tbl.is_live_or_arm(wnid, true);
-                            } else {
-                                watch_requeue.push(
-                                    w.root,
-                                    &watch_nids[start + off..end],
-                                    w.wrap_epoch,
-                                    w.attach_epoch,
-                                    w.scav_age,
-                                    next_major_age,
-                                    plan.on_scavenge,
-                                );
-                            }
-                            any_live = true;
-                            break;
-                        }
-                    }
-                    if !any_live {
-                        tbl.remove_doc_root_nid(w.root);
-                        if has_children && first_non_leaf_idx.is_none() {
-                            first_non_leaf_idx = Some(roots_to_free.len());
-                        }
-                        roots_to_free.push(root_id);
-                    }
-                    continue;
-                }
-                let before = roots_to_free.len();
-                let handled = check_subtree_and_queue_free(
-                    &mut tbl,
-                    &view,
-                    w.root,
-                    mo_pinned.as_ref(),
-                    has_shadow,
-                    has_tmpl,
-                    shadow_check,
-                    arm_w,
-                    has_cr,
-                    &mut cr_buf,
-                    roots_to_free,
-                    &mut deferred_mo,
-                );
-                if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
-                    first_non_leaf_idx = Some(before);
-                }
-                if !handled && !arm_w {
-                    if next_major_age >= 1 {
-                        requeue_major1.push(w.root);
-                    } else {
-                        requeue_unarmed.push(w.root);
-                    }
-                }
-            }
-            watch_requeue.finish();
+            drain::drain_watches_batch(
+                &mut tbl,
+                &view,
+                &pg,
+                &watches,
+                &watch_nids,
+                doc_nid,
+                has_shadow,
+                has_tmpl,
+                shadow_check,
+                has_cr,
+                watch_fast_ok,
+                epochs_hooked,
+                cur_wrap_epoch,
+                cur_attach_epoch,
+                plan,
+                mo_pinned.as_ref(),
+                checked_roots,
+                roots_to_free,
+                &mut first_non_leaf_idx,
+                &mut cr_buf,
+                &mut deferred_mo,
+                &mut requeue_unarmed,
+                &mut requeue_major1,
+            );
         }
         let mut last_parent: i32 = -1;
         let mut last_root: i32 = -1;
-        for (p_idx, nid) in pending.into_iter().enumerate() {
+        for (p_idx, &nid) in pending.iter().enumerate() {
             if nid < 0
                 || tbl.is_strong_ref(nid)
                 || (!checked_roots.is_empty() && checked_roots.contains(&nid))
@@ -1000,6 +909,7 @@ fn drain_pending_gc_for_state_with_extra(
             pg.requeue_major1_roots(&requeue_major1);
         }
         pg.refresh_has_watches();
+        pg.return_drained_bufs(pending, watches, watch_nids);
         if has_cr && !cr_buf.is_empty() {
             tbl.creation_realms.purge_nids_slice(&cr_buf);
         }

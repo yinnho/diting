@@ -1260,9 +1260,9 @@ pub(in crate::ops) fn collect_shadow_groups(
 
 #[cfg(feature = "screenshot")]
 #[derive(Clone)]
-enum IframeSheetRef {
+pub(in crate::ops) enum IframeSheetRef {
     Style(NodeId),
-    Link(String),
+    Link(NodeId, String),
 }
 
 #[cfg(feature = "screenshot")]
@@ -1275,15 +1275,13 @@ struct IframeSheetScan {
 
 #[cfg(feature = "screenshot")]
 thread_local! {
-    static IFRAME_SHEET_SCAN_CACHE: std::cell::RefCell<Option<IframeSheetScan>> =
-        const { std::cell::RefCell::new(None) };
+    static IFRAME_SHEET_SCAN_CACHE: std::cell::RefCell<Vec<IframeSheetScan>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "screenshot")]
 pub(super) fn clear_iframe_sheet_scan_cache() {
-    IFRAME_SHEET_SCAN_CACHE.with(|c| {
-        *c.borrow_mut() = None;
-    });
+    IFRAME_SHEET_SCAN_CACHE.with(|c| c.borrow_mut().clear());
 }
 
 #[cfg(feature = "screenshot")]
@@ -1291,29 +1289,29 @@ fn scan_iframe_sheet_refs(dom: &DomTree, root: NodeId) -> Vec<IframeSheetRef> {
     let view = dom.read_view();
     let max_nodes = view.node_slot_count();
     let mut refs = Vec::new();
-    let mut stack = Vec::new();
     let Some(root_node) = view.get(root) else {
         return refs;
     };
-    let mut child = root_node.last_child;
-    let mut ksteps = 0usize;
-    while let Some(cid) = child {
-        ksteps += 1;
-        if ksteps > max_nodes {
-            break;
+    let mut stack = Vec::new();
+    let push_kids = |mut c: Option<NodeId>, stack: &mut Vec<NodeId>| {
+        let mut n = 0usize;
+        while let Some(cid) = c {
+            n += 1;
+            if n > max_nodes {
+                break;
+            }
+            stack.push(cid);
+            c = view.get(cid).and_then(|cn| cn.prev_sibling);
         }
-        stack.push(cid);
-        child = view.get(cid).and_then(|c| c.prev_sibling);
-    }
+    };
+    push_kids(root_node.last_child, &mut stack);
     let mut steps = 0usize;
     while let Some(cur) = stack.pop() {
         steps += 1;
         if steps > max_nodes {
             break;
         }
-        let Some(node) = view.get(cur) else {
-            continue;
-        };
+        let Some(node) = view.get(cur) else { continue };
         if let Some(el) = node.as_element() {
             let local = el.local.as_str();
             if local.eq_ignore_ascii_case("style") {
@@ -1328,137 +1326,135 @@ fn scan_iframe_sheet_refs(dom: &DomTree, root: NodeId) -> Vec<IframeSheetRef> {
                     .split_ascii_whitespace()
                     .any(|t| t.eq_ignore_ascii_case("alternate"))
                 && let Some(href) = node.get_attribute("href")
+                && !href.is_empty()
             {
-                let trimmed = href.trim();
-                if !trimmed.is_empty() {
-                    refs.push(IframeSheetRef::Link(trimmed.to_string()));
-                }
+                refs.push(IframeSheetRef::Link(cur, href.to_string()));
             }
         }
-        let mut c = node.last_child;
-        let mut csteps = 0usize;
-        while let Some(cid) = c {
-            csteps += 1;
-            if csteps > max_nodes {
-                break;
-            }
-            stack.push(cid);
-            c = view.get(cid).and_then(|cn| cn.prev_sibling);
-        }
+        push_kids(node.last_child, &mut stack);
     }
     refs
 }
 
-/// Zero-allocation byte-length sum of direct text children inside the cached
-/// `<style>` elements of an iframe subtree, guarding fast stylesheet caching
-/// against `append_text_to` writes that do not bump `within_stylesheet_epoch`.
+/// Borrow cached `<style>` / `<link rel="stylesheet">` refs of an iframe subtree (4-slot LRU).
 #[cfg(feature = "screenshot")]
-pub(super) fn iframe_style_text_len(dom: &DomTree, root: NodeId) -> usize {
-    let tree_id = dom.tree_id();
-    let within_ss_epoch = dom.within_stylesheet_epoch();
+pub(in crate::ops) fn with_iframe_sheet_refs<R>(
+    dom: &DomTree,
+    root: NodeId,
+    f: impl FnOnce(&[IframeSheetRef]) -> R,
+) -> R {
+    let (tree_id, within_ss_epoch) = (dom.tree_id(), dom.within_stylesheet_epoch());
     IFRAME_SHEET_SCAN_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let fresh = guard.as_ref().is_some_and(|c| {
+        let idx = if let Some(p) = guard.iter().position(|c| {
             c.tree_id == tree_id && c.root == root && c.within_ss_epoch == within_ss_epoch
-        });
-        if !fresh {
-            let scanned = scan_iframe_sheet_refs(dom, root);
-            *guard = Some(IframeSheetScan {
-                tree_id,
-                root,
-                within_ss_epoch,
-                refs: scanned,
-            });
-        }
-        let scan = guard.as_ref().expect("just populated");
-        let view = dom.read_view();
-        let max_nodes = view.node_slot_count();
-        let mut total = 0usize;
-        for entry in &scan.refs {
-            if let IframeSheetRef::Style(cur) = entry {
-                let mut child = view.get(*cur).and_then(|n| n.first_child);
-                let mut steps = 0usize;
-                while let Some(cid) = child {
-                    steps += 1;
-                    if steps > max_nodes {
-                        break;
-                    }
-                    let Some(cn) = view.get(cid) else { break };
-                    if let diting_dom::NodeData::Text { contents } = &cn.data {
-                        total = total.saturating_add(contents.len());
-                    }
-                    child = cn.next_sibling;
+        }) {
+            p
+        } else {
+            let refs = scan_iframe_sheet_refs(dom, root);
+            if let Some(p) = guard
+                .iter()
+                .position(|c| c.tree_id == tree_id && c.root == root)
+            {
+                guard[p].within_ss_epoch = within_ss_epoch;
+                guard[p].refs = refs;
+                p
+            } else {
+                if guard.len() >= 4 {
+                    guard.remove(0);
                 }
+                guard.push(IframeSheetScan {
+                    tree_id,
+                    root,
+                    within_ss_epoch,
+                    refs,
+                });
+                guard.len() - 1
             }
-        }
-        total
+        };
+        f(&guard[idx].refs)
     })
 }
 
-/// Collect CSS text for an iframe subtree (`<style>` and `<link rel="stylesheet">`
-/// elements in document order, honoring CSSOM edits `\0style:{nid}`, fetched
-/// external sheets in `ext_map`, and iframe-adopted stylesheets
-/// `\0adopted_iframe:{root_nid}`).
+/// Zero-allocation `(style_text_byte_len, has_link_sheets)` for an iframe subtree.
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_style_text_meta(dom: &DomTree, root: NodeId) -> (usize, bool) {
+    with_iframe_sheet_refs(dom, root, |refs| {
+        let view = dom.read_view();
+        let max_nodes = view.node_slot_count();
+        let (mut total, mut has_links) = (0usize, false);
+        for entry in refs {
+            match entry {
+                IframeSheetRef::Style(cur) => {
+                    let mut child = view.get(*cur).and_then(|n| n.first_child);
+                    let mut steps = 0usize;
+                    while let Some(cid) = child {
+                        steps += 1;
+                        if steps > max_nodes {
+                            break;
+                        }
+                        let Some(cn) = view.get(cid) else { break };
+                        if let diting_dom::NodeData::Text { contents } = &cn.data {
+                            total = total.saturating_add(contents.len());
+                        }
+                        child = cn.next_sibling;
+                    }
+                }
+                IframeSheetRef::Link(..) => has_links = true,
+            }
+        }
+        (total, has_links)
+    })
+}
+
+/// Collect CSS text for an iframe subtree in document order.
 #[cfg(feature = "screenshot")]
 pub(in crate::ops) fn collect_iframe_css(
     dom: &DomTree,
     root: NodeId,
     ext_map: &HashMap<String, String>,
 ) -> String {
-    let tree_id = dom.tree_id();
-    let within_ss_epoch = dom.within_stylesheet_epoch();
-    let refs = IFRAME_SHEET_SCAN_CACHE.with(|cell| {
-        if let Some(cached) = cell.borrow().as_ref()
-            && cached.tree_id == tree_id
-            && cached.root == root
-            && cached.within_ss_epoch == within_ss_epoch
-        {
-            return cached.refs.clone();
-        }
-        let scanned = scan_iframe_sheet_refs(dom, root);
-        *cell.borrow_mut() = Some(IframeSheetScan {
-            tree_id,
-            root,
-            within_ss_epoch,
-            refs: scanned.clone(),
-        });
-        scanned
-    });
     let iframe_base = ext_map
         .get(&format!("\u{0}iframe_base:{}", root.raw()))
         .and_then(|b| url::Url::parse(b).ok());
     let mut css = String::new();
-    for entry in refs {
-        match entry {
-            IframeSheetRef::Style(cur) => {
-                if let Some(ed) = ext_map
-                    .get(&format!("\u{0}style:{}", cur.raw()))
-                    .and_then(|v| v.strip_prefix('\u{2}'))
-                {
-                    css.push_str(ed);
-                } else {
-                    css.push_str(&dom.text_content(cur));
-                }
-                css.push('\n');
-            }
-            IframeSheetRef::Link(href) => {
-                let abs = iframe_base
-                    .as_ref()
-                    .and_then(|b| b.join(&href).ok())
-                    .map(|u| u.to_string())
-                    .or_else(|| {
-                        (href.starts_with("http://") || href.starts_with("https://"))
-                            .then_some(href)
-                    });
-                if let Some(abs_url) = abs
-                    && let Some(sheet_css) = ext_map.get(&abs_url)
-                {
-                    css.push_str(sheet_css);
+    with_iframe_sheet_refs(dom, root, |refs| {
+        for entry in refs {
+            match entry {
+                IframeSheetRef::Style(cur) => {
+                    if let Some(ed) = ext_map
+                        .get(&format!("\u{0}style:{}", cur.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'))
+                    {
+                        css.push_str(ed);
+                    } else {
+                        css.push_str(&dom.text_content(*cur));
+                    }
                     css.push('\n');
+                }
+                IframeSheetRef::Link(_, raw_href) => {
+                    let href = raw_href.trim();
+                    if href.is_empty() {
+                        continue;
+                    }
+                    let abs = iframe_base
+                        .as_ref()
+                        .and_then(|b| b.join(href).ok())
+                        .map(|u| u.to_string())
+                        .or_else(|| {
+                            (href.starts_with("http://") || href.starts_with("https://"))
+                                .then(|| href.to_string())
+                        });
+                    if let Some(abs_url) = abs
+                        && let Some(sheet_css) = ext_map.get(&abs_url)
+                    {
+                        css.push_str(sheet_css);
+                        css.push('\n');
+                    }
                 }
             }
         }
-    }
+    });
     if let Some(adopted) = ext_map.get(&format!("\u{0}adopted_iframe:{}", root.raw()))
         && !adopted.is_empty()
     {

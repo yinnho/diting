@@ -614,6 +614,7 @@ impl ComputedStyle {
     /// css-overflow-3 §3.1 pair rule: if one axis is neither `visible` nor
     /// `clip`, `visible` computes to `auto` and `clip` computes to `hidden`.
     /// Pairing `visible` with `clip` keeps both axes uncoerced.
+    #[inline]
     pub fn resolved_overflow(&self) -> (Overflow, Overflow) {
         let x = self.overflow_x.unwrap_or(Overflow::Visible);
         let y = self.overflow_y.unwrap_or(Overflow::Visible);
@@ -632,6 +633,7 @@ impl ComputedStyle {
     /// The single-value merge the coarse internal consumers classify with
     /// (any-axis clip, viewport propagation): the strongest axis wins
     /// (scroll > auto > hidden > clip > visible).
+    #[inline]
     pub fn effective_overflow(&self) -> Overflow {
         let (x, y) = self.resolved_overflow();
         let rank = |o: Overflow| match o {
@@ -646,14 +648,16 @@ impl ComputedStyle {
 
     /// True when either axis clips descendants' paint (the paint clip gates
     /// read through this).
+    #[inline]
     pub fn clips_descendants(&self) -> bool {
-        let (x, y) = self.resolved_overflow();
-        x != Overflow::Visible || y != Overflow::Visible
+        self.overflow_x.is_some_and(|o| o != Overflow::Visible)
+            || self.overflow_y.is_some_and(|o| o != Overflow::Visible)
     }
 
     /// True when this element establishes a containing block for `position: fixed`
     /// (and `position: absolute`) descendants per CSS Transforms / Filter Effects /
     /// CSS Containment / CSS Will Change.
+    #[inline]
     pub fn creates_fixed_containing_block(&self) -> bool {
         self.effective_transform().is_some()
             || self.filter.is_some()
@@ -726,22 +730,26 @@ impl ComputedStyle {
         }
     }
 
+    #[inline]
     pub fn effective_transform(&self) -> Option<Transform2D> {
-        let has_ind = self.translate_prop.is_some()
-            || self.rotate_prop.is_some()
-            || self.scale_prop.is_some();
-        let mut m = match self.transform {
-            Some(t) => t,
-            None if !has_ind => return None,
-            None => Transform2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: Length::Px(0.0),
-                ty: Length::Px(0.0),
-            },
-        };
+        if self.translate_prop.is_none() && self.rotate_prop.is_none() && self.scale_prop.is_none()
+        {
+            return self.transform;
+        }
+        self.effective_transform_individual()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn effective_transform_individual(&self) -> Option<Transform2D> {
+        let mut m = self.transform.unwrap_or(Transform2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: Length::Px(0.0),
+            ty: Length::Px(0.0),
+        });
         if let Some((sx, sy)) = self.scale_prop {
             m.a *= sx;
             m.c *= sx;

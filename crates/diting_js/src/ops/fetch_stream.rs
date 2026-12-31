@@ -384,7 +384,7 @@ pub(crate) fn spawn_live_fetch_stream(
                         consecutive_empty += 1;
                         if consecutive_empty >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
                             super::fetch_ops::fetch_ops_xhr_bg::record_bg_stream_empty_abort();
-                            let _ = net_done_tx.send(Some(net_total));
+                            net_done_tx.send_replace(Some(net_total));
                             let _ = tx
                                 .send(StreamChunkEvent::Error(
                                     "fetch stream aborted after consecutive empty chunks"
@@ -406,16 +406,17 @@ pub(crate) fn spawn_live_fetch_stream(
                         res = tx.send(StreamChunkEvent::Chunk(chunk)) => res.is_ok(),
                     };
                     if !send_ok {
+                        net_done_tx.send_replace(Some(net_total));
                         break;
                     }
                 }
                 Ok(None) => {
-                    let _ = net_done_tx.send(Some(net_total));
+                    net_done_tx.send_replace(Some(net_total));
                     let _ = tx.send(StreamChunkEvent::Done).await;
                     break;
                 }
                 Err(e) => {
-                    let _ = net_done_tx.send(Some(net_total));
+                    net_done_tx.send_replace(Some(net_total));
                     let _ = tx
                         .send(StreamChunkEvent::Error(
                             e.to_string(),
@@ -491,7 +492,7 @@ pub(crate) fn register_live_stream(
         (id, evicted)
     };
     for old in evicted {
-        let _ = old.aborted.send(true);
+        old.aborted.send_replace(true);
     }
     resp.stream_id = Some(sid);
 }
@@ -529,7 +530,7 @@ pub(crate) async fn handle_stream_op(
             removed
         };
         if let Some(stream) = stream_opt {
-            let _ = stream.aborted.send(true);
+            stream.aborted.send_replace(true);
             if !stream.recorded.swap(true, Ordering::AcqRel) {
                 let recorded = record_failed_fetch(
                     &state.borrow(),
@@ -683,7 +684,7 @@ pub(crate) async fn handle_stream_op(
                 .fetch_add(chunk.len(), Ordering::AcqRel)
                 .saturating_add(chunk.len());
             if new_total > stream.body_limit {
-                let _ = stream.aborted.send(true);
+                stream.aborted.send_replace(true);
                 remove_stream(state, sid);
                 return Ok(FetchStreamReply {
                     error: Some(format!(
@@ -758,6 +759,14 @@ async fn finalize_completed_stream(
     remove_stream(state, sid);
     let mut bytes = stream.bytes.lock().await;
     let total_len = stream.received_bytes.load(Ordering::Acquire);
+    stream.net_done.send_if_modified(|v| {
+        if v.is_none() {
+            *v = Some(total_len);
+            true
+        } else {
+            false
+        }
+    });
     if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta)
         && bytes.len() == total_len
     {
@@ -899,5 +908,52 @@ mod tests {
         assert_eq!(snap[0].status, 200);
         assert_eq!(snap[0].received_bytes, 128);
         assert!(!snap[0].net_done);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_done_resolves_when_net_done_sent_before_subscribe() {
+        let op_state = Rc::new(RefCell::new(OpState::new()));
+        let shared: SharedState = Rc::new(RefCell::new(super::super::state::JsState::new()));
+        let (aborted, _) = tokio::sync::watch::channel(false);
+        let (net_done, _) = tokio::sync::watch::channel::<Option<usize>>(None);
+        let (_tx, rx) = tokio::sync::mpsc::channel::<StreamChunkEvent>(4);
+        // Simulate fast/localhost response finishing before JS subscribes:
+        // receiver_count() == 0, so `send_replace` MUST store the value.
+        assert_eq!(net_done.receiver_count(), 0);
+        net_done.send_replace(Some(595_000));
+        let ls = Arc::new(LiveFetchStream {
+            channel: tokio::sync::Mutex::new(Some(StreamChannelState { rx, peeked: None })),
+            aborted,
+            net_done,
+            recorded: std::sync::atomic::AtomicBool::new(false),
+            bytes: tokio::sync::Mutex::new(Vec::new()),
+            received_bytes: std::sync::atomic::AtomicUsize::new(595_000),
+            body_limit: 1024 * 1024,
+            url: "http://127.0.0.1/manifest.json".to_string(),
+            method: "GET".to_string(),
+            status: 200,
+            response_headers: std::collections::HashMap::new(),
+            request_headers: std::collections::HashMap::new(),
+            final_url: "http://127.0.0.1/manifest.json".to_string(),
+            redirects: Vec::new(),
+            started: 1_700_000_000.0,
+            post_data: None,
+            intercept_row_id: None,
+            worker_wid: None,
+            http_cache: None,
+            cache_meta: None,
+        });
+        shared.borrow().fetch_streams.borrow_mut().insert(9, ls);
+        op_state.borrow_mut().put(shared);
+
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle_stream_op(&op_state, "9", "__DITING_STREAM_WAIT_DONE"),
+        )
+        .await
+        .expect("__DITING_STREAM_WAIT_DONE must not deadlock when net_done fired with 0 receivers")
+        .unwrap();
+        assert_eq!(reply.done, Some(true));
+        assert_eq!(reply.total_bytes, Some(595_000));
     }
 }

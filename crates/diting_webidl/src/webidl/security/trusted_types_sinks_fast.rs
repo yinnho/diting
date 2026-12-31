@@ -9,7 +9,8 @@ use crate::dom_wrapper::{
     dom_node_nid_and_brand_fast, drain_pending_gc, with_fast_dom_tree,
 };
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_fn, idx_obj, istr, owner_doc_get, priv_get_obj, prop_u32,
+    PRIV_OWNER_DOC, as_arr, as_obj, idx_fn, idx_obj, istr, owner_doc_get, priv_get_obj,
+    priv_key_bytes, prop_u32,
 };
 use crate::webidl::dom::dom_tokens_life::{
     run_scan_op_native, try_append_child_detached_packed, with_dom_core_tree_host_fast,
@@ -137,48 +138,29 @@ pub(super) fn tt_slow_parent_may_be_head(
 }
 
 #[inline]
-pub(super) fn is_clean_tt_insert_parent(
+fn same_owner_doc_pair_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
+    a: Local<'_, v8::Object>,
+    b: Local<'_, v8::Object>,
 ) -> bool {
-    let Some((nid, b)) = dom_node_nid_and_brand(scope, obj) else {
-        return false;
-    };
-    if (b & DOM_BRAND_FRAGMENT) != 0 {
-        return true;
-    }
-    if (b & DOM_BRAND_ELEMENT) != 0 {
-        let tid = dom_brand_tag_id(b);
-        return if tid != 0 {
-            tid != HTML_TAG_SCRIPT && tid != HTML_TAG_HEAD
-        } else {
-            tt_zero_tid_pair_clean(scope, Some(nid), None)
+    if !a.is_proxy() && !b.is_proxy() {
+        let pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
+        let oa = a.get_private(scope, pk).filter(|v| !v.is_undefined());
+        let ob = b.get_private(scope, pk).filter(|v| !v.is_undefined());
+        return match (oa, ob) {
+            (None, None) => true,
+            (Some(va), Some(vb)) => va.strict_equals(vb),
+            _ => false,
         };
     }
-    false
-}
-
-#[inline]
-pub(super) fn is_clean_tt_insert_arg(
-    scope: &mut v8::PinScope<'_, '_>,
-    val: Local<'_, v8::Value>,
-) -> bool {
-    let Ok(obj) = Local::<v8::Object>::try_from(val) else {
-        return false;
-    };
-    let Some((nid, b)) = dom_node_nid_and_brand(scope, obj) else {
-        return false;
-    };
-    if (b & DOM_BRAND_ELEMENT) != 0 {
-        let tid = dom_brand_tag_id(b);
-        return if tid != 0 {
-            tid != HTML_TAG_SCRIPT && tid != HTML_TAG_IFRAME && tid != HTML_TAG_LINK
-        } else {
-            tt_zero_tid_pair_clean(scope, None, Some(nid))
-        };
+    match (
+        owner_doc_get(scope, a.into()),
+        owner_doc_get(scope, b.into()),
+    ) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => va.strict_equals(vb),
+        _ => false,
     }
-    (b & DOM_BRAND_SHADOW_ROOT) == 0
-        && (b & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
 }
 
 #[inline]
@@ -370,15 +352,7 @@ pub(super) fn try_append_child_detached_svg_packed(
         else {
             return false;
         };
-        let same_od = match (
-            owner_doc_get(scope, this.into()),
-            owner_doc_get(scope, child.into()),
-        ) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.strict_equals(b),
-            _ => false,
-        };
-        if !same_od {
+        if !same_owner_doc_pair_fast(scope, this, child) {
             return false;
         }
         gc
@@ -420,14 +394,7 @@ pub(crate) fn same_iframe_realm_no_cross_doc(
     if p_rid == 0 || p_rid != crate::dom_wrapper::node_creation_realm(scope, cnid) {
         return false;
     }
-    match (
-        owner_doc_get(scope, this.into()),
-        owner_doc_get(scope, child.into()),
-    ) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.strict_equals(b),
-        _ => false,
-    }
+    same_owner_doc_pair_fast(scope, this, child)
 }
 
 /// Classify a clean parent node `(pnid, pbrand)` for Trusted Types / CSP hooks.
@@ -722,6 +689,7 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
                 let spec = PackedInsertSpec {
                     pnid,
                     cnid,
+                    cbrand,
                     c_is_elem,
                     c_plain_leaf,
                     old_pid,
@@ -965,6 +933,7 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                     let spec = PackedInsertSpec {
                         pnid,
                         cnid,
+                        cbrand,
                         c_is_elem,
                         c_plain_leaf,
                         old_pid,
@@ -1361,6 +1330,7 @@ pub(crate) fn try_fast_single_append_node(
         PackedInsertSpec {
             pnid,
             cnid,
+            cbrand,
             c_is_elem,
             c_plain_leaf,
             old_pid,

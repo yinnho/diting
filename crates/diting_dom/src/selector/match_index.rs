@@ -1405,24 +1405,8 @@ impl DomTree {
             }
         }
         let index = self.assemble_index_core(compiled, dep_builder.finish(), rule_selectors);
-        let mut hits = HashMap::new();
-        let mut pseudo_hits = HashMap::new();
-        let mut fresh: Vec<usize> = Vec::new();
-        for (j, h) in new_hashes.iter().enumerate() {
-            match old_pos.get(h) {
-                Some(&i) => {
-                    if !skip_probe {
-                        if let Some(h) = old.sets.hits.get(&i) {
-                            hits.insert(j, h.clone());
-                        }
-                        if let Some(p) = old.sets.pseudo_hits.get(&i) {
-                            pseudo_hits.insert(j, p.clone());
-                        }
-                    }
-                }
-                None => fresh.push(j),
-            }
-        }
+        let (mut hits, mut pseudo_hits, fresh) =
+            probe::remap_carried_sets(old.sets, &old_pos, &new_hashes, skip_probe);
         let fresh_count = fresh.len();
         if fresh_count > 0 && !skip_probe {
             // A sub-index of just the fresh rules borrowing `index.rules` /

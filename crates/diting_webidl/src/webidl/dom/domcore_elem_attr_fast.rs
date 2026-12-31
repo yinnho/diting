@@ -10,15 +10,15 @@ use v8::Local;
 use super::{
     any_surrogate_attr_ever, clear_raw_attr_surrogate, copy_bytes_off_heap,
     finish_attr_write_and_sheet, finish_class_name_write, fmt_i64_ascii, handle_dom_attr_write,
-    is_special_set_attr_checked, maybe_prepare_script_attr, maybe_trigger_live_frame_src,
+    is_special_set_attr_for_brand, maybe_prepare_script_attr, maybe_trigger_live_frame_src,
     prop_str_lossy, resolve_elem_global_opt, schedule_anim_checks, set_element_attr_impl,
     sync_raw_attr_surrogate, v8_arg_to_str,
 };
 use crate::dom_core::mutate::fmt_i32_ascii;
 use crate::dom_wrapper::{
     DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_SVG, PooledV8Str,
-    cached_iframe_root_realm, dom_node_nid_and_brand_fast, fast_ptrs_from_iso, has_creation_realms,
-    record_attr_creation_realm, v8_str_ascii_fast, with_fast_dom_core_tree,
+    dom_node_nid_and_brand_fast, fast_ptrs_from_iso, has_creation_realms, iframe_root_realm_fast,
+    record_attr_creation_realm, with_fast_dom_core_tree,
 };
 use crate::layout_host::DomAttrWrite;
 use crate::webidl::core::v8_util::{istr, priv_get_arr, priv_set};
@@ -167,25 +167,68 @@ fn same_realm_as_root_iso(
     };
     let view = dom.read_view();
     if rnid == 0 {
+        let tbl_rid = fast_ptrs_from_iso(isolate)
+            .filter(|fp| !fp.wrappers.get().is_null())
+            .map_or(0, |fp| {
+                // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+                unsafe { &*fp.wrappers.get() }
+                    .borrow()
+                    .node_creation_realm_override(node_id.raw() as i32)
+            });
         let doc_id = view.document();
-        return view.effective_node_realm_with_root(node_id, doc_id) == 0;
+        return tbl_rid == 0 && view.effective_node_realm_with_root(node_id, doc_id) == 0;
     }
     if rnid > 0
         && let Some(fp) = fast_ptrs_from_iso(isolate)
         && !fp.wrappers.get().is_null()
     {
         // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
-        let is_ifr = unsafe { &*fp.wrappers.get() }.borrow().is_iframe_root(rnid);
-        if is_ifr {
+        let tbl = unsafe { &*fp.wrappers.get() }.borrow();
+        if tbl.is_iframe_root(rnid) {
             let r_id = diting_dom::NodeId::new(rnid as u32);
-            let root_rid = view.effective_node_realm_with_root(r_id, r_id);
+            let root_rid = tbl
+                .iframe_root_realm_cached(rnid)
+                .unwrap_or_else(|| view.effective_node_realm_with_root(r_id, r_id));
             if root_rid != 0 {
-                let node_rid = view.effective_node_realm_with_root(node_id, r_id);
+                let tbl_rid = tbl.node_creation_realm_override(node_id.raw() as i32);
+                let node_rid = if tbl_rid != 0 {
+                    tbl_rid
+                } else {
+                    view.effective_node_realm_with_root(node_id, r_id)
+                };
                 return node_rid == root_rid;
             }
         }
     }
     false
+}
+
+/// Single-deref ASCII reader on an already-dereferenced `&v8::String`, avoiding
+/// repeated `Local::deref -> scope_owner::OWNER` (`_tlv_get_addr`) checks per call.
+#[inline(always)]
+pub(super) fn v8_str_ref_ascii<'b>(
+    isolate: &v8::Isolate,
+    s: &v8::String,
+    buf: &'b mut [u8],
+) -> Option<&'b str> {
+    if !s.is_onebyte() {
+        return None;
+    }
+    let len = s.length();
+    if len > buf.len() {
+        return None;
+    }
+    if len == 0 {
+        return Some("");
+    }
+    s.write_one_byte_v2(isolate, 0, &mut buf[..len], v8::WriteFlags::empty());
+    let slice = &buf[..len];
+    if slice.is_ascii() {
+        // SAFETY: verified `slice.is_ascii()`.
+        Some(unsafe { std::str::from_utf8_unchecked(slice) })
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -201,30 +244,37 @@ pub(crate) fn record_attr_realm_from_root_info(
 }
 
 /// Tiered zero-heap V8 string reader for attribute values:
+/// - Single `Local::deref` on `s` (1 `scope_owner::OWNER` check instead of 5)
 /// - `""` for empty strings
 /// - 256-byte and 1024-byte ASCII stack buffers for ordinary attributes and
 ///   medium SVG `d="..."` paths (zero TLS, zero UTF-8 conversion)
-/// - `PooledV8Str` thread-local reusable UTF-8 buffer for large SVG paths
-///   (eliminating per-call heap allocations on 5KB–30KB SVG path writes).
+/// - `PooledV8Str` reusable UTF-8 buffer for large SVG paths
 #[inline]
 pub(super) fn with_attr_val_str_fast<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     s: Local<'_, v8::String>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &str) -> R,
 ) -> R {
-    let len = s.length();
+    let s_ref: &v8::String = &s;
+    let len = s_ref.length();
     if len == 0 {
         return f(scope, "");
     }
-    if s.is_onebyte() {
+    if s_ref.is_onebyte() {
         if len <= 256 {
             let mut small = [0u8; 256];
-            if let Some(a) = v8_str_ascii_fast(scope, s, &mut small) {
+            s_ref.write_one_byte_v2(scope, 0, &mut small[..len], v8::WriteFlags::empty());
+            if small[..len].is_ascii() {
+                // SAFETY: verified ASCII.
+                let a = unsafe { std::str::from_utf8_unchecked(&small[..len]) };
                 return f(scope, a);
             }
         } else if len <= 1024 {
             let mut med = [0u8; 1024];
-            if let Some(a) = v8_str_ascii_fast(scope, s, &mut med) {
+            s_ref.write_one_byte_v2(scope, 0, &mut med[..len], v8::WriteFlags::empty());
+            if med[..len].is_ascii() {
+                // SAFETY: verified ASCII.
+                let a = unsafe { std::str::from_utf8_unchecked(&med[..len]) };
                 return f(scope, a);
             }
         }
@@ -235,29 +285,12 @@ pub(super) fn with_attr_val_str_fast<'s, 'i, R>(
 
 #[inline]
 fn walk_root_info_in_view(view: &diting_dom::DomReadView<'_>, nid: i32) -> Option<i32> {
-    let doc = view.document();
-    let has_shadow = view.has_shadow_roots();
     let start = diting_dom::NodeId::new(nid as u32);
-    let node = view.get(start)?;
-    if node.parent.is_none() && !has_shadow {
-        return (start == doc).then_some(0);
+    let root = view.root_of_fast(start);
+    if root == view.document() {
+        return Some(0);
     }
-    let mut cur = start;
-    for _ in 0..512 {
-        if cur == doc {
-            return Some(0);
-        }
-        if let Some(p) = view.get(cur).and_then(|n| n.parent) {
-            cur = p;
-            continue;
-        }
-        if has_shadow && let Some(host) = view.shadow_host(cur) {
-            cur = host;
-            continue;
-        }
-        break;
-    }
-    let r = cur.raw() as i32;
+    let r = root.raw() as i32;
     (r != nid).then_some(r)
 }
 
@@ -271,7 +304,7 @@ fn resolve_doc_realm_id_from_root(
         return 0;
     }
     if let Some(root_nid) = root_info
-        && let Some(rid) = cached_iframe_root_realm(scope, root_nid)
+        && let Some(rid) = iframe_root_realm_fast(scope, root_nid)
     {
         return rid;
     }
@@ -319,7 +352,7 @@ pub(super) fn write_plain_attr_str_with_realm(
     allow_same_val_noop: bool,
 ) -> Option<DomAttrWrite> {
     let check_realm = has_creation_realms(scope);
-    let (existed, root_info, w) = with_dom_core_tree_host_fast(scope, |c, dom, h| {
+    let (need_cr_cold, root_info, w) = with_dom_core_tree_host_fast(scope, |c, dom, h| {
         let has_mo = c.has_mo.get();
         let has_ce = c.has_ce.get();
         let is_ce_node = has_ce && c.ce_query(nid).0;
@@ -336,15 +369,17 @@ pub(super) fn write_plain_attr_str_with_realm(
             let (changed, existed, mutated, conn, root_info) =
                 dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, check_realm, !has_obs);
             if !changed {
-                return (true, None, DomAttrWrite::default());
+                return (false, None, DomAttrWrite::default());
             }
+            let need_cr =
+                check_realm && !existed && !same_realm_as_root_iso(scope, dom, node_id, root_info);
             if mutated {
                 c.bump_mutation_epoch();
                 if has_obs && let Some(host) = h {
                     host.invalidate_attr_layout(nid, n_s, Some(val_str), None);
                 }
                 return (
-                    existed,
+                    need_cr,
                     root_info,
                     DomAttrWrite {
                         conn: is_class && conn,
@@ -355,17 +390,17 @@ pub(super) fn write_plain_attr_str_with_realm(
             // Connected main-doc element with active layout observers: delegate
             // to `c.set_attribute` so pre-mutation layout triage inspects old value.
             return (
-                existed,
+                need_cr,
                 root_info,
                 c.set_attribute(dom, h, nid, n_s, val_str, ""),
             );
         }
+        let node_id = diting_dom::NodeId::new(nid as u32);
         let (existed, root_info) = if check_realm || can_noop {
             let view = dom.read_view();
-            let node_id = diting_dom::NodeId::new(nid as u32);
             let old_opt = view.get(node_id).and_then(|n| n.get_attribute(n_s));
             if can_noop && old_opt == Some(val_str) {
-                return (true, None, DomAttrWrite::default());
+                return (false, None, DomAttrWrite::default());
             }
             let ex = old_opt.is_some();
             let rinfo = if check_realm && !ex {
@@ -377,13 +412,15 @@ pub(super) fn write_plain_attr_str_with_realm(
         } else {
             (true, None)
         };
+        let need_cr =
+            check_realm && !existed && !same_realm_as_root_iso(scope, dom, node_id, root_info);
         (
-            existed,
+            need_cr,
             root_info,
             c.set_attribute(dom, h, nid, n_s, val_str, ""),
         )
     })?;
-    if check_realm && !existed {
+    if need_cr_cold {
         let rid = resolve_doc_realm_id_from_root(scope, this, root_info);
         record_attr_creation_realm(scope, nid, "", n_s, rid);
     }
@@ -444,12 +481,13 @@ pub(crate) fn set_element_attr_ns_vals(
         (!rs.is_empty()).then_some(rs)
     };
     let n_s = v8_arg_to_str(scope, name_arg)?;
+    let n_ref: &v8::String = &n_s;
     let mut qn_ascii = [0u8; 128];
     let mut qn_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let qn_rust: Cow<'_, str> = if let Some(a) = v8_str_ascii_fast(scope, n_s, &mut qn_ascii) {
+    let qn_rust: Cow<'_, str> = if let Some(a) = v8_str_ref_ascii(scope, n_ref, &mut qn_ascii) {
         Cow::Borrowed(a)
     } else {
-        n_s.to_rust_cow_lossy(scope, &mut qn_buf)
+        n_ref.to_rust_cow_lossy(scope, &mut qn_buf)
     };
     let (norm_ns, _, local_name) =
         super::super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn_rust)?;
@@ -490,13 +528,14 @@ pub(crate) fn set_element_attr_ns_vals(
         }
     }
     let check_realm = has_creation_realms(scope);
-    let (existed, root_info, w) = nid_opt.and_then(|nid| {
+    let (need_cr_cold, root_info, w) = nid_opt.and_then(|nid| {
         with_attr_val_str_fast(scope, v_s, |scope, v_rust| {
             with_dom_core_tree_host_fast(scope, |c, dom, h| {
+                let node_id = diting_dom::NodeId::new(nid as u32);
                 let (existed, root_info) = if check_realm {
                     let view = dom.read_view();
                     let ex = view
-                        .get(diting_dom::NodeId::new(nid as u32))
+                        .get(node_id)
                         .and_then(|n| n.get_attribute_ns(ns_str, &local_name))
                         .is_some();
                     let rinfo = if !ex {
@@ -508,18 +547,18 @@ pub(crate) fn set_element_attr_ns_vals(
                 } else {
                     (true, None)
                 };
+                let need_cr = check_realm
+                    && !existed
+                    && !same_realm_as_root_iso(scope, dom, node_id, root_info);
                 (
-                    existed,
+                    need_cr,
                     root_info,
                     c.set_attribute_ns_strict(dom, h, nid, &qn_rust, v_rust, ns_str, false),
                 )
             })
         })
     })?;
-    if check_realm
-        && !existed
-        && let Some(nid) = nid_opt
-    {
+    if need_cr_cold && let Some(nid) = nid_opt {
         let rid = resolve_doc_realm_id_from_root(scope, this, root_info);
         record_attr_creation_realm(scope, nid, ns_str, &local_name, rid);
     }
@@ -646,16 +685,13 @@ impl std::fmt::Write for F64StackBuf {
     }
 }
 
-thread_local! {
-    static LARGE_ATTR_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Upgraded zero-TLS V8 Fast API `Element.prototype.setAttribute` writer:
 /// - Single-borrow `DomTree::set_plain_attr_fast` + same-value no-op
 /// - Zero-`CallbackScope` same-realm skip inside iframes
-/// - Zero-heap TLS scratch for large SVG `d="..."` paths (>2KB)
-/// - Handles `v8::String`, `v8::Int32`, integer `v8::Number`, AND normal finite
-///   decimal floats (`1e-6 <= |f| < 1e15`) for Observable Plot SVG coords!
+/// - Zero-TLS `IsolateFastPtrs::utf8_str_pool` scratch for large SVG `d="..."` paths (>2KB)
+/// - Single-deref `v8::String` ASCII extraction (1 `scope_owner::OWNER` check)
+/// - Handles `v8::String`, `v8::Int32`, integer & normal finite `v8::Number`,
+///   `v8::Boolean`, `null`, and `undefined` cleanly on the fast path.
 #[inline]
 fn try_fast_set_attr_exec_v2(
     isolate: &v8::Isolate,
@@ -664,7 +700,7 @@ fn try_fast_set_attr_exec_v2(
     val: Local<v8::Value>,
     is_class: bool,
 ) -> Option<(bool, Option<i32>, DomAttrWrite)> {
-    if crate::dom_wrapper::fast_ptrs_from_iso(isolate).is_none() {
+    let Some(fp) = fast_ptrs_from_iso(isolate) else {
         return crate::dom_core::mutate::try_fast_set_attr_exec(
             isolate,
             nid,
@@ -673,36 +709,57 @@ fn try_fast_set_attr_exec_v2(
             any_surrogate_attr_ever(),
         )
         .map(|(ex, w)| (ex, None, w));
-    }
+    };
     let has_cr = super::super::domcore_elem_fast_api::fast_attr_realm_state(isolate, nid)?;
     if let Ok(val_s) = Local::<v8::String>::try_from(val) {
-        let len = val_s.length();
+        let s_ref: &v8::String = &val_s;
+        let len = s_ref.length();
         if len == 0 {
             return try_fast_plain_attr_write_iso(isolate, nid, n_s, "", is_class, has_cr);
         }
-        if !val_s.is_onebyte() {
+        if !s_ref.is_onebyte() {
             return None;
         }
         if len <= 256 {
             let mut small = [0u8; 256];
-            let s = v8_str_ascii_fast(isolate, val_s, &mut small)?;
+            s_ref.write_one_byte_v2(isolate, 0, &mut small[..len], v8::WriteFlags::empty());
+            if !small[..len].is_ascii() {
+                return None;
+            }
+            // SAFETY: verified ASCII.
+            let s = unsafe { std::str::from_utf8_unchecked(&small[..len]) };
             return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
         }
         if len <= 2048 {
             let mut med = [0u8; 2048];
-            let s = v8_str_ascii_fast(isolate, val_s, &mut med)?;
+            s_ref.write_one_byte_v2(isolate, 0, &mut med[..len], v8::WriteFlags::empty());
+            if !med[..len].is_ascii() {
+                return None;
+            }
+            // SAFETY: verified ASCII.
+            let s = unsafe { std::str::from_utf8_unchecked(&med[..len]) };
             return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
         }
-        return LARGE_ATTR_SCRATCH.with(|cell| {
-            let Ok(mut scratch) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if scratch.len() < len {
-                scratch.resize(len, 0);
+        let Ok(mut pool_str) = fp.utf8_str_pool.try_borrow_mut() else {
+            return None;
+        };
+        pool_str.clear();
+        // SAFETY: We write ASCII bytes and immediately clear `pool_str` before dropping the borrow.
+        let res = {
+            let buf = unsafe { pool_str.as_mut_vec() };
+            if buf.len() < len {
+                buf.resize(len, 0);
             }
-            let s = v8_str_ascii_fast(isolate, val_s, &mut scratch[..len])?;
-            try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr)
-        });
+            s_ref.write_one_byte_v2(isolate, 0, &mut buf[..len], v8::WriteFlags::empty());
+            if buf[..len].is_ascii() {
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr)
+            } else {
+                None
+            }
+        };
+        pool_str.clear();
+        return res;
     }
     if let Ok(val_i) = Local::<v8::Int32>::try_from(val) {
         let mut ibuf = [0u8; 16];
@@ -731,6 +788,17 @@ fn try_fast_set_attr_exec_v2(
                 }
             }
         }
+        return None;
+    }
+    if let Ok(b) = Local::<v8::Boolean>::try_from(val) {
+        let s = if b.is_true() { "true" } else { "false" };
+        return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+    }
+    if val.is_null() {
+        return try_fast_plain_attr_write_iso(isolate, nid, n_s, "null", is_class, has_cr);
+    }
+    if val.is_undefined() {
+        return try_fast_plain_attr_write_iso(isolate, nid, n_s, "undefined", is_class, has_cr);
     }
     None
 }
@@ -790,7 +858,7 @@ unsafe extern "C" fn fast_el_set_attr(
                 }
             }
             if valid
-                && (!is_special_set_attr_checked(n_s, has_upper) || n_s == "class")
+                && (!is_special_set_attr_for_brand(n_s, has_upper, brand) || n_s == "class")
                 && !is_aria_elem_ref_attr(n_s)
             {
                 let is_class = n_s == "class";

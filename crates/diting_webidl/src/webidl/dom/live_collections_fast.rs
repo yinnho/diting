@@ -103,17 +103,19 @@ fn populate_hc_fast_entry(
     realm_gen: u64,
 ) -> Option<()> {
     let doc_nid = rv.document().raw() as i32;
-    let root_nid = crate::dom_wrapper::dom_subtree_root_in_view(
-        rv,
-        owner_nid,
-        rv.has_shadow_roots(),
-        rv.has_template_hosts(),
-    );
+    let owner_id = diting_dom::NodeId::new(owner_nid as u32);
+    let has_shadow = rv.has_shadow_roots();
+    let has_tmpl = rv.has_template_hosts();
+    let root_nid = if !has_shadow && !has_tmpl {
+        rv.root_of_fast(owner_id).raw() as i32
+    } else {
+        crate::dom_wrapper::dom_subtree_root_in_view(rv, owner_nid, has_shadow, has_tmpl)
+    };
     if root_nid == doc_nid {
         return None;
     }
-    let owner_id = diting_dom::NodeId::new(owner_nid as u32);
     let owner_node = rv.get(owner_id)?;
+    let nodes = rv.raw_nodes_slice();
     let root_rid = rv.root_default_realm(diting_dom::NodeId::new(root_nid as u32));
     entry.owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
     entry.dom_ep = dom_ep;
@@ -138,7 +140,7 @@ fn populate_hc_fast_entry(
         let mut sib_inline = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 64];
         let mut sib_len = 0usize;
         let mut sib_overflow: Vec<diting_dom::NodeId> = Vec::new();
-        while let Some(node) = rv.get(cur) {
+        while let Some(Some(node)) = nodes.get(cur.index()) {
             if let diting_dom::NodeData::Element { name, .. } = &node.data {
                 items.push((cur.raw() as i32, fast_hc_tag_id(name)));
                 if let Some(child) = node.first_child
@@ -184,7 +186,7 @@ fn populate_hc_fast_entry(
         }
         let mut cur = Some(first_child);
         while let Some(cid) = cur {
-            let Some(cn) = rv.get(cid) else {
+            let Some(Some(cn)) = nodes.get(cid.index()) else {
                 break;
             };
             if let diting_dom::NodeData::Element { name, .. } = &cn.data {
@@ -386,10 +388,12 @@ pub(super) fn hc_idx_simple_fast<'s>(
     };
 
     let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
-    let absent = if let Some(idx) = dense_idx
-        && !t.has_live_bit(idx)
-    {
-        Ok(None)
+    let absent = if let Some(idx) = dense_idx {
+        if !t.has_live_bit(idx) {
+            Ok(None)
+        } else {
+            t.get_ref_dense_live(scope, idx, nid)
+        }
     } else {
         t.get_ref(scope, nid)
     };

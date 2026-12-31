@@ -1355,14 +1355,22 @@ pub(crate) fn iframe_root_realm_fast(scope: &v8::PinScope<'_, '_>, root_nid: i32
     if hit.is_some() {
         return hit;
     }
-    with_fast_dom_tree(scope, |dom| {
+    let resolved = with_fast_dom_tree(scope, |dom| {
         let r = dom
             .0
             .read_view()
             .root_default_realm(diting_dom::NodeId::new(root_nid as u32));
         (r != 0).then_some(r)
     })
-    .flatten()
+    .flatten();
+    if let Some(r) = resolved {
+        let _ = with_wrappers_ref(scope, |tbl| {
+            if let Ok(mut t) = tbl.try_borrow_mut() {
+                t.iframe_root_realms.insert(root_nid, r);
+            }
+        });
+    }
+    resolved
 }
 
 #[inline]

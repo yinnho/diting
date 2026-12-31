@@ -107,6 +107,9 @@ pub(crate) struct NativeC2dState {
     pub(crate) font: Option<std::rc::Rc<CachedC2dFont>>,
     pub(crate) font_stack: Vec<Option<std::rc::Rc<CachedC2dFont>>>,
     pub(crate) font_platform: Option<&'static str>,
+    pub(crate) cold_attrs: Option<std::rc::Rc<super::canvas2d_cold_attrs::NativeColdAttrs>>,
+    pub(crate) cold_attrs_stack:
+        Vec<Option<std::rc::Rc<super::canvas2d_cold_attrs::NativeColdAttrs>>>,
 }
 
 impl NativeC2dState {
@@ -162,6 +165,8 @@ impl NativeC2dState {
             font: None,
             font_stack: Vec::new(),
             font_platform: None,
+            cold_attrs: None,
+            cold_attrs_stack: Vec::new(),
         }
     }
 
@@ -583,6 +588,8 @@ pub(crate) fn reset_c2d_native(id: u64) {
         ns.style_stack.clear();
         ns.font = None;
         ns.font_stack.clear();
+        ns.cold_attrs = None;
+        ns.cold_attrs_stack.clear();
     });
 }
 

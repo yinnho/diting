@@ -10,15 +10,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use diting_html5ever::ns;
 use diting_selectors::context::QuirksMode;
-use diting_selectors::matching::{
-    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
-};
 use diting_selectors::parser::SelectorList;
 
+use super::super::DitingSelector;
 use super::super::dirty::MatchDirty;
 use super::super::rule_compile::{CompiledRule, RuleKey, compile_rule, selector_has_part};
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
-use super::super::{DitingSelector, DomElement};
 pub(in crate::selector) use super::fast_match::RuleBuckets;
 use super::fast_match::{
     FastEvalOutcome, FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state_inner,
@@ -33,12 +30,12 @@ mod probe_scratch;
 #[path = "sibling_share.rs"]
 mod sibling_share;
 
-pub(super) use probe_scratch::compact_hit_maps;
 pub(in crate::selector) use probe_scratch::matched_selector_specificity;
 use probe_scratch::{
-    ScratchGuard, insert_hit_vec, insert_pseudo_vec, matched_selector_specificity_fast,
+    ScratchGuard, eval_fallback_general, insert_hit_vec, insert_pseudo_vec,
     parent_in_shadow_tree_cached, record_dense_hit, record_dense_pseudo_hit,
 };
+pub(super) use probe_scratch::{compact_hit_maps, remap_carried_sets};
 use sibling_share::{
     HAZ_DYNAMIC_NODE, HAZ_INTERACTION, HAZ_POS_SIBLING, LivePointers, PendingShare,
     PreMatchShareOutcome, analyze_rule_hazards,
@@ -357,7 +354,7 @@ impl SubBuckets {
                 }
             }
         }
-        buckets.compact();
+        buckets.compact_sub(parent.quirks);
         buckets.partition_unkeyed(&parent.rule_hashes);
         let has_part_rules =
             parent.has_part_rules && subset.iter().any(|&ri| rule_has_part(&parent.rules[ri]));
@@ -952,8 +949,8 @@ impl DomTree {
                 }
             }
             let (need_sort, class_val, id_val) = index.buckets.probe_element_with_attrs(
-                n,
                 &name.local,
+                attrs,
                 index.quirks,
                 is_root,
                 candidates,
@@ -1031,7 +1028,6 @@ impl DomTree {
                 active_state
             };
             let mut servo_synced_for_elem = false;
-            let element = DomElement::new(self, desc_id);
             let mut elem_static_candidate = false;
 
             let mut eval_plan = |plan: &FastListPlan,
@@ -1068,119 +1064,33 @@ impl DomTree {
                     FastEvalOutcome::FallbackGeneral {
                         needs_servo_bloom,
                         common_state_mask,
-                    } => {
-                        if !recording && (common_state_mask & !elem_state) != 0 {
-                            return None;
-                        }
-                        let fa = if let Some(fa) = fast_anc_opt {
-                            fa
-                        } else {
-                            let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
-                            fast_anc_opt = Some(fa);
-                            fa
-                        };
-                        if !fa.matches(common_mask, common_parent, common_gp) {
-                            return None;
-                        }
-                        let list = match list_kind {
-                            0 => index.rules[ri].plain.as_ref(),
-                            1 => index.rules[ri]
-                                .routing
-                                .as_ref()
-                                .and_then(|rt| rt.before.as_ref()),
-                            _ => index.rules[ri]
-                                .routing
-                                .as_ref()
-                                .and_then(|rt| rt.after.as_ref()),
-                        }?;
-                        // Verify at least one sub-selector passes static Bloom128
-                        // (and active state) BEFORE syncing the 4 KB Servo AncestorBloom.
-                        let start_idx = if blooms.len() == 1 {
-                            if in_shadow_from_outer_doc && !blooms[0].has_part {
-                                return None;
-                            }
-                            if recording {
-                                elem_static_candidate = true;
-                                if (common_state_mask & !elem_state) != 0 {
-                                    return None;
-                                }
-                            }
-                            0
-                        } else {
-                            let mut any_static = false;
-                            let mut first_live: Option<usize> = None;
-                            for (bi, b) in blooms.iter().enumerate() {
-                                if in_shadow_from_outer_doc && !b.has_part {
-                                    continue;
-                                }
-                                if !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask) {
-                                    continue;
-                                }
-                                any_static = true;
-                                if (b.req_state_mask & !elem_state) == 0 {
-                                    first_live = Some(bi);
-                                    break;
-                                }
-                            }
-                            if recording && any_static {
-                                elem_static_candidate = true;
-                            }
-                            first_live?
-                        };
-                        let bloom_ref = if needs_servo_bloom {
-                            if !servo_synced_for_elem {
-                                if servo_bloom_parent != Some(parent_elem) {
-                                    anc_bloom.sync_to_parent_inner(&inner, parent_elem);
-                                    servo_bloom_parent = Some(parent_elem);
-                                }
-                                servo_synced_for_elem = true;
-                            }
-                            Some(anc_bloom.filter())
-                        } else {
-                            None
-                        };
-                        *used_selector_caches = true;
-                        let mut context = MatchingContext::new(
-                            MatchingMode::Normal,
-                            bloom_ref,
-                            caches,
-                            quirks_mode,
-                            NeedsSelectorFlags::No,
-                            MatchingForInvalidation::No,
-                        );
-                        let slice = list.slice();
-                        if slice.len() == 1 {
-                            let bloom = &blooms[0];
-                            if !bloom.any_anc_hashes.is_empty()
-                                && let Some(bf) = context.bloom_filter
-                                && !bloom
-                                    .any_anc_hashes
-                                    .iter()
-                                    .any(|&h| bf.might_contain_hash(h))
-                            {
-                                return None;
-                            }
-                            let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
-                            diting_selectors::matching::matches_selector(
-                                &slice[0],
-                                0,
-                                anc_opt,
-                                element,
-                                &mut context,
-                            )
-                            .then_some(bloom.specificity)
-                        } else {
-                            matched_selector_specificity_fast(
-                                &slice[start_idx..],
-                                &blooms[start_idx..],
-                                fa,
-                                elem_state,
-                                element,
-                                &mut context,
-                                in_shadow_from_outer_doc,
-                            )
-                        }
-                    }
+                    } => eval_fallback_general(
+                        self,
+                        &inner,
+                        desc_id,
+                        index.rules,
+                        ri,
+                        list_kind,
+                        blooms,
+                        common_mask,
+                        common_parent,
+                        common_gp,
+                        needs_servo_bloom,
+                        common_state_mask,
+                        elem_state,
+                        recording,
+                        in_shadow_from_outer_doc,
+                        parent_elem,
+                        quirks_mode,
+                        &mut elem_static_candidate,
+                        fast_anc_bloom,
+                        &mut fast_anc_opt,
+                        anc_bloom,
+                        &mut servo_bloom_parent,
+                        &mut servo_synced_for_elem,
+                        caches,
+                        used_selector_caches,
+                    ),
                 }
             };
 
@@ -1286,8 +1196,15 @@ impl DomTree {
         }
         drop(inner);
 
-        if hits.is_empty() && matches!(index.dup_expansion, DupExpansion::None) {
+        let hits_direct_insert =
+            hits.is_empty() && matches!(index.dup_expansion, DupExpansion::None);
+        if hits_direct_insert {
             hits.reserve(touched_hits.len());
+        }
+        let pseudo_direct_insert =
+            pseudo_hits.is_empty() && matches!(index.dup_expansion, DupExpansion::None);
+        if pseudo_direct_insert {
+            pseudo_hits.reserve(touched_pseudo.len());
         }
 
         // Flush dense hit buckets into `hits` / `pseudo_hits`, sorting only
@@ -1301,7 +1218,11 @@ impl DomTree {
             }
             match index.dup_expansion {
                 DupExpansion::None => {
-                    insert_hit_vec(hits, ri, v);
+                    if hits_direct_insert {
+                        hits.insert(ri, v);
+                    } else {
+                        insert_hit_vec(hits, ri, v);
+                    }
                 }
                 DupExpansion::LeadersPlusFollowers(map) => {
                     if let Some(followers) = map.get(&ri) {
@@ -1352,7 +1273,11 @@ impl DomTree {
             }
             match index.dup_expansion {
                 DupExpansion::None => {
-                    insert_pseudo_vec(pseudo_hits, ri, pair);
+                    if pseudo_direct_insert {
+                        pseudo_hits.insert(ri, pair);
+                    } else {
+                        insert_pseudo_vec(pseudo_hits, ri, pair);
+                    }
                 }
                 DupExpansion::LeadersPlusFollowers(map) => {
                     if let Some(followers) = map.get(&ri) {

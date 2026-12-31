@@ -9,9 +9,7 @@
 
 pub const FALLBACK_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
-/// True when the process environment explicitly specifies a non-C/POSIX locale
-/// via `DITING_ACCEPT_LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, or `LANG`.
-pub fn has_explicit_locale_env() -> bool {
+fn has_explicit_locale_env_live() -> bool {
     if let Ok(pinned) = std::env::var("DITING_ACCEPT_LANGUAGE")
         && !pinned.trim().is_empty()
     {
@@ -27,11 +25,38 @@ pub fn has_explicit_locale_env() -> bool {
     false
 }
 
+/// True when the process environment explicitly specifies a non-C/POSIX locale
+/// via `DITING_ACCEPT_LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, or `LANG`.
+pub fn has_explicit_locale_env() -> bool {
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(has_explicit_locale_env_live)
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        has_explicit_locale_env_live()
+    }
+}
+
 /// Read an explicit IANA timezone from the `TZ` environment variable (stripping
 /// a leading POSIX `:` prefix), returning `None` if unset, empty, or malformed.
 pub fn default_timezone_from_env() -> Option<String> {
-    let raw = std::env::var("TZ").ok()?;
-    normalize_timezone_id(&raw)
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let raw = std::env::var("TZ").ok()?;
+                normalize_timezone_id(&raw)
+            })
+            .clone()
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        let raw = std::env::var("TZ").ok()?;
+        normalize_timezone_id(&raw)
+    }
 }
 
 /// Validate and normalize an IANA timezone identifier (e.g. `Asia/Shanghai`,
@@ -163,9 +188,7 @@ pub fn infer_timezone_from_geo(lat: f64, lon: f64) -> &'static str {
     }
 }
 
-/// Resolve the default `Accept-Language` header value for HTTP transports and
-/// JS `navigator.language(s)`.
-pub fn default_accept_language() -> String {
+fn default_accept_language_live() -> String {
     if let Ok(pinned) = std::env::var("DITING_ACCEPT_LANGUAGE") {
         let trimmed = pinned.trim();
         if !trimmed.is_empty() {
@@ -180,6 +203,20 @@ pub fn default_accept_language() -> String {
         }
     }
     FALLBACK_ACCEPT_LANGUAGE.to_string()
+}
+
+/// Resolve the default `Accept-Language` header value for HTTP transports and
+/// JS `navigator.language(s)`.
+pub fn default_accept_language() -> String {
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CACHE.get_or_init(default_accept_language_live).clone()
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        default_accept_language_live()
+    }
 }
 
 /// Convert a POSIX locale tag like `en_US.UTF-8`, `zh_CN.UTF-8`, `ja_JP`,

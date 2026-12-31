@@ -27,10 +27,23 @@ pub const DEFAULT_ROUTE_HEDGE_MS: u64 = 600;
 /// Configured hedged-race delay in milliseconds (`DITING_ROUTE_HEDGE_MS`).
 /// `0` disables concurrent hedging (falls back to pure single-leg + failover).
 pub fn route_hedge_ms() -> u64 {
-    std::env::var("DITING_ROUTE_HEDGE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_ROUTE_HEDGE_MS)
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        static CACHE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| {
+            std::env::var("DITING_ROUTE_HEDGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_ROUTE_HEDGE_MS)
+        })
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        std::env::var("DITING_ROUTE_HEDGE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_ROUTE_HEDGE_MS)
+    }
 }
 
 /// Unified per-request routing policy, consulted by every transport on every hop.
@@ -98,8 +111,19 @@ pub enum ProxyMode {
 
 /// Parse `DITING_PROXY_MODE` (`auto` | `all` | `direct`).
 pub fn proxy_mode() -> ProxyMode {
-    let raw = std::env::var("DITING_PROXY_MODE").unwrap_or_default();
-    parse_proxy_mode(&raw)
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        static CACHE: std::sync::OnceLock<ProxyMode> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| {
+            let raw = std::env::var("DITING_PROXY_MODE").unwrap_or_default();
+            parse_proxy_mode(&raw)
+        })
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        let raw = std::env::var("DITING_PROXY_MODE").unwrap_or_default();
+        parse_proxy_mode(&raw)
+    }
 }
 
 pub fn parse_proxy_mode(raw: &str) -> ProxyMode {
@@ -110,18 +134,53 @@ pub fn parse_proxy_mode(raw: &str) -> ProxyMode {
     }
 }
 
+#[cfg(all(not(test), not(debug_assertions)))]
+struct CachedNoProxy {
+    wildcard: bool,
+    patterns: Vec<String>,
+}
+
+#[cfg(all(not(test), not(debug_assertions)))]
+fn cached_no_proxy() -> &'static CachedNoProxy {
+    static CACHE: std::sync::OnceLock<CachedNoProxy> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let env_val = std::env::var("DITING_NO_PROXY")
+            .or_else(|_| std::env::var("NO_PROXY"))
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        let mut wildcard = false;
+        let mut patterns = Vec::new();
+        for entry in env_val.split(',') {
+            let pat = entry.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                continue;
+            }
+            if pat == "*" {
+                wildcard = true;
+                break;
+            }
+            let pat = pat.split(':').next().unwrap_or("");
+            let clean = pat.trim_start_matches('.');
+            if !clean.is_empty() {
+                patterns.push(clean.to_string());
+            }
+        }
+        CachedNoProxy { wildcard, patterns }
+    })
+}
+
 /// True when `host` is loopback, RFC1918/private IP, `.local`, or matched by
 /// `DITING_NO_PROXY` / `NO_PROXY` / `no_proxy`.
 pub fn is_no_proxy_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+    let trimmed = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || (trimmed.len() > 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case(".localhost"))
+        || (trimmed.len() > 6 && trimmed[trimmed.len() - 6..].eq_ignore_ascii_case(".local"))
+    {
         return true;
     }
-    if let Ok(ip) = h.parse::<IpAddr>() {
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
             IpAddr::V6(v6) => {
@@ -129,11 +188,31 @@ pub fn is_no_proxy_host(host: &str) -> bool {
             }
         };
     }
-    let env_val = std::env::var("DITING_NO_PROXY")
-        .or_else(|_| std::env::var("NO_PROXY"))
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    matches_no_proxy_list(&h, &env_val)
+    #[cfg(all(not(test), not(debug_assertions)))]
+    {
+        let np = cached_no_proxy();
+        if np.wildcard {
+            return true;
+        }
+        if np.patterns.is_empty() {
+            return false;
+        }
+        let h = trimmed.to_ascii_lowercase();
+        np.patterns.iter().any(|clean| {
+            h == *clean
+                || h.strip_suffix(clean.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        let h = trimmed.to_ascii_lowercase();
+        let env_val = std::env::var("DITING_NO_PROXY")
+            .or_else(|_| std::env::var("NO_PROXY"))
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        matches_no_proxy_list(&h, &env_val)
+    }
 }
 
 pub fn matches_no_proxy_list(host_lower: &str, list: &str) -> bool {

@@ -1083,24 +1083,31 @@ impl DomTree {
         }
         hits
     }
+}
 
+#[inline]
+pub(super) fn inner_html_old_scan_hints_inner(inner: &DomTreeInner) -> (bool, bool, bool) {
+    let can_skip_old_id = match inner.within_id_cache.as_deref() {
+        None => true,
+        Some(c) => {
+            c.struct_gen != inner.within_id_struct_gen
+                || (is_detached_cache(c) && cache_has_no_dups(c) && c.map.len() <= 256)
+        }
+    };
+    (
+        inner.inline_style_count > 0,
+        inner.stylesheet_elem_count > 0,
+        can_skip_old_id,
+    )
+}
+
+impl DomTree {
     /// Single-borrow pre-scan hints for `set_inner_html_impl`:
     /// `(has_connected_inline_styles, has_connected_stylesheets, can_skip_detached_old_id_scan)`.
     #[inline]
     pub fn inner_html_old_scan_hints(&self) -> (bool, bool, bool) {
         let inner = self.inner.borrow();
-        let can_skip_old_id = match inner.within_id_cache.as_deref() {
-            None => true,
-            Some(c) => {
-                c.struct_gen != inner.within_id_struct_gen
-                    || (is_detached_cache(c) && cache_has_no_dups(c) && c.map.len() <= 256)
-            }
-        };
-        (
-            inner.inline_style_count > 0,
-            inner.stylesheet_elem_count > 0,
-            can_skip_old_id,
-        )
+        inner_html_old_scan_hints_inner(&inner)
     }
 
     pub fn get_element_by_id_within(&self, root: NodeId, id: &str) -> Option<NodeId> {

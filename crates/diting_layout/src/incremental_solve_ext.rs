@@ -1137,16 +1137,22 @@ pub(super) fn lift_static_pos_oofs_to_cb(
 /// capacity warm across session resets (prevents `madvise` churn on large maps).
 impl super::PersistentLayoutSession {
     pub(super) fn clear_keep_capacity(&mut self) {
+        self.style_tree.clear();
+        self.clear_layout_keep_styles_inner();
+        self.pending_full_rebuild = false;
+    }
+
+    pub(super) fn clear_layout_keep_styles_inner(&mut self) {
         const MAP_CAP: usize = 8192;
         const VEC_CAP: usize = 8192;
         drop(self.solved.take());
-        self.style_tree.clear();
         self.dom_to_taffy.clear();
         if self.dom_to_taffy.capacity() > MAP_CAP {
             self.dom_to_taffy.shrink_to(1024);
         }
         self.collect_cache.clear();
         if self.collect_cache.entries.capacity() > MAP_CAP {
+            self.collect_cache.entries.clear();
             self.collect_cache.entries.shrink_to(1024);
         }
         if self.collect_cache.prev_paint_order.capacity() > VEC_CAP {
@@ -1199,7 +1205,7 @@ impl super::PersistentLayoutSession {
         self.last_skipped_harvest = false;
         self.last_size_changed = true;
         self.pending_structural_change = false;
-        self.pending_full_rebuild = false;
+        self.pending_full_rebuild = true;
     }
 
     #[allow(clippy::too_many_arguments)]

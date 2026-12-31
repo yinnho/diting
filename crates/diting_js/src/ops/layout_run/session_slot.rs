@@ -83,6 +83,15 @@ impl IncrementalSessionSlot {
         }
     }
 
+    #[inline]
+    pub(crate) fn has_state(&self) -> bool {
+        self.has_styles_env
+            || self.has_layout_env
+            || self.layout_ready
+            || self.session.solved_geometry().is_some()
+            || !self.session.styles().is_empty()
+    }
+
     pub(crate) fn reset_all(&mut self) {
         self.session.clear();
         self.last_epoch = u64::MAX;
@@ -95,7 +104,25 @@ impl IncrementalSessionSlot {
         self.last_solved_layout_rev = None;
         self.solve_gen = 0;
         self.invalidate_packed();
-        self.dirty_visual_rects = Vec::new();
+        self.dirty_visual_rects.clear();
+        if self.dirty_visual_rects.capacity() > 4096 {
+            self.dirty_visual_rects.shrink_to(256);
+        }
+    }
+
+    pub(crate) fn reset_layout_only(&mut self) {
+        self.session.clear_layout_keep_styles();
+        self.last_epoch = u64::MAX;
+        self.last_viewport = (0, 0);
+        self.layout_ready = false;
+        self.has_layout_env = false;
+        self.last_solved_layout_rev = None;
+        self.solve_gen = 0;
+        self.invalidate_packed();
+        self.dirty_visual_rects.clear();
+        if self.dirty_visual_rects.capacity() > 4096 {
+            self.dirty_visual_rects.shrink_to(256);
+        }
     }
 
     pub(crate) fn invalidate_packed(&mut self) {
@@ -144,8 +171,10 @@ impl IncrementalSessionSlot {
         let style_changed = self.has_styles_env && self.base_url_hash != base_url_hash;
         let layout_changed = self.has_layout_env
             && (self.sb_hidden != sb_hidden || self.web_fonts_key != web_fonts_key);
-        if style_changed || layout_changed {
+        if style_changed {
             self.reset_all();
+        } else if layout_changed {
+            self.reset_layout_only();
         }
         self.has_styles_env = true;
         self.has_layout_env = true;
@@ -229,7 +258,9 @@ impl IncrementalLayoutSessions {
     }
 
     pub(crate) fn clear_main(&mut self) {
-        if let Some(mut slot) = self.main.take() {
+        if let Some(slot) = self.main.as_mut()
+            && slot.has_state()
+        {
             slot.reset_all();
         }
     }
@@ -252,8 +283,7 @@ impl IncrementalLayoutSessions {
             return &mut self.iframes.last_mut().expect("non-empty").1;
         }
         if self.iframes.len() >= MAX_IFRAME_SESSIONS {
-            let (_, mut evicted) = self.iframes.remove(0);
-            evicted.reset_all();
+            let _ = self.iframes.remove(0);
         }
         self.iframes
             .push((root, IncrementalSessionSlot::new(Some(root))));
@@ -262,20 +292,17 @@ impl IncrementalLayoutSessions {
 
     pub(crate) fn purge_iframe(&mut self, root: NodeId) {
         if let Some(pos) = self.iframes.iter().position(|(r, _)| *r == root) {
-            let (_, mut slot) = self.iframes.remove(pos);
-            slot.reset_all();
+            let _ = self.iframes.remove(pos);
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.clear_main();
-        for (_, mut slot) in self.iframes.drain(..) {
-            slot.reset_all();
-        }
+        self.main = None;
+        self.iframes.clear();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.main.is_none() && self.iframes.is_empty()
+        self.main.as_ref().is_none_or(|s| !s.has_state()) && self.iframes.is_empty()
     }
 }
 

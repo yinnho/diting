@@ -1453,7 +1453,9 @@ pub(super) fn route_affected_rules(
 }
 
 /// Emit opcodes `2` (normal), `3` (`::before`), and `4` (`::after`) for newly
-/// probed rule hits.
+/// probed rule hits in strictly ascending rule-index order so downstream
+/// `CachedNodeBuckets::apply_patch_op` appends in cascade order with minimal
+/// per-slot sorting and zero growth reallocations.
 pub(super) fn emit_scoped_hit_adds<F>(
     sub_hits: &HashMap<usize, Vec<(usize, u32)>>,
     sub_pseudo: &HashMap<usize, [Vec<(usize, u32)>; 2]>,
@@ -1461,30 +1463,65 @@ pub(super) fn emit_scoped_hit_adds<F>(
 ) where
     F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
 {
-    let mut add_norm: Vec<(usize, usize, u32)> = Vec::new();
-    for (&ri, v) in sub_hits {
-        for &(hi, spec) in v {
-            add_norm.push((hi, ri, spec));
+    if !sub_hits.is_empty() {
+        let total_norm: usize = sub_hits.values().map(Vec::len).sum();
+        if total_norm > 0 {
+            let mut add_norm: Vec<(usize, usize, u32)> = Vec::with_capacity(total_norm);
+            if sub_hits.len() == 1 {
+                if let Some((&ri, v)) = sub_hits.iter().next() {
+                    for &(hi, spec) in v {
+                        add_norm.push((hi, ri, spec));
+                    }
+                }
+            } else {
+                let mut keys: Vec<usize> = sub_hits.keys().copied().collect();
+                keys.sort_unstable();
+                for ri in keys {
+                    for &(hi, spec) in &sub_hits[&ri] {
+                        add_norm.push((hi, ri, spec));
+                    }
+                }
+            }
+            on_patch(2, &[], &[], &add_norm);
         }
     }
-    if !add_norm.is_empty() {
-        on_patch(2, &[], &[], &add_norm);
-    }
-    let mut add_p0: Vec<(usize, usize, u32)> = Vec::new();
-    let mut add_p1: Vec<(usize, usize, u32)> = Vec::new();
-    for (&ri, [a, b]) in sub_pseudo {
-        for &(hi, spec) in a {
-            add_p0.push((hi, ri, spec));
+    if !sub_pseudo.is_empty() {
+        let mut total_p0 = 0usize;
+        let mut total_p1 = 0usize;
+        for [a, b] in sub_pseudo.values() {
+            total_p0 += a.len();
+            total_p1 += b.len();
         }
-        for &(hi, spec) in b {
-            add_p1.push((hi, ri, spec));
+        let mut add_p0: Vec<(usize, usize, u32)> = Vec::with_capacity(total_p0);
+        let mut add_p1: Vec<(usize, usize, u32)> = Vec::with_capacity(total_p1);
+        if sub_pseudo.len() == 1 {
+            if let Some((&ri, [a, b])) = sub_pseudo.iter().next() {
+                for &(hi, spec) in a {
+                    add_p0.push((hi, ri, spec));
+                }
+                for &(hi, spec) in b {
+                    add_p1.push((hi, ri, spec));
+                }
+            }
+        } else {
+            let mut keys: Vec<usize> = sub_pseudo.keys().copied().collect();
+            keys.sort_unstable();
+            for ri in keys {
+                let [a, b] = &sub_pseudo[&ri];
+                for &(hi, spec) in a {
+                    add_p0.push((hi, ri, spec));
+                }
+                for &(hi, spec) in b {
+                    add_p1.push((hi, ri, spec));
+                }
+            }
         }
-    }
-    if !add_p0.is_empty() {
-        on_patch(3, &[], &[], &add_p0);
-    }
-    if !add_p1.is_empty() {
-        on_patch(4, &[], &[], &add_p1);
+        if !add_p0.is_empty() {
+            on_patch(3, &[], &[], &add_p0);
+        }
+        if !add_p1.is_empty() {
+            on_patch(4, &[], &[], &add_p1);
+        }
     }
 }
 

@@ -199,9 +199,16 @@ pub(crate) struct DomFastAux {
     pub(crate) id_index_gen: u64,
     pub(crate) cached_id_filter_gen: u64,
     pub(crate) cached_id_filter: IdIndexFilter,
+    pub(crate) link_topo_gen: super::super::alloc_pool::LinkTopoGen,
+    pub(crate) parent_root_cache: super::super::alloc_pool::ParentRootCache,
 }
 
 impl DomFastAux {
+    #[inline(always)]
+    pub(crate) fn bump_link_topo(&mut self) {
+        self.link_topo_gen.bump(&self.parent_root_cache);
+    }
+
     #[inline(always)]
     pub(crate) fn bump_id_index_gen(&mut self) {
         self.id_index_gen = self.id_index_gen.wrapping_add(1);
@@ -906,7 +913,7 @@ impl DomReadView<'_> {
 impl DomTree {
     /// Single-borrow stamp `(mutate_gen, realm_gen, has_node_realm_overrides)`
     /// for live `HTMLCollection` Rust fast-cache validation.
-    #[inline]
+    #[inline(always)]
     pub fn hc_fast_stamp(&self) -> (u64, u64, bool) {
         let inner = self.inner.borrow();
         (

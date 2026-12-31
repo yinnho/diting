@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use diting_runtime::AsyncV8Value;
-use diting_runtime::op_glue::{EncodeError, FromV8Arg, ToV8Object, v8_str_array, v8_str_map_obj};
+use diting_runtime::op_glue::{EncodeError, FromV8Arg, ToV8Object};
 
 const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
 const MAX_SW_HEADERS: usize = 256;
@@ -304,18 +304,96 @@ fn set_ikey_val(
 }
 
 #[inline]
+fn v8_str_fast<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    val: &str,
+) -> Option<v8::Local<'a, v8::String>> {
+    if val.is_empty() {
+        return Some(v8::String::empty(scope));
+    }
+    let bytes = val.as_bytes();
+    if bytes.is_ascii() {
+        return v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal);
+    }
+    // Valid UTF-8 is pure Latin-1 (U+0000..=U+00FF) iff every byte is < 0xC4
+    // (2-byte Latin-1 sequences use lead bytes 0xC2/0xC3 and continuations 0x80..=0xBF).
+    if bytes.iter().all(|&b| b < 0xC4) {
+        if bytes.len() <= 4096 {
+            let mut stack = [0u8; 4096];
+            let mut out = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 {
+                    stack[out] = b;
+                    out += 1;
+                    i += 1;
+                } else {
+                    stack[out] = ((b & 0x03) << 6) | (bytes[i + 1] & 0x3F);
+                    out += 1;
+                    i += 2;
+                }
+            }
+            return v8::String::new_from_one_byte(scope, &stack[..out], v8::NewStringType::Normal);
+        }
+        let mut latin1 = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                latin1.push(b);
+                i += 1;
+            } else {
+                latin1.push(((b & 0x03) << 6) | (bytes[i + 1] & 0x3F));
+                i += 2;
+            }
+        }
+        return v8::String::new_from_one_byte(scope, &latin1, v8::NewStringType::Normal);
+    }
+    v8::String::new(scope, val)
+}
+
+#[inline]
+fn v8_str_array_fast<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    items: &[String],
+) -> v8::Local<'a, v8::Array> {
+    let arr = v8::Array::new(scope, items.len() as i32);
+    for (i, s) in items.iter().enumerate() {
+        if let Some(vs) = v8_str_fast(scope, s) {
+            let _ = arr.set_index(scope, i as u32, vs.into());
+        }
+    }
+    arr
+}
+
+#[inline]
+fn v8_headers_obj_fast<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    map: &HashMap<String, String>,
+) -> v8::Local<'a, v8::Object> {
+    let obj = v8::Object::new(scope);
+    for (k, v) in map {
+        let key = if k.is_ascii() {
+            v8::String::new_from_one_byte(scope, k.as_bytes(), v8::NewStringType::Internalized)
+        } else {
+            v8::String::new(scope, k)
+        };
+        if let (Some(k), Some(v)) = (key, v8_str_fast(scope, v)) {
+            let _ = obj.set(scope, k.into(), v.into());
+        }
+    }
+    obj
+}
+
+#[inline]
 fn set_ikey_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<'_, v8::Object>,
     key: &[u8],
     val: &str,
 ) {
-    let v = if val.is_empty() {
-        Some(v8::String::empty(scope))
-    } else {
-        v8::String::new(scope, val)
-    };
-    if let Some(v) = v {
+    if let Some(v) = v8_str_fast(scope, val) {
         set_ikey_val(scope, obj, key, v.into());
     }
 }
@@ -388,10 +466,10 @@ impl FetchOpResponse {
             set_ikey_bool(scope, obj, b"redirected", b);
         }
         if let Some(chain) = &self.redirect_chain {
-            let arr = v8_str_array(scope, chain);
+            let arr = v8_str_array_fast(scope, chain);
             set_ikey_val(scope, obj, b"redirect_chain", arr.into());
         }
-        let hdrs = v8_str_map_obj(scope, &self.headers);
+        let hdrs = v8_headers_obj_fast(scope, &self.headers);
         set_ikey_val(scope, obj, b"headers", hdrs.into());
         if let Some(s) = &self.response_type {
             set_ikey_ascii(scope, obj, b"responseType", s);
@@ -593,7 +671,7 @@ impl ToV8Object for FetchSettlement {
                 let mut s = String::with_capacity(msg.len() + 1);
                 s.push('\0');
                 s.push_str(&msg);
-                Ok(v8::String::new(scope, &s)
+                Ok(v8_str_fast(scope, &s)
                     .unwrap_or_else(|| v8::String::empty(scope))
                     .into())
             }
@@ -702,5 +780,69 @@ impl FetchWalkDeps {
             resp,
             network: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave20c_v8_str_fast_ascii_latin1_and_utf8_parity() {
+        let mut rt = crate::runtime::JsRuntime::new();
+        rt.runtime.with_scope(|scope| {
+            let ascii = "https://example.test/api/v1/articles?page=2";
+            let s_ascii = v8_str_fast(scope, ascii).unwrap();
+            assert!(s_ascii.is_onebyte());
+            assert_eq!(s_ascii.to_rust_string_lossy(scope), ascii);
+
+            let latin1_small = "Caf\u{00E9} \u{00A9} 2026\u{00A0}na\u{00EF}ve \u{00FF}";
+            let s_l1 = v8_str_fast(scope, latin1_small).unwrap();
+            assert!(s_l1.is_onebyte());
+            assert_eq!(s_l1.to_rust_string_lossy(scope), latin1_small);
+
+            let latin1_big = latin1_small.repeat(300);
+            assert!(latin1_big.len() > 4096);
+            let s_l1_big = v8_str_fast(scope, &latin1_big).unwrap();
+            assert!(s_l1_big.is_onebyte());
+            assert_eq!(s_l1_big.to_rust_string_lossy(scope), latin1_big);
+
+            let utf8_non_l1 = "Breaking \u{2014} don\u{2019}t miss \u{4E2D}\u{6587} \u{1F680}";
+            let s_u8 = v8_str_fast(scope, utf8_non_l1).unwrap();
+            assert!(!s_u8.is_onebyte());
+            assert_eq!(s_u8.to_rust_string_lossy(scope), utf8_non_l1);
+
+            let mut hdrs = HashMap::new();
+            hdrs.insert(
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            );
+            hdrs.insert("x-custom".to_string(), "Caf\u{00E9}".to_string());
+            let resp = FetchOpResponse {
+                status: 200,
+                status_text: Some("OK".to_string()),
+                url: ascii.to_string(),
+                headers: hdrs,
+                body: Some(latin1_small.to_string()),
+                redirect_chain: Some(vec![ascii.to_string()]),
+                ..FetchOpResponse::default()
+            };
+            let encoded = resp.encode_v8(scope);
+            let obj = v8::Local::<v8::Object>::try_from(encoded).unwrap();
+            let kb = v8::String::new(scope, "body").unwrap();
+            let bv = obj.get(scope, kb.into()).unwrap();
+            let bs = v8::Local::<v8::String>::try_from(bv).unwrap();
+            assert!(bs.is_onebyte());
+            assert_eq!(bs.to_rust_string_lossy(scope), latin1_small);
+            let kh = v8::String::new(scope, "headers").unwrap();
+            let ho = v8::Local::<v8::Object>::try_from(obj.get(scope, kh.into()).unwrap()).unwrap();
+            let kx = v8::String::new(scope, "x-custom").unwrap();
+            assert_eq!(
+                ho.get(scope, kx.into())
+                    .unwrap()
+                    .to_rust_string_lossy(scope),
+                "Caf\u{00E9}"
+            );
+        });
     }
 }

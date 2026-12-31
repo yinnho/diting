@@ -646,6 +646,7 @@ impl DomTree {
         }
         if st.freed_count > 0 {
             inner.live_nodes -= st.freed_count;
+            inner.fast_aux.bump_link_topo();
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {

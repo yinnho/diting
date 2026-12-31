@@ -21,7 +21,9 @@ use crate::util::debug::debug_log;
 use crate::util::sys::{
     INLINE_FLEX_ITEMS_CAP, InlineFlexItems, Vec, f32_max, f32_min, new_vec_with_capacity,
 };
-use crate::util::{MaybeResolve, ResolveOrZero};
+use crate::util::{
+    MaybeResolve, ResolveOrZero, resolve_rect_lp_or_zero, resolve_rect_lpa_or_zero,
+};
 use crate::{BoxGenerationMode, BoxSizing, Dimension, Direction, RequestedAxis};
 use core::ops::{Deref, DerefMut};
 
@@ -47,6 +49,30 @@ struct FlexItemsSummary {
     any_auto_main_margin: bool,
     /// Whether every flex item has non-auto cross margins and zero cross offset.
     all_zero_cross_offset: bool,
+    /// Whether every flex item has `flex-grow == 0` and `flex-shrink == 0`.
+    all_flex_zero: bool,
+}
+
+/// Exact sum of main-axis sides of `a + b` preserving `(a.s0 + b.s0) + (a.s1 + b.s1)`
+/// float addition order while avoiding summing the unused cross-axis sides.
+#[inline(always)]
+fn rect_pair_main_sum(a: Rect<f32>, b: Rect<f32>, dir: FlexDirection) -> f32 {
+    if dir.is_row() {
+        (a.left + b.left) + (a.right + b.right)
+    } else {
+        (a.top + b.top) + (a.bottom + b.bottom)
+    }
+}
+
+/// Exact sum of cross-axis sides of `a + b` preserving `(a.s0 + b.s0) + (a.s1 + b.s1)`
+/// float addition order while avoiding summing the unused main-axis sides.
+#[inline(always)]
+fn rect_pair_cross_sum(a: Rect<f32>, b: Rect<f32>, dir: FlexDirection) -> f32 {
+    if dir.is_row() {
+        (a.top + b.top) + (a.bottom + b.bottom)
+    } else {
+        (a.left + b.left) + (a.right + b.right)
+    }
 }
 
 /// The intermediate results of a flexbox calculation for a single item
@@ -329,12 +355,12 @@ pub fn compute_flexbox_layout(
     // Pull these out earlier to avoid borrowing issues
     let contain = style.contain();
     let aspect_ratio = style.aspect_ratio();
-    let padding = style
-        .padding()
-        .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let border = style
-        .border()
-        .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let padding = resolve_rect_lp_or_zero(style.padding(), parent_size.width, |val, basis| {
+        tree.calc(val, basis)
+    });
+    let border = resolve_rect_lp_or_zero(style.border(), parent_size.width, |val, basis| {
+        tree.calc(val, basis)
+    });
     let padding_border_sum = padding.sum_axes() + border.sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox {
         padding_border_sum
@@ -547,7 +573,7 @@ fn compute_preliminary(
     // 6. Resolve the flexible lengths of all the flex items to find their used main size.
     debug_log!("resolve_flexible_lengths");
     for line in flex_lines.iter_mut() {
-        resolve_flexible_lengths(tree, line, &constants, available_space);
+        resolve_flexible_lengths(tree, line, &constants, available_space, summary.all_flex_zero);
     }
 
     // 9.4. Cross Size Determination
@@ -658,23 +684,7 @@ fn compute_preliminary(
     };
 
     if summary.has_hidden_child {
-        debug_log!("hidden_layout");
-        let len = tree.child_count(node);
-        for order in 0..len {
-            let child = tree.get_child_id(node, order);
-            if tree.get_flexbox_child_style(child).box_generation_mode() == BoxGenerationMode::None
-            {
-                tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
-                tree.perform_child_layout(
-                    child,
-                    Size::NONE,
-                    Size::NONE,
-                    Size::MAX_CONTENT,
-                    SizingMode::ContentSize,
-                    Line::FALSE,
-                );
-            }
-        }
+        layout_hidden_children(tree, node);
     }
 
     // 8.5. Flex Container Baselines: calculate the flex container's first baseline
@@ -743,6 +753,8 @@ fn compute_preliminary(
 
 /// Compute the layout of a flex container with no children. Equivalent to running the remainder of
 /// [`compute_preliminary`] with zero flex items, without generating items or lines.
+#[cold]
+#[inline(never)]
 fn compute_empty_container_layout(
     tree: &mut impl LayoutFlexboxContainer,
     inputs: LayoutInput,
@@ -1047,6 +1059,7 @@ fn generate_anonymous_flex_items(
     let mut any_auto_main_margin = false;
     let mut all_zero_cross_offset =
         !constants.is_wrap_reverse && !(constants.is_column && constants.layout_direction.is_rtl());
+    let mut all_flex_zero = true;
     for (index, child) in tree.child_ids(node).enumerate() {
         let child_style = tree.get_flexbox_child_style(child);
         if child_style.box_generation_mode() == BoxGenerationMode::None {
@@ -1059,14 +1072,12 @@ fn generate_anonymous_flex_items(
             continue;
         }
         let aspect_ratio = child_style.aspect_ratio();
-        let padding = child_style
-            .padding()
-            .resolve_or_zero(constants.node_inner_size.width, |val, basis| {
+        let padding =
+            resolve_rect_lp_or_zero(child_style.padding(), constants.node_inner_size.width, |val, basis| {
                 tree.calc(val, basis)
             });
-        let border = child_style
-            .border()
-            .resolve_or_zero(constants.node_inner_size.width, |val, basis| {
+        let border =
+            resolve_rect_lp_or_zero(child_style.border(), constants.node_inner_size.width, |val, basis| {
                 tree.calc(val, basis)
             });
         let box_sizing_adjustment = if child_style.box_sizing() == BoxSizing::ContentBox {
@@ -1104,25 +1115,46 @@ fn generate_anonymous_flex_items(
         {
             all_zero_cross_offset = false;
         }
+        let flex_grow = child_style.flex_grow();
+        let flex_shrink = child_style.flex_shrink();
+        if flex_grow != 0.0 || flex_shrink != 0.0 {
+            all_flex_zero = false;
+        }
+        let resolved_size = {
+            let s = size_style.maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
+            let s = if aspect_ratio.is_some() {
+                s.maybe_apply_aspect_ratio(aspect_ratio)
+            } else {
+                s
+            };
+            s.maybe_add(box_sizing_adjustment)
+        };
+        let min_raw = child_style.min_size();
+        let min_size = if min_raw.width.is_auto() && min_raw.height.is_auto() {
+            Size::NONE
+        } else {
+            min_raw
+                .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
+                .maybe_add(box_sizing_adjustment)
+        };
+        let max_raw = child_style.max_size();
+        let max_size = if max_raw.width.is_auto() && max_raw.height.is_auto() {
+            Size::NONE
+        } else {
+            max_raw
+                .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
+                .maybe_add(box_sizing_adjustment)
+        };
         if child_count > INLINE_FLEX_ITEMS_CAP && flex_items.is_empty() {
             flex_items.reserve(child_count);
         }
         flex_items.push(FlexItem {
             node: child,
             order: index as u32,
-            size: size_style
-                .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment),
+            size: resolved_size,
             size_style,
-            min_size: child_style
-                .min_size()
-                .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                .maybe_add(box_sizing_adjustment),
-            max_size: child_style
-                .max_size()
-                .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                .maybe_add(box_sizing_adjustment),
+            min_size,
+            max_size,
             aspect_ratio,
 
             relative_inset: if position == Position::Relative {
@@ -1142,10 +1174,11 @@ fn generate_anonymous_flex_items(
             } else {
                 Size::ZERO
             },
-            margin: raw_margin
-                .resolve_or_zero(constants.node_inner_size.width, |val, basis| {
-                    tree.calc(val, basis)
-                }),
+            margin: resolve_rect_lpa_or_zero(
+                raw_margin,
+                constants.node_inner_size.width,
+                |val, basis| tree.calc(val, basis),
+            ),
             margin_is_auto,
             padding,
             border,
@@ -1153,8 +1186,8 @@ fn generate_anonymous_flex_items(
             overflow: child_style.overflow(),
             contain: child_style.contain(),
             scrollbar_width: child_style.scrollbar_width(),
-            flex_grow: child_style.flex_grow(),
-            flex_shrink: child_style.flex_shrink(),
+            flex_grow,
+            flex_shrink,
             flex_basis_style: child_style.flex_basis(),
             box_sizing_adjustment,
             flex_basis_is_definite: false,
@@ -1184,6 +1217,7 @@ fn generate_anonymous_flex_items(
         any_baseline,
         any_auto_main_margin,
         all_zero_cross_offset,
+        all_flex_zero,
     }
 }
 
@@ -1306,8 +1340,9 @@ fn determine_flex_base_size(
             let main_size = child.size.main(dir);
             if let Some(fb_raw) = resolved_fb.or(main_size.filter(|_| flex_basis_style.is_auto())) {
                 let fb = fb_raw.max(padding_border_main);
-                let can_defer_min_main =
-                    style_min_main_size.is_none() && main_size.is_some_and(|s| s <= fb);
+                let can_defer_min_main = style_min_main_size.is_none()
+                    && (main_size.is_some_and(|s| s <= fb)
+                        || transferred_max_size.main(dir).is_some_and(|mx| mx <= fb));
                 if style_min_main_size.is_some() || can_defer_min_main {
                     child.flex_basis_is_definite = true;
                     child.flex_basis = fb;
@@ -1575,7 +1610,10 @@ fn determine_flex_base_size(
         let pb_main = Some(padding_border_main);
         let can_defer_min_main = style_min_main_size.is_none()
             && measured_min_content.is_none()
-            && child.size.main(dir).is_some_and(|s| s <= child.flex_basis);
+            && (child.size.main(dir).is_some_and(|s| s <= child.flex_basis)
+                || transferred_max_size
+                    .main(dir)
+                    .is_some_and(|mx| mx <= child.flex_basis));
 
         child.resolved_minimum_main_size = if let Some(min_main) = style_min_main_size {
             min_main
@@ -2392,8 +2430,22 @@ fn resolve_flexible_lengths(
     line: &mut FlexLine,
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
+    all_flex_zero: bool,
 ) {
-    let total_main_axis_gap = sum_axis_gaps(constants.gap.main(constants.dir), line.items.len());
+    let dir = constants.dir;
+    if all_flex_zero {
+        for child in line.items.iter_mut() {
+            child
+                .target_size
+                .set_main(dir, child.hypothetical_inner_size.main(dir));
+            child
+                .outer_target_size
+                .set_main(dir, child.hypothetical_outer_size.main(dir));
+        }
+        return;
+    }
+
+    let total_main_axis_gap = sum_axis_gaps(constants.gap.main(dir), line.items.len());
 
     // 1. Determine the used flex factor. Sum the outer hypothetical main sizes of all
     //    items on the line. If the sum is less than the flex container’s inner main size,
@@ -2403,26 +2455,31 @@ fn resolve_flexible_lengths(
     let total_hypothetical_outer_main_size = line
         .items
         .iter()
-        .map(|child| child.hypothetical_outer_size.main(constants.dir))
+        .map(|child| child.hypothetical_outer_size.main(dir))
         .sum::<f32>();
     let used_flex_factor: f32 = total_main_axis_gap + total_hypothetical_outer_main_size;
-    let growing = used_flex_factor < constants.node_inner_size.main(constants.dir).unwrap_or(0.0);
-    let shrinking = used_flex_factor > constants.node_inner_size.main(constants.dir).unwrap_or(0.0);
+    let node_inner_main = constants.node_inner_size.main(dir);
+    let node_inner_main_or_zero = node_inner_main.unwrap_or(0.0);
+    let growing = used_flex_factor < node_inner_main_or_zero;
+    let shrinking = used_flex_factor > node_inner_main_or_zero;
     let exactly_sized = !growing & !shrinking;
 
-    // 2. Size inflexible items. Freeze, setting its target main size to its hypothetical main size
-    //    - Any item that has a flex factor of zero
-    //    - If using the flex grow factor: any item that has a flex base size
-    //      greater than its hypothetical main size
-    //    - If using the flex shrink factor: any item that has a flex base size
-    //      smaller than its hypothetical main size
+    // 2. Size inflexible items and simultaneously accumulate Step 3 (`initial_free_space`)
+    //    and first-iteration Step 4a sums in a single pass.
 
-    let mut any_unfrozen = false;
+    let mut unfrozen_count: usize = 0;
     let mut any_active_flex = false;
     let mut all_unfrozen_basis_eq_hyp = true;
+    let mut items_space: f32 = 0.0;
+    let mut sum_abs_basis: f32 = 0.0;
+    let mut sum_flex_grow: f32 = 0.0;
+    let mut sum_flex_shrink: f32 = 0.0;
+    let mut sum_scaled_shrink_factor: f32 = 0.0;
     for child in line.items.iter_mut() {
-        let inner_target_size = child.hypothetical_inner_size.main(constants.dir);
-        child.target_size.set_main(constants.dir, inner_target_size);
+        let inner_target_size = child.hypothetical_inner_size.main(dir);
+        let outer_hyp = child.hypothetical_outer_size.main(dir);
+        child.target_size.set_main(dir, inner_target_size);
+        child.outer_target_size.set_main(dir, outer_hyp);
 
         if exactly_sized
             || (child.flex_grow == 0.0 && child.flex_shrink == 0.0)
@@ -2430,185 +2487,110 @@ fn resolve_flexible_lengths(
             || (shrinking && child.flex_basis < inner_target_size)
         {
             child.frozen = true;
-            let outer_target_size = inner_target_size + child.margin.main_axis_sum(constants.dir);
-            child
-                .outer_target_size
-                .set_main(constants.dir, outer_target_size);
+            items_space += outer_hyp;
         } else {
-            any_unfrozen = true;
+            unfrozen_count += 1;
             if (growing && child.flex_grow > 0.0) || (shrinking && child.flex_shrink > 0.0) {
                 any_active_flex = true;
             }
             if child.flex_basis != inner_target_size {
                 all_unfrozen_basis_eq_hyp = false;
             }
-        }
-    }
-
-    if exactly_sized || !any_unfrozen {
-        return;
-    }
-
-    // Fast exit when no unfrozen item has a positive flex factor in the active
-    // direction and every unfrozen item's `flex_basis == hypothetical_inner_size`:
-    // Step 4c distributes zero space, Step 4d clamps each item back to itself with
-    // zero violation, and Step 4e freezes every item immediately.
-    if !any_active_flex && all_unfrozen_basis_eq_hyp {
-        for child in line.items.iter_mut() {
-            if !child.frozen {
-                child.frozen = true;
-                let inner_target_size = child.target_size.main(constants.dir);
-                child.outer_target_size.set_main(
-                    constants.dir,
-                    inner_target_size + child.margin.main_axis_sum(constants.dir),
-                );
+            items_space += child.flex_basis + child.margin.main_axis_sum(dir);
+            sum_abs_basis += child.flex_basis.abs();
+            sum_flex_grow += child.flex_grow;
+            sum_flex_shrink += child.flex_shrink;
+            if shrinking {
+                sum_scaled_shrink_factor += child.inner_flex_basis * child.flex_shrink;
             }
         }
+    }
+
+    if exactly_sized || unfrozen_count == 0 || (!any_active_flex && all_unfrozen_basis_eq_hyp) {
         return;
     }
 
-    // 3. Calculate initial free space. Sum the outer sizes of all items on the line,
-    //    and subtract this from the flex container’s inner main size. For frozen items,
-    //    use their outer target main size; for other items, use their outer flex base size.
-
-    let used_space: f32 = total_main_axis_gap
-        + line
-            .items
-            .iter()
-            .map(|child| {
-                if child.frozen {
-                    child.outer_target_size.main(constants.dir)
-                } else {
-                    child.flex_basis + child.margin.main_axis_sum(constants.dir)
-                }
-            })
-            .sum::<f32>();
-
-    let initial_free_space = constants
-        .node_inner_size
-        .main(constants.dir)
-        .maybe_sub(used_space)
+    // 3. Calculate initial free space from the sums accumulated in Step 2.
+    let initial_free_space = node_inner_main
+        .maybe_sub(total_main_axis_gap + items_space)
         .unwrap_or(0.0);
 
     // 4. Loop
-
+    let mut first_iter = true;
     loop {
-        // a. Check for flexible items. If all the flex items on the line are frozen,
-        //    free space has been distributed; exit this loop.
-        //    The space used by the items and the sums of the unfrozen items' flex factors
-        //    (both needed for step b) are computed in the same pass.
-
-        let mut unfrozen_count: usize = 0;
-        let mut items_space: f32 = 0.0;
-        let mut sum_abs_basis: f32 = 0.0;
-        let mut sum_flex_grow: f32 = 0.0;
-        let mut sum_flex_shrink: f32 = 0.0;
-        let mut sum_scaled_shrink_factor: f32 = 0.0;
-        for child in line.items.iter() {
-            if child.frozen {
-                items_space += child.outer_target_size.main(constants.dir);
-            } else {
-                unfrozen_count += 1;
-                items_space += child.flex_basis + child.margin.main_axis_sum(constants.dir);
-                sum_abs_basis += child.flex_basis.abs();
-                sum_flex_grow += child.flex_grow;
-                sum_flex_shrink += child.flex_shrink;
-                if shrinking {
-                    sum_scaled_shrink_factor += child.inner_flex_basis * child.flex_shrink;
+        if !first_iter {
+            unfrozen_count = 0;
+            items_space = 0.0;
+            sum_abs_basis = 0.0;
+            sum_flex_grow = 0.0;
+            sum_flex_shrink = 0.0;
+            sum_scaled_shrink_factor = 0.0;
+            for child in line.items.iter() {
+                if child.frozen {
+                    items_space += child.outer_target_size.main(dir);
+                } else {
+                    unfrozen_count += 1;
+                    items_space += child.flex_basis + child.margin.main_axis_sum(dir);
+                    sum_abs_basis += child.flex_basis.abs();
+                    sum_flex_grow += child.flex_grow;
+                    sum_flex_shrink += child.flex_shrink;
+                    if shrinking {
+                        sum_scaled_shrink_factor += child.inner_flex_basis * child.flex_shrink;
+                    }
                 }
             }
+            if unfrozen_count == 0 {
+                break;
+            }
         }
-        if unfrozen_count == 0 {
-            break;
-        }
+        first_iter = false;
 
         // b. Calculate the remaining free space as for initial free space, above.
-        //    If the sum of the unfrozen flex items’ flex factors is less than one,
-        //    multiply the initial free space by this sum. If the magnitude of this
-        //    value is less than the magnitude of the remaining free space, use this
-        //    as the remaining free space.
-
         let used_space: f32 = total_main_axis_gap + items_space;
 
         let free_space = if growing && sum_flex_grow < 1.0 {
-            (initial_free_space * sum_flex_grow - total_main_axis_gap).maybe_min(
-                constants
-                    .node_inner_size
-                    .main(constants.dir)
-                    .maybe_sub(used_space),
-            )
+            (initial_free_space * sum_flex_grow - total_main_axis_gap)
+                .maybe_min(node_inner_main.maybe_sub(used_space))
         } else if shrinking && sum_flex_shrink < 1.0 {
-            (initial_free_space * sum_flex_shrink - total_main_axis_gap).maybe_max(
-                constants
-                    .node_inner_size
-                    .main(constants.dir)
-                    .maybe_sub(used_space),
-            )
+            (initial_free_space * sum_flex_shrink - total_main_axis_gap)
+                .maybe_max(node_inner_main.maybe_sub(used_space))
         } else {
-            (constants
-                .node_inner_size
-                .main(constants.dir)
-                .maybe_sub(used_space))
-            .unwrap_or(used_flex_factor - used_space)
+            node_inner_main
+                .maybe_sub(used_space)
+                .unwrap_or(used_flex_factor - used_space)
         };
 
         // c. Distribute free space proportional to the flex factors.
-        //    - If the remaining free space is zero
-        //        Do Nothing
-        //    - If using the flex grow factor
-        //        Find the ratio of the item’s flex grow factor to the sum of the
-        //        flex grow factors of all unfrozen items on the line. Set the item’s
-        //        target main size to its flex base size plus a fraction of the remaining
-        //        free space proportional to the ratio.
-        //    - If using the flex shrink factor
-        //        For every unfrozen item on the line, multiply its flex shrink factor by
-        //        its inner flex base size, and note this as its scaled flex shrink factor.
-        //        Find the ratio of the item’s scaled flex shrink factor to the sum of the
-        //        scaled flex shrink factors of all unfrozen items on the line. Set the item’s
-        //        target main size to its flex base size minus a fraction of the absolute value
-        //        of the remaining free space proportional to the ratio. Note this may result
-        //        in a negative inner main size; it will be corrected in the next step.
-        //    - Otherwise
-        //        Do Nothing
-
         if free_space.is_normal() {
             if growing && sum_flex_grow > 0.0 {
                 for child in line.items.iter_mut().filter(|child| !child.frozen) {
                     child.target_size.set_main(
-                        constants.dir,
+                        dir,
                         child.flex_basis + free_space * (child.flex_grow / sum_flex_grow),
                     );
                 }
-            } else if shrinking && sum_flex_shrink > 0.0 {
-                if sum_scaled_shrink_factor > 0.0 {
-                    for child in line.items.iter_mut().filter(|child| !child.frozen) {
-                        let scaled_shrink_factor = child.inner_flex_basis * child.flex_shrink;
-                        child.target_size.set_main(
-                            constants.dir,
-                            child.flex_basis
-                                + free_space * (scaled_shrink_factor / sum_scaled_shrink_factor),
-                        )
-                    }
+            } else if shrinking && sum_flex_shrink > 0.0 && sum_scaled_shrink_factor > 0.0 {
+                for child in line.items.iter_mut().filter(|child| !child.frozen) {
+                    let scaled_shrink_factor = child.inner_flex_basis * child.flex_shrink;
+                    child.target_size.set_main(
+                        dir,
+                        child.flex_basis
+                            + free_space * (scaled_shrink_factor / sum_scaled_shrink_factor),
+                    );
                 }
             }
         }
 
-        // d. Fix min/max violations. Clamp each non-frozen item’s target main size by its
-        //    used min and max main sizes and floor its content-box size at zero. If the
-        //    item’s target main size was made smaller by this, it’s a max violation.
-        //    If the item’s target main size was made larger by this, it’s a min violation.
-
+        // d. Fix min/max violations.
         let total_violation =
             line.items
                 .iter_mut()
                 .filter(|child| !child.frozen)
                 .fold(0.0, |acc, child| -> f32 {
-                    let target_main = child.target_size.main(constants.dir);
+                    let target_main = child.target_size.main(dir);
                     let resolved_min = if child.resolved_minimum_main_size.is_nan() {
                         if target_main >= child.flex_basis {
-                            // Proven bound: `resolved_minimum_main_size <= max(pb, min(size, max_main))`
-                            // and `flex_basis >= size`, so clamping against `pb` yields identical bits.
-                            (child.padding + child.border).main_axis_sum(constants.dir)
+                            rect_pair_main_sum(child.padding, child.border, dir)
                         } else {
                             resolve_lazy_min_main_size(tree, constants, available_space, child)
                         }
@@ -2616,46 +2598,35 @@ fn resolve_flexible_lengths(
                         child.resolved_minimum_main_size
                     };
                     let resolved_min_main: Option<f32> = resolved_min.into();
-                    let max_main = child.max_size.main(constants.dir);
+                    let max_main = child.max_size.main(dir);
                     let clamped = target_main
                         .maybe_clamp(resolved_min_main, max_main)
                         .max(0.0);
                     child.violation = clamped - target_main;
-                    child.target_size.set_main(constants.dir, clamped);
-                    child.outer_target_size.set_main(
-                        constants.dir,
-                        clamped + child.margin.main_axis_sum(constants.dir),
-                    );
+                    child.target_size.set_main(dir, clamped);
+                    child
+                        .outer_target_size
+                        .set_main(dir, clamped + child.margin.main_axis_sum(dir));
 
                     acc + child.violation
                 });
 
-        // e. Freeze over-flexed items. The total violation is the sum of the adjustments
-        //    from the previous step ∑(clamped size - unclamped size). If the total violation is:
-        //    - Zero
-        //        Freeze all items.
-        //    - Positive
-        //        Freeze all the items with min violations.
-        //    - Negative
-        //        Freeze all the items with max violations.
-
-        // Violations that cancel each other out rarely add up to exactly zero in f32
-        // (DioxusLabs/taffy#1544). Scale by max(|used_space|, sum(|flex_basis|)) + |free_space|
-        // so compensating negative margins cannot shrink the tolerance below target_size ULPs,
-        // and bound per-item tolerance to tolerance / (2 * n) so at least one item always freezes.
+        // e. Freeze over-flexed items.
         let tolerance =
             2.0 * f32::EPSILON * (used_space.abs().max(sum_abs_basis) + free_space.abs());
-        let item_tolerance = tolerance / (2 * unfrozen_count) as f32;
-
-        for child in line.items.iter_mut().filter(|child| !child.frozen) {
-            match total_violation {
-                v if v > tolerance => child.frozen = child.violation > item_tolerance,
-                v if v < -tolerance => child.frozen = child.violation < -item_tolerance,
-                _ => child.frozen = true,
+        if total_violation > tolerance {
+            let item_tolerance = tolerance / (2 * unfrozen_count) as f32;
+            for child in line.items.iter_mut().filter(|child| !child.frozen) {
+                child.frozen = child.violation > item_tolerance;
             }
+        } else if total_violation < -tolerance {
+            let item_tolerance = tolerance / (2 * unfrozen_count) as f32;
+            for child in line.items.iter_mut().filter(|child| !child.frozen) {
+                child.frozen = child.violation < -item_tolerance;
+            }
+        } else {
+            break;
         }
-
-        // f. Return to the start of this loop.
     }
 }
 
@@ -2678,7 +2649,7 @@ fn determine_hypothetical_cross_size(
     let line_cross_size_is_known = !constants.is_wrap && node_size.cross(constants.dir).is_some();
 
     for child in line.items.iter_mut() {
-        let padding_border_sum = (child.padding + child.border).cross_axis_sum(constants.dir);
+        let padding_border_sum = rect_pair_cross_sum(child.padding, child.border, constants.dir);
 
         // An item that will be stretched to a line whose cross size is already known is not measured: its
         // hypothetical cross size would be used neither for the line nor for the item
@@ -2812,7 +2783,8 @@ fn determine_hypothetical_cross_size(
 }
 
 /// Calculate the base lines of the children.
-#[inline]
+#[cold]
+#[inline(never)]
 fn calculate_children_base_lines(
     tree: &mut impl LayoutFlexboxContainer,
     node_size: Size<Option<f32>>,
@@ -3773,7 +3745,8 @@ fn final_layout_pass(
 /// static positions per the flexbox alignment rules) interleaved with the candidates bubbled out
 /// of each in-flow item's subtree. Final sizing and positioning happens in the shared
 /// out-of-flow positioning pass at the containing block.
-#[inline]
+#[cold]
+#[inline(never)]
 fn collect_oof_candidates(
     tree: &mut impl LayoutFlexboxContainer,
     node: NodeId,
@@ -3945,6 +3918,28 @@ fn collect_oof_candidates(
             position,
             static_position,
         });
+    }
+}
+
+/// Lay out `display: none` direct children on the cold hidden-child path.
+#[cold]
+#[inline(never)]
+fn layout_hidden_children(tree: &mut impl LayoutFlexboxContainer, node: NodeId) {
+    debug_log!("hidden_layout");
+    let len = tree.child_count(node);
+    for order in 0..len {
+        let child = tree.get_child_id(node, order);
+        if tree.get_flexbox_child_style(child).box_generation_mode() == BoxGenerationMode::None {
+            tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
+            tree.perform_child_layout(
+                child,
+                Size::NONE,
+                Size::NONE,
+                Size::MAX_CONTENT,
+                SizingMode::ContentSize,
+                Line::FALSE,
+            );
+        }
     }
 }
 

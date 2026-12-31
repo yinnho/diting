@@ -930,6 +930,8 @@ pub(crate) fn finish_single_insert_fast_or_slow(
     sr_arr: Option<Local<'_, v8::Array>>,
     this: Local<'_, v8::Object>,
     child_obj: Local<'_, v8::Object>,
+    cnid: i32,
+    cbrand: i32,
     c_is_elem: bool,
     c_plain_leaf: bool,
     payload: &crate::layout_host::DomScanPayload,
@@ -938,10 +940,20 @@ pub(crate) fn finish_single_insert_fast_or_slow(
     if !payload.conn && !payload.has_post_reactions() && c_plain_leaf {
         return;
     }
-    super::domcore_move_before::finish_single_insert_native(
-        scope, global, sr_arr, this, child_obj, c_is_elem, payload, kind,
+    let check_named = c_is_elem && !c_plain_leaf;
+    let need_named = super::domcore_move_before::finish_single_insert_native_packed(
+        scope,
+        global,
+        sr_arr,
+        this,
+        child_obj,
+        Some((cnid, cbrand)),
+        c_is_elem,
+        payload,
+        kind,
+        check_named,
     );
-    if c_is_elem && !c_plain_leaf {
+    if need_named {
         super::named_access::sync_node_non_main_doc_for_children(scope, this, &[child_obj]);
     }
 }
@@ -950,6 +962,7 @@ pub(crate) fn finish_single_insert_fast_or_slow(
 pub(crate) struct PackedInsertSpec {
     pub pnid: i32,
     pub cnid: i32,
+    pub cbrand: i32,
     pub c_is_elem: bool,
     pub c_plain_leaf: bool,
     pub old_pid: i32,
@@ -1001,6 +1014,8 @@ pub(crate) fn exec_packed_single_insert(
         sr_arr,
         this,
         child_obj,
+        s.cnid,
+        s.cbrand,
         s.c_is_elem,
         s.c_plain_leaf,
         &payload,
@@ -1181,4 +1196,123 @@ pub(crate) fn push_dom_fast_api_refs(refs: &mut Vec<RawCb>) {
     push_fast_cfunc_refs(refs, &FAST_EL_APPEND_1);
     push_fast_cfunc_refs(refs, &FAST_EL_PREPEND_1);
     geom::push_geom_fast_api_refs(refs);
+}
+
+/// Zero-reunpack, zero-TLS fast path for connected/iframe/shadow `appendChild`
+/// when `cb_tt_node_append_child` already unpacked `(pnid, pbrand)` and
+/// `(cnid, cbrand)` and verified `clean_parent && clean_child`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_append_child_packed<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    this: Local<'s, v8::Object>,
+    pnid: i32,
+    pbrand: i32,
+    c: Local<'s, v8::Object>,
+    cnid: i32,
+    cbrand: i32,
+    rv: &mut v8::ReturnValue<v8::Value>,
+) {
+    use super::dom_tokens_life::with_dom_tree_fast;
+    use super::dom_wrap_sel::wrap_nid_fast;
+    use super::domcore_move_before::is_host_including_inclusive_ancestor;
+    use super::domcore_node::{
+        ELEM_KIND_SCRIPT, ELEM_KIND_STYLE, maybe_mark_parser_script_started_before_mutation,
+        notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm,
+    };
+    use super::domcore_node_tree::{
+        node_append_child_direct, note_cross_doc_move_before_reparent, resolve_elem_kind_from_brand,
+    };
+    use crate::dom_wrapper::{DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, cached_realm_doc_flags};
+
+    if pnid < 0 || cnid < 0 || (cbrand & DOM_BRAND_FRAGMENT) != 0 {
+        node_append_child_direct(scope, args, rv);
+        return;
+    }
+    let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
+    let (is_anc, old_pid, c_plain_leaf) = if pnid == cnid {
+        (true, -1, false)
+    } else {
+        with_dom_tree_fast(scope, |h| {
+            let view = h.0.read_view();
+            let (is_leaf, plain_leaf) = probe_plain_leaf_child_in_view(&view, cnid, cbrand);
+            let c_id = diting_dom::NodeId::new(cnid as u32);
+            let can_anc = !is_leaf
+                || view.has_template_hosts()
+                || (view.has_shadow_roots() && view.shadow_root(c_id).is_some());
+            drop(view);
+            let anc = c_is_elem
+                && can_anc
+                && h.0.is_host_including_inclusive_ancestor(
+                    diting_dom::NodeId::new(pnid as u32),
+                    c_id,
+                );
+            (anc, if anc { -1 } else { h.parent_node(cnid) }, plain_leaf)
+        })
+        .unwrap_or_else(|| {
+            (
+                c_is_elem && is_host_including_inclusive_ancestor(scope, this, c),
+                -1,
+                false,
+            )
+        })
+    };
+    if is_anc {
+        throw_dom_in_node_realm(
+            scope,
+            this,
+            "Failed to execute 'appendChild' on 'Node': The new child element contains the parent.",
+            "HierarchyRequestError",
+        );
+        return;
+    }
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let sr_arr = sr_slot_arr(scope, global);
+    if old_pid >= 0
+        && super::domcore_scan::needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
+        && let Ok(old_p) = Local::<v8::Object>::try_from(wrap_nid_fast(scope, global, old_pid))
+    {
+        super::selection_text::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
+    }
+    let this_kind = resolve_elem_kind_from_brand(scope, global, sr_arr, this, pbrand);
+    if this_kind == ELEM_KIND_SCRIPT {
+        maybe_mark_parser_script_started_before_mutation(scope, global, this);
+    }
+    if !matches!(cached_realm_doc_flags(scope), Some((0, _)))
+        && !crate::webidl::security::trusted_types_sinks::ext::same_iframe_realm_no_cross_doc(
+            scope, this, pnid, c, cnid,
+        )
+    {
+        note_cross_doc_move_before_reparent(scope, global, this, c);
+    }
+    let is_batch = args.length() >= 2 && args.get(1).boolean_value(scope);
+    let Some(Some(payload)) = super::dom_tokens_life::run_scan_op_native(
+        scope,
+        global,
+        0,
+        pnid,
+        cnid,
+        is_batch,
+        Some((cnid, c)),
+    ) else {
+        return;
+    };
+    if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
+        notify_element_children_changed(scope, global, this);
+    }
+    finish_single_insert_fast_or_slow(
+        scope,
+        global,
+        sr_arr,
+        this,
+        c,
+        cnid,
+        cbrand,
+        c_is_elem,
+        c_plain_leaf,
+        &payload,
+        0,
+    );
+    rv.set(c.into());
 }

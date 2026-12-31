@@ -12,7 +12,7 @@ use super::element_box::{
 use super::{MAX_COLLECT_DEPTH, Xf};
 use crate::Rect;
 use crate::layout_collect::{SharedGeomCtx, SharedGeomOut, SharedZEscape, SubtreeCollectEntry};
-use crate::sticky::{PseudoHit, establishes_stacking_context};
+use crate::sticky::{PseudoHit, establishes_stacking_context_with_xf};
 use crate::text_run::TextLeaf;
 
 #[allow(clippy::too_many_arguments)]
@@ -145,11 +145,15 @@ fn collect_geometry_shared_inner<'a>(
     };
 
     let mut prev_pending: Option<(i32, i32)> = None;
+    let entry_gen = out.cache.entry_gen;
     if let Some(dirty_set) = cx.dirty_taffy
-        && let Some(e) = out.cache.entries.get_mut(&node)
+        && let Some(e) = out
+            .cache
+            .entries
+            .get_mut(usize::from(node))
+            .filter(|e| e.entry_gen == entry_gen)
     {
         if !dirty_set.contains(&node)
-            && e.can_skip
             && e.baseline_shift.to_bits() == dy.to_bits()
             && opt_f32_pair_eq(e.static_pos, spos)
             && f32_pair_eq(e.in_offset, offset)
@@ -216,11 +220,13 @@ fn collect_geometry_shared_inner<'a>(
     let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
     let mut t_tr = (0.0f32, 0.0f32);
     let mut has_xf = false;
+    let mut has_eff_xf = false;
     let dom_style = match prefetched {
         Some((_, s)) => s,
         None => dom_opt.and_then(|d| shared_style(cx.styles, &d)),
     };
     if let Some(t) = dom_style.and_then(|s| s.effective_transform()) {
+        has_eff_xf = true;
         t_tr = (resolve_t_len(t.tx, size.0), resolve_t_len(t.ty, size.1));
         t_lin = (t.a, t.b, t.c, t.d);
         has_xf = t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0);
@@ -320,8 +326,8 @@ fn collect_geometry_shared_inner<'a>(
                 out.dirty_visual_rects.push(mapped);
             }
         }
-        out.local_geom
-            .insert(dom_id, (raw_rect, child_xf.to_array()));
+        let child_xf_arr = if has_xf { child_xf.to_array() } else { xf_arr };
+        out.local_geom.insert(dom_id, (raw_rect, child_xf_arr));
     } else if let Some(&TextLeaf::Pseudo { host, before }) = node_ctx
         && let Some(ps) = pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, node)
     {
@@ -422,7 +428,7 @@ fn collect_geometry_shared_inner<'a>(
         let barrier = match dom_style {
             None => true,
             Some(s) => {
-                establishes_stacking_context(s)
+                establishes_stacking_context_with_xf(s, has_eff_xf)
                     || s.clips_descendants()
                     || s.position == Some(PositionMode::Sticky)
             }
@@ -488,7 +494,15 @@ fn collect_geometry_shared_inner<'a>(
                         visit_esc(out, &mut below, e);
                     }
                 }
-            } else if cx.taffy_tree.is_word(child) {
+            } else if cx.taffy_tree.is_word(child)
+                || cx.dirty_taffy.is_some_and(|dirty_set| {
+                    !dirty_set.contains(&child)
+                        && out
+                            .cache
+                            .get_entry_ref(child)
+                            .is_some_and(|ce| ce.paint_kind < 3)
+                })
+            {
                 visit_child_pre(out, escaped, child, None);
             } else {
                 let child_dom = cx.node_map.get(&child).copied();
@@ -536,24 +550,37 @@ fn collect_geometry_shared_inner<'a>(
             }
         } else {
             // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
-            // paint levels (plain=0, floated=1, z=0 positioned=2). Cache up to 32
-            // scanned children in uninitialized stack storage (zero 768B memset!).
+            // paint levels (plain=0, floated=1, z=0 positioned=2). Cache up to 64
+            // scanned children in uninitialized stack storage (zero memset).
             type PrefetchSlot<'b> = (Option<NodeId>, Option<&'b diting_css::ComputedStyle>);
             let mut first_special: Option<(usize, u8)> = None;
-            let mut prefetch_buf: [std::mem::MaybeUninit<PrefetchSlot<'a>>; 32] =
-                [const { std::mem::MaybeUninit::uninit() }; 32];
-            let mut prefetched_len = 0usize;
+            let mut prefetch_buf: [std::mem::MaybeUninit<PrefetchSlot<'a>>; 64] =
+                [const { std::mem::MaybeUninit::uninit() }; 64];
+            let mut prefetched_mask = 0u64;
             let mut max_lvl = 0u8;
             for (i, &child) in children.iter().enumerate() {
                 if cx.taffy_tree.is_word(child) {
-                    if i < prefetch_buf.len() {
+                    if i < 64 {
                         prefetch_buf[i].write((None, None));
-                        prefetched_len = i + 1;
+                        prefetched_mask |= 1u64 << i;
                     }
                     if max_lvl > 0 {
                         first_special = Some((i, max_lvl));
                         break;
                     }
+                    continue;
+                }
+                if let Some(dirty_set) = cx.dirty_taffy
+                    && !dirty_set.contains(&child)
+                    && let Some(ce) = out.cache.get_entry_ref(child)
+                    && ce.paint_kind < 3
+                {
+                    let lvl = ce.paint_kind;
+                    if lvl < max_lvl {
+                        first_special = Some((i, max_lvl));
+                        break;
+                    }
+                    max_lvl = lvl;
                     continue;
                 }
                 let child_dom = cx.node_map.get(&child).copied();
@@ -567,9 +594,9 @@ fn collect_geometry_shared_inner<'a>(
                         None,
                     ),
                 };
-                if i < prefetch_buf.len() {
+                if i < 64 {
                     prefetch_buf[i].write((child_dom, dom_style_pref));
-                    prefetched_len = i + 1;
+                    prefetched_mask |= 1u64 << i;
                 }
                 if cx.has_any_table && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
                 {
@@ -595,9 +622,9 @@ fn collect_geometry_shared_inner<'a>(
                 max_lvl = lvl;
             }
             let get_pre = |i: usize| -> Option<PrefetchSlot<'a>> {
-                if i < prefetched_len {
-                    // SAFETY: indices `0..prefetched_len` were sequentially initialized
-                    // in the scan loop above with no gaps.
+                if i < 64 && (prefetched_mask & (1u64 << i)) != 0 {
+                    // SAFETY: bit `i` in `prefetched_mask` is set iff `prefetch_buf[i]`
+                    // was written in the scan loop above.
                     Some(unsafe { prefetch_buf[i].assume_init() })
                 } else {
                     None
@@ -750,7 +777,26 @@ fn collect_geometry_shared_inner<'a>(
     );
     let can_skip = escaped.len() == esc_start;
     if can_skip {
-        out.cache.entries.insert(
+        let paint_kind = if dom_opt.is_none() {
+            if matches!(node_ctx, Some(TextLeaf::Pseudo { .. })) {
+                3
+            } else {
+                0
+            }
+        } else if cx.has_any_table && dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d)) {
+            3
+        } else if let Some(s) = dom_style {
+            if is_positioned_style(s) {
+                if s.z_index.unwrap_or(0) != 0 { 3 } else { 2 }
+            } else if s.float_side.is_some() {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        out.cache.put_entry(
             node,
             SubtreeCollectEntry {
                 in_offset: offset,
@@ -769,10 +815,11 @@ fn collect_geometry_shared_inner<'a>(
                 pseudo_len: (out.pseudo_hits.len() - pseudo_start) as u32,
                 pending_pseudo_delta: 0,
                 ink_extent: subtree_ink,
-                can_skip: true,
+                entry_gen: 0,
+                paint_kind,
             },
         );
     } else {
-        out.cache.entries.remove(&node);
+        out.cache.remove_entry(node);
     }
 }
