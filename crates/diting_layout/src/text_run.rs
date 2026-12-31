@@ -906,31 +906,11 @@ pub(crate) fn form_control_run<S: StyleLookup>(
 /// ideograph, and without this a CJK paragraph would be one unbreakable
 /// "word".
 pub(crate) fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if !word.is_empty() {
-                tokens.push(std::mem::take(&mut word));
-            }
-            // CSS §16.6.1: a whitespace run collapses to ONE space, not one
-            // leaf per char — the newline+indent node between inline
-            // siblings used to measure as a dozen-plus spaces.
-            if !tokens.last().is_some_and(|t| t.trim().is_empty()) {
-                tokens.push(" ".to_string());
-            }
-        } else if ch == '\u{00AD}' || is_cjk(ch) {
-            if !word.is_empty() {
-                tokens.push(std::mem::take(&mut word));
-            }
-            tokens.push(ch.to_string());
-        } else {
-            word.push(ch);
-        }
+    if text.is_empty() {
+        return Vec::new();
     }
-    if !word.is_empty() {
-        tokens.push(word);
-    }
+    let mut tokens = Vec::with_capacity((text.len() / 4).clamp(1, 2048));
+    text::tokenize_into(text, &mut tokens);
     tokens
 }
 
@@ -939,62 +919,27 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
 /// - pre-line: collapse spaces per newline-separated segment but keep the
 ///   newlines themselves as hard-break tokens.
 /// - preserve (pre/pre-wrap/break-spaces): keep every space and newline; CRLF
-///   normalizes to LF first (UA behaviour); tab becomes an 8-space run
-///   (default tab-size).
+///   normalizes to LF inline (zero whole-string copy); tab becomes an 8-space
+///   run (default tab-size).
 pub(crate) fn tokenize_ws(text: &str, ws: diting_css::WhiteSpace) -> Vec<String> {
     use diting_css::WhiteSpace as Ws;
     match ws {
         Ws::Normal | Ws::Nowrap => tokenize(text.trim()),
         Ws::PreLine => {
-            let mut acc = Vec::new();
-            let segs: Vec<&str> = text.split('\n').collect();
-            for (i, seg) in segs.iter().enumerate() {
-                let seg = seg.strip_suffix('\r').unwrap_or(seg);
-                acc.append(&mut tokenize(seg.trim()));
-                if i + 1 < segs.len() {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let mut acc = Vec::with_capacity((text.len() / 4).clamp(1, 2048));
+            for (i, seg) in text.split('\n').enumerate() {
+                if i > 0 {
                     acc.push("\n".to_string());
                 }
+                let seg = seg.strip_suffix('\r').unwrap_or(seg).trim();
+                text::tokenize_into(seg, &mut acc);
             }
             acc
         }
-        Ws::Pre | Ws::PreWrap | Ws::BreakSpaces => {
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            let mut tokens = Vec::new();
-            let mut word = String::new();
-            for ch in text.chars() {
-                match ch {
-                    '\n' => {
-                        if !word.is_empty() {
-                            tokens.push(std::mem::take(&mut word));
-                        }
-                        tokens.push("\n".to_string());
-                    }
-                    '\t' => {
-                        if !word.is_empty() {
-                            tokens.push(std::mem::take(&mut word));
-                        }
-                        tokens.push("        ".to_string());
-                    }
-                    _ if ch.is_whitespace() => {
-                        if !word.is_empty() {
-                            tokens.push(std::mem::take(&mut word));
-                        }
-                        tokens.push(ch.to_string());
-                    }
-                    _ if ch == '\u{00AD}' || is_cjk(ch) => {
-                        if !word.is_empty() {
-                            tokens.push(std::mem::take(&mut word));
-                        }
-                        tokens.push(ch.to_string());
-                    }
-                    _ => word.push(ch),
-                }
-            }
-            if !word.is_empty() {
-                tokens.push(word);
-            }
-            tokens
-        }
+        Ws::Pre | Ws::PreWrap | Ws::BreakSpaces => text::tokenize_preserved_ws(text),
     }
 }
 
@@ -1315,6 +1260,7 @@ pub(crate) fn ws_rank(ws: WhiteSpace) -> u8 {
 /// - height = line count × used line-height (blitz pins `normal` at
 ///   1.2×fs) plus the baseline-shift pad (a sub/sup run grows its line box
 ///   by exactly the shift's extent).
+#[cfg(test)]
 pub(crate) fn measure_text_leaf(
     tokens: &[text::Token],
     line_height: f32,

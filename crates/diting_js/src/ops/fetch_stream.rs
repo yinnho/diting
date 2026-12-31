@@ -159,21 +159,22 @@ pub(crate) fn handle_sw_record_op(
         &raw_bytes,
         response_headers.get("content-type").map(String::as_str),
     );
-    let ev = FetchNetworkEvent {
+    let body_size = raw_bytes.len();
+    let mut ev = FetchNetworkEvent {
         url: url.to_string(),
         method: "GET".to_string(),
         status,
         response_headers,
         request_headers,
-        body_size: raw_bytes.len(),
+        body_size,
         stored_text,
-        resp_body_base64: capped_b64.to_string(),
+        raw_bytes,
         final_url: url.to_string(),
         redirects: Vec::new(),
         started,
         post_data: None,
     };
-    let _ = record_fetch_network_event(&state.borrow(), &ev);
+    let _ = record_fetch_network_event(&state.borrow(), &mut ev, false);
 }
 
 pub(crate) fn tag_row_worker_wid(state: &OpState, request_id: &str, worker_wid: Option<&str>) {
@@ -209,24 +210,23 @@ pub(super) fn finish_fulfilled_fetch(
     started: f64,
     post_data: Option<String>,
 ) -> FetchOpResponse {
-    let body_b64 = BASE64.encode(&body);
-    let recorded = record_fetch_network_event(
-        &state.borrow(),
-        &FetchNetworkEvent {
-            url: url.clone(),
-            method,
-            status,
-            response_headers: headers.clone(),
-            request_headers,
-            body_size: body.len(),
-            stored_text: None,
-            resp_body_base64: body_b64.clone(),
-            final_url: url.clone(),
-            redirects: Vec::new(),
-            started,
-            post_data,
-        },
-    );
+    let body_b64 = super::fetch_ops::fetch_ops_preload::fast_base64_encode(&body);
+    let body_size = body.len();
+    let mut ev = FetchNetworkEvent {
+        url: url.clone(),
+        method,
+        status,
+        response_headers: headers.clone(),
+        request_headers,
+        body_size,
+        stored_text: None,
+        raw_bytes: body,
+        final_url: url.clone(),
+        redirects: Vec::new(),
+        started,
+        post_data,
+    };
+    let recorded = record_fetch_network_event(&state.borrow(), &mut ev, false);
     tag_row_worker_wid(&state.borrow(), &recorded, worker_wid);
     if let Some(pre) = intercept_row_id {
         rekey_js_network_row(&state.borrow(), &recorded, pre);
@@ -756,7 +756,7 @@ async fn finalize_completed_stream(
     stream: &LiveFetchStream,
 ) {
     remove_stream(state, sid);
-    let bytes = stream.bytes.lock().await;
+    let mut bytes = stream.bytes.lock().await;
     let total_len = stream.received_bytes.load(Ordering::Acquire);
     if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta)
         && bytes.len() == total_len
@@ -779,19 +779,20 @@ async fn finalize_completed_stream(
         });
     }
     if !stream.recorded.swap(true, Ordering::AcqRel) {
+        let raw_bytes = std::mem::take(&mut *bytes);
+        drop(bytes);
         let stored_text = diting_net::decode_devtools_body(
-            &bytes,
+            &raw_bytes,
             stream
                 .response_headers
                 .get("content-type")
                 .map(String::as_str),
         );
-        let b64 = BASE64.encode(&*bytes);
         let mut req_headers = stream.request_headers.clone();
         if let Some(wid) = stream.worker_wid.as_ref() {
             req_headers.insert("__diting_worker_wid".to_string(), wid.clone());
         }
-        let ev = FetchNetworkEvent {
+        let mut ev = FetchNetworkEvent {
             url: stream.url.clone(),
             method: stream.method.clone(),
             status: stream.status,
@@ -799,13 +800,13 @@ async fn finalize_completed_stream(
             request_headers: req_headers,
             body_size: total_len,
             stored_text,
-            resp_body_base64: b64,
+            raw_bytes,
             final_url: stream.final_url.clone(),
             redirects: stream.redirects.clone(),
             started: stream.started,
             post_data: stream.post_data.clone(),
         };
-        let recorded = record_fetch_network_event(&state.borrow(), &ev);
+        let recorded = record_fetch_network_event(&state.borrow(), &mut ev, false);
         if let Some(pre) = stream.intercept_row_id.as_deref() {
             rekey_js_network_row(&state.borrow(), &recorded, pre);
         }

@@ -65,8 +65,82 @@ const FONT_UNITS_ROOT: &[&str] = &[
 const LH_UNITS_NON_ROOT: &[&str] = &["lh"];
 const LH_UNITS_ROOT: &[&str] = &["lh", "rlh"];
 
-pub(crate) type RawCustomEntry = (u64, String, Option<Arc<str>>);
-pub(crate) type RawCustomMap = FxHashMap<String, Vec<RawCustomEntry>>;
+pub(crate) type RawCustomEntry<'a> = (u64, &'a str, Option<&'a str>);
+
+/// Inline-1 storage for cascaded custom property declarations across layers:
+/// 99.9% of elements declare a custom property in at most one layer, avoiding
+/// a heap `Vec` allocation per property.
+pub(crate) enum RawCustomStack<'a> {
+    One(RawCustomEntry<'a>),
+    Many(Vec<RawCustomEntry<'a>>),
+}
+
+impl<'a> RawCustomStack<'a> {
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::One(_) => false,
+            Self::Many(v) => v.is_empty(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn last(&self) -> RawCustomEntry<'a> {
+        match self {
+            Self::One(e) => *e,
+            Self::Many(v) => v[v.len() - 1],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, idx: usize) -> RawCustomEntry<'a> {
+        match self {
+            Self::One(e) => *e,
+            Self::Many(v) => v[idx],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rposition_other_layer(&self, cur_idx: usize, cur_layer: u64) -> Option<usize> {
+        match self {
+            Self::One(_) => None,
+            Self::Many(v) => v[..cur_idx].iter().rposition(|(l, _, _)| *l != cur_layer),
+        }
+    }
+
+    #[inline]
+    fn push_in_layer(&mut self, entry: RawCustomEntry<'a>) {
+        match self {
+            Self::One(e) => {
+                if e.0 == entry.0 {
+                    *e = entry;
+                } else {
+                    let prev = *e;
+                    *self = Self::Many(vec![prev, entry]);
+                }
+            }
+            Self::Many(v) => {
+                if let Some(last) = v.last_mut()
+                    && last.0 == entry.0
+                {
+                    *last = entry;
+                } else {
+                    v.push(entry);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) type RawCustomMap<'a> = FxHashMap<&'a str, RawCustomStack<'a>>;
 
 #[derive(Default)]
 pub(crate) struct UnitCycleResult {
@@ -93,20 +167,119 @@ fn custom_layer_key_id(lk: CustomLayerKey) -> u64 {
 /// Cascade raw `--*` custom property declarations across normal + `!important`
 /// passes, preserving layer-aware `revert` / `revert-layer` and each declaring
 /// rule's stylesheet `base_url` (or document base URL for inline styles).
-pub(crate) fn collect_cascaded_custom(
-    candidates: &[CascadeCandidate<'_>],
-    important_order: &[&CascadeCandidate<'_>],
-    inline_block: Option<&ParsedDeclBlock>,
-    doc_base: Option<&Arc<str>>,
-) -> RawCustomMap {
-    if !candidates.iter().any(|c| c.block.has_custom_prop_decl())
-        && !inline_block.is_some_and(|b| b.has_custom_prop_decl())
+/// Borrows `&'a str` directly from `ParsedDeclBlock` with zero `String`/`Arc`
+/// cloning and inline-1 single-layer storage.
+pub(crate) fn collect_cascaded_custom<'a>(
+    candidates: &'a [CascadeCandidate<'a>],
+    important_order: &[&'a CascadeCandidate<'a>],
+    inline_block: Option<&'a ParsedDeclBlock>,
+    doc_base: Option<&'a str>,
+) -> RawCustomMap<'a> {
+    let mut est = 0usize;
+    let mut any_revert = false;
+    for c in candidates {
+        if c.block.has_custom_prop_decl() {
+            for d in c.block.decls() {
+                if d.is_custom {
+                    est += 1;
+                    any_revert |= d.has_revert;
+                }
+            }
+        }
+    }
+    if let Some(ib) = inline_block
+        && ib.has_custom_prop_decl()
     {
+        for d in ib.decls() {
+            if d.is_custom {
+                est += 1;
+                any_revert |= d.has_revert;
+            }
+        }
+    }
+    if est == 0 {
         return FxHashMap::default();
     }
-    let mut seq: Vec<(CustomLayerKey, String, String, Option<Arc<str>>)> = Vec::new();
+    if !any_revert {
+        let mut out: RawCustomMap<'a> =
+            FxHashMap::with_capacity_and_hasher(est, Default::default());
+        let mut push_block = |lk: CustomLayerKey,
+                              block: &'a ParsedDeclBlock,
+                              want_imp: bool,
+                              base: Option<&'a str>| {
+            if want_imp {
+                if !block.has_custom_important() {
+                    return;
+                }
+            } else if !block.has_custom_normal() {
+                return;
+            }
+            let lid = custom_layer_key_id(lk);
+            for decl in block.decls() {
+                if decl.is_custom && decl.important == want_imp {
+                    let entry = (lid, decl.value.as_str(), base);
+                    if let Some(stack) = out.get_mut(decl.name.as_str()) {
+                        stack.push_in_layer(entry);
+                    } else {
+                        out.insert(decl.name.as_str(), RawCustomStack::One(entry));
+                    }
+                }
+            }
+        };
+        for c in candidates {
+            let lk = CustomLayerKey {
+                important: false,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            };
+            push_block(lk, c.block, false, c.base_url);
+        }
+        if let Some(inline) = inline_block {
+            let lk = CustomLayerKey {
+                important: false,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            };
+            push_block(lk, inline, false, doc_base);
+        }
+        for c in important_order {
+            let lk = CustomLayerKey {
+                important: true,
+                encap: c.encap_rank,
+                layer: c.layer_rank,
+                inline: false,
+            };
+            push_block(lk, c.block, true, c.base_url);
+        }
+        if let Some(inline) = inline_block {
+            let lk = CustomLayerKey {
+                important: true,
+                encap: 0,
+                layer: u32::MAX,
+                inline: true,
+            };
+            push_block(lk, inline, true, doc_base);
+        }
+        return out;
+    }
+
+    collect_cascaded_custom_with_revert(candidates, important_order, inline_block, doc_base, est)
+}
+
+#[cold]
+#[inline(never)]
+fn collect_cascaded_custom_with_revert<'a>(
+    candidates: &'a [CascadeCandidate<'a>],
+    important_order: &[&'a CascadeCandidate<'a>],
+    inline_block: Option<&'a ParsedDeclBlock>,
+    doc_base: Option<&'a str>,
+    est: usize,
+) -> RawCustomMap<'a> {
+    let mut seq: Vec<(CustomLayerKey, &'a str, &'a str, Option<&'a str>)> = Vec::with_capacity(est);
     let mut push_block =
-        |lk: CustomLayerKey, block: &ParsedDeclBlock, want_imp: bool, base: Option<Arc<str>>| {
+        |lk: CustomLayerKey, block: &'a ParsedDeclBlock, want_imp: bool, base: Option<&'a str>| {
             if want_imp {
                 if !block.has_custom_important() {
                     return;
@@ -116,7 +289,7 @@ pub(crate) fn collect_cascaded_custom(
             }
             for decl in block.decls() {
                 if decl.is_custom && decl.important == want_imp {
-                    seq.push((lk, decl.name.clone(), decl.value.clone(), base.clone()));
+                    seq.push((lk, decl.name.as_str(), decl.value.as_str(), base));
                 }
             }
         };
@@ -127,7 +300,7 @@ pub(crate) fn collect_cascaded_custom(
             layer: c.layer_rank,
             inline: false,
         };
-        push_block(lk, c.block, false, c.base_url.map(Arc::from));
+        push_block(lk, c.block, false, c.base_url);
     }
     if let Some(inline) = inline_block {
         let lk = CustomLayerKey {
@@ -136,7 +309,7 @@ pub(crate) fn collect_cascaded_custom(
             layer: u32::MAX,
             inline: true,
         };
-        push_block(lk, inline, false, doc_base.cloned());
+        push_block(lk, inline, false, doc_base);
     }
     for c in important_order {
         let lk = CustomLayerKey {
@@ -145,7 +318,7 @@ pub(crate) fn collect_cascaded_custom(
             layer: c.layer_rank,
             inline: false,
         };
-        push_block(lk, c.block, true, c.base_url.map(Arc::from));
+        push_block(lk, c.block, true, c.base_url);
     }
     if let Some(inline) = inline_block {
         let lk = CustomLayerKey {
@@ -154,14 +327,14 @@ pub(crate) fn collect_cascaded_custom(
             layer: u32::MAX,
             inline: true,
         };
-        push_block(lk, inline, true, doc_base.cloned());
+        push_block(lk, inline, true, doc_base);
     }
 
     let mut killed = vec![false; seq.len()];
     for i in 0..seq.len() {
         let kw = seq[i].2.trim();
         if kw.eq_ignore_ascii_case("revert") {
-            let name = seq[i].1.as_str();
+            let name = seq[i].1;
             for j in 0..i {
                 if seq[j].1 == name {
                     killed[j] = true;
@@ -169,7 +342,7 @@ pub(crate) fn collect_cascaded_custom(
             }
         } else if kw.eq_ignore_ascii_case("revert-layer") {
             let lk = seq[i].0;
-            let name = seq[i].1.as_str();
+            let name = seq[i].1;
             let mut found_earlier = false;
             for j in 0..i {
                 if seq[j].1 == name {
@@ -185,19 +358,16 @@ pub(crate) fn collect_cascaded_custom(
             }
         }
     }
-    let mut out: RawCustomMap = FxHashMap::with_capacity_and_hasher(seq.len(), Default::default());
+    let mut out: RawCustomMap<'a> =
+        FxHashMap::with_capacity_and_hasher(seq.len(), Default::default());
     for (i, (lk, name, val, base)) in seq.into_iter().enumerate() {
         if !killed[i] {
-            let lid = custom_layer_key_id(lk);
-            let stack = out.entry(name).or_default();
-            if let Some(last) = stack.last_mut()
-                && last.0 == lid
-            {
-                last.1 = val;
-                last.2 = base;
-                continue;
+            let entry = (custom_layer_key_id(lk), val, base);
+            if let Some(stack) = out.get_mut(name) {
+                stack.push_in_layer(entry);
+            } else {
+                out.insert(name, RawCustomStack::One(entry));
             }
-            stack.push((lid, val, base));
         }
     }
     out
@@ -321,7 +491,7 @@ const MAX_UNIT_CYCLE_STEPS: usize = 4096;
 fn raw_or_unregistered_tokens_use_units(
     raw_val: &str,
     units: &[&str],
-    raw_custom: &RawCustomMap,
+    raw_custom: &RawCustomMap<'_>,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
     memo: &mut FxHashMap<String, bool>,
@@ -352,8 +522,8 @@ fn raw_or_unregistered_tokens_use_units(
         }
         visiting.push(dep.clone());
         let mut dep_saw_cycle = false;
-        let hit = if let Some(entries) = raw_custom.get(&dep).filter(|e| !e.is_empty()) {
-            let dep_raw = &entries[entries.len() - 1].1;
+        let hit = if let Some(entries) = raw_custom.get(dep.as_str()).filter(|e| !e.is_empty()) {
+            let dep_raw = entries.last().1;
             raw_or_unregistered_tokens_use_units(
                 dep_raw,
                 units,
@@ -395,7 +565,7 @@ fn raw_or_unregistered_tokens_use_units(
 fn trace_prop_unit_cycle(
     name: &str,
     units: &[&str],
-    raw_custom: &RawCustomMap,
+    raw_custom: &RawCustomMap<'_>,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
     cycle_memo: &mut FxHashMap<String, bool>,
@@ -423,7 +593,7 @@ fn trace_prop_unit_cycle(
         // Inherited properties were already computed on an ancestor — never cyclic with self.
         return false;
     };
-    let raw = &entries[entries.len() - 1].1;
+    let raw = entries.last().1;
     let kw = raw.trim().to_ascii_lowercase();
     if matches!(kw.as_str(), "initial" | "inherit" | "unset" | "revert") {
         cycle_memo.insert(name.to_string(), false);
@@ -491,7 +661,7 @@ pub(crate) fn detect_unit_cycles(
     is_root: bool,
     fs_win: Option<&ParsedDecl>,
     lh_win: Option<&ParsedDecl>,
-    raw_custom: &RawCustomMap,
+    raw_custom: &RawCustomMap<'_>,
     parent_custom: &CustomProps,
 ) -> UnitCycleResult {
     let mut res = UnitCycleResult::default();
@@ -671,13 +841,18 @@ mod tests {
     #[test]
     fn detect_unit_cycles_handles_diamond_dag_and_deep_chain_without_explosion() {
         // 30-level diamond DAG would take 2^30 calls without memoization.
-        let mut raw_custom: RawCustomMap = FxHashMap::default();
+        let mut owned: Vec<(String, String)> = Vec::new();
         for i in 0..30 {
-            let name = format!("--d{i}");
-            let next = format!("--d{}", i + 1);
-            raw_custom.insert(name, vec![(0, format!("var({next}) var({next})"), None)]);
+            owned.push((
+                format!("--d{i}"),
+                format!("var(--d{}) var(--d{})", i + 1, i + 1),
+            ));
         }
-        raw_custom.insert("--d30".to_string(), vec![(0, "10px".to_string(), None)]);
+        owned.push(("--d30".to_string(), "10px".to_string()));
+        let raw_custom: RawCustomMap<'_> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), RawCustomStack::One((0, v.as_str(), None))))
+            .collect();
         let fs = decl("font-size", "var(--d0)");
         let started = std::time::Instant::now();
         let res = detect_unit_cycles(false, Some(&fs), None, &raw_custom, &CustomProps::new());
@@ -689,14 +864,15 @@ mod tests {
         );
 
         // 2,000-level linear chain must not overflow the stack.
-        let mut chain: RawCustomMap = FxHashMap::default();
+        let mut chain_owned: Vec<(String, String)> = Vec::new();
         for i in 0..2000 {
-            chain.insert(
-                format!("--c{i}"),
-                vec![(0, format!("var(--c{})", i + 1), None)],
-            );
+            chain_owned.push((format!("--c{i}"), format!("var(--c{})", i + 1)));
         }
-        chain.insert("--c2000".to_string(), vec![(0, "10px".to_string(), None)]);
+        chain_owned.push(("--c2000".to_string(), "10px".to_string()));
+        let chain: RawCustomMap<'_> = chain_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), RawCustomStack::One((0, v.as_str(), None))))
+            .collect();
         let fs_chain = decl("font-size", "var(--c0)");
         let _ = detect_unit_cycles(false, Some(&fs_chain), None, &chain, &CustomProps::new());
     }

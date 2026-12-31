@@ -7,6 +7,68 @@
 
 use super::*;
 
+#[inline]
+pub(super) fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInput {
+    let mut norm = *input;
+    let style = &n.style;
+    let is_plain_block = !n.children.is_empty()
+        && ((style.display == Display::Block && style.flex_wrap != FlexWrap::Wrap)
+            || style.display == Display::FlowRoot);
+
+    // `compute_block_layout` never reads `inputs.available_space.height`
+    // (and never forwards it to children).
+    if is_plain_block && norm.known_dimensions.height.is_none() {
+        norm.available_space.height = AvailableSpace::MaxContent;
+    }
+
+    // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
+    // depend on it (all 4 Taffy algorithms only read `parent_size.height`
+    // for `size.height`, `min_size.height`, and `max_size.height`).
+    if norm.parent_size.height.is_some() {
+        let min_max_independent = !style.min_size.height.into_raw().uses_percentage()
+            && !style.max_size.height.into_raw().uses_percentage();
+        let size_independent = !style.size.height.into_raw().uses_percentage()
+            || (norm.sizing_mode == SizingMode::ContentSize
+                && norm.known_dimensions.width.is_some()
+                && norm.known_dimensions.height.is_some()
+                && norm.vertical_margins_are_collapsible == Line::FALSE);
+        if min_max_independent && size_independent {
+            norm.parent_size.height = None;
+        }
+    }
+
+    norm
+}
+
+impl<C, M> View<'_, C, M> {
+    #[inline]
+    pub(super) fn store_cache_norm(
+        &mut self,
+        id: NodeId,
+        idx: u32,
+        norm: &LayoutInput,
+        out: &LayoutOutput,
+    ) {
+        if idx == NO_CACHE {
+            let new_idx = if let Some(recycled) = self.tree.free_caches.pop() {
+                let c = &mut self.tree.caches[recycled as usize];
+                c.clear();
+                c.store_ref(norm, out);
+                recycled
+            } else {
+                let i = self.tree.caches.len() as u32;
+                let mut c = Cache::new();
+                c.store_ref(norm, out);
+                self.tree.caches.push(c);
+                i
+            };
+            self.n_mut(id).cache_idx = new_idx;
+        } else {
+            self.tree.caches[idx as usize].store_ref(norm, out);
+        }
+    }
+}
+
 #[inline(always)]
 pub(super) fn compute_word_leaf(inputs: LayoutInput, size: Size<f32>) -> LayoutOutput {
     let (w, h) = match inputs.sizing_mode {

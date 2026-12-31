@@ -432,11 +432,12 @@ unsafe fn blend_span_fast255_neon(mut ptr: *mut u8, mut rem: usize, b: &FastBlen
     while rem >= 4 {
         unsafe {
             let d = vld1q_u8(ptr);
+            let inv16 = vcombine_u8(inv8, inv8);
             let t_lo = vmlal_u8(sb1, vget_low_u8(d), inv8);
-            let t_hi = vmlal_u8(sb1, vget_high_u8(d), inv8);
+            let t_hi = vmlal_high_u8(sb1, d, inv16);
             let o_lo = vshrn_n_u16(vsraq_n_u16(t_lo, t_lo, 8), 8);
-            let o_hi = vshrn_n_u16(vsraq_n_u16(t_hi, t_hi, 8), 8);
-            vst1q_u8(ptr, vcombine_u8(o_lo, o_hi));
+            let out = vshrn_high_n_u16(o_lo, vsraq_n_u16(t_hi, t_hi, 8), 8);
+            vst1q_u8(ptr, out);
             ptr = ptr.add(16);
         }
         rem -= 4;
@@ -599,16 +600,256 @@ impl ColorCacheSlot {
     };
 }
 
-/// 16-slot direct-mapped CSS color parse cache embedded directly inside
-/// `C2dNativeTable` so hot style setters never touch a second `thread_local!`.
+/// Zero-closure, fully-inlined horizontal RGBA span painter monomorphized into
+/// analytic circle fill/stroke row loops so NEON constants stay live in
+/// registers across the entire circle without per-span call or spill overhead.
+pub(super) trait CircleSpanPainter {
+    /// Paint `n >= 1` contiguous RGBA pixels starting at 4-byte-aligned `ptr`.
+    ///
+    /// # Safety
+    /// Caller guarantees `n >= 1`, `ptr` is 4-byte aligned, and `[ptr..ptr + n * 4)`
+    /// lies inside a live single-threaded `Cell<u8>` canvas backing store.
+    unsafe fn paint_span(&self, ptr: *mut u8, n: usize);
+}
+
+pub(super) struct OpaqueSpanPainter {
+    px32: u32,
+    px64: u64,
+    #[cfg(target_arch = "aarch64")]
+    v: std::arch::aarch64::uint8x16_t,
+}
+
+impl OpaqueSpanPainter {
+    #[inline(always)]
+    pub(super) fn new(rgba: [u8; 4]) -> Self {
+        let px32 = u32::from_ne_bytes(rgba);
+        let px64 = u64::from(px32) | (u64::from(px32) << 32);
+        Self {
+            px32,
+            px64,
+            #[cfg(target_arch = "aarch64")]
+            v: unsafe {
+                std::arch::aarch64::vreinterpretq_u8_u32(std::arch::aarch64::vdupq_n_u32(px32))
+            },
+        }
+    }
+}
+
+impl CircleSpanPainter for OpaqueSpanPainter {
+    #[inline(always)]
+    unsafe fn paint_span(&self, mut ptr: *mut u8, n: usize) {
+        if n == 1 {
+            unsafe { ptr.cast::<u32>().write_unaligned(self.px32) };
+            return;
+        }
+        if n <= 3 {
+            unsafe {
+                ptr.cast::<u64>().write_unaligned(self.px64);
+                if n == 3 {
+                    ptr.add(8).cast::<u32>().write_unaligned(self.px32);
+                }
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use std::arch::aarch64::vst1q_u8;
+            let v = self.v;
+            let end = ptr.add(n * 4);
+            let mut rem = n;
+            while rem >= 8 {
+                vst1q_u8(ptr, v);
+                vst1q_u8(ptr.add(16), v);
+                ptr = ptr.add(32);
+                rem -= 8;
+            }
+            if rem >= 4 {
+                vst1q_u8(ptr, v);
+                rem -= 4;
+            }
+            if rem != 0 {
+                vst1q_u8(end.sub(16), v);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let px64 = self.px64;
+            let end = ptr.add(n * 4);
+            let mut rem = n;
+            while rem >= 4 {
+                ptr.cast::<u64>().write_unaligned(px64);
+                ptr.add(8).cast::<u64>().write_unaligned(px64);
+                ptr = ptr.add(16);
+                rem -= 4;
+            }
+            if rem >= 2 {
+                ptr.cast::<u64>().write_unaligned(px64);
+                rem -= 2;
+            }
+            if rem != 0 {
+                end.sub(8).cast::<u64>().write_unaligned(px64);
+            }
+        }
+    }
+}
+
+/// By-value hoisted `FastBlend255` NEON/SWAR span painter: keeps both scalar
+/// SWAR constants (for 1px caps/rings) and ARM64 NEON vectors (`sb1`, `inv16`)
+/// directly in registers across every row of a circle with zero indirection.
+pub(super) struct FastBlend255SpanPainter {
+    sb1_02: u32,
+    sb1_13: u32,
+    inv32: u32,
+    #[cfg(target_arch = "aarch64")]
+    sb1: std::arch::aarch64::uint16x8_t,
+    #[cfg(target_arch = "aarch64")]
+    inv16: std::arch::aarch64::uint8x16_t,
+}
+
+impl FastBlend255SpanPainter {
+    #[inline(always)]
+    pub(super) fn from_fb(fb: &FastBlend255) -> Self {
+        Self {
+            sb1_02: fb.sb1_02,
+            sb1_13: fb.sb1_13,
+            inv32: u32::from(fb.inv),
+            #[cfg(target_arch = "aarch64")]
+            sb1: unsafe { std::arch::aarch64::vld1q_u16(fb.sb1_x2.as_ptr()) },
+            #[cfg(target_arch = "aarch64")]
+            inv16: unsafe { std::arch::aarch64::vdupq_n_u8(fb.inv) },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_rgba_opaque_ga(rgba: [u8; 4]) -> Self {
+        Self::from_fb(&FastBlend255::from_rgba_opaque_ga(rgba))
+    }
+
+    #[inline(always)]
+    fn blend1_swar(&self, p: u32) -> u32 {
+        let c02 = p & 0x00FF_00FF;
+        let c13 = (p >> 8) & 0x00FF_00FF;
+        let t02 = self.sb1_02.wrapping_add(c02.wrapping_mul(self.inv32));
+        let t13 = self.sb1_13.wrapping_add(c13.wrapping_mul(self.inv32));
+        let o02 = (t02.wrapping_add((t02 >> 8) & 0x00FF_00FF) >> 8) & 0x00FF_00FF;
+        let o13 = t13.wrapping_add((t13 >> 8) & 0x00FF_00FF) & 0xFF00_FF00;
+        o02 | o13
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn blend2(&self, ptr: *mut u8) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let t = vmlal_u8(self.sb1, vld1_u8(ptr), vget_low_u8(self.inv16));
+            vst1_u8(ptr, vshrn_n_u16(vsraq_n_u16(t, t, 8), 8));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn blend4(&self, ptr: *mut u8) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let d = vld1q_u8(ptr);
+            let tl = vmlal_u8(self.sb1, vget_low_u8(d), vget_low_u8(self.inv16));
+            let th = vmlal_high_u8(self.sb1, d, self.inv16);
+            let ol = vshrn_n_u16(vsraq_n_u16(tl, tl, 8), 8);
+            let out = vshrn_high_n_u16(ol, vsraq_n_u16(th, th, 8), 8);
+            vst1q_u8(ptr, out);
+        }
+    }
+}
+
+impl CircleSpanPainter for FastBlend255SpanPainter {
+    #[inline(always)]
+    unsafe fn paint_span(&self, ptr: *mut u8, n: usize) {
+        if n == 1 {
+            let cell = ptr.cast::<Cell<u32>>();
+            unsafe { (*cell).set(self.blend1_swar((*cell).get())) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            if n == 2 {
+                self.blend2(ptr);
+                return;
+            }
+            let mut ptr = ptr;
+            let mut rem = n;
+            while rem >= 8 {
+                self.blend4(ptr);
+                self.blend4(ptr.add(16));
+                ptr = ptr.add(32);
+                rem -= 8;
+            }
+            if rem >= 4 {
+                self.blend4(ptr);
+                ptr = ptr.add(16);
+                rem -= 4;
+            }
+            if rem >= 2 {
+                self.blend2(ptr);
+                ptr = ptr.add(8);
+                rem -= 2;
+            }
+            if rem != 0 {
+                let cell = ptr.cast::<Cell<u32>>();
+                (*cell).set(self.blend1_swar((*cell).get()));
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            let cells32 = std::slice::from_raw_parts(ptr.cast::<Cell<u32>>(), n);
+            for c in cells32 {
+                c.set(self.blend1_swar(c.get()));
+            }
+        }
+    }
+}
+
+pub(super) struct BlendLutSpanPainter<'a>(pub(super) &'a BlendLut);
+
+impl CircleSpanPainter for BlendLutSpanPainter<'_> {
+    #[inline(always)]
+    unsafe fn paint_span(&self, ptr: *mut u8, n: usize) {
+        let lut = self.0;
+        let cells32 = unsafe { std::slice::from_raw_parts(ptr.cast::<Cell<u32>>(), n) };
+        #[inline(always)]
+        fn blend_one(lut: &BlendLut, p: u32) -> u32 {
+            let [pr, pg, pb, pa] = p.to_ne_bytes();
+            u32::from_ne_bytes([
+                lut.r[pr as usize],
+                lut.g[pg as usize],
+                lut.b[pb as usize],
+                lut.a[pa as usize],
+            ])
+        }
+        let mut prev_p = cells32[0].get();
+        let mut prev_out = blend_one(lut, prev_p);
+        cells32[0].set(prev_out);
+        for c in &cells32[1..] {
+            let p = c.get();
+            if p != prev_p {
+                prev_p = p;
+                prev_out = blend_one(lut, p);
+            }
+            c.set(prev_out);
+        }
+    }
+}
+
+/// 64-slot direct-mapped CSS color parse cache embedded directly inside
+/// `C2dNativeTable` so hot style setters never touch a second `thread_local!`
+/// and multi-series Chart.js palettes stay collision-free.
 pub(crate) struct ColorParseCache {
-    slots: [ColorCacheSlot; 16],
+    slots: [ColorCacheSlot; 64],
 }
 
 impl Default for ColorParseCache {
     fn default() -> Self {
         Self {
-            slots: [ColorCacheSlot::EMPTY; 16],
+            slots: [ColorCacheSlot::EMPTY; 64],
         }
     }
 }
@@ -626,7 +867,7 @@ impl ColorParseCache {
             h ^= u32::from(b);
             h = h.wrapping_mul(0x0100_0193);
         }
-        let slot = &mut self.slots[(h as usize) & 15];
+        let slot = &mut self.slots[(h as usize) & 63];
         if slot.len as usize == len && &slot.buf[..len] == bytes {
             return slot.rgba;
         }

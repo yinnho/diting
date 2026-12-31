@@ -15,15 +15,33 @@ use super::{FastParseStats, ascii_bounded_str, is_ascii_ws};
 use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
 
 /// Pre-hoisted NEON byte-scanner constants kept in vector registers across the
-/// entire `parse_into_scratch_fast` loop (eliminates per-token `vdupq_n_u8`
-/// splats and per-token 8-byte SWAR prologues on spans >= 8 bytes).
+/// entire `parse_into_scratch_fast` / `parse_into_scratch_slow` loop.
 #[derive(Clone, Copy)]
 pub(super) struct HoistedByteScanner {
     #[cfg(target_arch = "aarch64")]
     v_lt: std::arch::aarch64::uint8x16_t,
     #[cfg(target_arch = "aarch64")]
     v_qt: std::arch::aarch64::uint8x16_t,
+    #[cfg(target_arch = "aarch64")]
+    v_lo_mask: std::arch::aarch64::uint8x16_t,
+    #[cfg(target_arch = "aarch64")]
+    v_lo_lt: std::arch::aarch64::uint8x16_t,
+    #[cfg(target_arch = "aarch64")]
+    v_hi_lt: std::arch::aarch64::uint8x16_t,
+    #[cfg(target_arch = "aarch64")]
+    v_lo_dq: std::arch::aarch64::uint8x16_t,
+    #[cfg(target_arch = "aarch64")]
+    v_hi_dq: std::arch::aarch64::uint8x16_t,
 }
+
+#[cfg(target_arch = "aarch64")]
+const LEMIRE_LO_LT: [u8; 16] = [1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 2, 0, 0];
+#[cfg(target_arch = "aarch64")]
+const LEMIRE_HI_LT: [u8; 16] = [3, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+#[cfg(target_arch = "aarch64")]
+const LEMIRE_LO_DQ: [u8; 16] = [1, 0, 8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+#[cfg(target_arch = "aarch64")]
+const LEMIRE_HI_DQ: [u8; 16] = [3, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 impl HoistedByteScanner {
     #[inline(always)]
@@ -33,6 +51,16 @@ impl HoistedByteScanner {
             v_lt: unsafe { std::arch::aarch64::vdupq_n_u8(b'<') },
             #[cfg(target_arch = "aarch64")]
             v_qt: unsafe { std::arch::aarch64::vdupq_n_u8(b'"') },
+            #[cfg(target_arch = "aarch64")]
+            v_lo_mask: unsafe { std::arch::aarch64::vdupq_n_u8(0x0F) },
+            #[cfg(target_arch = "aarch64")]
+            v_lo_lt: unsafe { std::arch::aarch64::vld1q_u8(LEMIRE_LO_LT.as_ptr()) },
+            #[cfg(target_arch = "aarch64")]
+            v_hi_lt: unsafe { std::arch::aarch64::vld1q_u8(LEMIRE_HI_LT.as_ptr()) },
+            #[cfg(target_arch = "aarch64")]
+            v_lo_dq: unsafe { std::arch::aarch64::vld1q_u8(LEMIRE_LO_DQ.as_ptr()) },
+            #[cfg(target_arch = "aarch64")]
+            v_hi_dq: unsafe { std::arch::aarch64::vld1q_u8(LEMIRE_HI_DQ.as_ptr()) },
         }
     }
 
@@ -59,6 +87,44 @@ impl HoistedByteScanner {
             find_byte_swar(bytes, start, b'"')
         }
     }
+
+    #[inline(always)]
+    pub(super) fn find_special_lt(self, bytes: &[u8], start: usize) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            find_special_lemire_hoisted(
+                bytes,
+                start,
+                b'<',
+                self.v_lo_mask,
+                self.v_lo_lt,
+                self.v_hi_lt,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            super::super::fast_html_tables::find_text_or_attr_special(bytes, start, b'<')
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn find_special_qt(self, bytes: &[u8], start: usize) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        {
+            find_special_lemire_hoisted(
+                bytes,
+                start,
+                b'"',
+                self.v_lo_mask,
+                self.v_lo_dq,
+                self.v_hi_dq,
+            )
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            super::super::fast_html_tables::find_text_or_attr_special(bytes, start, b'"')
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -77,7 +143,7 @@ fn find_byte_neon_hoisted(
     let ptr = bytes.as_ptr();
     // SAFETY: NEON is mandatory on aarch64; every 16-byte load is guarded by `i + 16 <= len`.
     unsafe {
-        if i + 16 <= len {
+        while i + 16 <= len {
             let m = vceqq_u8(vld1q_u8(ptr.add(i)), v_stop);
             let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
                 vreinterpretq_u16_u8(m),
@@ -86,31 +152,6 @@ fn find_byte_neon_hoisted(
                 return i + (mask.trailing_zeros() >> 2) as usize;
             }
             i += 16;
-            while i + 32 <= len {
-                let m0 = vceqq_u8(vld1q_u8(ptr.add(i)), v_stop);
-                let m1 = vceqq_u8(vld1q_u8(ptr.add(i + 16)), v_stop);
-                let lo = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m0));
-                let mask0 = vget_lane_u64::<0>(vreinterpret_u64_u8(lo));
-                if mask0 != 0 {
-                    return i + (mask0.trailing_zeros() >> 2) as usize;
-                }
-                let hi = vshrn_n_u16::<4>(vreinterpretq_u16_u8(m1));
-                let mask1 = vget_lane_u64::<0>(vreinterpret_u64_u8(hi));
-                if mask1 != 0 {
-                    return i + 16 + (mask1.trailing_zeros() >> 2) as usize;
-                }
-                i += 32;
-            }
-            if i + 16 <= len {
-                let m = vceqq_u8(vld1q_u8(ptr.add(i)), v_stop);
-                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(m),
-                )));
-                if mask != 0 {
-                    return i + (mask.trailing_zeros() >> 2) as usize;
-                }
-                i += 16;
-            }
         }
         while i < len {
             if *ptr.add(i) == stop {
@@ -118,6 +159,50 @@ fn find_byte_neon_hoisted(
             }
             i += 1;
         }
+    }
+    len
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn find_special_lemire_hoisted(
+    bytes: &[u8],
+    start: usize,
+    stop: u8,
+    v_lo_mask: std::arch::aarch64::uint8x16_t,
+    v_lo_lut: std::arch::aarch64::uint8x16_t,
+    v_hi_lut: std::arch::aarch64::uint8x16_t,
+) -> usize {
+    use std::arch::aarch64::{
+        vandq_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+        vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+    };
+    let len = bytes.len();
+    let mut i = start;
+    let ptr = bytes.as_ptr();
+    // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
+    unsafe {
+        while i + 16 <= len {
+            let c = vld1q_u8(ptr.add(i));
+            let lo = vqtbl1q_u8(v_lo_lut, vandq_u8(c, v_lo_mask));
+            let hi = vqtbl1q_u8(v_hi_lut, vshrq_n_u8::<4>(c));
+            let m = vtstq_u8(lo, hi);
+            let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(m),
+            )));
+            if mask != 0 {
+                return i + (mask.trailing_zeros() >> 2) as usize;
+            }
+            i += 16;
+        }
+    }
+    let hi = stop.max(b'&');
+    while i < len {
+        let b = bytes[i];
+        if b <= hi && (b == stop || b == b'&' || b == b'\r' || b == 0) {
+            return i;
+        }
+        i += 1;
     }
     len
 }
@@ -292,7 +377,7 @@ fn parse_dquote_val_hoisted<const NO_SPECIAL: bool>(
         }
         return Some((copy_str_fast(ascii_bounded_str(html, start, hit)), hit + 1));
     }
-    let hit = find_special_lemire(bytes, start, b'"');
+    let hit = scanner.find_special_qt(bytes, start);
     if hit >= len {
         return None;
     }
@@ -371,6 +456,14 @@ impl InlineAttrs3 {
     }
 
     #[inline(always)]
+    fn take_one(mut self) -> Attribute {
+        debug_assert_eq!(self.len, 1);
+        self.len = 0;
+        // SAFETY: slot 0 is initialized and `self.len` reset to 0 before return.
+        unsafe { self.buf[0].assume_init_read() }
+    }
+
+    #[inline(always)]
     fn take_all_3(mut self) -> (Attribute, Attribute, Attribute) {
         debug_assert_eq!(self.len, 3);
         self.len = 0;
@@ -396,18 +489,49 @@ impl Drop for InlineAttrs3 {
     }
 }
 
-/// Fast zero-copy attribute list parser for start tags using the hoisted NEON
-/// quote scanner on the hottest lowercase HTML attributes (`class`, `type`,
-/// `value`, `data-id`, `checked`, `href`, `id`, `style`), writing directly into
-/// [`InlineAttrs3`] and spilling to `parse_remaining_attrs` only when `>= 4`
-/// attributes appear.
+/// Cold out-of-line entry point for SVG / non-hot HTML start tags so
+/// `parse_tag_attrs_fast` is inlined ONLY ONCE inside `parse_into_scratch_inner`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn parse_tag_attrs_cold<const NO_SPECIAL: bool, const IN_SVG: bool>(
+    html: &str,
+    bytes: &[u8],
+    i: usize,
+    is_input_tag: bool,
+    scanner: HoistedByteScanner,
+    stats: &mut FastParseStats,
+    name_buf: &mut [u8; 64],
+    attrs_buf: &mut Vec<Attribute>,
+    atom_data_id: &LocalName,
+    atom_data_priority: &LocalName,
+    atom_focusable: &LocalName,
+) -> Option<(Vec<Attribute>, usize, bool)> {
+    parse_tag_attrs_fast::<NO_SPECIAL, IN_SVG>(
+        html,
+        bytes,
+        i,
+        is_input_tag,
+        scanner,
+        stats,
+        name_buf,
+        attrs_buf,
+        atom_data_id,
+        atom_data_priority,
+        atom_focusable,
+    )
+}
+
+/// Fast zero-copy attribute list parser for start tags using a SINGLE shared
+/// `parse_dquote_val_hoisted` call site with pure-`Copy` attribute-kind tags
+/// (zero `LocalName` Drop flags across `?`), compile-time `IN_SVG` specialization,
+/// and direct 1-attr / 2-attr exits skipping `InlineAttrs3` staging copies.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
+pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
     html: &str,
     bytes: &[u8],
     mut i: usize,
-    in_svg: bool,
     is_input_tag: bool,
     scanner: HoistedByteScanner,
     stats: &mut FastParseStats,
@@ -422,6 +546,14 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
     const M4: u64 = 0x0000_0000_FFFF_FFFF;
     const M6: u64 = 0x0000_FFFF_FFFF_FFFF;
     const M7: u64 = 0x00FF_FFFF_FFFF_FFFF;
+    const K_CLASS: u8 = 0;
+    const K_TYPE: u8 = 1;
+    const K_VALUE: u8 = 2;
+    const K_DATA_ID: u8 = 3;
+    const K_HREF: u8 = 4;
+    const K_ID: u8 = 5;
+    const K_STYLE: u8 = 6;
+    const K_CHECKED: u8 = 7;
     loop {
         if i < len && bytes[i] <= b' ' {
             while i < len && is_ascii_ws(bytes[i]) {
@@ -441,69 +573,64 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
             }
             return None;
         }
-        // Inline hot-attribute prefix match using hoisted NEON `v_qt` (no 64B `AttrStep` move).
-        let hot: Option<(LocalName, String, usize)> = if !in_svg && i + 8 <= len {
+        // Pure-Copy `(kind, val_start)` matcher: no `LocalName` Drop across `?`.
+        let hot_head: Option<(u8, usize)> = if !IN_SVG && i + 8 <= len {
             let w = read_u64_le_at(bytes, i);
             match b0 {
-                b'c' if (w & M7) == pack_le(b"class=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 7, scanner)?;
-                    Some((local_name!("class"), v, ni))
-                }
+                b'c' if (w & M7) == pack_le(b"class=\"") => Some((K_CLASS, i + 7)),
                 b'c' if w == pack_le(b"checked>")
                     || (w == pack_le(b"checked ")
                         && i + 8 < len
                         && bytes[i + 8].is_ascii_alphabetic()) =>
                 {
-                    Some((local_name!("checked"), String::new(), i + 7))
+                    Some((K_CHECKED, i + 7))
                 }
-                b't' if (w & M6) == pack_le(b"type=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 6, scanner)?;
-                    if is_input_tag && v.eq_ignore_ascii_case("radio") {
-                        stats.html_flags |= HTML_HAS_RADIO_INPUT;
-                    }
-                    Some((local_name!("type"), v, ni))
-                }
-                b'v' if (w & M7) == pack_le(b"value=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 7, scanner)?;
-                    Some((local_name!("value"), v, ni))
-                }
+                b't' if (w & M6) == pack_le(b"type=\"") => Some((K_TYPE, i + 6)),
+                b'v' if (w & M7) == pack_le(b"value=\"") => Some((K_VALUE, i + 7)),
                 b'd' if w == pack_le(b"data-id=") && i + 8 < len && bytes[i + 8] == b'"' => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 9, scanner)?;
-                    Some((atom_data_id.clone(), v, ni))
+                    Some((K_DATA_ID, i + 9))
                 }
-                b'h' if (w & M6) == pack_le(b"href=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 6, scanner)?;
-                    Some((local_name!("href"), v, ni))
-                }
-                b'i' if (w & M4) == pack_le(b"id=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 4, scanner)?;
-                    stats.has_named_attr = true;
-                    if !v.is_empty() {
-                        stats.has_id_attr = true;
-                    }
-                    Some((local_name!("id"), v, ni))
-                }
-                b's' if (w & M7) == pack_le(b"style=\"") => {
-                    let (v, ni) =
-                        parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, i + 7, scanner)?;
-                    stats.has_style_attr = true;
-                    stats.inline_style_count += 1;
-                    stats.html_flags |= HTML_HAS_STYLE_ATTR;
-                    Some((local_name!("style"), v, ni))
-                }
+                b'h' if (w & M6) == pack_le(b"href=\"") => Some((K_HREF, i + 6)),
+                b'i' if (w & M4) == pack_le(b"id=\"") => Some((K_ID, i + 4)),
+                b's' if (w & M7) == pack_le(b"style=\"") => Some((K_STYLE, i + 7)),
                 _ => None,
             }
         } else {
             None
         };
-        let attr = if let Some((local, value, ni)) = hot {
-            i = ni;
+        let attr = if let Some((kind, vstart)) = hot_head {
+            let value = if kind == K_CHECKED {
+                i = vstart;
+                String::new()
+            } else {
+                let (v, ni) = parse_dquote_val_hoisted::<NO_SPECIAL>(html, bytes, vstart, scanner)?;
+                i = ni;
+                if kind == K_TYPE {
+                    if is_input_tag && v.eq_ignore_ascii_case("radio") {
+                        stats.html_flags |= HTML_HAS_RADIO_INPUT;
+                    }
+                } else if kind == K_ID {
+                    stats.has_named_attr = true;
+                    if !v.is_empty() {
+                        stats.has_id_attr = true;
+                    }
+                } else if kind == K_STYLE {
+                    stats.has_style_attr = true;
+                    stats.inline_style_count += 1;
+                    stats.html_flags |= HTML_HAS_STYLE_ATTR;
+                }
+                v
+            };
+            let local = match kind {
+                K_CLASS => local_name!("class"),
+                K_TYPE => local_name!("type"),
+                K_VALUE => local_name!("value"),
+                K_DATA_ID => atom_data_id.clone(),
+                K_HREF => local_name!("href"),
+                K_ID => local_name!("id"),
+                K_STYLE => local_name!("style"),
+                _ => local_name!("checked"),
+            };
             Attribute {
                 name: QualName::new(None, ns!(), local),
                 value,
@@ -513,7 +640,7 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
                 html,
                 bytes,
                 i,
-                in_svg,
+                IN_SVG,
                 is_input_tag,
                 stats,
                 name_buf,
@@ -528,7 +655,32 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
                 }
             }
         };
-        if acc.len < 3 {
+        // Direct 1-attr and 2-attr exits (cover `<div class="view">`, `<button class="destroy">`,
+        // `<li data-id="..." class="...">`, `<input class="toggle" type="checkbox">`,
+        // `<input class="edit" value="...">`) without staging into `InlineAttrs3`.
+        if acc.len == 0 && i < len {
+            let nb = bytes[i];
+            if nb == b'>' {
+                return Some((vec![attr], i + 1, false));
+            }
+            if nb == b' ' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
+                    return Some((vec![attr], i + 1, false));
+                }
+            }
+            acc.push_unchecked(attr);
+            continue;
+        }
+        if acc.len == 1 {
+            if acc.has_dup(&attr.name.local) {
+                return None;
+            }
+            if i < len && bytes[i] == b'>' {
+                return Some((vec![acc.take_one(), attr], i + 1, false));
+            }
+            acc.push_unchecked(attr);
+        } else if acc.len < 3 {
             if acc.has_dup(&attr.name.local) {
                 return None;
             }
@@ -539,7 +691,7 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool>(
                 html,
                 bytes,
                 i,
-                in_svg,
+                IN_SVG,
                 is_input_tag,
                 stats,
                 name_buf,

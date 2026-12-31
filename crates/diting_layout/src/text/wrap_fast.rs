@@ -15,9 +15,31 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::{Token, greedy_wrap, greedy_wrap_metrics};
+
+/// Compact 4-byte-per-entry packed advance storage for `ShapedRun`, avoiding
+/// 40-byte `Token` struct walks across both normal and preserved (`pre-wrap`,
+/// `break-spaces`, `pre-line`, `pre`) white-space modes.
+enum PackedWrap {
+    None,
+    /// `[word, uniform_space, word, ...]` for non-preserved prose runs.
+    UniformWords {
+        space_w: f32,
+        words: Box<[f32]>,
+    },
+    /// `BreakSpaces` with no hard breaks (`\n`) and finite non-negative widths.
+    PreservedBreakSpacesNoBreaks(Box<[f32]>),
+    /// `BreakSpaces` with hard breaks encoded as `f32::NEG_INFINITY`.
+    PreservedBreakSpaces(Box<[f32]>),
+    /// `PreWrap` / `PreLine` with no hard breaks and finite non-negative widths:
+    /// sign bit `0` = word, sign bit `1` = hanging space (`-width`).
+    PreservedPreWrapNoBreaks(Box<[f32]>),
+    /// `PreWrap` / `PreLine` with hard breaks encoded as `f32::NEG_INFINITY`,
+    /// sign bit `0` = word, finite sign bit `1` = hanging space (`-width`).
+    PreservedPreWrap(Box<[f32]>),
+}
 
 static NEXT_SHAPED_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -68,10 +90,12 @@ pub(crate) struct ShapedRun {
     /// `cur_w + t.width`) encountered during the unwrapped pass. Whenever
     /// `avail >= max_probe_w`, zero wrap breaks can occur (ULP-exact).
     pub(crate) max_probe_w: f32,
-    /// Packed `(space_w, word_widths)` when `ws` is non-newline-preserving,
-    /// there are no breaks/shys, no leading/consecutive spaces, and every
-    /// intervening space token has identical width `space_w`.
-    uniform_words: Option<(f32, Box<[f32]>)>,
+    /// Compact 4-byte-per-entry packed wrap layout (covers `Normal`/`Nowrap`
+    /// uniform prose AND `PreWrap`/`BreakSpaces`/`PreLine` preserved runs).
+    packed: PackedWrap,
+    /// Lazily cached `paint::est_em(text)` bits (`u32::MAX` = uncomputed) so
+    /// repeated `collect_geometry_shared_inner` passes fold text ink in O(1).
+    est_em_bits: AtomicU32,
 }
 
 impl ShapedRun {
@@ -89,7 +113,8 @@ impl ShapedRun {
                 unwrapped_lines: 1,
                 unwrapped_max_w: 0.0,
                 max_probe_w: 0.0,
-                uniform_words: None,
+                packed: PackedWrap::None,
+                est_em_bits: AtomicU32::new(u32::MAX),
             };
         }
 
@@ -99,6 +124,8 @@ impl ShapedRun {
             let mut max_w = 0.0f32;
             let mut max_probe_w = 0.0f32;
             let mut break_opened_last = false;
+            let mut has_break = false;
+            let mut can_pack = !ws.no_soft_wrap() && tokens.len() >= 8;
             for t in tokens.iter() {
                 if t.width > max_token_w {
                     max_token_w = t.width;
@@ -107,6 +134,7 @@ impl ShapedRun {
                     has_shy = true;
                 }
                 if t.is_break {
+                    has_break = true;
                     if cur_w > max_w {
                         max_w = cur_w;
                     }
@@ -114,6 +142,9 @@ impl ShapedRun {
                     cur_w = 0.0;
                     break_opened_last = true;
                     continue;
+                }
+                if can_pack && ((t.width.to_bits() >> 31) != 0 || !t.width.is_finite()) {
+                    can_pack = false;
                 }
                 break_opened_last = false;
                 if cur_w > 0.0 && (ws == diting_css::WhiteSpace::BreakSpaces || !t.is_space) {
@@ -129,6 +160,41 @@ impl ShapedRun {
             } else if cur_w > max_w {
                 max_w = cur_w;
             }
+            let packed = if can_pack {
+                let is_break_spaces = ws == diting_css::WhiteSpace::BreakSpaces;
+                let mut arr = Vec::with_capacity(tokens.len());
+                if is_break_spaces {
+                    for t in tokens.iter() {
+                        arr.push(if t.is_break {
+                            f32::NEG_INFINITY
+                        } else {
+                            t.width
+                        });
+                    }
+                    if has_break {
+                        PackedWrap::PreservedBreakSpaces(arr.into_boxed_slice())
+                    } else {
+                        PackedWrap::PreservedBreakSpacesNoBreaks(arr.into_boxed_slice())
+                    }
+                } else {
+                    for t in tokens.iter() {
+                        arr.push(if t.is_break {
+                            f32::NEG_INFINITY
+                        } else if t.is_space {
+                            f32::from_bits(t.width.to_bits() | 0x8000_0000)
+                        } else {
+                            t.width
+                        });
+                    }
+                    if has_break {
+                        PackedWrap::PreservedPreWrap(arr.into_boxed_slice())
+                    } else {
+                        PackedWrap::PreservedPreWrapNoBreaks(arr.into_boxed_slice())
+                    }
+                }
+            } else {
+                PackedWrap::None
+            };
             return Self {
                 run_id,
                 ws,
@@ -138,7 +204,8 @@ impl ShapedRun {
                 unwrapped_lines: line_count,
                 unwrapped_max_w: max_w,
                 max_probe_w,
-                uniform_words: None,
+                packed,
+                est_em_bits: AtomicU32::new(u32::MAX),
             };
         }
 
@@ -217,7 +284,7 @@ impl ShapedRun {
             max_w = cur_w;
         }
 
-        let uniform_words = if can_pack && word_count >= 8 && !has_shy {
+        let packed = if can_pack && word_count >= 8 && !has_shy {
             let sw = uniform_space_w.unwrap_or(0.0);
             let mut words = Vec::with_capacity(word_count);
             let mut all_pos = true;
@@ -229,9 +296,16 @@ impl ShapedRun {
                     words.push(t.width);
                 }
             }
-            all_pos.then(|| (sw, words.into_boxed_slice()))
+            if all_pos {
+                PackedWrap::UniformWords {
+                    space_w: sw,
+                    words: words.into_boxed_slice(),
+                }
+            } else {
+                PackedWrap::None
+            }
         } else {
-            None
+            PackedWrap::None
         };
 
         Self {
@@ -243,7 +317,8 @@ impl ShapedRun {
             unwrapped_lines: line_count,
             unwrapped_max_w: max_w,
             max_probe_w,
-            uniform_words,
+            packed,
+            est_em_bits: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -255,6 +330,19 @@ impl ShapedRun {
     #[inline]
     pub(crate) fn tokens_arc(&self) -> &Arc<[Token]> {
         &self.tokens
+    }
+
+    /// Lazily cached `paint::est_em(text)` so repeated geometry-collect ink
+    /// folds avoid re-scanning paragraph bytes.
+    #[inline]
+    pub(crate) fn est_em(&self, text: &str) -> f32 {
+        let bits = self.est_em_bits.load(Ordering::Relaxed);
+        if bits != u32::MAX {
+            return f32::from_bits(bits);
+        }
+        let em = crate::paint::est_em(text);
+        self.est_em_bits.store(em.to_bits(), Ordering::Relaxed);
+        em
     }
 }
 
@@ -285,8 +373,9 @@ pub(crate) fn greedy_wrap_metrics_shaped(
         return greedy_wrap_metrics(&shaped.tokens, None, ws, line_clamp);
     };
 
-    // Check L1 direct-mapped cache for multi-word runs (`tokens.len() >= 12`).
-    let use_cache = shaped.tokens.len() >= 12;
+    // Check L1 direct-mapped cache for longer multi-word runs (`tokens.len() >= 24`);
+    // shorter runs finish faster in the packed 4-byte loop than touching TLS.
+    let use_cache = shaped.tokens.len() >= 24;
     let avail_bits = avail.to_bits();
     let clamp_key = line_clamp.unwrap_or(u32::MAX);
     let cache_idx = if use_cache {
@@ -306,19 +395,30 @@ pub(crate) fn greedy_wrap_metrics_shaped(
         0
     };
 
-    let res = if let Some((space_w, ref words)) = shaped.uniform_words {
-        wrap_uniform_words(words, space_w, avail, clamp)
-    } else if !ws.preserves_newlines() && !shaped.has_shy {
-        wrap_tokens_no_shy(&shaped.tokens, avail, clamp)
-    } else if shaped.has_shy && !ws.preserves_newlines() {
-        let mut lines = greedy_wrap(&shaped.tokens, Some(avail), ws);
-        if let Some(n) = clamp.filter(|&n| lines.len() > n) {
-            lines.truncate(n);
+    let res = match &shaped.packed {
+        PackedWrap::UniformWords { space_w, words } => {
+            wrap_uniform_words(words, *space_w, avail, clamp)
         }
-        let max_w = lines.iter().map(|l| l.width).fold(0.0, f32::max);
-        (lines.len(), max_w)
-    } else {
-        greedy_wrap_metrics(&shaped.tokens, Some(avail), ws, line_clamp)
+        PackedWrap::PreservedBreakSpacesNoBreaks(widths) => {
+            wrap_preserved_bs_nobreaks(widths, avail, clamp)
+        }
+        PackedWrap::PreservedBreakSpaces(widths) => wrap_preserved_bs(widths, avail, clamp),
+        PackedWrap::PreservedPreWrapNoBreaks(widths) => {
+            wrap_preserved_pw_nobreaks(widths, avail, clamp)
+        }
+        PackedWrap::PreservedPreWrap(widths) => wrap_preserved_pw(widths, avail, clamp),
+        PackedWrap::None if !ws.preserves_newlines() && !shaped.has_shy => {
+            wrap_tokens_no_shy(&shaped.tokens, avail, clamp)
+        }
+        PackedWrap::None if shaped.has_shy && !ws.preserves_newlines() => {
+            let mut lines = greedy_wrap(&shaped.tokens, Some(avail), ws);
+            if let Some(n) = clamp.filter(|&n| lines.len() > n) {
+                lines.truncate(n);
+            }
+            let max_w = lines.iter().map(|l| l.width).fold(0.0, f32::max);
+            (lines.len(), max_w)
+        }
+        PackedWrap::None => greedy_wrap_metrics(&shaped.tokens, Some(avail), ws, line_clamp),
     };
 
     if use_cache && res.0 <= u32::MAX as usize {
@@ -378,6 +478,165 @@ fn wrap_uniform_words(
         max_w = max_w.max(cur_w);
         (line_count, max_w)
     }
+}
+
+/// Packed 4-byte-per-token `BreakSpaces` loop without hard breaks.
+#[inline]
+fn wrap_preserved_bs_nobreaks(widths: &[f32], avail: f32, clamp: Option<usize>) -> (usize, f32) {
+    let mut line_count = 1usize;
+    let mut cur_w = widths[0];
+    let mut max_w = 0.0f32;
+    if let Some(c) = clamp {
+        for &w in &widths[1..] {
+            if cur_w > 0.0 && cur_w + w > avail {
+                if line_count <= c && cur_w > max_w {
+                    max_w = cur_w;
+                }
+                line_count += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+        }
+        if line_count <= c && cur_w > max_w {
+            max_w = cur_w;
+        }
+        (line_count.min(c), max_w)
+    } else {
+        for &w in &widths[1..] {
+            if cur_w > 0.0 && cur_w + w > avail {
+                max_w = max_w.max(cur_w);
+                line_count += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+        }
+        max_w = max_w.max(cur_w);
+        (line_count, max_w)
+    }
+}
+
+/// Packed 4-byte-per-token `BreakSpaces` loop with hard breaks (`f32::NEG_INFINITY`).
+#[inline]
+fn wrap_preserved_bs(widths: &[f32], avail: f32, clamp: Option<usize>) -> (usize, f32) {
+    let mut line_count = 1usize;
+    let mut cur_w = 0.0f32;
+    let mut max_w = 0.0f32;
+    let mut break_opened_last = false;
+    let within_clamp = |cnt: usize| clamp.is_none_or(|c| cnt <= c);
+    for &w in widths {
+        if !w.is_finite() {
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = 0.0;
+            break_opened_last = true;
+            continue;
+        }
+        break_opened_last = false;
+        if cur_w > 0.0 && cur_w + w > avail {
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = w;
+        } else {
+            cur_w += w;
+        }
+    }
+    if break_opened_last {
+        line_count -= 1;
+    } else if within_clamp(line_count) {
+        max_w = max_w.max(cur_w);
+    }
+    if let Some(c) = clamp {
+        line_count = line_count.min(c);
+    }
+    (line_count, max_w)
+}
+
+/// Packed 4-byte-per-token `PreWrap`/`PreLine` loop without hard breaks
+/// (sign bit 1 = hanging space, sign bit 0 = word).
+#[inline]
+fn wrap_preserved_pw_nobreaks(widths: &[f32], avail: f32, clamp: Option<usize>) -> (usize, f32) {
+    let mut line_count = 1usize;
+    let mut cur_w = f32::from_bits(widths[0].to_bits() & 0x7fff_ffff);
+    let mut max_w = 0.0f32;
+    if let Some(c) = clamp {
+        for &v in &widths[1..] {
+            let w = f32::from_bits(v.to_bits() & 0x7fff_ffff);
+            if cur_w > 0.0 && !v.is_sign_negative() && cur_w + w > avail {
+                if line_count <= c && cur_w > max_w {
+                    max_w = cur_w;
+                }
+                line_count += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+        }
+        if line_count <= c && cur_w > max_w {
+            max_w = cur_w;
+        }
+        (line_count.min(c), max_w)
+    } else {
+        for &v in &widths[1..] {
+            let w = f32::from_bits(v.to_bits() & 0x7fff_ffff);
+            if cur_w > 0.0 && !v.is_sign_negative() && cur_w + w > avail {
+                max_w = max_w.max(cur_w);
+                line_count += 1;
+                cur_w = w;
+            } else {
+                cur_w += w;
+            }
+        }
+        max_w = max_w.max(cur_w);
+        (line_count, max_w)
+    }
+}
+
+/// Packed 4-byte-per-token `PreWrap`/`PreLine` loop with hard breaks
+/// (`f32::NEG_INFINITY` = break, finite sign bit 1 = hanging space).
+#[inline]
+fn wrap_preserved_pw(widths: &[f32], avail: f32, clamp: Option<usize>) -> (usize, f32) {
+    let mut line_count = 1usize;
+    let mut cur_w = 0.0f32;
+    let mut max_w = 0.0f32;
+    let mut break_opened_last = false;
+    let within_clamp = |cnt: usize| clamp.is_none_or(|c| cnt <= c);
+    for &v in widths {
+        if !v.is_finite() {
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = 0.0;
+            break_opened_last = true;
+            continue;
+        }
+        break_opened_last = false;
+        let w = f32::from_bits(v.to_bits() & 0x7fff_ffff);
+        if cur_w > 0.0 && !v.is_sign_negative() && cur_w + w > avail {
+            if within_clamp(line_count) {
+                max_w = max_w.max(cur_w);
+            }
+            line_count += 1;
+            cur_w = w;
+        } else {
+            cur_w += w;
+        }
+    }
+    if break_opened_last {
+        line_count -= 1;
+    } else if within_clamp(line_count) {
+        max_w = max_w.max(cur_w);
+    }
+    if let Some(c) = clamp {
+        line_count = line_count.min(c);
+    }
+    (line_count, max_w)
 }
 
 /// Non-shy non-preserved fallback skipping the redundant `tokens.iter().any(|t| t.is_shy)` scan.
@@ -504,8 +763,10 @@ mod tests {
             "Longtemps, je me suis couché de bonne heure. Parfois, à peine ma bougie éteinte, mes yeux se fermaient si vite que je n’avais pas le temps de me dire : « Je m’endors. »",
             "soft\u{00AD}hyphenated super\u{00AD}cali\u{00AD}fragilistic words here",
             "line1\nline2\n\nline4 with many words that wrap nicely across narrow boxes",
+            "crlf\r\nline2\rline3\twith\ttabs   and   many   words   to   trigger   packed   wrapping",
             "日本語とEnglishが混在するテキストの折り返し検証です。",
             "a  b   c    d",
+            "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
         ];
         let modes = [
             WhiteSpace::Normal,
@@ -529,7 +790,38 @@ mod tests {
             for ws in modes {
                 let toks: Arc<[Token]> =
                     tokens_of(sample, 16.0, false, &fonts, false, 0.0, ws, false, None).into();
+                // Verify streaming `tokens_of` matches `tokenize_ws` + `advance_width` bit-for-bit.
+                let raw = crate::text_run::tokenize_ws(sample, ws);
+                assert_eq!(
+                    toks.len(),
+                    raw.len(),
+                    "token count mismatch ws={ws:?} sample={sample:?}"
+                );
+                for (tok, r) in toks.iter().zip(&raw) {
+                    assert_eq!(tok.text, *r, "token text mismatch ws={ws:?}");
+                    let exp_break = r == "\n";
+                    let exp_shy = r == "\u{00AD}";
+                    let exp_space = !exp_break && !exp_shy && r.trim().is_empty();
+                    assert_eq!(
+                        (tok.is_break, tok.is_shy, tok.is_space),
+                        (exp_break, exp_shy, exp_space)
+                    );
+                    let exp_w = if exp_break || exp_shy {
+                        0.0
+                    } else {
+                        fonts.advance_width(r, 16.0, false, false, None)
+                    };
+                    assert_eq!(
+                        tok.width.to_bits(),
+                        exp_w.to_bits(),
+                        "width mismatch tok={r:?}"
+                    );
+                }
                 let shaped = ShapedRun::from_tokens(Arc::clone(&toks), ws);
+                assert_eq!(
+                    shaped.est_em(sample).to_bits(),
+                    crate::paint::est_em(sample).to_bits()
+                );
                 let oracle_max_tok = toks.iter().map(|t| t.width).fold(0.0, f32::max);
                 assert_eq!(shaped.max_token_w.to_bits(), oracle_max_tok.to_bits());
                 for wrap_at in widths {
@@ -545,6 +837,39 @@ mod tests {
                 }
             }
         }
+        // Verify preserved-whitespace packed variants actually activate for long TipTap-like runs.
+        let long_pw: Arc<[Token]> = tokens_of(
+            "one two three four five six seven eight nine ten eleven twelve",
+            16.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::BreakSpaces,
+            false,
+            None,
+        )
+        .into();
+        assert!(matches!(
+            ShapedRun::from_tokens(long_pw, WhiteSpace::BreakSpaces).packed,
+            PackedWrap::PreservedBreakSpacesNoBreaks(_)
+        ));
+        let long_prewrap: Arc<[Token]> = tokens_of(
+            "one two three four five six\nseven eight nine ten eleven twelve",
+            16.0,
+            false,
+            &fonts,
+            false,
+            0.0,
+            WhiteSpace::PreWrap,
+            false,
+            None,
+        )
+        .into();
+        assert!(matches!(
+            ShapedRun::from_tokens(long_prewrap, WhiteSpace::PreWrap).packed,
+            PackedWrap::PreservedPreWrap(_)
+        ));
     }
 
     #[test]
@@ -566,7 +891,7 @@ mod tests {
         )
         .into();
         let shaped = ShapedRun::from_tokens(Arc::clone(&toks), WhiteSpace::Normal);
-        assert!(shaped.uniform_words.is_some());
+        assert!(matches!(shaped.packed, PackedWrap::UniformWords { .. }));
 
         let iters = 200usize;
         // 1. Cold-miss packed uniform_words (varying width each iter to defeat cache)

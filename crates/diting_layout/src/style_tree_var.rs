@@ -77,6 +77,57 @@ pub(crate) fn new_style_tree(within_root: Option<NodeId>) -> StyleTree {
     }
 }
 
+pub(crate) fn clear_style_tree(st: &mut StyleTree) {
+    const MAP_CAP: usize = 8192;
+    st.styles.clear();
+    if st.styles.capacity() > MAP_CAP {
+        st.styles.shrink_to(1024);
+    }
+    st.meta.clear();
+    if st.meta.capacity() > MAP_CAP {
+        st.meta.shrink_to(1024);
+    }
+    st.slot_to_node.clear();
+    if st.slot_to_node.capacity() > MAP_CAP {
+        st.slot_to_node.shrink_to(1024);
+    }
+    st.buckets = None;
+    st.rules_len = 0;
+    st.css_key = None;
+    st.effective_css_key = 0;
+    st.compact_map = CompactRuleMap::default();
+    st.sheet_has_relative_url = false;
+    st.tree_has_inline_url = false;
+    st.share_cache = None;
+    st.share_cache_env = None;
+    st.canon_hashes.clear();
+    st.fixed_cb_cache.clear();
+    st.rule_hashes.clear();
+    st.layer_ranks.clear();
+    st.last_dom_tree_id = 0;
+    st.last_mutate_gen = u64::MAX;
+    st.last_layout_epoch = u64::MAX;
+    st.last_structure_epoch = u64::MAX;
+    st.last_within_epoch = u64::MAX;
+    st.last_within_structure_epoch = u64::MAX;
+    st.tree_has_counters_or_quotes = false;
+    st.tree_has_slots = false;
+    st.last_has_animation = false;
+    st.animated_nodes.clear();
+    st.last_had_anim_custom = false;
+    st.last_had_transitions = false;
+    st.has_inline_inherit = false;
+    st.always_check_nodes.clear();
+    st.pseudo_nodes.clear();
+    st.dirty_layout_nodes.clear();
+    st.dirty_paint_nodes.clear();
+    st.pure_live_check_nodes.clear();
+    st.removed_nodes.clear();
+    st.structural_change = false;
+    st.full_rebuild_last_sync = false;
+    st.last_incremental_visited = 0;
+}
+
 /// Mark any live node whose matched rule list was touched by the incremental
 /// selector patch, returning true iff at least one already-styled node in
 /// scope was touched.

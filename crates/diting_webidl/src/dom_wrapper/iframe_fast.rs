@@ -915,7 +915,7 @@ pub(crate) fn iframe_fast_record_clean_host_fn(
     let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         let map = &mut t.iframe_fast.clean_host_fns;
-        if map.len() > 2048 {
+        if map.len() > 16_384 {
             return;
         }
         let h = func_obj.get_identity_hash().get();

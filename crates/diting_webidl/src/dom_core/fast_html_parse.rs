@@ -20,13 +20,16 @@ mod attrs;
 mod simd;
 
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use self::attrs::{match_hot_start_tag, read_u64_le_at};
-use self::simd::{HoistedByteScanner, find_special_lemire, parse_tag_attrs_fast};
+use self::simd::{
+    HoistedByteScanner, find_special_lemire, parse_tag_attrs_cold, parse_tag_attrs_fast,
+};
 use super::fast_html_tables::{
     SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
     TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
@@ -243,7 +246,6 @@ const NONE_IDX: u32 = BATCH_NONE;
 
 struct FastParseScratch {
     nodes: Vec<BatchNode>,
-    open_stack: Vec<OpenEntry>,
     attrs_buf: Vec<Attribute>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
@@ -256,7 +258,6 @@ impl FastParseScratch {
     fn new() -> Self {
         Self {
             nodes: Vec::new(),
-            open_stack: Vec::with_capacity(16),
             attrs_buf: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
@@ -268,7 +269,6 @@ impl FastParseScratch {
 
     fn reset(&mut self) {
         self.nodes.clear();
-        self.open_stack.clear();
         self.attrs_buf.clear();
         self.ids.clear();
         self.top_roots.clear();
@@ -318,6 +318,57 @@ fn push_batch_node_slot(
     *cur_last_child = idx;
     *cur_child_count = cur_child_count.saturating_add(1);
     (idx, prev_sibling)
+}
+
+#[inline(always)]
+fn push_batch_sole_text_child(nodes: &mut Vec<BatchNode>, parent_idx: u32, contents: String) {
+    let idx_usize = nodes.len();
+    if idx_usize == nodes.capacity() {
+        grow_nodes_cold(nodes);
+    }
+    let idx = idx_usize as u32;
+    // SAFETY: `idx_usize < nodes.capacity()` and `parent_idx < idx`.
+    unsafe {
+        let pp = nodes.as_mut_ptr().add(parent_idx as usize);
+        (*pp).first_child = idx;
+        (*pp).last_child = idx;
+        (*pp).child_count = 1;
+        let p = nodes.as_mut_ptr().add(idx_usize);
+        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).parent).write(parent_idx);
+        std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).prev_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).next_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).child_count).write(0);
+        nodes.set_len(idx_usize + 1);
+    }
+}
+
+#[inline(always)]
+fn push_batch_first_text_child(
+    nodes: &mut Vec<BatchNode>,
+    parent_idx: u32,
+    contents: String,
+) -> u32 {
+    let idx_usize = nodes.len();
+    if idx_usize == nodes.capacity() {
+        grow_nodes_cold(nodes);
+    }
+    let idx = idx_usize as u32;
+    // SAFETY: `idx_usize < nodes.capacity()`.
+    unsafe {
+        let p = nodes.as_mut_ptr().add(idx_usize);
+        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).parent).write(parent_idx);
+        std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).prev_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).next_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).child_count).write(0);
+        nodes.set_len(idx_usize + 1);
+    }
+    idx
 }
 
 #[inline(always)]
@@ -459,12 +510,13 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
     let bytes = html.as_bytes();
     let len = bytes.len();
     scratch.nodes.clear();
-    scratch.open_stack.clear();
     scratch.attrs_buf.clear();
     let est = (len / 12).clamp(8, 16384);
     if scratch.nodes.capacity() < est {
         scratch.nodes.reserve(est);
     }
+    let mut open_stack = [const { MaybeUninit::<OpenEntry>::uninit() }; MAX_NESTING_DEPTH];
+    let mut open_len: usize = 0;
     let mut pos = 0usize;
     let mut cur_parent = NONE_IDX;
     let mut cur_first_child = NONE_IDX;
@@ -495,7 +547,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 }
                 copy_str_fast(ascii_bounded_str(html, start, pos))
             } else {
-                let hit = find_special_lemire(bytes, pos, b'<');
+                let hit = scanner.find_special_lt(bytes, pos);
                 let (end_pos, has_special) = if hit < len {
                     let b = bytes[hit];
                     if b == b'<' {
@@ -535,7 +587,6 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if pos >= len {
                 break;
             }
-            // Fall through directly: `pos < len` implies `bytes[pos] == b'<'`.
             debug_assert_eq!(bytes[pos], b'<');
         }
 
@@ -546,9 +597,6 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         }
         let b1 = bytes[after_lt];
         if b1 == b'!' {
-            // Standard HTML5 comment `<!-- ... -->`. Reject doctypes/CDATA/
-            // bogus declarations, abrupt closes (`<!-->`, `<!--->`), `--!>`,
-            // unclosed EOF, and `\r`/`\0` for 100% html5ever parity.
             if after_lt + 2 >= len || bytes[after_lt + 1] != b'-' || bytes[after_lt + 2] != b'-' {
                 return None;
             }
@@ -575,9 +623,6 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             continue;
         }
         if b1 == b'?' {
-            // HTML5 bogus comment `<?...>` (used by Lit 3.0 as `<?lit$...$>`
-            // and `<?>`). Reject `<?...?>` processing instructions (Chrome 157
-            // `chrome157_pi` rule in `diting_html5ever`), unclosed EOF, and `\r`/`\0`.
             let end = find_bogus_comment_end::<NO_SPECIAL>(bytes, after_lt + 1)?;
             if end > after_lt + 1 && bytes[end - 1] == b'?' {
                 return None;
@@ -598,26 +643,22 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         // End tag: `</tagName>`
         if b1 == b'/' {
             let start = after_lt + 1;
-            // Fast path 1: packed u64 word check for lowercase `tag>` (len <= 7).
-            let (open, next_pos) = if let Some(&top) = scratch.open_stack.last()
-                && top.close_word != 0
+            if open_len == 0 {
+                return None;
+            }
+            // SAFETY: `open_len > 0` and all entries in `0..open_len` are initialized.
+            let top = unsafe { *open_stack.get_unchecked(open_len - 1).assume_init_ref() };
+            let next_pos = if (top.close_word != 0
                 && start + 8 <= len
                 && (read_u64_le_at(bytes, start)
                     & unsafe { *CLOSE_MASKS.get_unchecked((top.len as usize) & 7) })
-                    == top.close_word
+                    == top.close_word)
+                || (!top.is_upper()
+                    && start + (top.len as usize) < len
+                    && bytes[start + (top.len as usize)] == b'>'
+                    && &bytes[start..start + (top.len as usize)] == top.raw(bytes))
             {
-                let next = start + (top.len as usize) + 1;
-                scratch.open_stack.pop();
-                (top, next)
-            } else if let Some(&top) = scratch.open_stack.last()
-                && !top.is_upper()
-                && start + (top.len as usize) < len
-                && bytes[start + (top.len as usize)] == b'>'
-                && &bytes[start..start + (top.len as usize)] == top.raw(bytes)
-            {
-                let next = start + (top.len as usize) + 1;
-                scratch.open_stack.pop();
-                (top, next)
+                start + (top.len as usize) + 1
             } else {
                 let mut i = start;
                 if i >= len || !bytes[i].is_ascii_alphabetic() {
@@ -651,28 +692,33 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 if i >= len || bytes[i] != b'>' {
                     return None;
                 }
-                let top = scratch.open_stack.pop()?;
                 if !top.eq_lower(bytes, close_bytes) {
                     return None;
                 }
-                (top, i + 1)
+                i + 1
             };
+            open_len -= 1;
             if cur_child_count != 0
-                && let Some(p) = scratch.nodes.get_mut(open.node_idx as usize)
+                && let Some(p) = scratch.nodes.get_mut(top.node_idx as usize)
             {
                 p.first_child = cur_first_child;
                 p.last_child = cur_last_child;
                 p.child_count = cur_child_count;
             }
-            cur_parent = scratch.open_stack.last().map_or(NONE_IDX, |e| e.node_idx);
-            cur_first_child = open.parent_first_child;
-            cur_last_child = open.parent_last_child;
-            cur_child_count = open.parent_child_count;
-            table_ctx = open.saved_table_ctx();
-            if open.is_svg_root() {
+            cur_parent = if open_len > 0 {
+                // SAFETY: `open_len - 1` is initialized.
+                unsafe { open_stack.get_unchecked(open_len - 1).assume_init_ref() }.node_idx
+            } else {
+                NONE_IDX
+            };
+            cur_first_child = top.parent_first_child;
+            cur_last_child = top.parent_last_child;
+            cur_child_count = top.parent_child_count;
+            table_ctx = top.saved_table_ctx();
+            if top.is_svg_root() {
                 svg_depth = svg_depth.saturating_sub(1);
             }
-            let open_flags = u16::from(open.flags);
+            let open_flags = u16::from(top.flags);
             if (open_flags
                 & (TAG_FLAG_P
                     | TAG_FLAG_A
@@ -729,142 +775,253 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             return None;
         }
         let start = after_lt;
-        let (
-            local_name,
-            tag_flags,
-            is_void,
-            in_svg,
-            is_svg_root,
-            next_table_ctx,
-            tlen,
-            delim,
-            has_upper,
-            has_hyphen,
-            precomputed_cw,
-        ) = if svg_depth == 0
+
+        // Dedicated straight-line fast path for hot lowercase HTML start tags
+        // (`li`, `div`, `input`, `label`, `button`, `span`, `a`, `p`, `ul`):
+        // avoids merging 11 runtime values with SVG/table/uppercase cold paths.
+        if svg_depth == 0
             && table_ctx == TABLE_CTX_NONE
             && start + 8 <= len
-            && let Some((ln, tflags, void, tl, dl, cw)) =
+            && let Some((local_name, tag_flags, is_void, tlen, delim, cw)) =
                 match_hot_start_tag(b1, read_u64_le_at(bytes, start))
         {
-            if ((tflags as u8) & active_conflicts) != 0
-                && has_implicit_close_conflict(
+            if ((tag_flags as u8) & active_conflicts) != 0 {
+                // SAFETY: `open_stack[..open_len]` are initialized `OpenEntry` values.
+                let open_slice = unsafe {
+                    std::slice::from_raw_parts(open_stack.as_ptr() as *const OpenEntry, open_len)
+                };
+                if has_implicit_close_conflict(
                     bytes,
-                    &scratch.open_stack,
+                    open_slice,
+                    tag_flags,
+                    open_p,
+                    open_a,
+                    open_btn,
+                    open_heading,
+                    open_form,
+                ) {
+                    return None;
+                }
+            }
+            stats.html_flags |= HTML_HAS_ANY_TAG;
+            let is_input_tag = (tag_flags & TAG_FLAG_INPUT) != 0;
+            if is_input_tag {
+                stats.html_flags |= HTML_HAS_INPUT;
+            }
+            let mut i = start + tlen;
+            let (attrs, self_closing) = if delim == b'>' {
+                i += 1;
+                (Vec::new(), false)
+            } else {
+                i += 1; // `match_hot_start_tag` only returns `b' '` or `b'>'`.
+                let (v, next_i, sc) = parse_tag_attrs_fast::<NO_SPECIAL, false>(
+                    html,
+                    bytes,
+                    i,
+                    is_input_tag,
+                    scanner,
+                    &mut stats,
+                    &mut name_buf,
+                    &mut scratch.attrs_buf,
+                    &scratch.atom_data_id,
+                    &scratch.atom_data_priority,
+                    &scratch.atom_focusable,
+                )?;
+                i = next_i;
+                (v, sc)
+            };
+            if self_closing && !is_void {
+                return None;
+            }
+            let elem_idx = push_batch_elem(
+                &mut scratch.nodes,
+                QualName::new(None, ns!(html), local_name),
+                attrs,
+                cur_parent,
+                &mut cur_first_child,
+                &mut cur_last_child,
+                &mut cur_child_count,
+            );
+            if !is_void {
+                if open_len >= MAX_NESTING_DEPTH {
+                    return None;
+                }
+                // Short-circuit 1: immediate empty element (`<button class="destroy"></button>`).
+                if i + 10 <= len
+                    && bytes[i] == b'<'
+                    && bytes[i + 1] == b'/'
+                    && (read_u64_le_at(bytes, i + 2) & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
+                        == cw
+                {
+                    pos = i + 2 + tlen + 1;
+                    continue;
+                }
+                // Short-circuit 2: single-text-child leaf element (`<label>Something to do</label>`,
+                // `<a>All</a>`, `<p>hi</p>`), OR container followed by leading text (zero wasted scan).
+                let mut lead_text: Option<(usize, usize)> = None;
+                if i < len && bytes[i] != b'<' {
+                    let hit = if NO_SPECIAL {
+                        scanner.find_lt(bytes, i)
+                    } else {
+                        scanner.find_special_lt(bytes, i)
+                    };
+                    if NO_SPECIAL || (hit < len && bytes[hit] == b'<') {
+                        if hit + 10 <= len
+                            && bytes[hit + 1] == b'/'
+                            && (read_u64_le_at(bytes, hit + 2)
+                                & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
+                                == cw
+                        {
+                            let contents = copy_str_fast(ascii_bounded_str(html, i, hit));
+                            push_batch_sole_text_child(&mut scratch.nodes, elem_idx, contents);
+                            pos = hit + 2 + tlen + 1;
+                            continue;
+                        }
+                        lead_text = Some((i, hit));
+                    }
+                }
+                if (tag_flags & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_LI)) != 0 {
+                    if (tag_flags & TAG_FLAG_LI) != 0 {
+                        open_li += 1;
+                        active_conflicts |= TAG_FLAG_LI as u8;
+                    } else if (tag_flags & TAG_FLAG_BTN) != 0 {
+                        open_btn += 1;
+                        active_conflicts |= TAG_FLAG_BTN as u8;
+                    } else if (tag_flags & TAG_FLAG_P) != 0 {
+                        open_p += 1;
+                        active_conflicts |= TAG_FLAG_CLOSES_P as u8;
+                    } else {
+                        open_a += 1;
+                        active_conflicts |= TAG_FLAG_A as u8;
+                    }
+                }
+                // SAFETY: `open_len < MAX_NESTING_DEPTH`.
+                unsafe {
+                    open_stack.get_unchecked_mut(open_len).write(OpenEntry {
+                        node_idx: elem_idx,
+                        start: start as u32,
+                        parent_first_child: cur_first_child,
+                        parent_last_child: cur_last_child,
+                        parent_child_count: cur_child_count,
+                        len: tlen as u8,
+                        flags: tag_flags as u8,
+                        meta: 0,
+                        close_word: cw,
+                    });
+                }
+                open_len += 1;
+                cur_parent = elem_idx;
+                if let Some((t_start, t_end)) = lead_text {
+                    let contents = copy_str_fast(ascii_bounded_str(html, t_start, t_end));
+                    let tidx = push_batch_first_text_child(&mut scratch.nodes, elem_idx, contents);
+                    cur_first_child = tidx;
+                    cur_last_child = tidx;
+                    cur_child_count = 1;
+                    pos = t_end;
+                    continue;
+                }
+                cur_first_child = NONE_IDX;
+                cur_last_child = NONE_IDX;
+                cur_child_count = 0;
+            }
+            pos = i;
+            continue;
+        }
+
+        // General start tag path (non-hot HTML tags, uppercase, custom elements, SVG, tables).
+        let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
+        let mut tlen = 1usize;
+        for &b in &bytes[start + 1..] {
+            let c = TAG_CHAR_TABLE[b as usize];
+            if c == 0 {
+                break;
+            }
+            tag_bits |= c;
+            tlen += 1;
+        }
+        let has_upper = (tag_bits & 2) != 0;
+        let has_hyphen = (tag_bits & 4) != 0;
+        let end_i = start + tlen;
+        if tlen > 30 || end_i >= len {
+            return None;
+        }
+        let delim = bytes[end_i];
+        if delim != b' ' && delim != b'>' && delim != b'/' && !is_ascii_ws(delim) {
+            return None;
+        }
+        let tag_str = if !has_upper {
+            ascii_bounded_str(html, start, end_i)
+        } else {
+            for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..end_i]) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&name_buf[..tlen]).ok()?
+        };
+        let (local_name, tag_flags, is_void, in_svg, is_svg_root, next_table_ctx) = if svg_depth > 0
+        {
+            let (svg_kind, ln) = lookup_svg_start_tag(tag_str);
+            match svg_kind {
+                SvgTagKind::Reject => return None,
+                SvgTagKind::Style => {
+                    stats.html_flags |= HTML_HAS_STYLE;
+                    (ln, 0u16, false, true, false, TABLE_CTX_NONE)
+                }
+                SvgTagKind::Svg => (ln, 0u16, false, true, true, TABLE_CTX_NONE),
+                SvgTagKind::Normal => (ln, 0u16, false, true, false, TABLE_CTX_NONE),
+            }
+        } else {
+            let (cls, ln, tflags) = lookup_start_tag(tag_str);
+            let next_tctx = if table_ctx != TABLE_CTX_NONE {
+                match (table_ctx, cls) {
+                    (TABLE_CTX_TABLE, TagClass::TableSection) => TABLE_CTX_SECTION,
+                    (TABLE_CTX_SECTION, TagClass::TableRow) => TABLE_CTX_ROW,
+                    (TABLE_CTX_ROW, TagClass::TableCell) => TABLE_CTX_NONE,
+                    _ => return None,
+                }
+            } else {
+                match cls {
+                    TagClass::Normal | TagClass::Void | TagClass::SvgRoot => TABLE_CTX_NONE,
+                    TagClass::Table => TABLE_CTX_TABLE,
+                    TagClass::TableSection
+                    | TagClass::TableRow
+                    | TagClass::TableCell
+                    | TagClass::Reject => return None,
+                }
+            };
+            if ((tflags as u8) & active_conflicts) != 0 {
+                // SAFETY: `open_stack[..open_len]` are initialized `OpenEntry` values.
+                let open_slice = unsafe {
+                    std::slice::from_raw_parts(open_stack.as_ptr() as *const OpenEntry, open_len)
+                };
+                if has_implicit_close_conflict(
+                    bytes,
+                    open_slice,
                     tflags,
                     open_p,
                     open_a,
                     open_btn,
                     open_heading,
                     open_form,
-                )
-            {
-                return None;
+                ) {
+                    return None;
+                }
             }
+            let is_svg_r = cls == TagClass::SvgRoot;
             (
                 ln,
                 tflags,
-                void,
-                false,
-                false,
-                TABLE_CTX_NONE,
-                tl,
-                dl,
-                false,
-                false,
-                cw,
+                cls == TagClass::Void,
+                is_svg_r,
+                is_svg_r,
+                next_tctx,
             )
+        };
+        let precomputed_cw = if !has_upper && tlen <= 7 && start + 8 <= len {
+            let shift = (tlen as u32) * 8;
+            let name_mask = (1u64 << shift) - 1;
+            (read_u64_le_at(bytes, start) & name_mask) | ((b'>' as u64) << shift)
         } else {
-            let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
-            let mut tl = 1usize;
-            for &b in &bytes[start + 1..] {
-                let c = TAG_CHAR_TABLE[b as usize];
-                if c == 0 {
-                    break;
-                }
-                tag_bits |= c;
-                tl += 1;
-            }
-            let hu = (tag_bits & 2) != 0;
-            let hh = (tag_bits & 4) != 0;
-            let end_i = start + tl;
-            if tl > 30 || end_i >= len {
-                return None;
-            }
-            let dl = bytes[end_i];
-            if dl != b' ' && dl != b'>' && dl != b'/' && !is_ascii_ws(dl) {
-                return None;
-            }
-            let tag_str = if !hu {
-                ascii_bounded_str(html, start, end_i)
-            } else {
-                for (dst, &src) in name_buf[..tl].iter_mut().zip(&bytes[start..end_i]) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                std::str::from_utf8(&name_buf[..tl]).ok()?
-            };
-            let (ln, tflags, void, svg, svg_r, next_tctx) = if svg_depth > 0 {
-                let (svg_kind, ln) = lookup_svg_start_tag(tag_str);
-                match svg_kind {
-                    SvgTagKind::Reject => return None,
-                    SvgTagKind::Style => {
-                        stats.html_flags |= HTML_HAS_STYLE;
-                        (ln, 0u16, false, true, false, TABLE_CTX_NONE)
-                    }
-                    SvgTagKind::Svg => (ln, 0u16, false, true, true, TABLE_CTX_NONE),
-                    SvgTagKind::Normal => (ln, 0u16, false, true, false, TABLE_CTX_NONE),
-                }
-            } else {
-                let (cls, ln, tflags) = lookup_start_tag(tag_str);
-                let next_tctx = if table_ctx != TABLE_CTX_NONE {
-                    match (table_ctx, cls) {
-                        (TABLE_CTX_TABLE, TagClass::TableSection) => TABLE_CTX_SECTION,
-                        (TABLE_CTX_SECTION, TagClass::TableRow) => TABLE_CTX_ROW,
-                        (TABLE_CTX_ROW, TagClass::TableCell) => TABLE_CTX_NONE,
-                        _ => return None,
-                    }
-                } else {
-                    match cls {
-                        TagClass::Normal | TagClass::Void | TagClass::SvgRoot => TABLE_CTX_NONE,
-                        TagClass::Table => TABLE_CTX_TABLE,
-                        TagClass::TableSection
-                        | TagClass::TableRow
-                        | TagClass::TableCell
-                        | TagClass::Reject => return None,
-                    }
-                };
-                if ((tflags as u8) & active_conflicts) != 0
-                    && has_implicit_close_conflict(
-                        bytes,
-                        &scratch.open_stack,
-                        tflags,
-                        open_p,
-                        open_a,
-                        open_btn,
-                        open_heading,
-                        open_form,
-                    )
-                {
-                    return None;
-                }
-                let is_svg_r = cls == TagClass::SvgRoot;
-                (
-                    ln,
-                    tflags,
-                    cls == TagClass::Void,
-                    is_svg_r,
-                    is_svg_r,
-                    next_tctx,
-                )
-            };
-            let cw = if !hu && tl <= 7 && start + 8 <= len {
-                let shift = (tl as u32) * 8;
-                let name_mask = (1u64 << shift) - 1;
-                (read_u64_le_at(bytes, start) & name_mask) | ((b'>' as u64) << shift)
-            } else {
-                0
-            };
-            (ln, tflags, void, svg, svg_r, next_tctx, tl, dl, hu, hh, cw)
+            0
         };
         let mut i = start + tlen;
 
@@ -895,31 +1052,44 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if delim == b' ' {
                 i += 1;
             }
-            let (v, next_i, sc) = parse_tag_attrs_fast::<NO_SPECIAL>(
-                html,
-                bytes,
-                i,
-                in_svg,
-                is_input_tag,
-                scanner,
-                &mut stats,
-                &mut name_buf,
-                &mut scratch.attrs_buf,
-                &scratch.atom_data_id,
-                &scratch.atom_data_priority,
-                &scratch.atom_focusable,
-            )?;
+            let (v, next_i, sc) = if in_svg {
+                parse_tag_attrs_cold::<NO_SPECIAL, true>(
+                    html,
+                    bytes,
+                    i,
+                    is_input_tag,
+                    scanner,
+                    &mut stats,
+                    &mut name_buf,
+                    &mut scratch.attrs_buf,
+                    &scratch.atom_data_id,
+                    &scratch.atom_data_priority,
+                    &scratch.atom_focusable,
+                )?
+            } else {
+                parse_tag_attrs_cold::<NO_SPECIAL, false>(
+                    html,
+                    bytes,
+                    i,
+                    is_input_tag,
+                    scanner,
+                    &mut stats,
+                    &mut name_buf,
+                    &mut scratch.attrs_buf,
+                    &scratch.atom_data_id,
+                    &scratch.atom_data_priority,
+                    &scratch.atom_focusable,
+                )?
+            };
             i = next_i;
             (v, sc)
         };
 
-        // Non-void HTML elements are NOT self-closing in HTML5 (`<div/>` stays open);
-        // foreign SVG elements honor `/>`.
         if self_closing && !is_void && !in_svg {
             return None;
         }
         let push_open = !is_void && !(in_svg && self_closing);
-        if push_open && scratch.open_stack.len() >= MAX_NESTING_DEPTH {
+        if push_open && open_len >= MAX_NESTING_DEPTH {
             return None;
         }
 
@@ -934,8 +1104,6 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             &mut cur_child_count,
         );
         if push_open {
-            // Immediate empty-element short-circuit (e.g. `<button class="destroy"></button>`,
-            // `<div></div>`): skips `open_stack` push/pop and conflict-counter churn.
             if precomputed_cw != 0
                 && i + 10 <= len
                 && bytes[i] == b'<'
@@ -982,21 +1150,24 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if is_svg_root {
                 svg_depth += 1;
             }
-            let close_word = precomputed_cw;
             let meta = (u8::from(has_upper) * OPEN_META_UPPER)
                 | (u8::from(is_svg_root) * OPEN_META_SVG_ROOT)
                 | (table_ctx << OPEN_META_TABLE_SHIFT);
-            scratch.open_stack.push(OpenEntry {
-                node_idx: elem_idx,
-                start: start as u32,
-                parent_first_child: cur_first_child,
-                parent_last_child: cur_last_child,
-                parent_child_count: cur_child_count,
-                len: tlen as u8,
-                flags: tag_flags as u8,
-                meta,
-                close_word,
-            });
+            // SAFETY: `open_len < MAX_NESTING_DEPTH`.
+            unsafe {
+                open_stack.get_unchecked_mut(open_len).write(OpenEntry {
+                    node_idx: elem_idx,
+                    start: start as u32,
+                    parent_first_child: cur_first_child,
+                    parent_last_child: cur_last_child,
+                    parent_child_count: cur_child_count,
+                    len: tlen as u8,
+                    flags: tag_flags as u8,
+                    meta,
+                    close_word: precomputed_cw,
+                });
+            }
+            open_len += 1;
             cur_parent = elem_idx;
             cur_first_child = NONE_IDX;
             cur_last_child = NONE_IDX;
@@ -1006,7 +1177,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         pos = i;
     }
 
-    if !scratch.open_stack.is_empty() {
+    if open_len != 0 {
         return None;
     }
     Some(stats)
@@ -1048,6 +1219,17 @@ fn attach_top_roots(
     }
 }
 
+#[inline]
+pub(crate) fn is_safe_fast_context_node(node: &diting_dom::tree::Node) -> bool {
+    match &node.data {
+        NodeData::Element { name, .. } => {
+            &*name.ns == HTML_NS_STR && is_safe_context_tag(name.local.as_str())
+        }
+        NodeData::DocumentFragment => true,
+        _ => false,
+    }
+}
+
 /// Fast single-pass HTML fragment parser & optional combined child replacement
 /// into `target` in `dom`, accepting an optional pre-scanned `(old_inline_styles,
 /// old_stylesheet_elems, old_has_id)` summary from `mutate_html.rs` so the fused
@@ -1058,25 +1240,37 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     html: &str,
     detach_existing: bool,
     old_style_summary: Option<(usize, usize, bool)>,
+    ctx_verified_safe: bool,
 ) -> Option<FastParseStats> {
     if dom.is_xml_document() {
         return None;
     }
-    let ok_ctx = dom
-        .with_node(target, |node| match &node.data {
-            NodeData::Element { name, .. } => {
-                &*name.ns == HTML_NS_STR && is_safe_context_tag(name.local.as_str())
-            }
-            NodeData::DocumentFragment => true,
-            _ => false,
-        })
-        .unwrap_or(false);
-    if !ok_ctx {
-        return None;
+    if !ctx_verified_safe {
+        let ok_ctx = dom
+            .with_node(target, is_safe_fast_context_node)
+            .unwrap_or(false);
+        if !ok_ctx {
+            return None;
+        }
     }
     if html.is_empty() {
         if detach_existing {
-            attach_top_roots(dom, target, &[], true, false);
+            let mut empty_nodes = Vec::new();
+            let mut empty_ids = Vec::new();
+            let mut empty_roots = Vec::new();
+            if !dom.materialize_and_replace_children_fast(
+                target,
+                &mut empty_nodes,
+                &mut empty_ids,
+                &mut empty_roots,
+                0,
+                false,
+                false,
+                true,
+                old_style_summary,
+            ) {
+                attach_top_roots(dom, target, &[], true, false);
+            }
         }
         return Some(FastParseStats::default());
     }
@@ -1130,7 +1324,7 @@ pub(crate) fn try_fast_replace_fragment_into(
     html: &str,
     detach_existing: bool,
 ) -> Option<FastParseStats> {
-    try_fast_replace_fragment_into_with_old_summary(dom, target, html, detach_existing, None)
+    try_fast_replace_fragment_into_with_old_summary(dom, target, html, detach_existing, None, false)
 }
 
 /// Fast single-pass HTML fragment parser appending into `target` in `dom`.

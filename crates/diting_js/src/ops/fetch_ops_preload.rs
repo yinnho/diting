@@ -256,6 +256,65 @@ pub(crate) fn decode_and_encode_walk_body(
     (stored_text, resp_body_base64, omit_b64)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn fast_base64_encode(input: &[u8]) -> String {
+    use std::arch::aarch64::*;
+    if input.is_empty() {
+        return String::new();
+    }
+    if input.len() < 48 {
+        return BASE64.encode(input);
+    }
+    const B64_LUT: [u8; 64] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out_len = input.len().div_ceil(3) * 4;
+    let mut out = Vec::<u8>::with_capacity(out_len);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    let src_ptr = input.as_ptr();
+    let dst_ptr = out.as_mut_ptr();
+    // SAFETY: `in_pos + 48 <= input.len()` and `out_pos + 64 <= out_len == out.capacity()`.
+    // Every output byte is initialized from `B64_LUT` or `BASE64.encode_slice` (pure ASCII).
+    unsafe {
+        let lut = uint8x16x4_t(
+            vld1q_u8(B64_LUT.as_ptr()),
+            vld1q_u8(B64_LUT.as_ptr().add(16)),
+            vld1q_u8(B64_LUT.as_ptr().add(32)),
+            vld1q_u8(B64_LUT.as_ptr().add(48)),
+        );
+        let mask3f = vdupq_n_u8(0x3F);
+        let chunks = input.len() / 48;
+        for _ in 0..chunks {
+            let t = vld3q_u8(src_ptr.add(in_pos));
+            let i0 = vshrq_n_u8::<2>(t.0);
+            let i1 = vandq_u8(vorrq_u8(vshlq_n_u8::<4>(t.0), vshrq_n_u8::<4>(t.1)), mask3f);
+            let i2 = vandq_u8(vorrq_u8(vshlq_n_u8::<2>(t.1), vshrq_n_u8::<6>(t.2)), mask3f);
+            let i3 = vandq_u8(t.2, mask3f);
+            let o0 = vqtbl4q_u8(lut, i0);
+            let o1 = vqtbl4q_u8(lut, i1);
+            let o2 = vqtbl4q_u8(lut, i2);
+            let o3 = vqtbl4q_u8(lut, i3);
+            vst4q_u8(dst_ptr.add(out_pos), uint8x16x4_t(o0, o1, o2, o3));
+            in_pos += 48;
+            out_pos += 64;
+        }
+        if in_pos < input.len() {
+            let mut tail = [0u8; 64];
+            let n = BASE64
+                .encode_slice(&input[in_pos..], &mut tail)
+                .expect("tail fits in 64 bytes");
+            debug_assert_eq!(out_pos + n, out_len);
+            std::ptr::copy_nonoverlapping(tail.as_ptr(), dst_ptr.add(out_pos), n);
+        }
+        out.set_len(out_len);
+        String::from_utf8_unchecked(out)
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn fast_base64_encode(input: &[u8]) -> String {
+    BASE64.encode(input)
+}
+
 pub(crate) fn encode_optional_body_base64(
     require_b64: bool,
     mode: &str,
@@ -274,15 +333,15 @@ pub(crate) fn encode_optional_body_base64(
     ) {
         (String::new(), true)
     } else {
-        (BASE64.encode(resp_bytes), false)
+        (fast_base64_encode(resp_bytes), false)
     }
 }
 
 pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) status: u16,
     pub(crate) status_text: Option<&'a str>,
-    pub(crate) body: &'a str,
-    pub(crate) body_base64: Option<&'a str>,
+    pub(crate) body: String,
+    pub(crate) body_base64: Option<String>,
     pub(crate) body_is_exact_utf8: bool,
     pub(crate) decoded_body_size: usize,
     pub(crate) url: &'a str,
@@ -310,7 +369,7 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) body_decode_error: Option<&'a str>,
 }
 
-pub(crate) fn build_fetch_walk_resp(i: &FetchWalkJsonInput<'_>) -> FetchOpResponse {
+pub(crate) fn build_fetch_walk_resp(i: FetchWalkJsonInput<'_>) -> FetchOpResponse {
     FetchOpResponse {
         status: i.status,
         status_text: i.status_text.map(str::to_string),
@@ -339,8 +398,8 @@ pub(crate) fn build_fetch_walk_resp(i: &FetchWalkJsonInput<'_>) -> FetchOpRespon
         server_timing: Some(i.server_timing.to_string()),
         body_decode_error: i.body_decode_error.map(str::to_string),
         body_is_exact_utf8: i.body_is_exact_utf8,
-        body: Some(i.body.to_string()),
-        body_base64: i.body_base64.map(str::to_string),
+        body: Some(i.body),
+        body_base64: i.body_base64,
         blocked: false,
         error: None,
         cors_blocked: false,
@@ -452,7 +511,7 @@ pub(super) async fn serve_document_script_preload(
         stored_text.as_deref(),
         &resp.body,
     );
-    let ev = FetchNetworkEvent {
+    let mut ev = FetchNetworkEvent {
         url: url.to_string(),
         method: method.to_string(),
         status: resp.status,
@@ -460,13 +519,17 @@ pub(super) async fn serve_document_script_preload(
         request_headers: resp.request_headers.clone(),
         body_size: resp.body.len(),
         stored_text: stored_text.clone(),
-        resp_body_base64: resp_body_base64.clone(),
+        raw_bytes: if stored_text.is_none() {
+            resp.body.clone()
+        } else {
+            Vec::new()
+        },
         final_url: final_url.clone(),
         redirects: resp.redirect_hops.clone(),
         started: started_unix,
         post_data: None,
     };
-    let _ = record_fetch_network_event(&state.borrow(), &ev);
+    let _ = record_fetch_network_event(&state.borrow(), &mut ev, false);
     if let Some(cbs) = callbacks.as_ref()
         && cbs.has_response_callbacks().await
     {
@@ -503,11 +566,11 @@ pub(super) async fn serve_document_script_preload(
         .cloned()
         .unwrap_or_default();
     let redirect_count = resp.redirect_hops.len().max(resp.redirected_from.len());
-    let out = build_fetch_walk_resp(&FetchWalkJsonInput {
+    let out = build_fetch_walk_resp(FetchWalkJsonInput {
         status: resp.status,
         status_text: None,
-        body: &stored_text.unwrap_or_default(),
-        body_base64: (!omit_b64).then_some(resp_body_base64.as_str()),
+        body: stored_text.unwrap_or_default(),
+        body_base64: (!omit_b64).then_some(resp_body_base64),
         body_is_exact_utf8: omit_b64,
         decoded_body_size: resp.body.len(),
         url,
@@ -851,7 +914,7 @@ pub(crate) struct FetchNetworkEvent {
     pub(crate) request_headers: HashMap<String, String>,
     pub(crate) body_size: usize,
     pub(crate) stored_text: Option<String>,
-    pub(crate) resp_body_base64: String,
+    pub(crate) raw_bytes: Vec<u8>,
     pub(crate) final_url: String,
     pub(crate) redirects: Vec<diting_net::RedirectHop>,
     pub(crate) started: f64,
@@ -902,11 +965,11 @@ pub(crate) fn build_stream_walk_resp(
     is_opaque_no_cors: bool,
     server_timing: &str,
 ) -> FetchOpResponse {
-    build_fetch_walk_resp(&FetchWalkJsonInput {
+    build_fetch_walk_resp(FetchWalkJsonInput {
         status,
         status_text,
-        body: "",
-        body_base64: Some(""),
+        body: String::new(),
+        body_base64: Some(String::new()),
         body_is_exact_utf8: false,
         decoded_body_size: 0,
         url,
@@ -942,8 +1005,8 @@ pub(crate) fn build_terminal_walk_resp(
     manual_redirect_hit: bool,
     status: u16,
     status_text: Option<&str>,
-    body_text: &str,
-    resp_body_base64: Option<&str>,
+    body_text: String,
+    resp_body_base64: Option<String>,
     body_is_exact_utf8: bool,
     decoded_body_size: usize,
     url: &str,
@@ -969,16 +1032,20 @@ pub(crate) fn build_terminal_walk_resp(
     body_decode_error: Option<&str>,
 ) -> FetchOpResponse {
     let empty_hdrs = HashMap::new();
-    build_fetch_walk_resp(&FetchWalkJsonInput {
+    build_fetch_walk_resp(FetchWalkJsonInput {
         status: if manual_redirect_hit { 0 } else { status },
         status_text: if manual_redirect_hit {
             Some("")
         } else {
             status_text
         },
-        body: if manual_redirect_hit { "" } else { body_text },
+        body: if manual_redirect_hit {
+            String::new()
+        } else {
+            body_text
+        },
         body_base64: if manual_redirect_hit {
-            Some("")
+            Some(String::new())
         } else {
             resp_body_base64
         },
@@ -1020,4 +1087,23 @@ pub(crate) fn build_terminal_walk_resp(
         server_timing,
         body_decode_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_base64_encode_matches_reference_all_lengths_and_bytes() {
+        for len in 0..=256usize {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 17) & 0xFF) as u8).collect();
+            assert_eq!(
+                fast_base64_encode(&data),
+                BASE64.encode(&data),
+                "mismatch at len={len}"
+            );
+        }
+        let all_bytes: Vec<u8> = (0..=255u8).cycle().take(16 * 1024 + 13).collect();
+        assert_eq!(fast_base64_encode(&all_bytes), BASE64.encode(&all_bytes));
+    }
 }

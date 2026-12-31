@@ -60,8 +60,13 @@ thread_local! {
 }
 
 #[inline(always)]
-fn active_registry_is_empty_fast() -> bool {
+pub(crate) fn is_registry_empty_fast() -> bool {
     ACTIVE_REG_THREADS.load(Ordering::Relaxed) == 0
+}
+
+#[inline(always)]
+fn active_registry_is_empty_fast() -> bool {
+    is_registry_empty_fast()
 }
 
 #[inline]
@@ -496,6 +501,29 @@ pub(crate) fn lookup_with_fonts(
             .map
             .get(name)
             .and_then(|p| resolve_initial(p, fonts))
+    })
+}
+
+/// Zero-copy borrowed lookup for `var(name)` resolved against `fonts`,
+/// avoiding intermediate `String` allocations on defined custom properties.
+#[inline]
+pub(crate) fn lookup_cow_with_fonts<'a>(
+    custom: &'a CustomProps,
+    name: &str,
+    fonts: &super::FontCtx,
+) -> Option<Cow<'a, str>> {
+    if let Some(v) = custom.get(name) {
+        return (!v.is_empty()).then_some(Cow::Borrowed(v.as_str()));
+    }
+    if active_registry_is_empty_fast() {
+        return None;
+    }
+    ACTIVE.with(|r| {
+        r.borrow()
+            .map
+            .get(name)
+            .and_then(|p| resolve_initial(p, fonts))
+            .map(Cow::Owned)
     })
 }
 

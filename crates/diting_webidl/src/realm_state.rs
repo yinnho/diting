@@ -137,6 +137,9 @@ pub struct WebidlRealmState {
     /// 0=`diting#ev-state`, 1=`diting#et-listeners`, 2=`diting#event-hooks`,
     /// 3=`diting#current-event`, 4=`diting#et-proto`.
     pub(crate) ev_priv_cache: RefCell<[Option<v8::Global<v8::Private>>; 5]>,
+    /// Reusable per-realm scratch pools for DOM wrapper GC/demotion (zero TLS).
+    pub(crate) demote_free_pool: RefCell<Vec<diting_dom::NodeId>>,
+    pub(crate) checked_roots_pool: RefCell<crate::dom_wrapper::FxIntSet>,
 }
 
 impl Default for WebidlRealmState {
@@ -243,6 +246,8 @@ impl WebidlRealmState {
             ev_init_keys: RefCell::new(None),
             has_stamped_incumbent: Cell::new(false),
             ev_priv_cache: RefCell::new([const { None }; 5]),
+            demote_free_pool: RefCell::new(Vec::new()),
+            checked_roots_pool: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
         }
     }
 
@@ -315,6 +320,12 @@ impl WebidlRealmState {
         *self.ev_init_keys.borrow_mut() = None;
         self.has_stamped_incumbent.set(false);
         *self.ev_priv_cache.borrow_mut() = [const { None }; 5];
+        if let Ok(mut v) = self.demote_free_pool.try_borrow_mut() {
+            v.clear();
+        }
+        if let Ok(mut s) = self.checked_roots_pool.try_borrow_mut() {
+            s.clear();
+        }
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.layout_host.borrow_mut().take();
@@ -486,9 +497,9 @@ pub(crate) fn cached_ev_priv<'s>(
     pk
 }
 
-/// Zero-`Rc`-clone fast borrow of the active realm's [`WebidlRealmState`].
-#[inline]
-pub(crate) fn with_active_realm_ref<R>(
+#[cold]
+#[inline(never)]
+fn with_active_realm_ref_cold<R>(
     scope: &v8::Isolate,
     f: impl FnOnce(&WebidlRealmState) -> R,
 ) -> Option<R> {
@@ -496,15 +507,51 @@ pub(crate) fn with_active_realm_ref<R>(
     with_active_realm_addr(addr, f)
 }
 
-/// Clone the active realm's [`WebidlRealmState`] from TLS if it matches `scope`.
-#[inline]
-pub(crate) fn active_realm_fast(scope: &v8::Isolate) -> Option<Rc<WebidlRealmState>> {
+/// Zero-`Rc`-clone, zero-TLS fast borrow of the active realm's [`WebidlRealmState`].
+#[inline(always)]
+pub(crate) fn with_active_realm_ref<R>(
+    scope: &v8::Isolate,
+    f: impl FnOnce(&WebidlRealmState) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.realm_state.get();
+        if !ptr.is_null() {
+            // SAFETY: `fp.alive && fp.active` guarantees `ptr` points to the
+            // live active `WebidlRealmState` for this isolate on this thread.
+            return Some(f(unsafe { &*ptr }));
+        }
+    }
+    with_active_realm_ref_cold(scope, f)
+}
+
+#[cold]
+#[inline(never)]
+fn active_realm_fast_cold(scope: &v8::Isolate) -> Option<Rc<WebidlRealmState>> {
     let addr = diting_runtime::isolate_identity(scope);
     ACTIVE_WEBIDL_REALM.with(|cell| {
         let guard = cell.borrow();
         let (cached_addr, st) = guard.as_ref()?;
         (*cached_addr == addr).then(|| st.clone())
     })
+}
+
+/// Clone the active realm's [`WebidlRealmState`] via `IsolateFastPtrs` (zero TLS)
+/// with TLS fallback on multi-realm isolates.
+#[inline(always)]
+pub(crate) fn active_realm_fast(scope: &v8::Isolate) -> Option<Rc<WebidlRealmState>> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.realm_state.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was stored via `Rc::as_ptr(&st)` in `sync_isolate_fast_ptrs`
+            // and `fp.alive && fp.active` guarantees `ACTIVE_WEBIDL_REALM` keeps
+            // its strong count >= 1 on this thread.
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                return Some(Rc::from_raw(ptr));
+            }
+        }
+    }
+    active_realm_fast_cold(scope)
 }
 
 /// Recover [`WebidlRealmState`] from an entered `PinScope` (fast TLS first,
@@ -681,14 +728,18 @@ pub fn enter_reactive_turn_ref(vm: &Vm) -> Option<ReactiveTurnGuard> {
 /// True when the active realm has opted into skipping external CSS subresources.
 #[inline]
 pub(crate) fn is_css_disabled(scope: &v8::PinScope<'_, '_>) -> bool {
-    realm_from_scope(scope).is_some_and(|r| r.disable_css.get())
+    with_active_realm_ref(scope, |r| r.disable_css.get()).unwrap_or_else(|| {
+        realm_from_context(scope.get_current_context()).is_some_and(|r| r.disable_css.get())
+    })
 }
 
 /// True when the active realm is currently executing inside a cross-origin or
 /// opaque-sandboxed child `<iframe>` context.
 #[inline]
 pub(crate) fn is_in_xo_child(scope: &v8::PinScope<'_, '_>) -> bool {
-    realm_from_scope(scope).is_some_and(|r| r.xo_child_depth.get() > 0)
+    with_active_realm_ref(scope, |r| r.xo_child_depth.get() > 0).unwrap_or_else(|| {
+        realm_from_context(scope.get_current_context()).is_some_and(|r| r.xo_child_depth.get() > 0)
+    })
 }
 
 const MAX_XO_CHILD_SCRIPT_IDS: usize = 16_384;
@@ -711,14 +762,24 @@ pub(crate) fn record_xo_child_script_id(scope: &v8::PinScope<'_, '_>, script_id:
 
 #[inline]
 pub(crate) fn has_xo_child_script_ids(scope: &v8::PinScope<'_, '_>) -> bool {
-    realm_from_scope(scope).is_some_and(|r| !r.xo_child_script_ids.borrow().is_empty())
+    with_active_realm_ref(scope, |r| !r.xo_child_script_ids.borrow().is_empty()).unwrap_or_else(
+        || {
+            realm_from_context(scope.get_current_context())
+                .is_some_and(|r| !r.xo_child_script_ids.borrow().is_empty())
+        },
+    )
 }
 
 #[inline]
 pub(crate) fn is_xo_child_script_id(scope: &v8::PinScope<'_, '_>, script_id: i32) -> bool {
     script_id > 0
-        && realm_from_scope(scope)
-            .is_some_and(|r| r.xo_child_script_ids.borrow().contains(&script_id))
+        && with_active_realm_ref(scope, |r| {
+            r.xo_child_script_ids.borrow().contains(&script_id)
+        })
+        .unwrap_or_else(|| {
+            realm_from_context(scope.get_current_context())
+                .is_some_and(|r| r.xo_child_script_ids.borrow().contains(&script_id))
+        })
 }
 
 /// RAII scope guard incrementing `xo_child_depth` while `is_xo` is true so

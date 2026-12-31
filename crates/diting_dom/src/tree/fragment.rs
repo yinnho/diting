@@ -416,8 +416,14 @@ impl DomTree {
                     template_contents: None,
                     ..
                 } => {
-                    let local = name.local.as_str();
-                    if matches!(local, "style" | "script" | "slot" | "html" | "head") {
+                    if matches!(
+                        name.local,
+                        diting_html5ever::local_name!("style")
+                            | diting_html5ever::local_name!("script")
+                            | diting_html5ever::local_name!("slot")
+                            | diting_html5ever::local_name!("html")
+                            | diting_html5ever::local_name!("head")
+                    ) {
                         return false;
                     }
                     (p.first_child, p.child_count)
@@ -826,6 +832,19 @@ impl DomTree {
         }
         let root_dirty =
             super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
+        if top_roots_out.capacity() == 0 && n > 0 {
+            top_roots_out.reserve(n.min(64));
+        }
+        #[inline(always)]
+        fn map_rel_id(ids: &[NodeId], rel: u32) -> Option<NodeId> {
+            let r = rel as usize;
+            if r < ids.len() {
+                // SAFETY: bounds checked directly above (`BATCH_NONE == u32::MAX >= ids.len()`).
+                Some(unsafe { *ids.get_unchecked(r) })
+            } else {
+                None
+            }
+        }
         let ids = ids_out.as_slice();
         {
             let d = &mut *inner;
@@ -843,43 +862,40 @@ impl DomTree {
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                assert!(dirty_bits.len() >= arena_nodes.len());
+                let arena_len = arena_nodes.len();
+                assert!(dirty_bits.len() >= arena_len);
                 for (i, &id) in ids[..take].iter().enumerate() {
                     // SAFETY: `i < take <= n == guard.len`; element `i` has not been moved yet.
                     let spec = unsafe { &*guard.ptr.add(i) };
                     let slot_idx = id.index();
+                    debug_assert!(slot_idx < arena_len);
                     let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
-                        dirty_bits[slot_idx] = root_dirty;
+                        // SAFETY: `slot_idx < arena_len <= dirty_bits.len()` (popped from `free_list`).
+                        unsafe {
+                            *dirty_bits.get_unchecked_mut(slot_idx) = root_dirty;
+                        }
                         Some(target)
                     } else {
-                        ids.get(spec.parent as usize).copied()
+                        map_rel_id(ids, spec.parent)
                     };
                     let (first_child, last_child) = if spec.first_child == BATCH_NONE {
                         (None, None)
                     } else {
                         (
-                            ids.get(spec.first_child as usize).copied(),
-                            ids.get(spec.last_child as usize).copied(),
+                            map_rel_id(ids, spec.first_child),
+                            map_rel_id(ids, spec.last_child),
                         )
                     };
-                    let prev_sibling = if spec.prev_sibling == BATCH_NONE {
-                        None
-                    } else {
-                        ids.get(spec.prev_sibling as usize).copied()
-                    };
-                    let next_sibling = if spec.next_sibling == BATCH_NONE {
-                        None
-                    } else {
-                        ids.get(spec.next_sibling as usize).copied()
-                    };
-                    let slot = &mut arena_nodes[slot_idx];
-                    debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
-                    guard.consumed = i + 1;
-                    // SAFETY: Every slot popped from `free_list` was cleared to `None` before
-                    // pushing (`mutate.rs` / `bulk_free.rs`), and `guard.consumed` already
-                    // accounts for moving `spec.data` out of `guard.ptr.add(i)`.
+                    let prev_sibling = map_rel_id(ids, spec.prev_sibling);
+                    let next_sibling = map_rel_id(ids, spec.next_sibling);
+                    // SAFETY: Every slot popped from `free_list` is `< arena_len` and was
+                    // cleared to `None` before pushing; `guard.consumed` accounts for moving
+                    // `spec.data` out of `guard.ptr.add(i)`.
                     unsafe {
+                        let slot = arena_nodes.get_unchecked_mut(slot_idx);
+                        debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
+                        guard.consumed = i + 1;
                         std::ptr::write(
                             slot,
                             Some(Node {
@@ -896,49 +912,73 @@ impl DomTree {
                 }
             }
             if take < n {
+                struct NodesTailGuard<'a> {
+                    vec: &'a mut Vec<Option<Node>>,
+                    base: usize,
+                    written: usize,
+                }
+                impl Drop for NodesTailGuard<'_> {
+                    fn drop(&mut self) {
+                        // SAFETY: `base + written <= vec.capacity()` and all slots in
+                        // `[base..base + written]` were initialized via `ptr::write`.
+                        unsafe {
+                            self.vec.set_len(self.base + self.written);
+                        }
+                    }
+                }
                 let dirty_bits = d.dirty_bits.as_mut_slice();
+                let start_len = d.nodes.len();
+                let fresh = n - take;
+                assert!(dirty_bits.len() >= start_len + fresh);
+                assert!(d.nodes.capacity() - start_len >= fresh);
+                let mut tail = NodesTailGuard {
+                    vec: &mut d.nodes,
+                    base: start_len,
+                    written: 0,
+                };
                 for (offset, &id) in ids[take..].iter().enumerate() {
                     let i = take + offset;
                     // SAFETY: `i < n == guard.len`; element `i` has not been moved yet.
                     let spec = unsafe { &*guard.ptr.add(i) };
                     let parent = if spec.parent == BATCH_NONE {
                         top_roots_out.push(id);
-                        dirty_bits[id.index()] = root_dirty;
+                        // SAFETY: `id.index() == start_len + offset < dirty_bits.len()`.
+                        unsafe {
+                            *dirty_bits.get_unchecked_mut(id.index()) = root_dirty;
+                        }
                         Some(target)
                     } else {
-                        ids.get(spec.parent as usize).copied()
+                        map_rel_id(ids, spec.parent)
                     };
                     let (first_child, last_child) = if spec.first_child == BATCH_NONE {
                         (None, None)
                     } else {
                         (
-                            ids.get(spec.first_child as usize).copied(),
-                            ids.get(spec.last_child as usize).copied(),
+                            map_rel_id(ids, spec.first_child),
+                            map_rel_id(ids, spec.last_child),
                         )
                     };
-                    let prev_sibling = if spec.prev_sibling == BATCH_NONE {
-                        None
-                    } else {
-                        ids.get(spec.prev_sibling as usize).copied()
-                    };
-                    let next_sibling = if spec.next_sibling == BATCH_NONE {
-                        None
-                    } else {
-                        ids.get(spec.next_sibling as usize).copied()
-                    };
+                    let prev_sibling = map_rel_id(ids, spec.prev_sibling);
+                    let next_sibling = map_rel_id(ids, spec.next_sibling);
                     guard.consumed = i + 1;
-                    // SAFETY: `guard.consumed` accounts for moving `spec.data`; `d.nodes`
-                    // already reserved `fresh` slots in Pass 1.
-                    let data = unsafe { std::ptr::read(&spec.data) };
-                    d.nodes.push(Some(Node {
-                        parent,
-                        first_child,
-                        last_child,
-                        prev_sibling,
-                        next_sibling,
-                        child_count: spec.child_count,
-                        data,
-                    }));
+                    // SAFETY: `tail.vec` has `>= start_len + fresh` capacity; `top_roots_out.push`
+                    // already ran before moving `spec.data`, so no unwind occurs after this read.
+                    unsafe {
+                        let data = std::ptr::read(&spec.data);
+                        tail.vec
+                            .as_mut_ptr()
+                            .add(start_len + offset)
+                            .write(Some(Node {
+                                parent,
+                                first_child,
+                                last_child,
+                                prev_sibling,
+                                next_sibling,
+                                child_count: spec.child_count,
+                                data,
+                            }));
+                    }
+                    tail.written = offset + 1;
                 }
             }
         }

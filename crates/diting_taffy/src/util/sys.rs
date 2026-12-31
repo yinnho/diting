@@ -8,6 +8,39 @@ pub(crate) use self::std::*;
 #[cfg(not(feature = "std"))]
 pub(crate) use self::alloc::*;
 
+/// Inline stack capacity for [`InlineFlexItems`] when `smallvec` (`grid` feature) is enabled
+/// in optimized builds. Debug builds fall back to heap-backed `Vec` to keep recursive layout
+/// stack frames small on deep DOM trees.
+#[cfg(all(feature = "grid", not(debug_assertions)))]
+pub(crate) const INLINE_FLEX_ITEMS_CAP: usize = 4;
+/// Inline stack capacity for [`InlineFlexItems`] without `smallvec` or in debug builds.
+#[cfg(any(not(feature = "grid"), debug_assertions))]
+pub(crate) const INLINE_FLEX_ITEMS_CAP: usize = 0;
+
+/// Stack-inlined vector of flex items avoiding heap allocations for small flex containers.
+#[cfg(all(feature = "grid", not(debug_assertions)))]
+pub(crate) type InlineFlexItems<T> = smallvec::SmallVec<[T; INLINE_FLEX_ITEMS_CAP]>;
+/// Heap-backed fallback when the `grid` (`smallvec`) feature is disabled or in debug builds.
+#[cfg(any(not(feature = "grid"), debug_assertions))]
+pub(crate) type InlineFlexItems<T> = Vec<T>;
+
+/// Inline stack capacity for [`InlineBlockItems`] when `smallvec` (`grid` feature) is enabled
+/// in optimized builds. Debug builds fall back to heap-backed `Vec` so 500-deep nested block
+/// trees stay comfortably within a 2 MiB debug stack while release eliminates heap allocations
+/// on 1-2 child blocks.
+#[cfg(all(feature = "grid", not(debug_assertions)))]
+pub(crate) const INLINE_BLOCK_ITEMS_CAP: usize = 2;
+/// Inline stack capacity for [`InlineBlockItems`] without `smallvec` or in debug builds.
+#[cfg(any(not(feature = "grid"), debug_assertions))]
+pub(crate) const INLINE_BLOCK_ITEMS_CAP: usize = 0;
+
+/// Stack-inlined vector of block items avoiding heap allocations for small block containers.
+#[cfg(all(feature = "grid", not(debug_assertions)))]
+pub(crate) type InlineBlockItems<T> = smallvec::SmallVec<[T; INLINE_BLOCK_ITEMS_CAP]>;
+/// Heap-backed fallback when the `grid` (`smallvec`) feature is disabled or in debug builds.
+#[cfg(any(not(feature = "grid"), debug_assertions))]
+pub(crate) type InlineBlockItems<T> = Vec<T>;
+
 /// For when `std` is enabled
 #[cfg(feature = "std")]
 mod std {

@@ -668,11 +668,23 @@ impl StyleSink for ColdStyleSink<'_> {
     }
 }
 
-/// DFS-order warm sink retaining per-node `(share_id, inherit_face, child_root_fs, attr_rev, flags)`
-/// for zero-rescan diffing against previous `StyleTree` state.
+/// DFS-order warm sink retaining per-node `(cs, share_id, inherit_face,
+/// child_root_fs, attr_rev, flags)` for zero-rescan diffing against previous
+/// `StyleTree` state without per-node `fresh.get(&nid)` hash lookups.
+struct WarmMetaEntry {
+    nid: NodeId,
+    cs: Arc<ComputedStyle>,
+    canon_sid: u32,
+    iface_id: u64,
+    iface_var: bool,
+    cfs_bits: u32,
+    attr_rev: u32,
+    node_flags: u8,
+}
+
 struct WarmMetaSink {
     styles: SharedStyleMap,
-    entries: Vec<(NodeId, u32, u64, bool, u32, u32, u8)>,
+    entries: Vec<WarmMetaEntry>,
     cache_persisted: bool,
 }
 
@@ -723,15 +735,16 @@ impl StyleSink for WarmMetaSink {
         } else {
             (0, false)
         };
-        self.entries.push((
+        self.entries.push(WarmMetaEntry {
             nid,
+            cs: Arc::clone(&cs),
             canon_sid,
             iface_id,
             iface_var,
-            child_root_fs.to_bits(),
+            cfs_bits: child_root_fs.to_bits(),
             attr_rev,
             node_flags,
-        ));
+        });
         self.styles.insert(nid, cs);
     }
 
@@ -1066,6 +1079,8 @@ impl StyleTree {
             let fresh = sink.styles;
             let entries = sink.entries;
             let view = tree.read_view();
+            let prev_had_cq = self.tree_has_counters_or_quotes;
+            let mut matched_old = 0usize;
             let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> =
                 FxHashMap::with_capacity_and_hasher(128, Default::default());
             if !had_previous {
@@ -1074,16 +1089,28 @@ impl StyleTree {
                 self.meta.reserve(n);
                 self.dirty_layout_nodes.reserve(n);
                 self.dirty_paint_nodes.reserve(n);
-                for (nid, raw_sid, iface_id, iface_var, cfs_bits, live_attr_rev, nflags) in entries
+                for WarmMetaEntry {
+                    nid,
+                    cs: entry_cs,
+                    canon_sid: raw_sid,
+                    iface_id,
+                    iface_var,
+                    cfs_bits,
+                    attr_rev: live_attr_rev,
+                    node_flags: nflags,
+                } in entries
                 {
-                    let Some(new_cs) = fresh.get(&nid) else {
-                        continue;
-                    };
-                    let canon_sid = if transitioned_nids.contains(&nid) {
-                        0
+                    let is_trans =
+                        !transitioned_nids.is_empty() && transitioned_nids.contains(&nid);
+                    let new_cs = if is_trans {
+                        let Some(s) = fresh.get(&nid) else {
+                            continue;
+                        };
+                        s
                     } else {
-                        raw_sid
+                        &entry_cs
                     };
+                    let canon_sid = if is_trans { 0 } else { raw_sid };
                     if new_cs.animation.is_some() {
                         has_anim = true;
                         self.animated_nodes.insert(nid);
@@ -1141,17 +1168,28 @@ impl StyleTree {
                 let mut style_eq_cache: FxHashMap<(usize, usize), bool> =
                     FxHashMap::with_capacity_and_hasher(128, Default::default());
                 diting_css::with_custom_props_eq_memo(|| {
-                    for (nid, raw_sid, iface_id, iface_var, cfs_bits, live_attr_rev, nflags) in
-                        entries
+                    for WarmMetaEntry {
+                        nid,
+                        cs: entry_cs,
+                        canon_sid: raw_sid,
+                        iface_id,
+                        iface_var,
+                        cfs_bits,
+                        attr_rev: live_attr_rev,
+                        node_flags: nflags,
+                    } in entries
                     {
-                        let Some(new_cs) = fresh.get(&nid) else {
-                            continue;
-                        };
-                        let canon_sid = if transitioned_nids.contains(&nid) {
-                            0
+                        let is_trans =
+                            !transitioned_nids.is_empty() && transitioned_nids.contains(&nid);
+                        let new_cs = if is_trans {
+                            let Some(s) = fresh.get(&nid) else {
+                                continue;
+                            };
+                            s
                         } else {
-                            raw_sid
+                            &entry_cs
                         };
+                        let canon_sid = if is_trans { 0 } else { raw_sid };
                         if new_cs.animation.is_some() {
                             has_anim = true;
                             self.animated_nodes.insert(nid);
@@ -1169,7 +1207,12 @@ impl StyleTree {
                             && Arc::ptr_eq(old_cs, new_cs)
                             && let Some(old_meta) = self.meta.get_mut(&nid)
                         {
-                            if !tree_has_counters_or_quotes && style_uses_counters_or_quotes(new_cs)
+                            if old_meta.last_seen != run_gen {
+                                matched_old += 1;
+                            }
+                            if prev_had_cq
+                                && !tree_has_counters_or_quotes
+                                && style_uses_counters_or_quotes(new_cs)
                             {
                                 tree_has_counters_or_quotes = true;
                             }
@@ -1183,7 +1226,7 @@ impl StyleTree {
                                     old_meta.nid_raw = nid.raw();
                                     self.slot_to_node.insert(nid.index() as u32, nid);
                                 }
-                            } else if (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                            } else if (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                                 && view.get(nid).is_some_and(is_checkable_input_node)
                             {
                                 self.pure_live_check_nodes.push(nid);
@@ -1227,10 +1270,13 @@ impl StyleTree {
                         if let (Some(old_cs), Some(old_meta)) =
                             (self.styles.get(&nid), self.meta.get_mut(&nid))
                         {
+                            if old_meta.last_seen != run_gen {
+                                matched_old += 1;
+                            }
                             let same_nid = old_meta.nid_raw == nid.raw();
                             if old_meta.layout_hash != new_layout_hash
                                 || (old_meta.attr_rev != live_attr_rev
-                                    && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                    && (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                                     && view.get(nid).is_some_and(is_checkable_input_node))
                             {
                                 self.dirty_layout_nodes.push(nid);
@@ -1252,13 +1298,13 @@ impl StyleTree {
                                     }
                                     self.dirty_paint_nodes.push(nid);
                                 } else if old_meta.attr_rev == live_attr_rev
-                                    && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                    && (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                                     && view.get(nid).is_some_and(is_checkable_input_node)
                                 {
                                     self.pure_live_check_nodes.push(nid);
                                 }
                             } else if old_meta.attr_rev == live_attr_rev
-                                && (tree.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
+                                && (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                                 && view.get(nid).is_some_and(is_checkable_input_node)
                             {
                                 self.pure_live_check_nodes.push(nid);
@@ -1309,7 +1355,7 @@ impl StyleTree {
                 });
             }
             drop(view);
-            if had_previous {
+            if had_previous && matched_old < self.styles.len() {
                 for &old_nid in self.styles.keys() {
                     if !fresh.contains_key(&old_nid) {
                         self.removed_nodes.push(old_nid);

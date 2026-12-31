@@ -6,6 +6,7 @@
 //! inheritance into an O(1) refcount bump and per-element overrides into a
 //! tiny local overlay map instead of cloning the full ancestor map.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hasher as _;
@@ -63,21 +64,36 @@ fn value_has_revert_ci(s: &str) -> bool {
     if bytes.len() < 6 {
         return false;
     }
+    const REVE_LOWER: u32 = u32::from_le_bytes(*b"reve");
     let last = bytes.len() - 6;
     let mut i = 0usize;
     while i <= last {
-        if (bytes[i] | 0x20) == b'r'
-            && (bytes[i + 1] | 0x20) == b'e'
-            && (bytes[i + 2] | 0x20) == b'v'
-            && (bytes[i + 3] | 0x20) == b'e'
-            && (bytes[i + 4] | 0x20) == b'r'
-            && (bytes[i + 5] | 0x20) == b't'
-        {
-            return true;
+        // Check trailing `'t'` first to reject common `'r'` prefixes (`rgb(`, `rem`, `red`, `row`) early.
+        if (bytes[i + 5] | 0x20) == b't' && (bytes[i + 4] | 0x20) == b'r' {
+            let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            if (w | 0x2020_2020) == REVE_LOWER {
+                return true;
+            }
         }
         i += 1;
     }
     false
+}
+
+#[inline(always)]
+fn fx_hash_key(name: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(name.as_bytes());
+    h.finish()
+}
+
+#[inline(always)]
+fn bloom_bit_from_key_hash(key_hash: u64) -> u64 {
+    let mut x = key_hash;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    1u64 << (x & 63)
 }
 
 /// Fast 64-bit single-bit Bloom hash for a CSS custom property name (`--*`).
@@ -85,24 +101,17 @@ fn value_has_revert_ci(s: &str) -> bool {
 /// Blink-CL-9025431 independent inherited custom-property tracking.
 #[inline(always)]
 pub fn custom_prop_bloom_bit(name: &str) -> u64 {
-    let mut h = FxHasher::default();
-    h.write(name.as_bytes());
-    let mut x = h.finish();
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    1u64 << (x & 63)
+    bloom_bit_from_key_hash(fx_hash_key(name))
 }
 
 /// Deterministic order-independent SplitMix64-mixed hash for one `(name, value)`
-/// custom-property entry so `CustomScope` maintains O(1) `(len, sum, xor)`
-/// content digests across overlay chains without iterating inherited maps.
+/// custom-property entry reusing the precomputed key hash so `CustomScope`
+/// computes Bloom bit and `(len, sum, xor)` content digests with ONE key hash.
 #[inline]
-fn entry_digest_hash(key: &str, val: &str) -> u64 {
+fn entry_digest_hash_prehashed(key_hash: u64, key_len: usize, val: &str) -> u64 {
     let mut fh = FxHasher::default();
-    fh.write_usize(key.len());
-    fh.write(key.as_bytes());
-    fh.write_u8(0xff);
+    fh.write_u64(key_hash);
+    fh.write_usize(key_len);
     fh.write_usize(val.len());
     fh.write(val.as_bytes());
     let mut h = fh.finish();
@@ -111,6 +120,33 @@ fn entry_digest_hash(key: &str, val: &str) -> u64 {
     h ^= h >> 27;
     h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^ (h >> 31)
+}
+
+#[inline]
+fn apply_digest_delta_prehashed(
+    len: &mut usize,
+    sum: &mut u64,
+    xor: &mut u64,
+    key_hash: u64,
+    key_len: usize,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+) {
+    if old_val == new_val {
+        return;
+    }
+    if let Some(ov) = old_val {
+        let e = entry_digest_hash_prehashed(key_hash, key_len, ov);
+        *len = len.saturating_sub(1);
+        *sum = sum.wrapping_sub(e);
+        *xor ^= e.rotate_left(17);
+    }
+    if let Some(nv) = new_val {
+        let e = entry_digest_hash_prehashed(key_hash, key_len, nv);
+        *len += 1;
+        *sum = sum.wrapping_add(e);
+        *xor ^= e.rotate_left(17);
+    }
 }
 
 #[inline]
@@ -125,18 +161,7 @@ fn apply_digest_delta(
     if old_val == new_val {
         return;
     }
-    if let Some(ov) = old_val {
-        let e = entry_digest_hash(key, ov);
-        *len = len.saturating_sub(1);
-        *sum = sum.wrapping_sub(e);
-        *xor ^= e.rotate_left(17);
-    }
-    if let Some(nv) = new_val {
-        let e = entry_digest_hash(key, nv);
-        *len += 1;
-        *sum = sum.wrapping_add(e);
-        *xor ^= e.rotate_left(17);
-    }
+    apply_digest_delta_prehashed(len, sum, xor, fx_hash_key(key), key.len(), old_val, new_val);
 }
 
 #[derive(Debug)]
@@ -488,13 +513,17 @@ impl CustomProps {
                     let Some(val) = v.as_deref() else {
                         return false;
                     };
-                    may_contain_revert |= value_has_revert_ci(val);
-                    local_key_mask |= custom_prop_bloom_bit(k);
-                    apply_digest_delta(
+                    if !may_contain_revert && value_has_revert_ci(val) {
+                        may_contain_revert = true;
+                    }
+                    let kh = fx_hash_key(k);
+                    local_key_mask |= bloom_bit_from_key_hash(kh);
+                    apply_digest_delta_prehashed(
                         &mut effective_len,
                         &mut hash_sum,
                         &mut hash_xor,
-                        k,
+                        kh,
+                        k.len(),
                         None,
                         Some(val),
                     );
@@ -531,21 +560,26 @@ impl CustomProps {
                 let mut local_key_mask = 0u64;
                 let mut may_contain_revert = parent_arc.may_contain_revert;
                 local.retain(|k, v| {
-                    let bit = custom_prop_bloom_bit(k);
+                    let kh = fx_hash_key(k);
+                    let bit = bloom_bit_from_key_hash(kh);
                     let old_val = Self::scope_get_with_bit(parent_arc, k, bit);
                     let new_val = v.as_deref();
                     if old_val == new_val {
                         return false;
                     }
                     local_key_mask |= bit;
-                    if let Some(nv) = new_val {
-                        may_contain_revert |= value_has_revert_ci(nv);
+                    if !may_contain_revert
+                        && let Some(nv) = new_val
+                        && value_has_revert_ci(nv)
+                    {
+                        may_contain_revert = true;
                     }
-                    apply_digest_delta(
+                    apply_digest_delta_prehashed(
                         &mut effective_len,
                         &mut hash_sum,
                         &mut hash_xor,
-                        k,
+                        kh,
+                        k.len(),
                         old_val,
                         new_val,
                     );
@@ -569,13 +603,14 @@ impl CustomProps {
         }
     }
 
-    /// Build a child scope from `(key, new_value)` pairs produced by
-    /// `resolve_custom_properties_layered`, performing at most ONE parent
-    /// chain lookup per key (zero redundant `get` + `retain` passes).
-    pub(crate) fn with_resolved_entries(
+    /// Build a child scope from borrowed-key `(key, new_value)` pairs produced
+    /// by `resolve_custom_properties_layered`, performing at most ONE parent
+    /// chain lookup and ONE key hash per entry — and allocating zero `String`s
+    /// for keys or values that already match the inherited scope.
+    pub(crate) fn with_resolved_entries_cow<'a>(
         &self,
         cap_hint: usize,
-        entries: impl Iterator<Item = (String, Option<String>)>,
+        entries: impl Iterator<Item = (&'a str, Option<Cow<'a, str>>)>,
     ) -> Self {
         match self.0.as_ref() {
             None => {
@@ -592,17 +627,22 @@ impl CustomProps {
                     if local.is_empty() {
                         local.reserve(cap_hint);
                     }
-                    may_contain_revert |= value_has_revert_ci(&val);
-                    local_key_mask |= custom_prop_bloom_bit(&k);
-                    apply_digest_delta(
+                    let val_str = val.as_ref();
+                    if !may_contain_revert && value_has_revert_ci(val_str) {
+                        may_contain_revert = true;
+                    }
+                    let kh = fx_hash_key(k);
+                    local_key_mask |= bloom_bit_from_key_hash(kh);
+                    apply_digest_delta_prehashed(
                         &mut effective_len,
                         &mut hash_sum,
                         &mut hash_xor,
-                        &k,
+                        kh,
+                        k.len(),
                         None,
-                        Some(&val),
+                        Some(val_str),
                     );
-                    local.insert(k, Some(val));
+                    local.insert(k.to_string(), Some(val.into_owned()));
                 }
                 if local.is_empty() {
                     return Self(None);
@@ -628,30 +668,35 @@ impl CustomProps {
                 let mut local_key_mask = 0u64;
                 let mut may_contain_revert = parent_arc.may_contain_revert;
                 for (k, v) in entries {
-                    let bit = custom_prop_bloom_bit(&k);
-                    let old_val = Self::scope_get_with_bit(parent_arc, &k, bit);
+                    let kh = fx_hash_key(k);
+                    let bit = bloom_bit_from_key_hash(kh);
+                    let old_val = Self::scope_get_with_bit(parent_arc, k, bit);
                     let new_val = v.as_deref();
                     if old_val == new_val {
                         continue;
                     }
                     if local.is_empty() {
-                        local.reserve(cap_hint.min(16));
+                        local.reserve(cap_hint.min(64));
                     }
                     if !will_flatten {
                         local_key_mask |= bit;
-                        if let Some(nv) = new_val {
-                            may_contain_revert |= value_has_revert_ci(nv);
+                        if !may_contain_revert
+                            && let Some(nv) = new_val
+                            && value_has_revert_ci(nv)
+                        {
+                            may_contain_revert = true;
                         }
-                        apply_digest_delta(
+                        apply_digest_delta_prehashed(
                             &mut effective_len,
                             &mut hash_sum,
                             &mut hash_xor,
-                            &k,
+                            kh,
+                            k.len(),
                             old_val,
                             new_val,
                         );
                     }
-                    local.insert(k, v);
+                    local.insert(k.to_string(), v.map(Cow::into_owned));
                 }
                 if local.is_empty() {
                     return self.clone();

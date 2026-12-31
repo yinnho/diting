@@ -131,6 +131,18 @@ fn try_prefix_header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
         }
     }
+    if (bytes.starts_with(b"PHN2Zy")
+        || bytes.starts_with(b"PD94bW")
+        || bytes.starts_with(b"PCFET0"))
+        && bytes.len() > 2732
+    {
+        let mut head = [0u8; 2049];
+        if let Ok(n) = BASE64.decode_slice(&bytes[..2732], &mut head)
+            && let Some(dims) = image_header_dimensions(&head[..n])
+        {
+            return Some(dims);
+        }
+    }
     None
 }
 

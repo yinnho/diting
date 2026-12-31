@@ -20,8 +20,8 @@ use diting_taffy::style::{
 };
 
 use crate::flow_tree::FlowTree as TaffyTree;
-use crate::text::FontBook;
-use crate::text_run::{TextLeaf, leaf_descent, measure_text_leaf, run_tokens, shift_pad};
+use crate::text::{self, FontBook};
+use crate::text_run::{TextLeaf, leaf_descent, shift_pad};
 
 /// Map a CSS `Length` into taffy `LengthPercentage` (unset/keywords → `0`).
 pub(crate) fn lp_zero(v: Option<diting_css::Length>) -> LengthPercentage {
@@ -750,20 +750,33 @@ pub(crate) fn measure_leaf_unfloated(
             line_clamp,
             ..
         }) => {
-            let pad = shift_pad(*baseline_shift, leaf_descent(fonts, *font_size, *bold));
-            let shaped = run_tokens(
-                text,
-                *font_size,
-                *bold,
-                fonts,
-                *mono,
-                *word_spacing,
-                *ws,
-                tokens,
-                *small_caps,
-                *han,
-            );
-            measure_text_leaf(&shaped, *line_height, pad, &inputs, *ws, *line_clamp)
+            let pad = if *baseline_shift == 0.0 {
+                0.0
+            } else {
+                let descent = if *baseline_shift > 0.0 {
+                    leaf_descent(fonts, *font_size, *bold)
+                } else {
+                    0.0
+                };
+                shift_pad(*baseline_shift, descent)
+            };
+            if tokens.borrow().is_none() {
+                let built = text::cached_shaped_run(
+                    text,
+                    *font_size,
+                    *bold,
+                    fonts,
+                    *mono,
+                    *word_spacing,
+                    *ws,
+                    *small_caps,
+                    *han,
+                );
+                *tokens.borrow_mut() = Some(built);
+            }
+            let guard = tokens.borrow();
+            let shaped = guard.as_deref().expect("populated above");
+            text::measure_text_leaf_shaped(shaped, *line_height, pad, &inputs, *ws, *line_clamp)
         }
         Some(TextLeaf::Word { .. })
         | Some(TextLeaf::Replaced { .. })

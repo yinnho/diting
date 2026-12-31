@@ -18,13 +18,17 @@ pub(super) use fast::{
 };
 pub(crate) use fast::{same_iframe_realm_no_cross_doc, try_fast_single_append_node};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ACTIVE_SCRIPT_TT_REWRITE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static IN_SCRIPT_TT_REWRITE: Cell<bool> = const { Cell::new(false) };
 }
 
+#[inline(always)]
 pub(crate) fn is_in_script_tt_rewrite() -> bool {
-    IN_SCRIPT_TT_REWRITE.with(Cell::get)
+    ACTIVE_SCRIPT_TT_REWRITE.load(Ordering::Relaxed) != 0 && IN_SCRIPT_TT_REWRITE.with(Cell::get)
 }
 
 struct ScriptTtRewriteGuard(bool);
@@ -32,10 +36,12 @@ struct ScriptTtRewriteGuard(bool);
 impl Drop for ScriptTtRewriteGuard {
     fn drop(&mut self) {
         IN_SCRIPT_TT_REWRITE.with(|c| c.set(self.0));
+        ACTIVE_SCRIPT_TT_REWRITE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
+    ACTIVE_SCRIPT_TT_REWRITE.fetch_add(1, Ordering::Relaxed);
     let prev = IN_SCRIPT_TT_REWRITE.with(|c| c.replace(true));
     let _guard = ScriptTtRewriteGuard(prev);
     f()

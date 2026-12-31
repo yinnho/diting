@@ -25,7 +25,7 @@ use rustc_hash::FxHasher;
 
 use super::super::super::rule_compile::CompiledRule;
 use super::super::super::{DitingSelector, PseudoClass};
-use super::probe_scratch::{record_dense_hit, record_dense_pseudo_hit};
+use super::probe_scratch::{record_dense_hit_known_touched, record_dense_pseudo_hit_known_touched};
 use crate::tree::{Attribute, DomTreeInner, Node, NodeData, NodeId};
 
 #[inline(always)]
@@ -53,6 +53,7 @@ const FLAG_IN_SHADOW_OUTER: u8 = 1 << 1;
 const FLAG_FIRST_ELEM: u8 = 1 << 2;
 const FLAG_LAST_ELEM: u8 = 1 << 3;
 const FLAG_IS_EMPTY: u8 = 1 << 4;
+const FLAG_SAMPLE_HAS_STYLE: u8 = 1 << 5;
 
 const COUSIN_SCOPE_TAG: u64 = 1u64 << 63;
 const TABLE_SIZE: usize = 1024;
@@ -272,13 +273,6 @@ struct ShareSlot {
     after_len: u16,
 }
 
-pub(super) struct ShareHit {
-    pub(super) own_equiv_id: u32,
-    pub(super) plain_range: (usize, usize),
-    pub(super) before_range: (usize, usize),
-    pub(super) after_range: (usize, usize),
-}
-
 /// Thread-local reusable pre-matching sibling & cousin sharing table with O(1)
 /// epoch reset per `probe_elements_into_view_recording` invocation.
 pub(super) struct SiblingShareCache {
@@ -385,9 +379,9 @@ impl SiblingShareCache {
 
     /// Look up a cached sibling/cousin exemplar for `(name, attrs, base_flags)`
     /// BEFORE `probe_element_with_attrs`. Tries `cousin_scope` (when available)
-    /// then `sib_scope`.
+    /// then `sib_scope`, returning the matching table slot index.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lookup(
+    fn lookup_slot(
         &self,
         inner: &DomTreeInner,
         node: &Node,
@@ -395,23 +389,25 @@ impl SiblingShareCache {
         attrs: &[Attribute],
         base_flags: u8,
         ignore_style: bool,
+        elem_has_style: bool,
         sib_scope: u64,
         cousin_scope: Option<u64>,
         elem_hash: u64,
-    ) -> Option<ShareHit> {
+    ) -> Option<usize> {
         if let Some(cs) = cousin_scope
-            && let Some(hit) = self.probe_scope(
+            && let Some(pos) = self.probe_scope(
                 inner,
                 node,
                 name,
                 attrs,
                 base_flags,
                 ignore_style,
+                elem_has_style,
                 cs,
                 mix_scope_hash(cs, elem_hash),
             )
         {
-            return Some(hit);
+            return Some(pos);
         }
         self.probe_scope(
             inner,
@@ -420,6 +416,7 @@ impl SiblingShareCache {
             attrs,
             base_flags,
             ignore_style,
+            elem_has_style,
             sib_scope,
             mix_scope_hash(sib_scope, elem_hash),
         )
@@ -434,16 +431,19 @@ impl SiblingShareCache {
         attrs: &[Attribute],
         base_flags: u8,
         ignore_style: bool,
+        elem_has_style: bool,
         scope_key: u64,
         full_hash: u64,
-    ) -> Option<ShareHit> {
+    ) -> Option<usize> {
         let ep = self.epoch;
         let base_idx = (full_hash as usize) & TABLE_MASK;
+        let nodes = inner.nodes.as_slice();
         // Lazily computed only if a matching entry actually requires pos/empty checks.
         let mut computed_mask = 0u8;
         let mut computed_bits = 0u8;
         for step in 0..PROBE_WINDOW {
-            let slot = &self.table[(base_idx + step) & TABLE_MASK];
+            let pos = (base_idx + step) & TABLE_MASK;
+            let slot = &self.table[pos];
             if slot.epoch != ep {
                 return None;
             }
@@ -453,7 +453,7 @@ impl SiblingShareCache {
             if (slot.flags & (FLAG_IS_ROOT | FLAG_IN_SHADOW_OUTER)) != base_flags {
                 continue;
             }
-            let Some(Some(sample_node)) = inner.nodes.get(slot.sample_idx as usize) else {
+            let Some(Some(sample_node)) = nodes.get(slot.sample_idx as usize) else {
                 continue;
             };
             let NodeData::Element {
@@ -467,7 +467,9 @@ impl SiblingShareCache {
             if s_name.local != name.local || s_name.ns != name.ns {
                 continue;
             }
-            if !attrs_equal(attrs, s_attrs, ignore_style) {
+            let skip_style =
+                ignore_style && (elem_has_style || (slot.flags & FLAG_SAMPLE_HAS_STYLE) != 0);
+            if !attrs_equal(attrs, s_attrs, skip_style) {
                 continue;
             }
             let need = slot.check_mask;
@@ -489,21 +491,7 @@ impl SiblingShareCache {
                     continue;
                 }
             }
-            return Some(ShareHit {
-                own_equiv_id: slot.own_equiv_id,
-                plain_range: (
-                    slot.plain_start as usize,
-                    slot.plain_start as usize + slot.plain_len as usize,
-                ),
-                before_range: (
-                    slot.before_start as usize,
-                    slot.before_start as usize + slot.before_len as usize,
-                ),
-                after_range: (
-                    slot.after_start as usize,
-                    slot.after_start as usize + slot.after_len as usize,
-                ),
-            });
+            return Some(pos);
         }
         None
     }
@@ -517,6 +505,7 @@ impl SiblingShareCache {
         node: &Node,
         node_idx: usize,
         base_flags: u8,
+        has_style: bool,
         entry_haz: u8,
         scope_key: u64,
         elem_hash: u64,
@@ -530,7 +519,7 @@ impl SiblingShareCache {
             return;
         }
         let mut check_mask = 0u8;
-        let mut flags = base_flags;
+        let mut flags = base_flags | if has_style { FLAG_SAMPLE_HAS_STYLE } else { 0 };
         if (entry_haz & HAZ_FIRST_CHILD) != 0 {
             check_mask |= FLAG_FIRST_ELEM;
             if is_first_elem_child(inner, node) {
@@ -620,47 +609,59 @@ fn mix_scope_hash(scope_key: u64, elem_hash: u64) -> u64 {
 }
 
 /// Fast hash of an element's `(tag, ns, attrs)` ignoring `style` when
-/// `ignore_style` is true. Returns `None` when the element carries more than
-/// [`MAX_SHAREABLE_ATTRS`] attributes (skipping sharing for giant attr lists).
+/// `ignore_style` is true. Returns `Some((hash, saw_ignored_style))` or `None`
+/// when the element carries more than [`MAX_SHAREABLE_ATTRS`] attributes.
 #[inline]
 pub(super) fn hash_element_signature(
     name: &QualName,
     attrs: &[Attribute],
     base_flags: u8,
     ignore_style: bool,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     if attrs.len() > MAX_SHAREABLE_ATTRS {
         return None;
     }
     let mut h = FxHasher::default();
-    h.write_u32(name.local.precomputed_hash());
-    h.write_u32(name.ns.precomputed_hash());
+    h.write_u64(
+        ((name.local.precomputed_hash() as u64) << 32) | (name.ns.precomputed_hash() as u64),
+    );
     h.write_u8(base_flags);
+    if attrs.is_empty() {
+        h.write_u32(0);
+        return Some((h.finish(), false));
+    }
     let mut kept = 0u32;
+    let mut saw_style = false;
     for a in attrs {
-        if ignore_style && a.name.ns.is_empty() && a.name.local == local_name!("style") {
+        if ignore_style && a.name.local == local_name!("style") && a.name.ns.is_empty() {
+            saw_style = true;
             continue;
         }
         kept += 1;
-        h.write_u32(a.name.local.precomputed_hash());
-        h.write_u32(a.name.ns.precomputed_hash());
+        h.write_u64(
+            ((a.name.local.precomputed_hash() as u64) << 32)
+                | (a.name.ns.precomputed_hash() as u64),
+        );
         h.write_usize(a.value.len());
         h.write(a.value.as_bytes());
     }
     h.write_u32(kept);
-    Some(h.finish())
+    Some((h.finish(), saw_style))
 }
 
-#[inline]
+#[inline(always)]
 fn is_ignored_style_attr(a: &Attribute) -> bool {
-    a.name.ns.is_empty() && a.name.local == local_name!("style")
+    a.name.local == local_name!("style") && a.name.ns.is_empty()
 }
 
 #[inline]
-fn attrs_equal(a: &[Attribute], b: &[Attribute], ignore_style: bool) -> bool {
-    if !ignore_style {
+fn attrs_equal(a: &[Attribute], b: &[Attribute], skip_style: bool) -> bool {
+    if !skip_style {
         if a.len() != b.len() {
             return false;
+        }
+        if a.is_empty() {
+            return true;
         }
         return a.iter().zip(b.iter()).all(|(x, y)| {
             x.name.local == y.name.local && x.name.ns == y.name.ns && x.value == y.value
@@ -737,24 +738,22 @@ fn is_css_empty(inner: &DomTreeInner, node: &Node) -> bool {
 
 /// True iff this element has no live per-node override state outside `attrs`
 /// and is not a shadow host.
-#[inline]
+#[inline(always)]
 pub(super) fn elem_eligible_for_share(
     inner: &DomTreeInner,
     desc_id: NodeId,
     node: &Node,
-    focused_node: Option<NodeId>,
-    hovered_node: Option<NodeId>,
-    active_node: Option<NodeId>,
-    active_control: Option<NodeId>,
+    live: LivePointers,
 ) -> bool {
-    if focused_node == Some(desc_id)
-        || hovered_node == Some(desc_id)
-        || active_node == Some(desc_id)
-        || active_control == Some(desc_id)
+    if live.any_live
+        && (live.focused == Some(desc_id)
+            || live.hovered == Some(desc_id)
+            || live.active == Some(desc_id)
+            || live.active_control == Some(desc_id))
     {
         return false;
     }
-    if !inner.shadow_roots_by_host.is_empty() && inner.shadow_roots_by_host.contains_key(&desc_id) {
+    if live.has_shadow_hosts && inner.shadow_roots_by_host.contains_key(&desc_id) {
         return false;
     }
     if let NodeData::Element {
@@ -780,6 +779,7 @@ pub(super) struct PendingShare {
     pub(super) cousin_scope: Option<u64>,
     pub(super) elem_hash: u64,
     pub(super) base_flags: u8,
+    pub(super) has_style: bool,
 }
 
 /// Live interaction pointers snapshotted once per probe pass.
@@ -789,6 +789,8 @@ pub(super) struct LivePointers {
     pub(super) hovered: Option<NodeId>,
     pub(super) active: Option<NodeId>,
     pub(super) active_control: Option<NodeId>,
+    pub(super) any_live: bool,
+    pub(super) has_shadow_hosts: bool,
 }
 
 /// Result of attempting pre-matching sibling/cousin sharing for one element.
@@ -820,24 +822,16 @@ impl SiblingShareCache {
         live: LivePointers,
         hits_by_rule: &mut [Vec<(usize, u32)>],
         hits_unsorted: &mut [bool],
-        touched_hits: &mut Vec<usize>,
         pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
         pseudo_unsorted: &mut [[bool; 2]],
-        touched_pseudo: &mut Vec<usize>,
     ) -> PreMatchShareOutcome {
-        if !elem_eligible_for_share(
-            inner,
-            desc_id,
-            node,
-            live.focused,
-            live.hovered,
-            live.active,
-            live.active_control,
-        ) {
+        if !elem_eligible_for_share(inner, desc_id, node, live) {
             return PreMatchShareOutcome::Ineligible;
         }
         let base_flags = base_share_flags(is_root, in_shadow_from_outer_doc);
-        let Some(elem_hash) = hash_element_signature(name, attrs, base_flags, ignore_style) else {
+        let Some((elem_hash, has_style)) =
+            hash_element_signature(name, attrs, base_flags, ignore_style)
+        else {
             return PreMatchShareOutcome::Ineligible;
         };
         let sib_scope = sibling_scope_key(node.parent);
@@ -846,50 +840,66 @@ impl SiblingShareCache {
         } else {
             None
         };
-        if let Some(hit) = self.lookup(
+        if let Some(slot_pos) = self.lookup_slot(
             inner,
             node,
             name,
             attrs,
             base_flags,
             ignore_style,
+            has_style,
             sib_scope,
             cousin_scope,
             elem_hash,
         ) {
+            let slot = self.table[slot_pos];
             let idx = desc_id.index();
-            self.set_node_equiv(idx, hit.own_equiv_id);
-            for &(ri, spec) in &self.plain_arena[hit.plain_range.0..hit.plain_range.1] {
-                record_dense_hit(
-                    hits_by_rule,
-                    hits_unsorted,
-                    touched_hits,
-                    ri as usize,
-                    idx,
-                    spec,
-                );
+            // Leaf elements can never be any descendant's `parent_elem`; skipping
+            // them avoids wasted writes and prevents evicting real parents from
+            // the fixed 2048-slot L1 `node_equiv` table.
+            if node.first_child.is_some() {
+                self.set_node_equiv(idx, slot.own_equiv_id);
             }
-            for &(ri, spec) in &self.before_arena[hit.before_range.0..hit.before_range.1] {
-                record_dense_pseudo_hit(
-                    pseudo_by_rule,
-                    pseudo_unsorted,
-                    touched_pseudo,
-                    ri as usize,
-                    0,
-                    idx,
-                    spec,
-                );
+            let p_len = slot.plain_len as usize;
+            if p_len != 0 {
+                let p_start = slot.plain_start as usize;
+                for &(ri, spec) in &self.plain_arena[p_start..p_start + p_len] {
+                    record_dense_hit_known_touched(
+                        hits_by_rule,
+                        hits_unsorted,
+                        ri as usize,
+                        idx,
+                        spec,
+                    );
+                }
             }
-            for &(ri, spec) in &self.after_arena[hit.after_range.0..hit.after_range.1] {
-                record_dense_pseudo_hit(
-                    pseudo_by_rule,
-                    pseudo_unsorted,
-                    touched_pseudo,
-                    ri as usize,
-                    1,
-                    idx,
-                    spec,
-                );
+            let b_len = slot.before_len as usize;
+            if b_len != 0 {
+                let b_start = slot.before_start as usize;
+                for &(ri, spec) in &self.before_arena[b_start..b_start + b_len] {
+                    record_dense_pseudo_hit_known_touched(
+                        pseudo_by_rule,
+                        pseudo_unsorted,
+                        ri as usize,
+                        0,
+                        idx,
+                        spec,
+                    );
+                }
+            }
+            let a_len = slot.after_len as usize;
+            if a_len != 0 {
+                let a_start = slot.after_start as usize;
+                for &(ri, spec) in &self.after_arena[a_start..a_start + a_len] {
+                    record_dense_pseudo_hit_known_touched(
+                        pseudo_by_rule,
+                        pseudo_unsorted,
+                        ri as usize,
+                        1,
+                        idx,
+                        spec,
+                    );
+                }
             }
             return PreMatchShareOutcome::Hit;
         }
@@ -898,6 +908,7 @@ impl SiblingShareCache {
             cousin_scope,
             elem_hash,
             base_flags,
+            has_style,
         })
     }
 
@@ -915,7 +926,9 @@ impl SiblingShareCache {
     ) {
         let own_equiv = if cousin_allowed && !in_shadow_from_outer_doc {
             let id = self.alloc_equiv_id();
-            self.set_node_equiv(node_idx, id);
+            if node.first_child.is_some() {
+                self.set_node_equiv(node_idx, id);
+            }
             id
         } else {
             0
@@ -930,6 +943,7 @@ impl SiblingShareCache {
             node,
             node_idx,
             pending.base_flags,
+            pending.has_style,
             entry_haz,
             store_scope,
             pending.elem_hash,

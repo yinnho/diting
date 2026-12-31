@@ -65,9 +65,34 @@ impl FreeSlotBitmap {
         debug_assert!(w < self.words.len());
         debug_assert_eq!(self.words[w] & bit, 0);
         self.words[w] |= bit;
-        if w < *min_word {
-            *min_word = w;
-        }
+        *min_word = (*min_word).min(w);
+    }
+
+    /// Unchecked variant of [`Self::push_reserved_unique`] for hot bulk-free
+    /// loops that already asserted `(slot_cap - 1) >> 6 < self.words_len()`.
+    ///
+    /// # Safety
+    /// `(slot as usize) >> 6` MUST be `< self.words.len()`.
+    #[inline(always)]
+    pub(crate) unsafe fn push_reserved_unique_unchecked(
+        &mut self,
+        slot: u32,
+        min_word: &mut usize,
+    ) {
+        let s = slot as usize;
+        let w = s >> 6;
+        let bit = 1u64 << (s & 63);
+        debug_assert!(w < self.words.len());
+        // SAFETY: caller proved `w < self.words.len()`.
+        let word = unsafe { self.words.get_unchecked_mut(w) };
+        debug_assert_eq!(*word & bit, 0);
+        *word |= bit;
+        *min_word = (*min_word).min(w);
+    }
+
+    #[inline(always)]
+    pub(crate) fn words_len(&self) -> usize {
+        self.words.len()
     }
 
     /// Commit `added` slots recorded via [`Self::push_reserved_unique`].

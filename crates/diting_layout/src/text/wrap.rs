@@ -373,184 +373,17 @@ pub fn tokens_of(
     small_caps: bool,
     han: Option<super::HanSlot>,
 ) -> Vec<Token> {
-    // Fast path for normal/nowrap runs without small-caps: streams directly
-    // from `text` without building an intermediate `Vec<String>` in
-    // `tokenize_ws` and caches space/hyphen advances across the whole run.
-    if matches!(
-        ws,
-        diting_css::WhiteSpace::Normal | diting_css::WhiteSpace::Nowrap
-    ) && !small_caps
-    {
-        if text.is_ascii() {
-            let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
-            let bytes = text.as_bytes();
-            let mut start = 0;
-            while start < bytes.len() && is_ws(bytes[start]) {
-                start += 1;
-            }
-            let mut end = bytes.len();
-            while end > start && is_ws(bytes[end - 1]) {
-                end -= 1;
-            }
-            if start == end {
-                return Vec::new();
-            }
-            let mut out = Vec::with_capacity(((end - start) / 4).clamp(1, 2048));
-            let mut space_w: Option<f32> = None;
-            let mut i = start;
-            while i < end {
-                let word_start = i;
-                while i < end && !is_ws(bytes[i]) {
-                    i += 1;
-                }
-                if i > word_start {
-                    let w = &text[word_start..i];
-                    out.push(Token {
-                        is_space: false,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: fonts.advance_width(w, font_size, bold, mono, han),
-                        text: w.to_string(),
-                        scale: 1.0,
-                    });
-                }
-                if i < end {
-                    while i < end && is_ws(bytes[i]) {
-                        i += 1;
-                    }
-                    let sw = *space_w.get_or_insert_with(|| {
-                        fonts.advance_width(" ", font_size, bold, mono, han) + word_spacing
-                    });
-                    out.push(Token {
-                        is_space: true,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: sw,
-                        text: " ".to_string(),
-                        scale: 1.0,
-                    });
-                }
-            }
-            return out;
-        }
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity((trimmed.len() / 4).clamp(1, 2048));
-        let mut space_w: Option<f32> = None;
-        let mut hyphen_w: Option<f32> = None;
-        let mut word_start: Option<usize> = None;
-        let mut prev_space = false;
-        for (byte_i, ch) in trimmed.char_indices() {
-            if ch.is_whitespace() {
-                if let Some(ws_start) = word_start.take() {
-                    let w = &trimmed[ws_start..byte_i];
-                    out.push(Token {
-                        is_space: false,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: fonts.advance_width(w, font_size, bold, mono, han),
-                        text: w.to_string(),
-                        scale: 1.0,
-                    });
-                }
-                if !prev_space {
-                    let sw = *space_w.get_or_insert_with(|| {
-                        fonts.advance_width(" ", font_size, bold, mono, han) + word_spacing
-                    });
-                    out.push(Token {
-                        is_space: true,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: sw,
-                        text: " ".to_string(),
-                        scale: 1.0,
-                    });
-                    prev_space = true;
-                }
-            } else if ch == '\u{00AD}' {
-                if let Some(ws_start) = word_start.take() {
-                    let w = &trimmed[ws_start..byte_i];
-                    out.push(Token {
-                        is_space: false,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: fonts.advance_width(w, font_size, bold, mono, han),
-                        text: w.to_string(),
-                        scale: 1.0,
-                    });
-                }
-                let hw = *hyphen_w
-                    .get_or_insert_with(|| fonts.advance_width("-", font_size, bold, mono, han));
-                out.push(Token {
-                    is_space: false,
-                    is_break: false,
-                    is_ellipsis: false,
-                    is_shy: true,
-                    hyphen_width: hw,
-                    width: 0.0,
-                    text: "\u{00AD}".to_string(),
-                    scale: 1.0,
-                });
-                prev_space = false;
-            } else if crate::text_run::is_cjk(ch) {
-                if let Some(ws_start) = word_start.take() {
-                    let w = &trimmed[ws_start..byte_i];
-                    out.push(Token {
-                        is_space: false,
-                        is_break: false,
-                        is_ellipsis: false,
-                        is_shy: false,
-                        hyphen_width: 0.0,
-                        width: fonts.advance_width(w, font_size, bold, mono, han),
-                        text: w.to_string(),
-                        scale: 1.0,
-                    });
-                }
-                let seg = &trimmed[byte_i..byte_i + ch.len_utf8()];
-                out.push(Token {
-                    is_space: false,
-                    is_break: false,
-                    is_ellipsis: false,
-                    is_shy: false,
-                    hyphen_width: 0.0,
-                    width: fonts.advance_width(seg, font_size, bold, mono, han),
-                    text: seg.to_string(),
-                    scale: 1.0,
-                });
-                prev_space = false;
-            } else {
-                if word_start.is_none() {
-                    word_start = Some(byte_i);
-                }
-                prev_space = false;
-            }
-        }
-        if let Some(ws_start) = word_start {
-            let w = &trimmed[ws_start..];
-            out.push(Token {
-                is_space: false,
-                is_break: false,
-                is_ellipsis: false,
-                is_shy: false,
-                hyphen_width: 0.0,
-                width: fonts.advance_width(w, font_size, bold, mono, han),
-                text: w.to_string(),
-                scale: 1.0,
-            });
-        }
-        return out;
+    if !small_caps {
+        return super::tokenize::stream_tokens_fast(
+            text,
+            font_size,
+            bold,
+            fonts,
+            mono,
+            word_spacing,
+            ws,
+            han,
+        );
     }
     let raw = crate::text_run::tokenize_ws(text, ws);
     let mut out = Vec::with_capacity(raw.len());
@@ -558,7 +391,7 @@ pub fn tokens_of(
         let is_break = t == "\n";
         let is_shy = t == "\u{00AD}";
         let is_space = !is_break && !is_shy && t.trim().is_empty();
-        if is_break || is_space || is_shy || !small_caps {
+        if is_break || is_space || is_shy {
             let hyphen_width = if is_shy {
                 fonts.advance_width("-", font_size, bold, mono, han)
             } else {

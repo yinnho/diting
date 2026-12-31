@@ -49,7 +49,7 @@ fn fold_text_ink(
     out_ink: &mut (f32, f32),
     xf: Xf,
     abs: (f32, f32),
-    text: &str,
+    est_em: f32,
     fs: f32,
     lh: f32,
     wrap: f32,
@@ -60,7 +60,7 @@ fn fold_text_ink(
         } else {
             f32::INFINITY
         };
-        let est = crate::paint::est_width(text, fs * xf.d);
+        let est = est_em * (fs * xf.d);
         let lines = (est / wrap_at).ceil().max(1.0);
         Rect {
             x: abs.0 * xf.a + xf.e,
@@ -70,7 +70,7 @@ fn fold_text_ink(
         }
     } else {
         let wrap_at = wrap.max(1.0);
-        let est = crate::paint::est_width(text, fs);
+        let est = est_em * fs;
         let lines = (est / wrap_at).ceil().max(1.0);
         xf.map_rect(Rect {
             x: abs.0,
@@ -144,63 +144,63 @@ fn collect_geometry_shared_inner<'a>(
         d.and_then(|id| cx.static_pos.get(&id).copied())
     };
 
+    let mut prev_pending: Option<(i32, i32)> = None;
     if let Some(dirty_set) = cx.dirty_taffy
-        && !dirty_set.contains(&node)
         && let Some(e) = out.cache.entries.get_mut(&node)
-        && e.can_skip
-        && e.baseline_shift.to_bits() == dy.to_bits()
-        && opt_f32_pair_eq(e.static_pos, spos)
-        && f32_pair_eq(e.in_offset, offset)
-        && f32_pair_eq(e.in_raw_offset, raw_offset)
-        && xf_arr_eq(e.in_xf, xf_arr)
-        && f32_pair_eq(e.loc, loc)
-        && f32_pair_eq(e.size, size)
-        && f32_pair_eq(e.ul_loc, ul_loc)
-        && f32_pair_eq(e.ul_size, ul_size)
     {
-        let prev_order_start = (e.order_start as isize + in_order_delta as isize) as usize;
-        let order_len = e.order_len as usize;
-        let new_order_start = out.paint_order.len();
-        out.paint_order.extend_from_slice(
-            &out.cache.prev_paint_order[prev_order_start..prev_order_start + order_len],
-        );
-        let new_pseudo_start = out.pseudo_hits.len();
-        let pseudo_len = e.pseudo_len as usize;
-        if pseudo_len > 0 {
-            let prev_pseudo_start = (e.pseudo_start as isize + in_pseudo_delta as isize) as usize;
-            let rank_shift = new_order_start as isize - prev_order_start as isize;
-            out.pseudo_hits.reserve(pseudo_len);
-            for h in &out.cache.prev_pseudo_hits[prev_pseudo_start..prev_pseudo_start + pseudo_len]
-            {
-                out.pseudo_hits.push(PseudoHit {
-                    host: h.host,
-                    before: h.before,
-                    rect: h.rect,
-                    paint_rank: (h.paint_rank as isize + rank_shift) as usize,
-                });
+        if !dirty_set.contains(&node)
+            && e.can_skip
+            && e.baseline_shift.to_bits() == dy.to_bits()
+            && opt_f32_pair_eq(e.static_pos, spos)
+            && f32_pair_eq(e.in_offset, offset)
+            && f32_pair_eq(e.in_raw_offset, raw_offset)
+            && xf_arr_eq(e.in_xf, xf_arr)
+            && f32_pair_eq(e.loc, loc)
+            && f32_pair_eq(e.size, size)
+            && f32_pair_eq(e.ul_loc, ul_loc)
+            && f32_pair_eq(e.ul_size, ul_size)
+        {
+            let prev_order_start = (e.order_start as isize + in_order_delta as isize) as usize;
+            let order_len = e.order_len as usize;
+            let new_order_start = out.paint_order.len();
+            out.paint_order.extend_from_slice(
+                &out.cache.prev_paint_order[prev_order_start..prev_order_start + order_len],
+            );
+            let new_pseudo_start = out.pseudo_hits.len();
+            let pseudo_len = e.pseudo_len as usize;
+            if pseudo_len > 0 {
+                let prev_pseudo_start =
+                    (e.pseudo_start as isize + in_pseudo_delta as isize) as usize;
+                let rank_shift = new_order_start as isize - prev_order_start as isize;
+                out.pseudo_hits.reserve(pseudo_len);
+                for h in
+                    &out.cache.prev_pseudo_hits[prev_pseudo_start..prev_pseudo_start + pseudo_len]
+                {
+                    out.pseudo_hits.push(PseudoHit {
+                        host: h.host,
+                        before: h.before,
+                        rect: h.rect,
+                        paint_rank: (h.paint_rank as isize + rank_shift) as usize,
+                    });
+                }
             }
+            let old_stored_order = e.order_start as i32;
+            e.order_start = new_order_start as u32;
+            e.pending_order_delta += new_order_start as i32 - old_stored_order;
+            let old_stored_pseudo = e.pseudo_start as i32;
+            e.pseudo_start = new_pseudo_start as u32;
+            e.pending_pseudo_delta += new_pseudo_start as i32 - old_stored_pseudo;
+            out.text_ink_extent.0 = out.text_ink_extent.0.max(e.ink_extent.0);
+            out.text_ink_extent.1 = out.text_ink_extent.1.max(e.ink_extent.1);
+            return;
         }
-        let old_stored_order = e.order_start as i32;
-        e.order_start = new_order_start as u32;
-        e.pending_order_delta += new_order_start as i32 - old_stored_order;
-        let old_stored_pseudo = e.pseudo_start as i32;
-        e.pseudo_start = new_pseudo_start as u32;
-        e.pending_pseudo_delta += new_pseudo_start as i32 - old_stored_pseudo;
-        out.text_ink_extent.0 = out.text_ink_extent.0.max(e.ink_extent.0);
-        out.text_ink_extent.1 = out.text_ink_extent.1.max(e.ink_extent.1);
-        return;
+        prev_pending = Some((e.pending_order_delta, e.pending_pseudo_delta));
     }
 
     let dom_opt = dom_opt_cache.unwrap_or_else(|| cx.node_map.get(&node).copied());
-    let (child_order_delta, child_pseudo_delta) = if cx.dirty_taffy.is_some()
-        && let Some(prev_e) = out.cache.entries.get(&node)
-    {
-        (
-            in_order_delta + prev_e.pending_order_delta,
-            in_pseudo_delta + prev_e.pending_pseudo_delta,
-        )
-    } else {
-        (in_order_delta, in_pseudo_delta)
+    let (child_order_delta, child_pseudo_delta) = match prev_pending {
+        Some((od, pd)) => (in_order_delta + od, in_pseudo_delta + pd),
+        None => (in_order_delta, in_pseudo_delta),
     };
 
     let (order_start, esc_start, pseudo_start) =
@@ -375,6 +375,7 @@ fn collect_geometry_shared_inner<'a>(
                 font_size,
                 line_height,
                 ws,
+                tokens,
                 ..
             }) => {
                 let wrap = if ws.no_soft_wrap() {
@@ -382,11 +383,15 @@ fn collect_geometry_shared_inner<'a>(
                 } else {
                     parent_content_w
                 };
+                let est_em = match tokens.borrow().as_deref() {
+                    Some(shaped) => shaped.est_em(text),
+                    None => crate::paint::est_em(text),
+                };
                 fold_text_ink(
                     &mut out.text_ink_extent,
                     xf,
                     abs,
-                    text,
+                    est_em,
                     *font_size,
                     *line_height,
                     wrap,
@@ -402,7 +407,7 @@ fn collect_geometry_shared_inner<'a>(
                     &mut out.text_ink_extent,
                     xf,
                     abs,
-                    text,
+                    crate::paint::est_em(text),
                     *font_size,
                     *line_height,
                     size.0,
@@ -424,61 +429,6 @@ fn collect_geometry_shared_inner<'a>(
         } || (cx.has_any_table
             && dom_opt.is_some_and(|d| is_table_row_group(cx.dom_view, d)));
 
-        // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
-        // paint levels (plain=0, floated=1, z=0 positioned=2). Cache the first
-        // 32 scanned children's `(dom, style)` on the stack to eliminate duplicate
-        // `node_map` + `styles` FxHashMap lookups on recursion.
-        let mut first_special: Option<(usize, u8)> = None;
-        let mut prefetch_buf: [Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>;
-            32] = [None; 32];
-        if !(children.len() == 1 && barrier) {
-            let mut max_lvl = 0u8;
-            for (i, &child) in children.iter().enumerate() {
-                if cx.taffy_tree.is_word(child) {
-                    if max_lvl > 0 {
-                        first_special = Some((i, max_lvl));
-                        break;
-                    }
-                    continue;
-                }
-                let child_dom = cx.node_map.get(&child).copied();
-                let (child_style, dom_style_pref) = match child_dom {
-                    Some(d) => {
-                        let s = shared_style(cx.styles, &d);
-                        (s, s)
-                    }
-                    None => (
-                        pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child),
-                        None,
-                    ),
-                };
-                if i < prefetch_buf.len() {
-                    prefetch_buf[i] = Some((child_dom, dom_style_pref));
-                }
-                if cx.has_any_table && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
-                {
-                    first_special = Some((i, max_lvl));
-                    break;
-                }
-                let positioned = child_style.is_some_and(is_positioned_style);
-                if positioned && child_style.and_then(|s| s.z_index).unwrap_or(0) != 0 {
-                    first_special = Some((i, max_lvl));
-                    break;
-                }
-                let lvl = if positioned {
-                    2
-                } else if child_style.is_some_and(|s| s.float_side.is_some()) {
-                    1
-                } else {
-                    0
-                };
-                if lvl < max_lvl {
-                    first_special = Some((i, max_lvl));
-                    break;
-                }
-                max_lvl = lvl;
-            }
-        }
         let visit_child_pre =
             |out: &mut SharedGeomOut<'_>,
              esc: &mut Vec<SharedZEscape>,
@@ -522,137 +472,272 @@ fn collect_geometry_shared_inner<'a>(
                     None,
                 );
             };
-        if let Some((split_at, prev_max)) = first_special {
-            let (mut pos, mut neg) = (Vec::new(), Vec::new());
-            let (mut pending, mut below) = (Vec::new(), Vec::new());
-            let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
-            let scan_from = if prev_max == 0 {
-                mid.extend((0..split_at).map(|i| (0, i)));
-                split_at
+
+        // Zero-buffer fast path for single-child containers (most wrapper divs).
+        if children.len() == 1 {
+            let child = children[0];
+            if barrier {
+                let mut below: Vec<SharedZEscape> = Vec::new();
+                visit_child_pre(out, &mut below, child, None);
+                if !below.is_empty() {
+                    let mut esc_items = std::mem::take(&mut below);
+                    if esc_items.len() > 1 {
+                        esc_items.sort_by_key(|e| e.z);
+                    }
+                    for e in esc_items {
+                        visit_esc(out, &mut below, e);
+                    }
+                }
+            } else if cx.taffy_tree.is_word(child) {
+                visit_child_pre(out, escaped, child, None);
             } else {
-                0
-            };
-            for (i, &child) in children.iter().enumerate().skip(scan_from) {
                 let child_dom = cx.node_map.get(&child).copied();
-                let child_style = child_dom
-                    .and_then(|d| shared_style(cx.styles, &d))
-                    .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
-                let mut positioned = child_style.is_some_and(is_positioned_style);
-                let mut member_z_override: Option<i32> = None;
-                if !positioned
-                    && cx.has_any_table
-                    && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
-                {
-                    let (mut any_pos, mut max_z, mut min_z) = (false, 0i32, 0i32);
+                let (child_style, dom_style_pref) = match child_dom {
+                    Some(d) => {
+                        let s = shared_style(cx.styles, &d);
+                        (s, s)
+                    }
+                    None => (
+                        pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child),
+                        None,
+                    ),
+                };
+                let is_row_group = cx.has_any_table
+                    && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d));
+                let z = if !is_row_group && child_style.is_some_and(is_positioned_style) {
+                    child_style.and_then(|s| s.z_index).unwrap_or(0)
+                } else if is_row_group {
+                    let mut max_z = 0i32;
                     for &m in cx.taffy_tree.children_slice(child) {
                         if let Some(s) =
                             cx.node_map.get(&m).and_then(|d| shared_style(cx.styles, d))
                             && is_positioned_style(s)
                         {
-                            any_pos = true;
-                            let mz = s.z_index.unwrap_or(0);
-                            max_z = max_z.max(mz);
-                            min_z = min_z.min(mz);
+                            max_z = max_z.max(s.z_index.unwrap_or(0));
                         }
                     }
-                    if any_pos {
-                        positioned = true;
-                        member_z_override = (max_z > 0)
-                            .then_some(max_z)
-                            .or((min_z < 0).then_some(min_z));
-                    }
-                }
-                let floated = child_style.is_some_and(|s| s.float_side.is_some());
-                let z = member_z_override
-                    .unwrap_or_else(|| child_style.and_then(|s| s.z_index).unwrap_or(0));
-                if z != 0 && positioned {
-                    if z < 0 {
-                        neg.push((z, i));
-                    } else if barrier {
-                        pos.push((z, i));
-                    } else {
-                        pending.push(SharedZEscape {
-                            z,
-                            child,
-                            offset: abs,
-                            raw_offset: raw_abs,
-                            xf: child_xf,
-                            order_delta: child_order_delta,
-                            pseudo_delta: child_pseudo_delta,
-                        });
-                    }
+                    max_z
                 } else {
-                    mid.push((
-                        if positioned {
-                            2
-                        } else if floated {
-                            1
-                        } else {
-                            0
-                        },
-                        i,
-                    ));
+                    0
+                };
+                if z > 0 {
+                    escaped.push(SharedZEscape {
+                        z,
+                        child,
+                        offset: abs,
+                        raw_offset: raw_abs,
+                        xf: child_xf,
+                        order_delta: child_order_delta,
+                        pseudo_delta: child_pseudo_delta,
+                    });
+                } else {
+                    visit_child_pre(out, escaped, child, Some((child_dom, dom_style_pref)));
                 }
-            }
-            if neg.len() > 1 {
-                neg.sort_by_key(|(z, _)| *z);
-            }
-            if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
-                mid.sort_by_key(|(lvl, _)| *lvl);
-            }
-            if pos.len() > 1 {
-                pos.sort_by_key(|(z, _)| *z);
-            }
-            for (_, i) in neg.into_iter().chain(mid) {
-                let pre = prefetch_buf.get(i).copied().flatten();
-                visit_child_pre(out, &mut below, children[i], pre);
-            }
-            if !pos.is_empty() || (barrier && !below.is_empty()) {
-                enum PosSlot {
-                    Own(usize),
-                    Up(SharedZEscape),
-                }
-                let mut seq: Vec<(i32, PosSlot)> =
-                    Vec::with_capacity(pos.len() + if barrier { below.len() } else { 0 });
-                seq.extend(pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))));
-                if barrier {
-                    seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
-                }
-                if seq.len() > 1 {
-                    seq.sort_by_key(|(z, _)| *z);
-                }
-                for (_, slot) in seq {
-                    match slot {
-                        PosSlot::Own(i) => {
-                            let pre = prefetch_buf.get(i).copied().flatten();
-                            visit_child_pre(out, &mut below, children[i], pre);
-                        }
-                        PosSlot::Up(e) => visit_esc(out, &mut below, e),
-                    }
-                }
-            }
-            if !barrier {
-                escaped.append(&mut pending);
-                escaped.append(&mut below);
-            }
-        } else if !barrier {
-            for (i, &child) in children.iter().enumerate() {
-                let pre = prefetch_buf.get(i).copied().flatten();
-                visit_child_pre(out, escaped, child, pre);
             }
         } else {
-            let mut below: Vec<SharedZEscape> = Vec::new();
+            // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
+            // paint levels (plain=0, floated=1, z=0 positioned=2). Cache up to 32
+            // scanned children in uninitialized stack storage (zero 768B memset!).
+            type PrefetchSlot<'b> = (Option<NodeId>, Option<&'b diting_css::ComputedStyle>);
+            let mut first_special: Option<(usize, u8)> = None;
+            let mut prefetch_buf: [std::mem::MaybeUninit<PrefetchSlot<'a>>; 32] =
+                [const { std::mem::MaybeUninit::uninit() }; 32];
+            let mut prefetched_len = 0usize;
+            let mut max_lvl = 0u8;
             for (i, &child) in children.iter().enumerate() {
-                let pre = prefetch_buf.get(i).copied().flatten();
-                visit_child_pre(out, &mut below, child, pre);
-            }
-            if !below.is_empty() {
-                let mut esc_items = std::mem::take(&mut below);
-                if esc_items.len() > 1 {
-                    esc_items.sort_by_key(|e| e.z);
+                if cx.taffy_tree.is_word(child) {
+                    if i < prefetch_buf.len() {
+                        prefetch_buf[i].write((None, None));
+                        prefetched_len = i + 1;
+                    }
+                    if max_lvl > 0 {
+                        first_special = Some((i, max_lvl));
+                        break;
+                    }
+                    continue;
                 }
-                for e in esc_items {
-                    visit_esc(out, &mut below, e);
+                let child_dom = cx.node_map.get(&child).copied();
+                let (child_style, dom_style_pref) = match child_dom {
+                    Some(d) => {
+                        let s = shared_style(cx.styles, &d);
+                        (s, s)
+                    }
+                    None => (
+                        pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child),
+                        None,
+                    ),
+                };
+                if i < prefetch_buf.len() {
+                    prefetch_buf[i].write((child_dom, dom_style_pref));
+                    prefetched_len = i + 1;
+                }
+                if cx.has_any_table && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+                {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                let positioned = child_style.is_some_and(is_positioned_style);
+                if positioned && child_style.and_then(|s| s.z_index).unwrap_or(0) != 0 {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                let lvl = if positioned {
+                    2
+                } else if child_style.is_some_and(|s| s.float_side.is_some()) {
+                    1
+                } else {
+                    0
+                };
+                if lvl < max_lvl {
+                    first_special = Some((i, max_lvl));
+                    break;
+                }
+                max_lvl = lvl;
+            }
+            let get_pre = |i: usize| -> Option<PrefetchSlot<'a>> {
+                if i < prefetched_len {
+                    // SAFETY: indices `0..prefetched_len` were sequentially initialized
+                    // in the scan loop above with no gaps.
+                    Some(unsafe { prefetch_buf[i].assume_init() })
+                } else {
+                    None
+                }
+            };
+            if let Some((split_at, prev_max)) = first_special {
+                let (mut pos, mut neg) = (Vec::new(), Vec::new());
+                let (mut pending, mut below) = (Vec::new(), Vec::new());
+                let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
+                let scan_from = if prev_max == 0 {
+                    mid.extend((0..split_at).map(|i| (0, i)));
+                    split_at
+                } else {
+                    0
+                };
+                for (i, &child) in children.iter().enumerate().skip(scan_from) {
+                    let (child_dom, child_style) = if let Some((dom_p, style_p)) = get_pre(i) {
+                        let st = style_p
+                            .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                        (dom_p, st)
+                    } else {
+                        let d = cx.node_map.get(&child).copied();
+                        let st = d
+                            .and_then(|id| shared_style(cx.styles, &id))
+                            .or_else(|| pseudo_leaf_style_shared(cx.taffy_tree, cx.styles, child));
+                        (d, st)
+                    };
+                    let mut positioned = child_style.is_some_and(is_positioned_style);
+                    let mut member_z_override: Option<i32> = None;
+                    if !positioned
+                        && cx.has_any_table
+                        && child_dom.is_some_and(|d| is_table_row_group(cx.dom_view, d))
+                    {
+                        let (mut any_pos, mut max_z, mut min_z) = (false, 0i32, 0i32);
+                        for &m in cx.taffy_tree.children_slice(child) {
+                            if let Some(s) =
+                                cx.node_map.get(&m).and_then(|d| shared_style(cx.styles, d))
+                                && is_positioned_style(s)
+                            {
+                                any_pos = true;
+                                let mz = s.z_index.unwrap_or(0);
+                                max_z = max_z.max(mz);
+                                min_z = min_z.min(mz);
+                            }
+                        }
+                        if any_pos {
+                            positioned = true;
+                            member_z_override = (max_z > 0)
+                                .then_some(max_z)
+                                .or((min_z < 0).then_some(min_z));
+                        }
+                    }
+                    let floated = child_style.is_some_and(|s| s.float_side.is_some());
+                    let z = member_z_override
+                        .unwrap_or_else(|| child_style.and_then(|s| s.z_index).unwrap_or(0));
+                    if z != 0 && positioned {
+                        if z < 0 {
+                            neg.push((z, i));
+                        } else if barrier {
+                            pos.push((z, i));
+                        } else {
+                            pending.push(SharedZEscape {
+                                z,
+                                child,
+                                offset: abs,
+                                raw_offset: raw_abs,
+                                xf: child_xf,
+                                order_delta: child_order_delta,
+                                pseudo_delta: child_pseudo_delta,
+                            });
+                        }
+                    } else {
+                        mid.push((
+                            if positioned {
+                                2
+                            } else if floated {
+                                1
+                            } else {
+                                0
+                            },
+                            i,
+                        ));
+                    }
+                }
+                if neg.len() > 1 {
+                    neg.sort_by_key(|(z, _)| *z);
+                }
+                if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
+                    mid.sort_by_key(|(lvl, _)| *lvl);
+                }
+                if pos.len() > 1 {
+                    pos.sort_by_key(|(z, _)| *z);
+                }
+                for (_, i) in neg.into_iter().chain(mid) {
+                    visit_child_pre(out, &mut below, children[i], get_pre(i));
+                }
+                if !pos.is_empty() || (barrier && !below.is_empty()) {
+                    enum PosSlot {
+                        Own(usize),
+                        Up(SharedZEscape),
+                    }
+                    let mut seq: Vec<(i32, PosSlot)> =
+                        Vec::with_capacity(pos.len() + if barrier { below.len() } else { 0 });
+                    seq.extend(pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))));
+                    if barrier {
+                        seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+                    }
+                    if seq.len() > 1 {
+                        seq.sort_by_key(|(z, _)| *z);
+                    }
+                    for (_, slot) in seq {
+                        match slot {
+                            PosSlot::Own(i) => {
+                                visit_child_pre(out, &mut below, children[i], get_pre(i));
+                            }
+                            PosSlot::Up(e) => visit_esc(out, &mut below, e),
+                        }
+                    }
+                }
+                if !barrier {
+                    escaped.append(&mut pending);
+                    escaped.append(&mut below);
+                }
+            } else if !barrier {
+                for (i, &child) in children.iter().enumerate() {
+                    visit_child_pre(out, escaped, child, get_pre(i));
+                }
+            } else {
+                let mut below: Vec<SharedZEscape> = Vec::new();
+                for (i, &child) in children.iter().enumerate() {
+                    visit_child_pre(out, &mut below, child, get_pre(i));
+                }
+                if !below.is_empty() {
+                    let mut esc_items = std::mem::take(&mut below);
+                    if esc_items.len() > 1 {
+                        esc_items.sort_by_key(|e| e.z);
+                    }
+                    for e in esc_items {
+                        visit_esc(out, &mut below, e);
+                    }
                 }
             }
         }

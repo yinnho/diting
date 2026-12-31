@@ -42,19 +42,24 @@ pub(super) const TREE_STATE_MASK: u8 = STATE_HOVER | STATE_ACTIVE | STATE_FOCUS;
 /// Snapshot of which tree-wide live interaction states are currently active.
 /// If a selector requires a state bit that is 0 here (e.g. `:hover` when
 /// `hovered_node()` is `None`), it is guaranteed to match zero elements.
-#[inline]
-pub(super) fn active_tree_state(tree: &DomTree) -> u8 {
+#[inline(always)]
+pub(super) fn active_tree_state_inner(inner: &DomTreeInner) -> u8 {
     let mut bits = 0u8;
-    if tree.hovered_node().is_some() {
+    if inner.hovered_node.is_some() {
         bits |= STATE_HOVER;
     }
-    if tree.active_node().is_some() || tree.active_control().is_some() {
+    if inner.active_node.is_some() || inner.active_control.is_some() {
         bits |= STATE_ACTIVE;
     }
-    if tree.focused_node().is_some() {
+    if inner.focused_node.is_some() {
         bits |= STATE_FOCUS;
     }
     bits
+}
+
+#[inline]
+pub(super) fn active_tree_state(tree: &DomTree) -> u8 {
+    active_tree_state_inner(&tree.borrow_inner())
 }
 
 /// Compute top-level required interaction-state bits for one sub-selector.

@@ -22,43 +22,37 @@ use std::rc::Rc;
 
 use super::PENDING_GC_AUTO_BATCH;
 
-thread_local! {
-    static DEMOTE_FREE_POOL: RefCell<Vec<diting_dom::NodeId>> = const { RefCell::new(Vec::new()) };
+pub(in super::super) struct PooledNodeIds<'a> {
+    pub(in super::super) vec: Vec<diting_dom::NodeId>,
+    pool: &'a RefCell<Vec<diting_dom::NodeId>>,
 }
 
-pub(in super::super) struct PooledNodeIds(pub(in super::super) Vec<diting_dom::NodeId>);
-
-impl PooledNodeIds {
+impl<'a> PooledNodeIds<'a> {
     #[inline]
-    pub(in super::super) fn take(hint: usize) -> Self {
-        let mut v = DEMOTE_FREE_POOL
-            .try_with(|p| {
-                p.try_borrow_mut()
-                    .map(|mut b| std::mem::take(&mut *b))
-                    .unwrap_or_default()
-            })
+    pub(in super::super) fn take(pool: &'a RefCell<Vec<diting_dom::NodeId>>, hint: usize) -> Self {
+        let mut vec = pool
+            .try_borrow_mut()
+            .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default();
-        if v.capacity() < hint {
-            v.reserve(hint);
+        if vec.capacity() < hint {
+            vec.reserve(hint);
         }
-        Self(v)
+        Self { vec, pool }
     }
 }
 
-impl Drop for PooledNodeIds {
+impl Drop for PooledNodeIds<'_> {
     fn drop(&mut self) {
-        self.0.clear();
-        if self.0.capacity() > 8192 {
-            self.0.shrink_to(2048);
+        self.vec.clear();
+        if self.vec.capacity() > 8192 {
+            self.vec.shrink_to(2048);
         }
-        let buf = std::mem::take(&mut self.0);
-        let _ = DEMOTE_FREE_POOL.try_with(|p| {
-            if let Ok(mut b) = p.try_borrow_mut()
-                && b.capacity() < buf.capacity()
-            {
-                *b = buf;
-            }
-        });
+        let buf = std::mem::take(&mut self.vec);
+        if let Ok(mut b) = self.pool.try_borrow_mut()
+            && b.capacity() < buf.capacity()
+        {
+            *b = buf;
+        }
     }
 }
 
@@ -588,6 +582,132 @@ impl PendingGcQueue {
             if let Ok(mut v) = q.try_borrow_mut() {
                 v.clear();
             }
+        }
+    }
+}
+
+thread_local! {
+    static V8_STR_UTF8_POOL: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// Re-entrancy-safe pooled `String` for large V8 strings (e.g. `innerHTML`),
+/// eliminating repeated heap allocations across 20 KB+ template writes via
+/// `v8::String::write_utf8_into` (zero TLS via `IsolateFastPtrs::utf8_str_pool`).
+pub(crate) struct PooledV8Str {
+    buf: String,
+    pool: Option<Rc<super::IsolateFastPtrs>>,
+}
+
+impl PooledV8Str {
+    #[inline]
+    pub(crate) fn read(scope: &mut v8::PinScope<'_, '_>, s: v8::Local<'_, v8::String>) -> Self {
+        let (mut buf, pool) = if let Some(fp) = super::fast_ptrs_from_iso(scope) {
+            let b = fp
+                .utf8_str_pool
+                .try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default();
+            // SAFETY: `fp` came from `Rc::as_ptr(&fp)` stored in `ISO_FAST_PTRS_SLOT`
+            // and `fp.alive.get()` guarantees the `Rc<IsolateFastPtrs>` is still live.
+            let rc = unsafe {
+                let raw = fp as *const super::IsolateFastPtrs;
+                Rc::increment_strong_count(raw);
+                Rc::from_raw(raw)
+            };
+            (b, Some(rc))
+        } else {
+            (
+                V8_STR_UTF8_POOL
+                    .try_with(|c| {
+                        c.try_borrow_mut()
+                            .map(|mut v| std::mem::take(&mut *v))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default(),
+                None,
+            )
+        };
+        s.write_utf8_into(scope, &mut buf);
+        Self { buf, pool }
+    }
+}
+
+impl std::ops::Deref for PooledV8Str {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.buf
+    }
+}
+
+impl Drop for PooledV8Str {
+    fn drop(&mut self) {
+        if self.buf.capacity() <= 262_144 {
+            let mut s = std::mem::take(&mut self.buf);
+            s.clear();
+            if let Some(fp) = self.pool.take() {
+                if let Ok(mut slot) = fp.utf8_str_pool.try_borrow_mut() {
+                    *slot = s;
+                }
+            } else {
+                let _ = V8_STR_UTF8_POOL.try_with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut() {
+                        *slot = s;
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl super::DomWrapperTable {
+    #[inline(always)]
+    pub(super) fn clear_listener_bit_if_set(&mut self, idx: usize) {
+        let w = idx >> 6;
+        if w < self.listener_bits.len() {
+            let bit = 1u64 << (idx & 63);
+            // SAFETY: `w < self.listener_bits.len()`.
+            let word = unsafe { self.listener_bits.get_unchecked_mut(w) };
+            if (*word & bit) != 0 {
+                *word &= !bit;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow_dense_cold(&mut self, idx: usize) {
+        let new_len = idx + 1;
+        self.dense.resize_with(new_len, || None);
+        let need_words = (new_len + 63) >> 6;
+        if self.live_bits.len() < need_words {
+            self.live_bits.resize(need_words, 0);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn store_overflow_cold(&mut self, nid: i32, slot: super::WrapperSlot) {
+        self.overflow.insert(nid, slot);
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert_strong_absent_dense(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        nid: i32,
+        idx: usize,
+        obj: v8::Local<'_, v8::Object>,
+    ) {
+        let g = v8::Global::new(scope, obj);
+        if idx >= self.dense.len() {
+            self.grow_dense_cold(idx);
+        }
+        self.clear_listener_bit_if_set(idx);
+        // SAFETY: `idx < self.dense.len()` and `(idx >> 6) < self.live_bits.len()`.
+        unsafe {
+            *self.dense.get_unchecked_mut(idx) = Some((nid, super::WrapperSlot::Strong(g)));
+            *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
         }
     }
 }

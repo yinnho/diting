@@ -15,6 +15,7 @@ use v8::Local;
 
 use super::table_gc::{FxIntMap, FxIntSet};
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
+pub(crate) use gc_epochs::PooledV8Str;
 pub(super) use gc_epochs::{PendingGcQueue, UnarmedRootWatch};
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
@@ -72,6 +73,7 @@ pub(crate) struct IsolateFastPtrs {
     pub(crate) wrappers: Cell<*const RefCell<DomWrapperTable>>,
     pub(crate) priv_keys: Cell<*const RefCell<crate::webidl::core::v8_util::PrivKeyMap>>,
     pub(crate) in_click_nids: RefCell<Vec<i32>>,
+    pub(crate) utf8_str_pool: RefCell<String>,
 }
 impl IsolateFastPtrs {
     fn new() -> Self {
@@ -86,6 +88,7 @@ impl IsolateFastPtrs {
             wrappers: Cell::new(std::ptr::null()),
             priv_keys: Cell::new(std::ptr::null()),
             in_click_nids: RefCell::new(Vec::new()),
+            utf8_str_pool: RefCell::new(String::new()),
         }
     }
     #[inline(always)]
@@ -110,6 +113,10 @@ impl IsolateFastPtrs {
         self.flags.set(0);
         if let Ok(mut c) = self.in_click_nids.try_borrow_mut() {
             c.clear();
+        }
+        if let Ok(mut s) = self.utf8_str_pool.try_borrow_mut() {
+            s.clear();
+            s.shrink_to_fit();
         }
     }
 }
@@ -253,18 +260,9 @@ impl DomWrapperTable {
     }
 
     #[inline(always)]
-    pub(super) fn has_live_bit(&self, idx: usize) -> bool {
+    pub(crate) fn has_live_bit(&self, idx: usize) -> bool {
         let w = idx >> 6;
         w < self.live_bits.len() && (self.live_bits[w] & (1u64 << (idx & 63))) != 0
-    }
-
-    #[inline(always)]
-    pub(super) fn set_live_bit(&mut self, idx: usize) {
-        let w = idx >> 6;
-        if self.live_bits.len() <= w {
-            self.live_bits.resize(w + 1, 0);
-        }
-        self.live_bits[w] |= 1u64 << (idx & 63);
     }
 
     #[inline(always)]
@@ -297,7 +295,7 @@ impl DomWrapperTable {
     }
 
     #[inline]
-    pub(super) fn dense_index(nid: i32) -> Option<usize> {
+    pub(crate) fn dense_index(nid: i32) -> Option<usize> {
         if nid < 0 {
             return None;
         }
@@ -499,20 +497,23 @@ impl DomWrapperTable {
         self.ensure_gc_sentinel(scope);
     }
 
-    #[inline]
+    #[inline(always)]
     fn store_slot(&mut self, nid: i32, slot: WrapperSlot) {
         if let Some(idx) = Self::dense_index(nid) {
             if idx >= self.dense.len() {
-                self.dense.resize_with(idx + 1, || None);
+                self.grow_dense_cold(idx);
             }
-            let same_nid = matches!(self.dense[idx], Some((sn, _)) if sn == nid);
-            if !same_nid {
-                self.clear_listener_bit(idx);
+            // SAFETY: `idx < self.dense.len()` and `(idx >> 6) < self.live_bits.len()`.
+            unsafe {
+                let same_nid = matches!(self.dense.get_unchecked(idx), Some((sn, _)) if *sn == nid);
+                if !same_nid {
+                    self.clear_listener_bit_if_set(idx);
+                }
+                *self.dense.get_unchecked_mut(idx) = Some((nid, slot));
+                *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
             }
-            self.dense[idx] = Some((nid, slot));
-            self.set_live_bit(idx);
         } else {
-            self.overflow.insert(nid, slot);
+            self.store_overflow_cold(nid, slot);
         }
     }
 

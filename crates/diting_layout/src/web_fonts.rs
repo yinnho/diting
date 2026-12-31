@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use diting_css::{ComputedStyle, FontStyle};
 use diting_dom::tree::{DomTree, NodeId};
@@ -427,6 +428,56 @@ const WEB_ADVANCE_BUCKET_MAX: usize = 4096;
 
 type WebFontKeyCache = FxHashMap<(usize, usize, u64), (u32, diting_swash::CacheKey)>;
 
+/// Process-wide counts of threads with non-empty `ACTIVE_FACES` /
+/// `CURRENT_BOUND`, letting hot layout/text paths (`FontBook::advance_width`,
+/// `cached_shaped_run`, `FontBook::metrics`, `with_node_web_font`) skip
+/// `_tlv_get_addr` + `RefCell::borrow` in O(1) when no web fonts are active.
+static ACTIVE_WEB_FONT_THREADS: AtomicUsize = AtomicUsize::new(0);
+static BOUND_WEB_FONT_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn replace_active_faces(new: Vec<WebFontFace>) -> Vec<WebFontFace> {
+    let next_non_empty = !new.is_empty();
+    ACTIVE_FACES.with_borrow_mut(|slot| {
+        let prev_non_empty = !slot.is_empty();
+        let prev = std::mem::replace(slot, new);
+        if !prev_non_empty && next_non_empty {
+            ACTIVE_WEB_FONT_THREADS.fetch_add(1, Ordering::Relaxed);
+        } else if prev_non_empty && !next_non_empty {
+            ACTIVE_WEB_FONT_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
+        prev
+    })
+}
+
+#[inline]
+fn replace_current_bound(new: Vec<WebFontFace>) -> Vec<WebFontFace> {
+    let next_non_empty = !new.is_empty();
+    CURRENT_BOUND.with_borrow_mut(|slot| {
+        let prev_non_empty = !slot.is_empty();
+        let prev = std::mem::replace(slot, new);
+        if !prev_non_empty && next_non_empty {
+            BOUND_WEB_FONT_THREADS.fetch_add(1, Ordering::Relaxed);
+        } else if prev_non_empty && !next_non_empty {
+            BOUND_WEB_FONT_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
+        prev
+    })
+}
+
+#[inline]
+fn clear_current_bound_slot() {
+    if BOUND_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    CURRENT_BOUND.with_borrow_mut(|slot| {
+        if !slot.is_empty() {
+            slot.clear();
+            BOUND_WEB_FONT_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
+    });
+}
+
 thread_local! {
     static ACTIVE_FACES: RefCell<Vec<WebFontFace>> = const { RefCell::new(Vec::new()) };
     static CURRENT_BOUND: RefCell<Vec<WebFontFace>> = const { RefCell::new(Vec::new()) };
@@ -508,11 +559,17 @@ pub(crate) fn clear_thread_caches() {
     });
     ACTIVE_FACES.with(|slot| {
         let mut s = slot.borrow_mut();
+        if !s.is_empty() {
+            ACTIVE_WEB_FONT_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
         s.clear();
         s.shrink_to_fit();
     });
     CURRENT_BOUND.with(|slot| {
         let mut s = slot.borrow_mut();
+        if !s.is_empty() {
+            BOUND_WEB_FONT_THREADS.fetch_sub(1, Ordering::Relaxed);
+        }
         s.clear();
         s.shrink_to_fit();
     });
@@ -540,26 +597,37 @@ pub fn with_web_fonts<R>(faces: &[WebFontFace], f: impl FnOnce() -> R) -> R {
     struct Guard(Vec<WebFontFace>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            ACTIVE_FACES.with_borrow_mut(|slot| *slot = std::mem::take(&mut self.0));
-            CURRENT_BOUND.with_borrow_mut(|slot| slot.clear());
+            let _ = replace_active_faces(std::mem::take(&mut self.0));
+            clear_current_bound_slot();
         }
     }
-    let prev = ACTIVE_FACES.with_borrow_mut(|slot| std::mem::replace(slot, faces.to_vec()));
+    let prev = replace_active_faces(faces.to_vec());
     let _guard = Guard(prev);
     f()
 }
 
+#[inline]
 pub(crate) fn has_active_web_fonts() -> bool {
+    if ACTIVE_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     ACTIVE_FACES.with_borrow(|slot| !slot.is_empty())
 }
 
+#[inline]
 pub(crate) fn has_bound_web_fonts() -> bool {
+    if BOUND_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
     CURRENT_BOUND.with_borrow(|slot| !slot.is_empty())
 }
 
 /// Fast fingerprint of the currently bound web-font face set (`0` when empty),
 /// used to key cached `SolvedGeometry` across font-load transitions.
 pub fn active_web_fonts_key() -> u64 {
+    if ACTIVE_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
     ACTIVE_FACES.with_borrow(|slot| {
         if slot.is_empty() {
             return 0;
@@ -667,10 +735,10 @@ pub(crate) fn with_resolved_web_font<R>(
     struct BoundGuard(Vec<WebFontFace>);
     impl Drop for BoundGuard {
         fn drop(&mut self) {
-            CURRENT_BOUND.with_borrow_mut(|slot| *slot = std::mem::take(&mut self.0));
+            let _ = replace_current_bound(std::mem::take(&mut self.0));
         }
     }
-    let prev = CURRENT_BOUND.with_borrow_mut(|slot| std::mem::replace(slot, resolved));
+    let prev = replace_current_bound(resolved);
     let _g = BoundGuard(prev);
     f()
 }
@@ -678,8 +746,9 @@ pub(crate) fn with_resolved_web_font<R>(
 /// If a custom web font is currently bound for the active text node, shape
 /// `text` at `font_size` using the winning web font(s). Returns `None` if no
 /// bound web font covers `text`.
+#[inline]
 pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
-    if font_size <= 0.0 || text.is_empty() {
+    if BOUND_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0 || font_size <= 0.0 || text.is_empty() {
         return None;
     }
     CURRENT_BOUND.with_borrow(|bound| {
@@ -759,8 +828,12 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
 
 /// If a custom web font is currently bound, return scaled `(ascent, ascent + descent)`
 /// for `font_size`.
+#[inline]
 pub(crate) fn try_metrics(font_size: f32) -> Option<(f32, f32)> {
-    if !font_size.is_finite() || font_size <= 0.0 {
+    if BOUND_WEB_FONT_THREADS.load(Ordering::Relaxed) == 0
+        || !font_size.is_finite()
+        || font_size <= 0.0
+    {
         return None;
     }
     CURRENT_BOUND.with_borrow(|bound| {
@@ -831,5 +904,37 @@ mod woff2_tests {
         assert!(std::io::Write::write_all(&mut sink, &[0u8; 16]).is_ok());
         assert_eq!(sink.written, 16);
         assert!(std::io::Write::write_all(&mut sink, &[0u8; 1]).is_err());
+    }
+
+    #[test]
+    fn web_font_atomic_thread_guards_track_nested_bindings() {
+        let face = WebFontFace {
+            family: "testfont".to_string(),
+            weight: (400.0, 400.0),
+            stretch: (100.0, 100.0),
+            style: WebFontStyle::Normal,
+            unicode_ranges: vec![(0x20, 0x7E)],
+            bytes: Some(Arc::new(
+                crate::diting_fonts::bundled_regular_bytes().to_vec(),
+            )),
+            is_manual: false,
+            order: 0,
+        };
+        assert_eq!(active_web_fonts_key(), 0);
+        assert!(try_advance_width("hello", 16.0).is_none());
+        with_web_fonts(&[face], || {
+            assert!(has_active_web_fonts());
+            assert_ne!(active_web_fonts_key(), 0);
+            assert!(try_advance_width("hello", 16.0).is_none());
+            with_resolved_web_font("TestFont", 400.0, FontStyle::Normal, 100.0, || {
+                assert!(has_bound_web_fonts());
+                assert!(try_advance_width("hello", 16.0).is_some());
+                assert!(try_metrics(16.0).is_some());
+            });
+            assert!(try_advance_width("hello", 16.0).is_none());
+            assert!(try_metrics(16.0).is_none());
+        });
+        assert_eq!(active_web_fonts_key(), 0);
+        assert!(try_advance_width("hello", 16.0).is_none());
     }
 }

@@ -12,46 +12,147 @@ use super::{FontBook, PaintItem, Rect};
 #[cfg(test)]
 use diting_css::{MixBlendMode, TextDecorations, TextShadow, WhiteSpace};
 
-/// Rough advance width: CJK/fullwidth ≈ 1em, everything else ≈ 0.6em.
-///
-/// Uses a single branchless SIMD-vectorizable UTF-8 byte pass:
-/// - `is_ascii()` fast path returns in O(1) without counting continuation bytes;
-/// - For non-ASCII UTF-8, `(b as i8) >= -64` counts codepoints, `b >= 0xE3`
-///   counts guaranteed-wide (`>= U+3000`) 3-/4-byte lead bytes, and only rare
-///   `0xE2` lead bytes (`U+2000..=U+2FFF`) are checked against `U+2E80`
-///   (`[0xE2, 0xBA, 0x80]`).
+#[cfg(target_arch = "aarch64")]
 #[inline]
-pub(crate) fn est_width(text: &str, font_size: f32) -> f32 {
-    let bytes = text.as_bytes();
-    if bytes.is_ascii() {
-        return (bytes.len() as f32 * 0.6) * font_size;
-    }
+fn count_chars_wide(bytes: &[u8]) -> (usize, usize) {
+    let len = bytes.len();
     let mut chars = 0usize;
     let mut wide = 0usize;
-    let mut has_e2 = 0usize;
-    for &b in bytes {
-        chars += ((b as i8) >= -64) as usize;
-        wide += (b >= 0xE3) as usize;
-        has_e2 += (b == 0xE2) as usize;
-    }
-    if has_e2 != 0 {
-        let mut i = 0usize;
-        let len = bytes.len();
-        while let Some(rel) = bytes[i..].iter().position(|&b| b == 0xE2) {
-            let pos = i + rel;
-            if pos + 2 < len
-                && (bytes[pos + 1] > 0xBA || (bytes[pos + 1] == 0xBA && bytes[pos + 2] > 0x80))
-            {
-                wide += 1;
-            }
-            i = pos + 3;
-            if i >= len {
-                break;
+    let mut i = 0usize;
+    if len >= 16 {
+        use std::arch::aarch64::{
+            vaddvq_u8, vandq_u8, vceqq_u8, vcgeq_s8, vcgeq_u8, vdupq_n_s8, vdupq_n_u8, vld1q_u8,
+            vmaxvq_u8, vreinterpretq_s8_u8,
+        };
+        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes at `ptr.add(i)`.
+        // NEON (`asimd`) is baseline on every AArch64 target.
+        unsafe {
+            let ptr = bytes.as_ptr();
+            let v_neg64 = vdupq_n_s8(-64);
+            let v_e3 = vdupq_n_u8(0xE3);
+            let v_e2 = vdupq_n_u8(0xE2);
+            let v_one = vdupq_n_u8(1);
+            while i + 16 <= len {
+                let v = vld1q_u8(ptr.add(i));
+                if vmaxvq_u8(v) < 0x80 {
+                    chars += 16;
+                    i += 16;
+                    continue;
+                }
+                let lead = vcgeq_s8(vreinterpretq_s8_u8(v), v_neg64);
+                let gt_e2 = vcgeq_u8(v, v_e3);
+                chars += vaddvq_u8(vandq_u8(lead, v_one)) as usize;
+                wide += vaddvq_u8(vandq_u8(gt_e2, v_one)) as usize;
+                if vmaxvq_u8(vceqq_u8(v, v_e2)) != 0 {
+                    for pos in i..i + 16 {
+                        if bytes[pos] == 0xE2
+                            && pos + 2 < len
+                            && (bytes[pos + 1] > 0xBA
+                                || (bytes[pos + 1] == 0xBA && bytes[pos + 2] > 0x80))
+                        {
+                            wide += 1;
+                        }
+                    }
+                }
+                i += 16;
             }
         }
     }
-    let narrow = chars.saturating_sub(wide);
-    (narrow as f32 * 0.6 + wide as f32) * font_size
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            chars += 1;
+        } else {
+            chars += ((b as i8) >= -64) as usize;
+            if b >= 0xE3
+                || (b == 0xE2
+                    && i + 2 < len
+                    && (bytes[i + 1] > 0xBA || (bytes[i + 1] == 0xBA && bytes[i + 2] > 0x80)))
+            {
+                wide += 1;
+            }
+        }
+        i += 1;
+    }
+    (chars, wide)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn count_chars_wide(bytes: &[u8]) -> (usize, usize) {
+    let len = bytes.len();
+    let mut chars = 0usize;
+    let mut wide = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if (word & 0x8080_8080_8080_8080) == 0 {
+            chars += 8;
+            i += 8;
+            continue;
+        }
+        for pos in i..i + 8 {
+            let b = bytes[pos];
+            chars += ((b as i8) >= -64) as usize;
+            if b >= 0xE3
+                || (b == 0xE2
+                    && pos + 2 < len
+                    && (bytes[pos + 1] > 0xBA || (bytes[pos + 1] == 0xBA && bytes[pos + 2] > 0x80)))
+            {
+                wide += 1;
+            }
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        chars += ((b as i8) >= -64) as usize;
+        if b >= 0xE3
+            || (b == 0xE2
+                && i + 2 < len
+                && (bytes[i + 1] > 0xBA || (bytes[i + 1] == 0xBA && bytes[i + 2] > 0x80)))
+        {
+            wide += 1;
+        }
+        i += 1;
+    }
+    (chars, wide)
+}
+
+/// Rough advance width in `em` units: CJK/fullwidth (`> U+2E80`) ≈ 1em,
+/// everything else ≈ 0.6em.
+///
+/// Single-pass NEON (AArch64) / 8-byte SWAR (other arches) UTF-8 byte scan:
+/// skips ASCII chunks in ~3 cycles/16B without a separate `is_ascii()` pass
+/// and inspects `0xE2` lead bytes inline in the rare chunks containing them.
+#[inline]
+pub(crate) fn est_em(text: &str) -> f32 {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let (chars, wide) = count_chars_wide(bytes);
+    if wide == 0 {
+        chars as f32 * 0.6
+    } else {
+        let narrow = chars.saturating_sub(wide);
+        narrow as f32 * 0.6 + wide as f32
+    }
+}
+
+/// Rough advance width: CJK/fullwidth ≈ 1em, everything else ≈ 0.6em.
+#[inline]
+pub(crate) fn est_width(text: &str, font_size: f32) -> f32 {
+    est_em(text) * font_size
 }
 
 /// The page-space extent of the `Text` items alone, from the same wrap model
@@ -345,3 +446,61 @@ use geom::{lerp_premultiplied, sd_rounded_box};
 mod blend;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod est_width_parity_tests {
+    use super::{est_em, est_width};
+
+    fn oracle_est_width(text: &str, font_size: f32) -> f32 {
+        let mut narrow = 0usize;
+        let mut wide = 0usize;
+        for ch in text.chars() {
+            if (ch as u32) > 0x2E80 {
+                wide += 1;
+            } else {
+                narrow += 1;
+            }
+        }
+        (narrow as f32 * 0.6 + wide as f32) * font_size
+    }
+
+    #[test]
+    fn est_width_simd_matches_scalar_oracle_across_chunk_boundaries() {
+        let base_samples = [
+            "",
+            "a",
+            "hello world!",
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+            "Longtemps, je me suis couché de bonne heure — « Je m’endors. »",
+            "日本語とEnglishと🚀🔥の混在テキスト",
+            "\u{2E7F}\u{2E80}\u{2E81}\u{2FFF}\u{3000}",
+        ];
+        for sample in base_samples {
+            for fs in [12.0f32, 16.0, 21.5] {
+                assert_eq!(
+                    est_width(sample, fs).to_bits(),
+                    oracle_est_width(sample, fs).to_bits(),
+                    "mismatch on {sample:?} @ {fs}"
+                );
+                assert_eq!(
+                    (est_em(sample) * fs).to_bits(),
+                    est_width(sample, fs).to_bits()
+                );
+            }
+        }
+        // Test every alignment offset 0..=32 with `0xE2` sequences straddling 8B/16B boundaries.
+        for pad in 0..=32 {
+            for marker in [
+                "\u{2019}", "\u{2014}", "\u{2E7F}", "\u{2E80}", "\u{2E81}", "漢",
+            ] {
+                let s = format!("{}{marker}tail_ascii_0123456789", "x".repeat(pad));
+                assert_eq!(
+                    est_width(&s, 16.0).to_bits(),
+                    oracle_est_width(&s, 16.0).to_bits(),
+                    "boundary mismatch pad={pad} marker={marker:?}"
+                );
+            }
+        }
+    }
+}

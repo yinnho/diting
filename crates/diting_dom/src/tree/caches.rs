@@ -765,82 +765,90 @@ impl DomTree {
                 return (false, true, false, false, None);
             }
             let el_local = el_name.local.as_str();
-            let ss_el =
-                el_local.eq_ignore_ascii_case("style") || el_local.eq_ignore_ascii_case("link");
-            let svg_desc = el_name.ns == ns!(svg) && !matches!(el_local, "svg" | "foreignObject");
+            let ss_el = el_name.local == local_name!("style")
+                || el_name.local == local_name!("link")
+                || (el_local.len() == 5
+                    && (el_local.as_bytes()[0] | 0x20) == b's'
+                    && el_local.eq_ignore_ascii_case("style"))
+                || (el_local.len() == 4
+                    && (el_local.as_bytes()[0] | 0x20) == b'l'
+                    && el_local.eq_ignore_ascii_case("link"));
+            let svg_desc = el_name.ns == ns!(svg)
+                && el_name.local != local_name!("svg")
+                && el_local != "foreignObject";
             (found_idx, node.parent, ss_el, svg_desc)
         };
         let existed = found_idx.is_some();
         let has_match_cache = inner.has_any_match_cache();
         let need_within_check =
             !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
+        let need_root_info = need_root_info_if_new && !existed;
         let need_conn = check_conn
             || !mutate_if_connected
             || is_ss_elem
             || need_within_check
             || has_match_cache;
-        let conn = if need_conn {
-            match parent {
-                Some(p) => Self::is_connected_inner(&inner, p),
-                None => {
-                    if id == inner.document {
-                        true
-                    } else if inner.shadow_roots.is_empty() {
-                        false
-                    } else {
-                        inner
-                            .shadow_roots
-                            .get(&id)
-                            .is_some_and(|sr| Self::is_connected_inner(&inner, sr.host))
-                    }
-                }
-            }
-        } else {
-            false
-        };
-        let root_info = if need_root_info_if_new && !existed {
-            if conn {
-                Some(0)
-            } else {
-                let doc = inner.document;
-                let has_shadow = !inner.shadow_roots.is_empty();
-                let mut cur = id;
-                for _ in 0..512 {
-                    if cur == doc {
-                        break;
-                    }
-                    if let Some(p) = inner
-                        .nodes
+        // Single fused ancestor walk computing both `conn` and `root_info`
+        // (avoids walking the entire chain twice for new attributes inside iframes).
+        let (conn, root_info) = if need_conn || need_root_info {
+            let doc = inner.document;
+            let has_shadow = !inner.shadow_roots.is_empty();
+            let nodes = inner.nodes.as_slice();
+            let cap = nodes.len();
+            let mut cur = match parent {
+                Some(p) => p,
+                None if has_shadow => inner.shadow_roots.get(&id).map_or(id, |sr| sr.host),
+                None => id,
+            };
+            if cur != doc && cur != id {
+                let mut steps = 0usize;
+                while steps <= cap {
+                    steps += 1;
+                    if let Some(p) = nodes
                         .get(cur.index())
                         .and_then(Option::as_ref)
                         .and_then(|n| n.parent)
                     {
                         cur = p;
+                        if cur == doc {
+                            break;
+                        }
                         continue;
                     }
                     if has_shadow && let Some(sr) = inner.shadow_roots.get(&cur) {
                         cur = sr.host;
+                        if cur == doc {
+                            break;
+                        }
                         continue;
                     }
                     break;
                 }
-                if cur == doc {
+            }
+            let c = cur == doc;
+            let ri = if need_root_info {
+                if c {
                     Some(0)
                 } else {
-                    let r = cur.raw() as i32;
-                    (r != id.raw() as i32).then_some(r)
+                    (cur != id).then_some(cur.raw() as i32)
                 }
-            }
+            } else {
+                None
+            };
+            (c, ri)
         } else {
-            None
+            (false, None)
         };
         if conn && !mutate_if_connected {
             return (true, existed, false, true, root_info);
         }
         let has_real_match_cache =
             inner.match_cache.is_some() || inner.within_match_cache.is_some();
-        let need_old_for_match =
-            has_real_match_cache && (name == "class" || name.eq_ignore_ascii_case("class"));
+        let need_old_for_match = has_real_match_cache
+            && (name == "class"
+                || (name.len() == 5
+                    && (name.as_bytes()[0] | 0x20) == b'c'
+                    && name.eq_ignore_ascii_case("class")));
         let old_for_class = {
             let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
                 return (false, existed, false, conn, root_info);

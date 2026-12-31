@@ -56,11 +56,6 @@ pub(crate) fn v8_str_ascii_fast<'b>(
     }
 }
 
-/// Re-entrancy-safe pooled `String` for large V8 strings (e.g. `innerHTML`),
-/// eliminating repeated heap allocations across 20 KB+ template writes via
-/// `v8::String::write_utf8_into` (single-pass `ValueView`, zero `utf8_length` FFI).
-pub(crate) struct PooledV8Str(String);
-
 static ANY_DETACHED_XML_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -76,47 +71,8 @@ impl Drop for DetachedXmlSet {
 }
 
 thread_local! {
-    static V8_STR_UTF8_POOL: std::cell::RefCell<String> =
-        const { std::cell::RefCell::new(String::new()) };
     static DETACHED_XML_TREES: std::cell::RefCell<DetachedXmlSet> =
         std::cell::RefCell::new(DetachedXmlSet(std::collections::HashSet::new()));
-}
-
-impl PooledV8Str {
-    #[inline]
-    pub(crate) fn read(scope: &mut v8::PinScope<'_, '_>, s: Local<'_, v8::String>) -> Self {
-        let mut buf = V8_STR_UTF8_POOL
-            .try_with(|c| {
-                c.try_borrow_mut()
-                    .map(|mut v| std::mem::take(&mut *v))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        s.write_utf8_into(scope, &mut buf);
-        Self(buf)
-    }
-}
-
-impl std::ops::Deref for PooledV8Str {
-    type Target = str;
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for PooledV8Str {
-    fn drop(&mut self) {
-        if self.0.capacity() <= 262_144 {
-            let mut s = std::mem::take(&mut self.0);
-            s.clear();
-            let _ = V8_STR_UTF8_POOL.try_with(|c| {
-                if let Ok(mut slot) = c.try_borrow_mut() {
-                    *slot = s;
-                }
-            });
-        }
-    }
 }
 
 #[inline(always)]

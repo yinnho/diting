@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 
 use diting_runtime::AsyncV8Value;
-use diting_runtime::op_glue::{
-    EncodeError, FromV8Arg, ToV8Object, v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32,
-    v8_set_val, v8_str_array, v8_str_map_obj,
-};
+use diting_runtime::op_glue::{EncodeError, FromV8Arg, ToV8Object, v8_str_array, v8_str_map_obj};
 
 const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
 const MAX_SW_HEADERS: usize = 256;
@@ -294,109 +291,188 @@ impl FetchOpResponse {
     }
 }
 
+#[inline]
+fn set_ikey_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: v8::Local<'_, v8::Value>,
+) {
+    if let Some(k) = v8::String::new_from_one_byte(scope, key, v8::NewStringType::Internalized) {
+        let _ = obj.set(scope, k.into(), val);
+    }
+}
+
+#[inline]
+fn set_ikey_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: &str,
+) {
+    let v = if val.is_empty() {
+        Some(v8::String::empty(scope))
+    } else {
+        v8::String::new(scope, val)
+    };
+    if let Some(v) = v {
+        set_ikey_val(scope, obj, key, v.into());
+    }
+}
+
+#[inline]
+fn set_ikey_ascii(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: &str,
+) {
+    let v = if val.is_empty() {
+        Some(v8::String::empty(scope))
+    } else {
+        v8::String::new_from_one_byte(scope, val.as_bytes(), v8::NewStringType::Normal)
+    };
+    if let Some(v) = v {
+        set_ikey_val(scope, obj, key, v.into());
+    }
+}
+
+#[inline]
+fn set_ikey_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: bool,
+) {
+    let v = v8::Boolean::new(scope, val);
+    set_ikey_val(scope, obj, key, v.into());
+}
+
+#[inline]
+fn set_ikey_u32(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: u32,
+) {
+    let v = v8::Integer::new_from_unsigned(scope, val);
+    set_ikey_val(scope, obj, key, v.into());
+}
+
+#[inline]
+fn set_ikey_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &[u8],
+    val: f64,
+) {
+    let v = v8::Number::new(scope, val);
+    set_ikey_val(scope, obj, key, v.into());
+}
+
 impl FetchOpResponse {
     pub(crate) fn encode_v8<'a, 'i>(
         &self,
         scope: &mut v8::PinScope<'a, 'i>,
     ) -> v8::Local<'a, v8::Value> {
         let obj = v8::Object::new(scope);
-        v8_set_u32(scope, obj, "status", u32::from(self.status));
+        set_ikey_u32(scope, obj, b"status", u32::from(self.status));
         if let Some(s) = &self.status_text {
-            v8_set_str(scope, obj, "status_text", s);
+            set_ikey_str(scope, obj, b"status_text", s);
         }
-        v8_set_str(scope, obj, "url", &self.url);
+        set_ikey_str(scope, obj, b"url", &self.url);
         if let Some(s) = &self.final_url {
-            v8_set_str(scope, obj, "final_url", s);
+            set_ikey_str(scope, obj, b"final_url", s);
         }
         if let Some(b) = self.redirected {
-            v8_set_bool(scope, obj, "redirected", b);
+            set_ikey_bool(scope, obj, b"redirected", b);
         }
         if let Some(chain) = &self.redirect_chain {
             let arr = v8_str_array(scope, chain);
-            v8_set_val(scope, obj, "redirect_chain", arr.into());
+            set_ikey_val(scope, obj, b"redirect_chain", arr.into());
         }
         let hdrs = v8_str_map_obj(scope, &self.headers);
-        v8_set_val(scope, obj, "headers", hdrs.into());
+        set_ikey_val(scope, obj, b"headers", hdrs.into());
         if let Some(s) = &self.response_type {
-            v8_set_str(scope, obj, "responseType", s);
+            set_ikey_ascii(scope, obj, b"responseType", s);
         }
         if let Some(b) = self.cors_tainted {
-            v8_set_bool(scope, obj, "corsTainted", b);
+            set_ikey_bool(scope, obj, b"corsTainted", b);
         }
         if let Some(b) = self.cors_exposed {
-            v8_set_bool(scope, obj, "corsExposed", b);
+            set_ikey_bool(scope, obj, b"corsExposed", b);
         }
         if let Some(s) = &self.next_hop_protocol {
-            v8_set_str(scope, obj, "nextHopProtocol", s);
+            set_ikey_ascii(scope, obj, b"nextHopProtocol", s);
         }
         if let Some(b) = self.from_cache {
-            v8_set_bool(scope, obj, "fromCache", b);
+            set_ikey_bool(scope, obj, b"fromCache", b);
         }
         if self.revalidated_304 {
-            v8_set_bool(scope, obj, "revalidated304", true);
+            set_ikey_bool(scope, obj, b"revalidated304", true);
         }
         if let Some(n) = self.encoded_body_size {
-            v8_set_f64(scope, obj, "encodedBodySize", n as f64);
+            set_ikey_f64(scope, obj, b"encodedBodySize", n as f64);
         }
         if let Some(n) = self.decoded_body_size {
-            v8_set_f64(scope, obj, "decodedBodySize", n as f64);
+            set_ikey_f64(scope, obj, b"decodedBodySize", n as f64);
         }
         if let Some(s) = &self.content_encoding {
-            v8_set_str(scope, obj, "contentEncoding", s);
+            set_ikey_ascii(scope, obj, b"contentEncoding", s);
         }
         if let Some(n) = self.redirect_count {
-            v8_set_u32(scope, obj, "redirectCount", n as u32);
+            set_ikey_u32(scope, obj, b"redirectCount", n as u32);
         }
         if let Some(n) = self.redirect_start_ms {
-            v8_set_f64(scope, obj, "redirectStartMs", n);
+            set_ikey_f64(scope, obj, b"redirectStartMs", n);
         }
         if let Some(n) = self.redirect_end_ms {
-            v8_set_f64(scope, obj, "redirectEndMs", n);
+            set_ikey_f64(scope, obj, b"redirectEndMs", n);
         }
         if let Some(n) = self.response_start_ms {
-            v8_set_f64(scope, obj, "responseStartMs", n);
+            set_ikey_f64(scope, obj, b"responseStartMs", n);
         }
         if let Some(n) = self.first_interim_response_start_ms {
-            v8_set_f64(scope, obj, "firstInterimResponseStartMs", n);
+            set_ikey_f64(scope, obj, b"firstInterimResponseStartMs", n);
         }
         if let Some(n) = self.final_response_headers_start_ms {
-            v8_set_f64(scope, obj, "finalResponseHeadersStartMs", n);
+            set_ikey_f64(scope, obj, b"finalResponseHeadersStartMs", n);
         }
         if let Some(b) = self.tao_passed {
-            v8_set_bool(scope, obj, "taoPassed", b);
+            set_ikey_bool(scope, obj, b"taoPassed", b);
         }
         if let Some(b) = self.is_opaque_no_cors {
-            v8_set_bool(scope, obj, "isOpaqueNoCors", b);
+            set_ikey_bool(scope, obj, b"isOpaqueNoCors", b);
         }
         if let Some(s) = &self.server_timing {
-            v8_set_str(scope, obj, "serverTiming", s);
+            set_ikey_str(scope, obj, b"serverTiming", s);
         }
         if let Some(s) = &self.body_decode_error {
-            v8_set_str(scope, obj, "bodyDecodeError", s);
+            set_ikey_str(scope, obj, b"bodyDecodeError", s);
         }
         if self.body_is_exact_utf8 {
-            v8_set_bool(scope, obj, "bodyIsExactUtf8", true);
+            set_ikey_bool(scope, obj, b"bodyIsExactUtf8", true);
         }
         if let Some(s) = &self.body {
-            v8_set_str(scope, obj, "body", s);
+            set_ikey_str(scope, obj, b"body", s);
         }
         if let Some(s) = &self.body_base64 {
-            v8_set_str(scope, obj, "bodyBase64", s);
+            set_ikey_ascii(scope, obj, b"bodyBase64", s);
         }
         if self.blocked {
-            v8_set_bool(scope, obj, "blocked", true);
+            set_ikey_bool(scope, obj, b"blocked", true);
         }
         if let Some(s) = &self.error {
-            v8_set_str(scope, obj, "error", s);
+            set_ikey_str(scope, obj, b"error", s);
         }
         if self.cors_blocked {
-            v8_set_bool(scope, obj, "corsBlocked", true);
+            set_ikey_bool(scope, obj, b"corsBlocked", true);
         }
         if let Some(s) = &self.cors_error {
-            v8_set_str(scope, obj, "corsError", s);
+            set_ikey_str(scope, obj, b"corsError", s);
         }
         if let Some(sid) = self.stream_id {
-            v8_set_f64(scope, obj, "streamId", sid as f64);
+            set_ikey_f64(scope, obj, b"streamId", sid as f64);
         }
         obj.into()
     }
@@ -431,24 +507,24 @@ impl FetchStreamReply {
     ) -> v8::Local<'a, v8::Value> {
         let obj = v8::Object::new(scope);
         if let Some(done) = self.done {
-            v8_set_bool(scope, obj, "done", done);
+            set_ikey_bool(scope, obj, b"done", done);
         }
         if self.aborted {
-            v8_set_bool(scope, obj, "aborted", true);
+            set_ikey_bool(scope, obj, b"aborted", true);
         }
         if let Some(err) = &self.error {
-            v8_set_str(scope, obj, "error", err);
+            set_ikey_str(scope, obj, b"error", err);
         }
         if let Some(bytes) = &self.chunk {
             let len = bytes.len();
             let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.clone()).make_shared();
             let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
             if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) {
-                v8_set_val(scope, obj, "chunk", u8a.into());
+                set_ikey_val(scope, obj, b"chunk", u8a.into());
             }
         }
         if let Some(total) = self.total_bytes {
-            v8_set_f64(scope, obj, "totalBytes", total as f64);
+            set_ikey_f64(scope, obj, b"totalBytes", total as f64);
         }
         obj.into()
     }

@@ -20,31 +20,25 @@ use super::scan::{diff_shadow_slots, snapshot_affected_shadow_slots};
 #[inline(always)]
 fn is_style_or_link_local(local: &diting_dom::diting_html5ever::LocalName) -> bool {
     use diting_dom::diting_html5ever::local_name;
-    if *local == local_name!("style") || *local == local_name!("link") {
-        return true;
+    match *local {
+        local_name!("style") | local_name!("link") => true,
+        local_name!("div")
+        | local_name!("li")
+        | local_name!("input")
+        | local_name!("label")
+        | local_name!("button")
+        | local_name!("span")
+        | local_name!("a")
+        | local_name!("p")
+        | local_name!("ul")
+        | local_name!("tr")
+        | local_name!("td") => false,
+        _ => {
+            let b = local.as_bytes();
+            (b.len() == 5 && (b[0] | 0x20) == b's' && b.eq_ignore_ascii_case(b"style"))
+                || (b.len() == 4 && (b[0] | 0x20) == b'l' && b.eq_ignore_ascii_case(b"link"))
+        }
     }
-    // O(1) static-atom reject for hot lowercase HTML tags (avoids `as_bytes()`).
-    if matches!(
-        *local,
-        local_name!("li")
-            | local_name!("div")
-            | local_name!("input")
-            | local_name!("label")
-            | local_name!("button")
-            | local_name!("span")
-            | local_name!("a")
-            | local_name!("p")
-            | local_name!("tr")
-            | local_name!("td")
-            | local_name!("ul")
-            | local_name!("strong")
-            | local_name!("option")
-    ) {
-        return false;
-    }
-    let b = local.as_bytes();
-    (b.len() == 5 && (b[0] | 0x20) == b's' && b.eq_ignore_ascii_case(b"style"))
-        || (b.len() == 4 && (b[0] | 0x20) == b'l' && b.eq_ignore_ascii_case(b"link"))
 }
 
 fn collect_detached_subtree_nids_and_stats_view(
@@ -168,7 +162,7 @@ fn collect_detached_subtree_nids_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if !spill.is_empty() {
+            } else if sp == stack.len() && !spill.is_empty() {
                 cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
@@ -233,7 +227,7 @@ fn collect_detached_subtree_nids_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if !spill.is_empty() {
+            } else if sp == stack.len() && !spill.is_empty() {
                 cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
@@ -360,7 +354,7 @@ fn collect_direct_roots_and_stats_view(
                 }
                 if let Some(sib) = ns {
                     cur = sib;
-                } else if !spill.is_empty() {
+                } else if sp == stack.len() && !spill.is_empty() {
                     cur = spill.pop().unwrap();
                 } else if sp > 0 {
                     sp -= 1;
@@ -472,7 +466,7 @@ fn collect_direct_roots_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if !spill.is_empty() {
+            } else if sp == stack.len() && !spill.is_empty() {
                 cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
@@ -522,6 +516,7 @@ pub(crate) fn set_inner_html_impl(
         target_connected,
         is_html_elem,
         is_style_elem,
+        safe_fast_ctx,
         has_shadow_before,
         detached,
         detached_roots,
@@ -531,15 +526,22 @@ pub(crate) fn set_inner_html_impl(
         let target_connected = view.is_connected(target);
         let has_shadow_before = view.has_shadow_roots();
         let target_node = view.get(target);
-        let (is_html_elem, is_style_elem) =
-            target_node.map_or((false, false), |node| match &node.data {
-                NodeData::Element { name, .. } => (
-                    !is_contextual
-                        && name.local.as_str().eq_ignore_ascii_case("html")
-                        && &*name.ns == "http://www.w3.org/1999/xhtml",
-                    name.local.as_str().eq_ignore_ascii_case("style"),
-                ),
-                _ => (false, false),
+        let (is_html_elem, is_style_elem, safe_fast_ctx) =
+            target_node.map_or((false, false, false), |node| {
+                let (ih, is) = match &node.data {
+                    NodeData::Element { name, .. } => (
+                        !is_contextual
+                            && name.local.as_str().eq_ignore_ascii_case("html")
+                            && &*name.ns == "http://www.w3.org/1999/xhtml",
+                        name.local.as_str().eq_ignore_ascii_case("style"),
+                    ),
+                    _ => (false, false),
+                };
+                (
+                    ih,
+                    is,
+                    super::fast_html_parse::is_safe_fast_context_node(node),
+                )
             });
         if let Some(tn) = target_node
             && let Some(first_child) = tn.first_child
@@ -562,6 +564,7 @@ pub(crate) fn set_inner_html_impl(
                     target_connected,
                     is_html_elem,
                     is_style_elem,
+                    safe_fast_ctx,
                     has_shadow_before,
                     Vec::new(),
                     det_roots,
@@ -590,6 +593,7 @@ pub(crate) fn set_inner_html_impl(
                     target_connected,
                     is_html_elem,
                     is_style_elem,
+                    safe_fast_ctx,
                     has_shadow_before,
                     det,
                     det_roots,
@@ -601,6 +605,7 @@ pub(crate) fn set_inner_html_impl(
                 target_connected,
                 is_html_elem,
                 is_style_elem,
+                safe_fast_ctx,
                 has_shadow_before,
                 Vec::new(),
                 Vec::new(),
@@ -629,13 +634,14 @@ pub(crate) fn set_inner_html_impl(
         Vec::new()
     };
     let mut need_named_register = true;
-    let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !html.is_empty() {
+    let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && safe_fast_ctx {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
             dom,
             target,
             html,
             had_children,
             old_style_summary,
+            true,
         )
     } else {
         None

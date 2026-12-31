@@ -526,20 +526,6 @@ pub(super) async fn finalize_fetch_walk_response(
         .unwrap_or_else(|| final_hop_headers.clone());
     let (ev_url, ev_method, ev_redirects) =
         apply_sw_initial_hop(deps.sw_initial_hop.as_ref(), &url, &method, &redirect_hops);
-    let network = FetchNetworkEvent {
-        url: ev_url,
-        method: ev_method,
-        status,
-        response_headers: resp_headers.clone(),
-        request_headers: event_request_headers.clone(),
-        body_size: resp_bytes.len(),
-        stored_text: stored_text.clone(),
-        resp_body_base64: resp_body_base64.clone(),
-        final_url: current_url.clone(),
-        redirects: ev_redirects,
-        started: deps.started_unix,
-        post_data: initial_post_data,
-    };
     if let Some(cbs) = callbacks.as_ref() {
         super::fetch_intercept::notify_response_callbacks(
             cbs,
@@ -552,16 +538,42 @@ pub(super) async fn finalize_fetch_walk_response(
         )
         .await;
     }
-    let body_text = stored_text.unwrap_or_default();
-    let b64_opt = (!omit_b64).then_some(resp_body_base64.as_str());
+    let decoded_len = resp_bytes.len();
+    // Iframe navigations (`mode == "navigate"`) and image subresources consume
+    // `bodyBase64` exclusively when present; omit the duplicate `body` string
+    // copy to avoid redundant UTF-8->UTF-16LE conversion in V8 while still
+    // retaining `stored_text` on `FetchNetworkEvent` for DevTools.
+    let skip_dup_body_text = !omit_b64
+        && (mode == "navigate" || deps.intercept_resource_type.eq_ignore_ascii_case("Image"));
+    let (ev_stored_text, body_text) = if skip_dup_body_text {
+        (stored_text, String::new())
+    } else {
+        let ev_txt = stored_text.clone();
+        (ev_txt, stored_text.unwrap_or_default())
+    };
+    let network = FetchNetworkEvent {
+        url: ev_url,
+        method: ev_method,
+        status,
+        response_headers: resp_headers.clone(),
+        request_headers: event_request_headers,
+        body_size: decoded_len,
+        stored_text: ev_stored_text,
+        raw_bytes: resp_bytes,
+        final_url: current_url.clone(),
+        redirects: ev_redirects,
+        started: deps.started_unix,
+        post_data: initial_post_data,
+    };
+    let b64_opt = (!omit_b64).then_some(resp_body_base64);
     let out_resp = build_terminal_walk_resp(
         manual_redirect_hit,
         status,
         wire_meta.status_text.as_deref(),
-        &body_text,
+        body_text,
         b64_opt,
         omit_b64,
-        resp_bytes.len(),
+        decoded_len,
         &url,
         &current_url,
         redirects_followed,

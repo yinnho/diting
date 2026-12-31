@@ -19,6 +19,42 @@ pub(crate) struct ExactAttrCache {
     pub(crate) map: FxHashMap<String, Vec<NodeId>>,
 }
 
+/// Register `id_index` and `named_doc_item_nodes` for a newly allocated
+/// element carrying non-empty attributes (`DomTree::new_node`).
+#[cold]
+#[inline(never)]
+pub(super) fn register_new_node_attrs_cold(inner: &mut DomTreeInner, id: NodeId) {
+    let mut found_id: Option<String> = None;
+    let mut named_item = false;
+    if let Some(Some(node)) = inner.nodes.get(id.index())
+        && let NodeData::Element { name, attrs, .. } = &node.data
+    {
+        named_item = is_named_doc_item_candidate(name, attrs);
+        if let Some(id_attr) = attrs
+            .iter()
+            .find(|a| a.name.local == local_name!("id") && a.name.ns.is_empty())
+            && !id_attr.value.is_empty()
+        {
+            found_id = Some(id_attr.value.clone());
+        }
+    }
+    if named_item {
+        inner.named_doc_item_nodes.insert(id);
+    }
+    if let Some(val) = found_id {
+        if let Some(&existing) = inner.id_index.get(&val) {
+            if existing != id {
+                inner.id_index.remove(&val);
+                inner.fast_aux.bump_id_index_gen();
+                inner.dup_ids.insert(val);
+            }
+        } else if !inner.dup_ids.contains(&val) {
+            inner.id_index.insert(val, id);
+            inner.fast_aux.bump_id_index_gen();
+        }
+    }
+}
+
 /// True iff an element can contribute to HTML Document named property access
 /// (`<embed|form|iframe|img name="non-empty">` or `<object name|id="non-empty">`).
 #[inline]

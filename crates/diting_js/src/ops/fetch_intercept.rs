@@ -483,16 +483,17 @@ pub(crate) async fn run_sync_walk_with_intercept(
                 body,
                 request_headers,
             } => {
-                let b64 = BASE64.encode(&body);
+                let b64 = super::fetch_ops::fetch_ops_preload::fast_base64_encode(&body);
                 let resp = FetchOpResponse::fulfilled(
                     status,
-                    b64.clone(),
+                    b64,
                     deps.url.clone(),
                     headers.clone(),
                     &deps.redirect_mode,
                 );
                 let pd = (!deps.body_bytes.is_empty())
                     .then(|| String::from_utf8_lossy(&deps.body_bytes).into_owned());
+                let body_size = body.len();
                 return Ok(FetchWalkOutcome {
                     resp,
                     network: Some(FetchNetworkEvent {
@@ -501,9 +502,9 @@ pub(crate) async fn run_sync_walk_with_intercept(
                         status,
                         response_headers: headers,
                         request_headers,
-                        body_size: body.len(),
+                        body_size,
                         stored_text: None,
-                        resp_body_base64: b64,
+                        raw_bytes: body,
                         final_url: deps.url.clone(),
                         redirects: Vec::new(),
                         started: deps.started_unix,
@@ -558,14 +559,15 @@ pub(crate) fn finish_redirect_pause_action(
             headers,
             body,
         } => {
-            let b64 = BASE64.encode(&body);
+            let b64 = super::fetch_ops::fetch_ops_preload::fast_base64_encode(&body);
             let resp = FetchOpResponse::fulfilled(
                 status,
-                b64.clone(),
+                b64,
                 current_url.clone(),
                 headers.clone(),
                 "follow",
             );
+            let body_size = body.len();
             Some(FetchWalkOutcome {
                 resp,
                 network: Some(FetchNetworkEvent {
@@ -574,9 +576,9 @@ pub(crate) fn finish_redirect_pause_action(
                     status,
                     response_headers: headers,
                     request_headers: final_hop_headers,
-                    body_size: body.len(),
+                    body_size,
                     stored_text: None,
-                    resp_body_base64: b64,
+                    raw_bytes: body,
                     final_url: current_url,
                     redirects: redirect_hops,
                     started: started_unix,
@@ -811,8 +813,8 @@ pub(crate) async fn run_post_walk_intercept(
     }
     // 2. Response-stage pause (`requestStage: "Response"`).
     if let Some(ev) = outcome.network.as_mut() {
-        let raw_body = if !ev.resp_body_base64.is_empty() {
-            BASE64.decode(&ev.resp_body_base64).unwrap_or_default()
+        let raw_body = if !ev.raw_bytes.is_empty() {
+            ev.raw_bytes.clone()
         } else if let Some(t) = &ev.stored_text {
             t.as_bytes().to_vec()
         } else {
@@ -876,15 +878,16 @@ pub(crate) async fn run_post_walk_intercept(
                     }
                     if let Some(b) = new_body {
                         ev.body_size = b.len();
-                        ev.resp_body_base64 = BASE64.encode(&b);
+                        let b64 = super::fetch_ops::fetch_ops_preload::fast_base64_encode(&b);
                         ev.stored_text = diting_net::decode_devtools_body(
                             &b,
                             ev.response_headers.get("content-type").map(String::as_str),
                         );
+                        ev.raw_bytes = b;
+                        outcome.resp.body_base64 = Some(b64);
                     }
                     outcome.resp.status = ev.status;
                     outcome.resp.headers = ev.response_headers.clone();
-                    outcome.resp.body_base64 = Some(ev.resp_body_base64.clone());
                     if let Some(t) = &ev.stored_text {
                         outcome.resp.body = Some(t.clone());
                     }

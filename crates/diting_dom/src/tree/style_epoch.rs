@@ -27,6 +27,35 @@ fn local_is_stylesheet(local: &diting_html5ever::LocalName) -> bool {
     {
         return true;
     }
+    // Fast static-atom rejection for the hottest HTML/SVG tags before
+    // dereferencing the atom's string slice for rare mixed-case XML tags.
+    if matches!(
+        *local,
+        diting_html5ever::local_name!("div")
+            | diting_html5ever::local_name!("span")
+            | diting_html5ever::local_name!("a")
+            | diting_html5ever::local_name!("p")
+            | diting_html5ever::local_name!("li")
+            | diting_html5ever::local_name!("ul")
+            | diting_html5ever::local_name!("img")
+            | diting_html5ever::local_name!("svg")
+            | diting_html5ever::local_name!("path")
+            | diting_html5ever::local_name!("button")
+            | diting_html5ever::local_name!("input")
+            | diting_html5ever::local_name!("label")
+            | diting_html5ever::local_name!("h2")
+            | diting_html5ever::local_name!("h3")
+            | diting_html5ever::local_name!("article")
+            | diting_html5ever::local_name!("section")
+            | diting_html5ever::local_name!("header")
+            | diting_html5ever::local_name!("nav")
+            | diting_html5ever::local_name!("time")
+            | diting_html5ever::local_name!("picture")
+            | diting_html5ever::local_name!("source")
+            | diting_html5ever::local_name!("g")
+    ) {
+        return false;
+    }
     let b = local.as_bytes();
     (b.len() == 5 && (b[0] | 0x20) == b's' && local.as_str().eq_ignore_ascii_case("style"))
         || (b.len() == 4 && (b[0] | 0x20) == b'l' && local.as_str().eq_ignore_ascii_case("link"))
@@ -123,93 +152,156 @@ pub(crate) struct SubtreeStyleStats {
     pub(crate) stylesheet_elem_count: usize,
 }
 
-/// Count inline-`style` elements and `<style>`/`<link>` elements in `root`'s
-/// subtree (including owned shadow trees, excluding inert `<template>` contents).
-/// Uses a zero-allocation O(1) fast path for leaf nodes without shadow roots.
-pub(crate) fn subtree_style_stats(inner: &DomTreeInner, root: NodeId) -> SubtreeStyleStats {
-    let Some(root_node) = inner.nodes.get(root.index()).and_then(|n| n.as_ref()) else {
+#[inline]
+fn subtree_style_stats_walk<
+    const HAS_SHADOW: bool,
+    const COUNT_INLINE: bool,
+    const COUNT_SS: bool,
+    const STOP_ON_SS: bool,
+>(
+    inner: &DomTreeInner,
+    root: NodeId,
+) -> SubtreeStyleStats {
+    let nodes = inner.nodes.as_slice();
+    let Some(root_node) = nodes.get(root.index()).and_then(Option::as_ref) else {
         return SubtreeStyleStats::default();
     };
-    let has_shadow = !inner.shadow_roots_by_host.is_empty();
-    let root_sr = if has_shadow {
+    let root_sr = if HAS_SHADOW {
         inner.shadow_roots_by_host.get(&root).copied()
     } else {
         None
     };
-    if root_node.first_child.is_none() && root_sr.is_none() {
-        return SubtreeStyleStats {
-            inline_style_count: usize::from(node_has_inline_style(root_node)),
-            stylesheet_elem_count: usize::from(is_stylesheet_element(root_node)),
-        };
-    }
-
     let mut inline_style_count = 0usize;
     let mut stylesheet_elem_count = 0usize;
-    let nodes = inner.nodes.as_slice();
+    if let NodeData::Element { name, attrs, .. } = &root_node.data {
+        if COUNT_INLINE
+            && !attrs.is_empty()
+            && attrs.iter().any(|a| {
+                a.name.local == diting_html5ever::local_name!("style") && a.name.ns.is_empty()
+            })
+        {
+            inline_style_count += 1;
+        }
+        if COUNT_SS && local_is_stylesheet(&name.local) {
+            stylesheet_elem_count += 1;
+            if STOP_ON_SS {
+                return SubtreeStyleStats {
+                    inline_style_count,
+                    stylesheet_elem_count,
+                };
+            }
+        }
+    }
+    let mut stack_buf = [NodeId::new(0); 64];
+    let mut sp = 0usize;
+    let mut spill: Vec<NodeId> = Vec::new();
+    let mut cur = match (root_node.first_child, root_sr) {
+        (Some(fc), Some(sr)) => {
+            stack_buf[0] = sr;
+            sp = 1;
+            fc
+        }
+        (Some(fc), None) => fc,
+        (None, Some(sr)) => sr,
+        (None, None) => {
+            return SubtreeStyleStats {
+                inline_style_count,
+                stylesheet_elem_count,
+            };
+        }
+    };
     let max_steps = nodes.len().saturating_add(16);
     let mut steps = 0usize;
-    let mut stack_buf = [NodeId::new(0); 64];
-    stack_buf[0] = root;
-    let mut sp = 1usize;
-    let mut spill: Vec<NodeId> = Vec::new();
-    while let Some(id) = spill.pop().or_else(|| {
-        if sp > 0 {
-            sp -= 1;
-            Some(stack_buf[sp])
-        } else {
-            None
-        }
-    }) {
+    loop {
         steps += 1;
         if steps > max_steps {
             break;
         }
-        let Some(node) = nodes.get(id.index()).and_then(|n| n.as_ref()) else {
-            continue;
-        };
-        if let NodeData::Element { name, attrs, .. } = &node.data {
-            if !attrs.is_empty()
-                && attrs.iter().any(|a| {
-                    a.name.local == diting_html5ever::local_name!("style") && a.name.ns.is_empty()
-                })
-            {
-                inline_style_count += 1;
+        if let Some(node) = nodes.get(cur.index()).and_then(Option::as_ref) {
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                if COUNT_INLINE
+                    && !attrs.is_empty()
+                    && attrs.iter().any(|a| {
+                        a.name.local == diting_html5ever::local_name!("style")
+                            && a.name.ns.is_empty()
+                    })
+                {
+                    inline_style_count += 1;
+                }
+                if COUNT_SS && local_is_stylesheet(&name.local) {
+                    stylesheet_elem_count += 1;
+                    if STOP_ON_SS {
+                        return SubtreeStyleStats {
+                            inline_style_count,
+                            stylesheet_elem_count,
+                        };
+                    }
+                }
             }
-            if local_is_stylesheet(&name.local) {
-                stylesheet_elem_count += 1;
+            if HAS_SHADOW && let Some(&sr) = inner.shadow_roots_by_host.get(&cur) {
+                if sp < stack_buf.len() {
+                    stack_buf[sp] = sr;
+                    sp += 1;
+                } else {
+                    spill.push(sr);
+                }
+            }
+            let fc = node.first_child;
+            let ns = node.next_sibling;
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack_buf.len() {
+                        stack_buf[sp] = sib;
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
+                }
+                cur = child;
+                continue;
+            }
+            if let Some(sib) = ns {
+                cur = sib;
+                continue;
             }
         }
-        if has_shadow && let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
-            if sp < stack_buf.len() {
-                stack_buf[sp] = sr;
-                sp += 1;
-            } else {
-                spill.push(sr);
-            }
-        }
-        let mut child = node.first_child;
-        let mut kid_steps = 0usize;
-        while let Some(cid) = child {
-            kid_steps += 1;
-            if kid_steps > nodes.len() {
-                break;
-            }
-            if sp < stack_buf.len() {
-                stack_buf[sp] = cid;
-                sp += 1;
-            } else {
-                spill.push(cid);
-            }
-            child = nodes
-                .get(cid.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
+        if let Some(next) = spill.pop() {
+            cur = next;
+        } else if sp > 0 {
+            sp -= 1;
+            cur = stack_buf[sp];
+        } else {
+            break;
         }
     }
     SubtreeStyleStats {
         inline_style_count,
         stylesheet_elem_count,
     }
+}
+
+/// Count inline-`style` elements and `<style>`/`<link>` elements in `root`'s
+/// subtree (including owned shadow trees, excluding inert `<template>` contents).
+/// Uses a single-visit first-child/next-sibling walk with zero-alloc leaf fast path.
+pub(crate) fn subtree_style_stats(inner: &DomTreeInner, root: NodeId) -> SubtreeStyleStats {
+    if inner.shadow_roots_by_host.is_empty() {
+        subtree_style_stats_walk::<false, true, true, false>(inner, root)
+    } else {
+        subtree_style_stats_walk::<true, true, true, false>(inner, root)
+    }
+}
+
+/// Fast existence check for `<style>`/`<link>` elements in `root`'s subtree
+/// (including owned shadow trees). Skips all `attrs` scans and returns `true`
+/// immediately upon the first match.
+#[inline]
+pub(crate) fn subtree_has_stylesheet_elem(inner: &DomTreeInner, root: NodeId) -> bool {
+    let stats = if inner.shadow_roots_by_host.is_empty() {
+        subtree_style_stats_walk::<false, false, true, true>(inner, root)
+    } else {
+        subtree_style_stats_walk::<true, false, true, true>(inner, root)
+    };
+    stats.stylesheet_elem_count > 0
 }
 
 #[inline]
@@ -232,7 +324,24 @@ pub(crate) fn on_connected_subtree_detached(
     root: NodeId,
     parent_inside_style: bool,
 ) {
-    let stats = subtree_style_stats(inner, root);
+    let need_inline = inner.inline_style_count > 0;
+    let need_ss = inner.stylesheet_elem_count > 0;
+    if !need_inline && !need_ss {
+        if parent_inside_style {
+            inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+        }
+        return;
+    }
+    let has_shadow = !inner.shadow_roots_by_host.is_empty();
+    let stats = match (has_shadow, need_inline, need_ss) {
+        (false, true, true) => subtree_style_stats_walk::<false, true, true, false>(inner, root),
+        (false, true, false) => subtree_style_stats_walk::<false, true, false, false>(inner, root),
+        (false, false, true) => subtree_style_stats_walk::<false, false, true, false>(inner, root),
+        (true, true, true) => subtree_style_stats_walk::<true, true, true, false>(inner, root),
+        (true, true, false) => subtree_style_stats_walk::<true, true, false, false>(inner, root),
+        (true, false, true) => subtree_style_stats_walk::<true, false, true, false>(inner, root),
+        _ => SubtreeStyleStats::default(),
+    };
     inner.inline_style_count = inner
         .inline_style_count
         .saturating_sub(stats.inline_style_count);
@@ -592,5 +701,23 @@ mod tests {
 
         // 4. Separate DomTree instances get distinct tree_ids.
         assert_ne!(tree.tree_id(), host_tree.tree_id());
+
+        // 5. Detached subtree stylesheet existence fast path & connected detach skip when counts == 0.
+        let det_root = make_elem(&tree, "section", vec![]);
+        for _ in 0..80 {
+            let li = make_elem(&tree, "li", vec![("class", "item")]);
+            tree.append_child(det_root, li);
+        }
+        assert!(!super::subtree_has_stylesheet_elem(
+            &tree.inner.borrow(),
+            det_root
+        ));
+        let deep_style = make_elem(&tree, "style", vec![]);
+        let last_li = tree.children(det_root).pop().unwrap();
+        tree.append_child(last_li, deep_style);
+        assert!(super::subtree_has_stylesheet_elem(
+            &tree.inner.borrow(),
+            det_root
+        ));
     }
 }

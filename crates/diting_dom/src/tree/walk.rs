@@ -5,35 +5,73 @@
 
 use super::{DomTree, NodeId};
 
+#[cold]
+#[inline(never)]
+fn log_children_cycle(node_id: NodeId) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "diting: children() cap hit at node {} - cycle\n",
+            node_id.index()
+        ),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_descendants_cycle(node_id: NodeId, max_nodes: usize) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "diting: descendants() cap hit at node {} ({} nodes) - tree has a cycle\n",
+            node_id.index(),
+            max_nodes
+        ),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn log_ancestors_cycle(node_id: NodeId) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "diting: ancestors() cap hit at node {} - cycle\n",
+            node_id.index()
+        ),
+    );
+}
+
 impl DomTree {
     pub fn children(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
-        let mut result = Vec::new();
-        let mut current = inner
-            .nodes
-            .get(node_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.first_child);
-        while let Some(child_id) = current {
+        let nodes = inner.nodes.as_slice();
+        let Some(parent) = nodes.get(node_id.index()).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let Some(mut child_id) = parent.first_child else {
+            return Vec::new();
+        };
+        let cap = nodes.len();
+        let hint = (parent.child_count as usize).min(cap).max(1);
+        let mut result = Vec::with_capacity(hint);
+        loop {
             result.push(child_id);
             // Defense in depth, same bound as descendants(): a valid sibling
             // chain is at most nodes.len() long. Exceeding it means
             // next_sibling forms a cycle; stop rather than loop forever.
-            if result.len() > inner.nodes.len() {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "diting: children() cap hit at node {} - cycle\n",
-                        node_id.index()
-                    ),
-                );
+            if result.len() > cap {
+                log_children_cycle(node_id);
                 break;
             }
-            current = inner
-                .nodes
+            let Some(next) = nodes
                 .get(child_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
+                .and_then(Option::as_ref)
+                .and_then(|n| n.next_sibling)
+            else {
+                break;
+            };
+            child_id = next;
         }
         result
     }
@@ -168,62 +206,58 @@ impl DomTree {
 
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
-        let max_nodes = inner.nodes.len();
-        let mut result = Vec::new();
-        let mut stack = Vec::new();
-
-        let push_children_rev =
-            |parent_id: NodeId, stack: &mut Vec<NodeId>, inner: &super::DomTreeInner| {
-                let mut child = inner
-                    .nodes
-                    .get(parent_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.last_child);
-                let mut count = 0usize;
-                while let Some(child_id) = child {
-                    stack.push(child_id);
-                    count += 1;
-                    if count > max_nodes {
-                        let _ = std::io::Write::write_fmt(
-                            &mut std::io::stderr(),
-                            format_args!(
-                                "diting: sibling-chain cap hit at node {} - cycle\n",
-                                parent_id.index()
-                            ),
-                        );
-                        break;
-                    }
-                    child = inner
-                        .nodes
-                        .get(child_id.index())
-                        .and_then(|n| n.as_ref())
-                        .and_then(|n| n.prev_sibling);
-                }
-            };
-
-        push_children_rev(node_id, &mut stack, &inner);
-
-        while let Some(current) = stack.pop() {
-            result.push(current);
-            // Defense in depth: a well-formed subtree has at most nodes.len()
-            // descendants. Exceeding that means the parent/child graph is cyclic
-            // (which the append_child / insert_before guards prevent); stop rather
-            // than grow the stack and result forever and wedge the engine. On a
-            // valid tree this bound is never reached, so the hot path is unchanged.
+        let nodes = inner.nodes.as_slice();
+        let Some(root_node) = nodes.get(node_id.index()).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        let Some(mut cur) = root_node.first_child else {
+            return Vec::new();
+        };
+        let max_nodes = nodes.len();
+        let hint = (root_node.child_count as usize).min(max_nodes).max(8);
+        let mut result = Vec::with_capacity(hint);
+        // Single-visit pre-order walk: load each node once, follow `first_child`
+        // / `next_sibling` directly, and push `next_sibling` onto the inline
+        // stack ONLY when a node has both a child and a next sibling (zero heap
+        // stack allocation up to depth 64; leaves never touch the stack).
+        let mut stack_buf = [NodeId::new(0); 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<NodeId> = Vec::new();
+        loop {
+            result.push(cur);
             if result.len() > max_nodes {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "diting: descendants() cap hit at node {} ({} nodes) - tree has a cycle\n",
-                        node_id.index(),
-                        max_nodes
-                    ),
-                );
+                log_descendants_cycle(node_id, max_nodes);
                 break;
             }
-            push_children_rev(current, &mut stack, &inner);
+            if let Some(node) = nodes.get(cur.index()).and_then(Option::as_ref) {
+                let fc = node.first_child;
+                let ns = node.next_sibling;
+                if let Some(child) = fc {
+                    if let Some(sib) = ns {
+                        if sp < stack_buf.len() {
+                            stack_buf[sp] = sib;
+                            sp += 1;
+                        } else {
+                            spill.push(sib);
+                        }
+                    }
+                    cur = child;
+                    continue;
+                }
+                if let Some(sib) = ns {
+                    cur = sib;
+                    continue;
+                }
+            }
+            if let Some(next) = spill.pop() {
+                cur = next;
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack_buf[sp];
+            } else {
+                break;
+            }
         }
-
         result
     }
 
@@ -259,31 +293,22 @@ impl DomTree {
 
     pub fn ancestors(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
+        let nodes = inner.nodes.as_slice();
+        let cap = nodes.len();
         let mut result = Vec::new();
-        let mut current = inner
-            .nodes
+        let mut current = nodes
             .get(node_id.index())
-            .and_then(|n| n.as_ref())
+            .and_then(Option::as_ref)
             .and_then(|n| n.parent);
         while let Some(parent_id) = current {
             result.push(parent_id);
-            // Defense in depth: a valid parent chain is at most nodes.len()
-            // long. Exceeding it means parent forms a cycle; stop rather
-            // than loop forever.
-            if result.len() > inner.nodes.len() {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "diting: ancestors() cap hit at node {} - cycle\n",
-                        node_id.index()
-                    ),
-                );
+            if result.len() > cap {
+                log_ancestors_cycle(node_id);
                 break;
             }
-            current = inner
-                .nodes
+            current = nodes
                 .get(parent_id.index())
-                .and_then(|n| n.as_ref())
+                .and_then(Option::as_ref)
                 .and_then(|n| n.parent);
         }
         result
@@ -426,5 +451,50 @@ impl DomTree {
             count
         };
         if idx_of(aa[i]) < idx_of(bb[i]) { -1 } else { 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DomTree, NodeId};
+    use diting_html5ever::LocalName;
+
+    #[test]
+    fn descendants_and_children_match_preorder_across_deep_and_wide_trees() {
+        let tree = DomTree::new();
+        let root = tree.new_plain_html_element(LocalName::from("div"), false);
+        assert!(tree.children(root).is_empty());
+        assert!(tree.descendants(root).is_empty());
+
+        // Deep tree > 64 nesting levels with right siblings at every level to exercise spill stack.
+        let mut expected_desc: Vec<NodeId> = Vec::new();
+        let mut right_sibs: Vec<NodeId> = Vec::new();
+        let mut cur = root;
+        for _ in 0..80 {
+            let left = tree.new_plain_html_element(LocalName::from("div"), false);
+            let right = tree.new_plain_html_element(LocalName::from("span"), false);
+            tree.append_child(cur, left);
+            tree.append_child(cur, right);
+            expected_desc.push(left);
+            right_sibs.push(right);
+            cur = left;
+        }
+        // Wide leaf list (120 children) at the deepest node.
+        let mut wide_kids = Vec::with_capacity(120);
+        for _ in 0..120 {
+            let leaf = tree.new_plain_html_element(LocalName::from("i"), false);
+            tree.append_child(cur, leaf);
+            wide_kids.push(leaf);
+            expected_desc.push(leaf);
+        }
+        for &r in right_sibs.iter().rev() {
+            expected_desc.push(r);
+        }
+
+        assert_eq!(tree.children(cur), wide_kids);
+        let desc = tree.descendants(root);
+        assert_eq!(desc, expected_desc);
+        let iter_desc: Vec<NodeId> = tree.descendants_iter(root).collect();
+        assert_eq!(desc, iter_desc);
     }
 }

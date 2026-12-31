@@ -12,6 +12,7 @@ pub(crate) mod iframe_nav;
 pub(crate) mod iframe_nav_api;
 pub(crate) mod iframe_origin;
 pub(crate) mod iframe_proto;
+pub(crate) mod iframe_proto_scrub;
 pub(crate) mod iframe_proxy;
 pub(crate) mod iframe_registry;
 pub(crate) mod iframe_runner;

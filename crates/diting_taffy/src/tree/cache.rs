@@ -88,12 +88,20 @@ struct CacheKey {
     kd_available_space: u64,
     /// The initial cached size of the parent's node
     parent_size: u64,
-    /// Whether each known dimension is definite. Normalized such that an axis
-    /// without a known dimension is always `true`.
-    known_dimensions_are_definite: Size<bool>,
+    /// Packed definiteness bits (`bit 0 = width`, `bit 1 = height`). Normalized
+    /// such that an axis without a known dimension is always `1`.
+    known_dimensions_are_definite: u8,
 }
 
 impl CacheKey {
+    /// Placeholder key for unoccupied `measure_entries` slots (never read while
+    /// the slot's bit in `Cache::occupied_entries` is clear).
+    const EMPTY: Self = Self {
+        kd_available_space: 0,
+        parent_size: 0,
+        known_dimensions_are_definite: 0,
+    };
+
     #[inline(always)]
     #[allow(dead_code)]
     /// Return the parent size with the extra bits that encode the requested axis masked out
@@ -103,11 +111,13 @@ impl CacheKey {
 
     /// Return the parent size with the extra bits that encode the requested axis masked out
     /// And the y-axis value masked out
+    #[inline(always)]
     fn x_axis_parent_size(&self) -> u64 {
         self.parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
     }
 
     /// Return the bits that encode the requested axis
+    #[inline(always)]
     fn requested_axis_bits(&self) -> u64 {
         self.parent_size & BOTH_SIGN_BITS_MASK
     }
@@ -115,6 +125,7 @@ impl CacheKey {
     /// Whether a cached entry with this key contains a valid size for the axis requested by `other`.
     /// Sizes computed for a single axis may contain garbage values in the other axis, so an entry
     /// is only usable if it was computed for the same axis (or for both axes).
+    #[inline(always)]
     fn size_is_valid_for(&self, other: &CacheKey) -> bool {
         let entry_axis = self.requested_axis_bits();
         entry_axis == BOTH_SIGN_BITS_MASK || entry_axis == other.requested_axis_bits()
@@ -122,6 +133,7 @@ impl CacheKey {
 }
 
 impl From<&LayoutInput> for CacheKey {
+    #[inline]
     fn from(input: &LayoutInput) -> Self {
         // Pack axis enum into spare bits in the known_dimensions and available_space values
         let extra_bits = match input.axis {
@@ -129,13 +141,13 @@ impl From<&LayoutInput> for CacheKey {
             RequestedAxis::Vertical => SIGN_BIT_2,
             RequestedAxis::Both => SIGN_BIT_1 | SIGN_BIT_2,
         };
+        let w_def = (input.known_dimensions_are_definite.width || input.known_dimensions.width.is_none()) as u8;
+        let h_def = (input.known_dimensions_are_definite.height || input.known_dimensions.height.is_none()) as u8;
 
         Self {
             kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
             parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
-            known_dimensions_are_definite: input
-                .known_dimensions_are_definite
-                .zip_map(input.known_dimensions, |is_definite, kd| is_definite || kd.is_none()),
+            known_dimensions_are_definite: w_def | (h_def << 1),
         }
     }
 }
@@ -212,6 +224,14 @@ struct MeasureOutput {
 }
 
 impl MeasureOutput {
+    /// Placeholder measurement for unoccupied `measure_entries` slots.
+    const EMPTY: Self = Self {
+        size: Size::ZERO,
+        top_margin: CollapsibleMarginSet::ZERO,
+        bottom_margin: CollapsibleMarginSet::ZERO,
+        margins_can_collapse_through: false,
+    };
+
     /// Extract a compact cached `MeasureOutput` from a `LayoutOutput`.
     #[inline(always)]
     fn from_layout_output(out: &LayoutOutput) -> Self {
@@ -243,7 +263,7 @@ impl MeasureOutput {
 }
 
 /// Cached intermediate layout results
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CacheEntry<T> {
     /// The key for the cache entry
     key: CacheKey,
@@ -251,14 +271,24 @@ pub(crate) struct CacheEntry<T> {
     content: T,
 }
 
+impl CacheEntry<MeasureOutput> {
+    /// Placeholder entry for unoccupied `measure_entries` slots.
+    const EMPTY: Self = Self {
+        key: CacheKey::EMPTY,
+        content: MeasureOutput::EMPTY,
+    };
+}
+
 /// A cache for caching the results of a sizing a Grid Item or Flexbox Item
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Cache {
     /// The cache entry for the node's final layout
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
-    /// The cache entries for the node's preliminary size measurements
-    measure_entries: [Option<CacheEntry<MeasureOutput>>; CACHE_SIZE],
-    /// Bitmask of occupied slots in `measure_entries` (bit `i` is set iff `measure_entries[i].is_some()`)
+    /// The cache entries for the node's preliminary size measurements (valid
+    /// entries are indicated by [`Self::occupied_entries`], eliminating per-slot
+    /// `Option` tags and 400-byte array zeroing on [`Self::clear`]).
+    measure_entries: [CacheEntry<MeasureOutput>; CACHE_SIZE],
+    /// Bitmask of occupied slots in `measure_entries` (bit `i` is set iff slot `i` is populated)
     occupied_entries: u16,
     /// Tracks which measure entries have been used since the eviction cursor last passed them
     recently_used_entries: u16,
@@ -272,6 +302,29 @@ pub struct Cache {
     mode: CacheMode,
 }
 
+impl PartialEq for Cache {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_empty != other.is_empty
+            || self.mode != other.mode
+            || self.occupied_entries != other.occupied_entries
+            || self.recently_used_entries != other.recently_used_entries
+            || self.next_measure_entry != other.next_measure_entry
+            || self.final_layout_entry != other.final_layout_entry
+        {
+            return false;
+        }
+        let mut mask = self.occupied_entries;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.measure_entries[index] != other.measure_entries[index] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Default for Cache {
     fn default() -> Self {
         Self::new()
@@ -281,11 +334,9 @@ impl Default for Cache {
 impl Cache {
     /// Create a new empty cache
     pub const fn new() -> Self {
-        /// Workaround for `Option<CacheEntry<_>>` not being `Copy` (required for array repeat expressions)
-        const NONE_MEASURE_ENTRY: Option<CacheEntry<MeasureOutput>> = None;
         Self {
             final_layout_entry: None,
-            measure_entries: [NONE_MEASURE_ENTRY; CACHE_SIZE],
+            measure_entries: [CacheEntry::<MeasureOutput>::EMPTY; CACHE_SIZE],
             occupied_entries: 0,
             recently_used_entries: 0,
             next_measure_entry: 0,
@@ -328,7 +379,7 @@ impl Cache {
                 while mask != 0 {
                     let index = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let Some(entry) = self.measure_entries[index].as_ref() else { continue };
+                    let entry = &self.measure_entries[index];
                     if entry.key.kd_available_space == key.kd_available_space
                         && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
                         && entry.key.size_is_valid_for(&key)
@@ -352,7 +403,41 @@ impl Cache {
         }
     }
 
+    /// Store a `RunMode::ComputeSize` entry in `measure_entries`.
+    #[inline]
+    fn store_measure(&mut self, key: CacheKey, measured: MeasureOutput) {
+        self.is_empty = false;
+        let mut mask = self.occupied_entries;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.measure_entries[index].key == key {
+                self.measure_entries[index].content = measured;
+                self.recently_used_entries |= 1 << index;
+                return;
+            }
+        }
+        if (self.occupied_entries & (1 << self.next_measure_entry)) != 0 {
+            while self.recently_used_entries & (1 << self.next_measure_entry) != 0 {
+                self.recently_used_entries &= !(1 << self.next_measure_entry);
+                self.next_measure_entry += 1;
+                if self.next_measure_entry == CACHE_SIZE as u8 {
+                    self.next_measure_entry = 0;
+                }
+            }
+        }
+        let entry_index = self.next_measure_entry as usize;
+        self.measure_entries[entry_index] = CacheEntry { key, content: measured };
+        self.occupied_entries |= 1 << entry_index;
+        self.recently_used_entries |= 1 << entry_index;
+        self.next_measure_entry += 1;
+        if self.next_measure_entry == CACHE_SIZE as u8 {
+            self.next_measure_entry = 0;
+        }
+    }
+
     /// Store a computed size in the cache
+    #[inline]
     pub fn store(&mut self, input: &LayoutInput, layout_output: LayoutOutput) {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return;
@@ -370,51 +455,52 @@ impl Cache {
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.is_empty = false;
-                self.final_layout_entry = Some(CacheEntry { key, content: layout_output })
+                self.final_layout_entry = Some(CacheEntry { key, content: layout_output });
             }
             RunMode::ComputeSize => {
-                let measured = MeasureOutput::from_layout_output(&layout_output);
+                self.store_measure(key, MeasureOutput::from_layout_output(&layout_output));
+            }
+            RunMode::PerformHiddenLayout => {}
+        }
+    }
+
+    /// Store a computed layout by reference, avoiding `LayoutOutput::clone()` on
+    /// `RunMode::ComputeSize` calls where only the compact [`MeasureOutput`] is saved.
+    #[inline]
+    pub fn store_ref(&mut self, input: &LayoutInput, layout_output: &LayoutOutput) {
+        if input.run_mode == RunMode::PerformHiddenLayout {
+            return;
+        }
+        let mode = CacheMode::from(input);
+        if self.mode != mode {
+            #[cfg(all(debug_assertions, feature = "std"))]
+            if !self.is_empty {
+                MODE_CHANGE_EVICTIONS.with(|count| count.set(count.get() + 1));
+            }
+            self.clear();
+            self.mode = mode;
+        }
+        let key = CacheKey::from(input);
+        match input.run_mode {
+            RunMode::PerformLayout => {
                 self.is_empty = false;
-                let mut mask = self.occupied_entries;
-                while mask != 0 {
-                    let index = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    if self.measure_entries[index].as_ref().is_some_and(|entry| entry.key == key) {
-                        self.measure_entries[index].as_mut().unwrap().content = measured;
-                        self.recently_used_entries |= 1 << index;
-                        return;
-                    }
-                }
-                while self.recently_used_entries & (1 << self.next_measure_entry) != 0 {
-                    self.recently_used_entries &= !(1 << self.next_measure_entry);
-                    self.next_measure_entry += 1;
-                    if self.next_measure_entry == CACHE_SIZE as u8 {
-                        self.next_measure_entry = 0;
-                    }
-                }
-                let entry_index = self.next_measure_entry as usize;
-                self.measure_entries[entry_index] = Some(CacheEntry { key, content: measured });
-                self.occupied_entries |= 1 << entry_index;
-                self.recently_used_entries |= 1 << entry_index;
-                self.next_measure_entry += 1;
-                if self.next_measure_entry == CACHE_SIZE as u8 {
-                    self.next_measure_entry = 0;
-                }
+                self.final_layout_entry = Some(CacheEntry { key, content: layout_output.clone() });
+            }
+            RunMode::ComputeSize => {
+                self.store_measure(key, MeasureOutput::from_layout_output(layout_output));
             }
             RunMode::PerformHiddenLayout => {}
         }
     }
 
     /// Clear all cache entries and reports clear operation outcome ([`ClearState`])
+    #[inline]
     pub fn clear(&mut self) -> ClearState {
         if self.is_empty {
             return ClearState::AlreadyEmpty;
         }
         self.is_empty = true;
         self.final_layout_entry = None;
-        /// Workaround for `Option<CacheEntry<_>>` not being `Copy` (required for array repeat expressions)
-        const NONE_MEASURE_ENTRY: Option<CacheEntry<MeasureOutput>> = None;
-        self.measure_entries = [NONE_MEASURE_ENTRY; CACHE_SIZE];
         self.occupied_entries = 0;
         self.recently_used_entries = 0;
         self.next_measure_entry = 0;
@@ -422,6 +508,7 @@ impl Cache {
     }
 
     /// Returns true if all cache entries are None, else false
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.final_layout_entry.is_none() && self.occupied_entries == 0
     }
@@ -433,5 +520,47 @@ pub enum ClearState {
     Cleared,
     /// Everything was already cleared
     AlreadyEmpty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Line;
+
+    fn make_input(w: f32) -> LayoutInput {
+        LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: Size { width: Some(w), height: None },
+            known_dimensions_are_definite: Size { width: true, height: true },
+            parent_size: Size { width: Some(800.0), height: None },
+            available_space: Size {
+                width: AvailableSpace::Definite(w),
+                height: AvailableSpace::MaxContent,
+            },
+            vertical_margins_are_collapsible: Line::FALSE,
+        }
+    }
+
+    #[test]
+    fn cache_store_ref_clear_and_eviction_roundtrip() {
+        let mut cache = Cache::new();
+        for i in 0..12 {
+            let inp = make_input(100.0 + i as f32);
+            let out = LayoutOutput::from_outer_size(Size { width: 100.0 + i as f32, height: 20.0 + i as f32 });
+            cache.store_ref(&inp, &out);
+            let got = cache.get(&inp).expect("just stored");
+            assert_eq!(got.size, out.size);
+        }
+        assert!(matches!(cache.clear(), ClearState::Cleared));
+        assert!(cache.is_empty());
+        assert!(matches!(cache.clear(), ClearState::AlreadyEmpty));
+        // Cleared cache must compare equal to a fresh Cache::new() (ignoring stale unoccupied slots)
+        let mut cleared_same_mode = Cache::new();
+        cleared_same_mode.mode = cache.mode;
+        assert_eq!(cache, cleared_same_mode);
+        assert_eq!(cache.get(&make_input(100.0)), None);
+    }
 }
 

@@ -39,13 +39,14 @@ fn with_fast_realm_cold<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&crate::realm_state::WebidlRealmState) -> R,
 ) -> Option<R> {
+    let addr = diting_runtime::isolate_identity(scope);
     let mut f_opt = Some(f);
     if let Some(res) =
-        crate::realm_state::with_active_realm_ref(scope, |st| (f_opt.take().unwrap())(st))
+        crate::realm_state::with_active_realm_addr(addr, |st| (f_opt.take().unwrap())(st))
     {
         return Some(res);
     }
-    let st = crate::realm_state::realm_from_scope(scope)?;
+    let st = crate::realm_state::realm_from_context(scope.get_current_context())?;
     Some((f_opt.take().unwrap())(&st))
 }
 
@@ -55,7 +56,8 @@ fn with_fast_realm_iso_cold<R>(
     iso: &v8::Isolate,
     f: impl FnOnce(&crate::realm_state::WebidlRealmState) -> R,
 ) -> Option<R> {
-    crate::realm_state::with_active_realm_ref(iso, f)
+    let addr = diting_runtime::isolate_identity(iso);
+    crate::realm_state::with_active_realm_addr(addr, f)
 }
 
 #[inline(always)]

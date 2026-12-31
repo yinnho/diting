@@ -611,7 +611,7 @@ fn cascade_element_with_candidates(
             || inline_block
                 .as_ref()
                 .is_some_and(|b| b.has_custom_prop_decl()));
-    let doc_base = if any_custom {
+    let doc_base = if any_custom && !props::is_registry_empty_fast() {
         crate::unit_cycles::current_doc_base_url()
     } else {
         None
@@ -621,7 +621,7 @@ fn cascade_element_with_candidates(
             candidates,
             &important_order,
             inline_block.as_ref(),
-            doc_base.as_ref(),
+            doc_base.as_deref(),
         )
     } else {
         rustc_hash::FxHashMap::default()
@@ -647,6 +647,7 @@ fn cascade_element_with_candidates(
         None
     };
     let unit_cycles = if !raw_custom.is_empty()
+        && !props::is_registry_empty_fast()
         && (fs_win.is_some_and(|d| d.has_var) || lh_win.is_some_and(|d| d.has_var))
     {
         crate::unit_cycles::detect_unit_cycles(
@@ -1208,12 +1209,15 @@ fn cascade_element_with_candidates(
     if style.animation.is_some() && !raw_custom.is_empty() {
         let with_var: Vec<(String, String)> = raw_custom
             .into_iter()
-            .filter_map(|(k, mut stack)| {
-                let (_, v, _) = stack.pop()?;
+            .filter_map(|(k, stack)| {
+                if stack.is_empty() {
+                    return None;
+                }
+                let (_, v, _) = stack.last();
                 v.as_bytes()
                     .windows(4)
                     .any(|w| w.eq_ignore_ascii_case(b"var("))
-                    .then_some((k, v))
+                    .then(|| (k.to_string(), v.to_string()))
             })
             .collect();
         if !with_var.is_empty() {

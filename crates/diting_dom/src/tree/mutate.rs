@@ -150,9 +150,7 @@ impl DomTree {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             super::id_index::note_within_id_subtree_mutation(&mut inner, child_id);
-            if anc.inside_style
-                || super::style_epoch::subtree_style_stats(&inner, child_id).stylesheet_elem_count
-                    > 0
+            if anc.inside_style || super::style_epoch::subtree_has_stylesheet_elem(&inner, child_id)
             {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
@@ -291,9 +289,7 @@ impl DomTree {
             inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
             super::id_index::note_within_id_subtree_mutation(&mut inner, new_sibling_id);
             if anc.inside_style
-                || super::style_epoch::subtree_style_stats(&inner, new_sibling_id)
-                    .stylesheet_elem_count
-                    > 0
+                || super::style_epoch::subtree_has_stylesheet_elem(&inner, new_sibling_id)
             {
                 inner.within_stylesheet_epoch_gen =
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
@@ -429,9 +425,7 @@ impl DomTree {
                         inner.within_structure_epoch_gen.wrapping_add(1);
                     super::id_index::note_within_id_subtree_mutation(&mut inner, node_id);
                     if anc.inside_style
-                        || super::style_epoch::subtree_style_stats(&inner, node_id)
-                            .stylesheet_elem_count
-                            > 0
+                        || super::style_epoch::subtree_has_stylesheet_elem(&inner, node_id)
                     {
                         inner.within_stylesheet_epoch_gen =
                             inner.within_stylesheet_epoch_gen.wrapping_add(1);

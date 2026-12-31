@@ -18,6 +18,7 @@ use crate::webidl::core::v8_util::{
     webidl_cb,
 };
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
@@ -55,38 +56,62 @@ pub(super) const DOM_HOOK_REFS: [RawCb; 12] = [
     cb_dcl_sweep,
 ];
 
+static ACTIVE_CSSOM_STYLE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+struct CspDomHookTls {
+    cssom_style_depth: Cell<u32>,
+    style_attr_check_depth: Cell<u32>,
+    last_style_attr_blocked: Cell<bool>,
+    in_set_attr_handler_check: Cell<bool>,
+}
+
 thread_local! {
-    static CSSOM_STYLE_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static STYLE_ATTR_CHECK_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static LAST_STYLE_ATTR_BLOCKED: Cell<bool> = const { Cell::new(false) };
-    static IN_SET_ATTR_HANDLER_CHECK: Cell<bool> = const { Cell::new(false) };
+    static CSP_DOM_HOOK_TLS: CspDomHookTls = const {
+        CspDomHookTls {
+            cssom_style_depth: Cell::new(0),
+            style_attr_check_depth: Cell::new(0),
+            last_style_attr_blocked: Cell::new(false),
+            in_set_attr_handler_check: Cell::new(false),
+        }
+    };
 }
 
 pub(crate) struct CssomStyleGuard;
 impl Drop for CssomStyleGuard {
     fn drop(&mut self) {
-        CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        CSP_DOM_HOOK_TLS.with(|s| {
+            s.cssom_style_depth
+                .set(s.cssom_style_depth.get().saturating_sub(1));
+        });
+        ACTIVE_CSSOM_STYLE_DEPTH.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[inline]
 pub(crate) fn enter_cssom_style_guard() -> CssomStyleGuard {
-    CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+    ACTIVE_CSSOM_STYLE_DEPTH.fetch_add(1, Ordering::Relaxed);
+    CSP_DOM_HOOK_TLS.with(|s| {
+        s.cssom_style_depth
+            .set(s.cssom_style_depth.get().saturating_add(1));
+    });
     CssomStyleGuard
 }
 
 struct StyleAttrCheckGuard;
 impl Drop for StyleAttrCheckGuard {
     fn drop(&mut self) {
-        STYLE_ATTR_CHECK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
-        LAST_STYLE_ATTR_BLOCKED.with(|c| c.set(false));
+        CSP_DOM_HOOK_TLS.with(|s| {
+            s.style_attr_check_depth
+                .set(s.style_attr_check_depth.get().saturating_sub(1));
+            s.last_style_attr_blocked.set(false);
+        });
     }
 }
 
 struct SetAttrHandlerGuard;
 impl Drop for SetAttrHandlerGuard {
     fn drop(&mut self) {
-        IN_SET_ATTR_HANDLER_CHECK.with(|c| c.set(false));
+        CSP_DOM_HOOK_TLS.with(|s| s.in_set_attr_handler_check.set(false));
     }
 }
 
@@ -335,11 +360,11 @@ webidl_cb!(fn cb_check_element_wrap(scope, args, mut rv) -> Option<()> {
         String::new()
     };
 
-    if kind_s == "style-attr" && CSSOM_STYLE_DEPTH.with(|c| c.get() > 0) {
+    if kind_s == "style-attr" && is_cssom_style_depth_active() {
         rv.set_bool(true);
         return None;
     }
-    if kind_s == "script-attr" && !IN_SET_ATTR_HANDLER_CHECK.with(|c| c.get()) {
+    if kind_s == "script-attr" && !CSP_DOM_HOOK_TLS.with(|s| s.in_set_attr_handler_check.get()) {
         let mut sample = val_or_empty_str(scope, extra_v);
         if sample.starts_with('\0') {
             let parts: Vec<&str> = sample.split('\0').collect();
@@ -356,17 +381,20 @@ webidl_cb!(fn cb_check_element_wrap(scope, args, mut rv) -> Option<()> {
         }
     }
     let ok_val = orig.call(scope, ops.into(), &[kind_v, url_v, extra_v])?;
-    if kind_s == "style-attr"
-        && STYLE_ATTR_CHECK_DEPTH.with(|c| c.get() > 0)
-        && !ok_val.boolean_value(scope)
-    {
-        LAST_STYLE_ATTR_BLOCKED.with(|c| c.set(true));
+    if kind_s == "style-attr" && !ok_val.boolean_value(scope) {
+        CSP_DOM_HOOK_TLS.with(|s| {
+            if s.style_attr_check_depth.get() > 0 {
+                s.last_style_attr_blocked.set(true);
+            }
+        });
     }
     rv.set(ok_val);
 });
 
+#[inline(always)]
 pub(super) fn is_cssom_style_depth_active() -> bool {
-    CSSOM_STYLE_DEPTH.with(|c| c.get() > 0)
+    ACTIVE_CSSOM_STYLE_DEPTH.load(Ordering::Relaxed) != 0
+        && CSP_DOM_HOOK_TLS.with(|s| s.cssom_style_depth.get() > 0)
 }
 
 fn resolve_dom_hook_state<'s>(
@@ -400,7 +428,7 @@ fn set_attr_csp_before<'s>(
         return Some(None);
     };
     let is_style = n_s.eq_ignore_ascii_case("style");
-    if is_style && CSSOM_STYLE_DEPTH.with(|c| c.get() > 0) {
+    if is_style && is_cssom_style_depth_active() {
         set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
         set_prop_bool(scope, this, "_ditingClonedCssom", true);
         return Some(None);
@@ -410,8 +438,11 @@ fn set_attr_csp_before<'s>(
         let prev_tgt = priv_get(scope, csp_global, b"diting#g:nextSpvTarget")
             .unwrap_or_else(|| v8::undefined(scope).into());
         priv_set(scope, csp_global, b"diting#g:nextSpvTarget", this.into());
-        STYLE_ATTR_CHECK_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-        LAST_STYLE_ATTR_BLOCKED.with(|c| c.set(false));
+        CSP_DOM_HOOK_TLS.with(|s| {
+            s.style_attr_check_depth
+                .set(s.style_attr_check_depth.get().saturating_add(1));
+            s.last_style_attr_blocked.set(false);
+        });
         return Some(Some(CspSetAttrState {
             csp_global,
             prev_tgt,
@@ -457,7 +488,7 @@ fn set_attr_csp_before<'s>(
             priv_set(scope, csp_global, b"diting#g:nextSpvTarget", prev_tgt);
             return None;
         };
-        IN_SET_ATTR_HANDLER_CHECK.with(|c| c.set(true));
+        CSP_DOM_HOOK_TLS.with(|s| s.in_set_attr_handler_check.set(true));
         let _hg = SetAttrHandlerGuard;
         v8::tc_scope!(let tc, scope);
         let (kind_sa, empty) = (v8_str(tc, "script-attr"), v8_str(tc, ""));
@@ -504,9 +535,8 @@ fn set_attr_csp_finish(
     let _sg = state.is_style.then_some(StyleAttrCheckGuard);
     if succeeded && state.is_style {
         set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
-        if LAST_STYLE_ATTR_BLOCKED.with(|c| c.get()) {
-            CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-            let _cg = CssomStyleGuard;
+        if CSP_DOM_HOOK_TLS.with(|s| s.last_style_attr_blocked.get()) {
+            let _cg = enter_cssom_style_guard();
             v8::tc_scope!(let tc, scope);
             crate::webidl::dom::domcore_elem_attr::clear_blocked_style_attr(
                 tc,
@@ -609,8 +639,7 @@ fn check_style_attr_on_el(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
     if !ok {
-        CSSOM_STYLE_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
-        let _cg = CssomStyleGuard;
+        let _cg = enter_cssom_style_guard();
         v8::tc_scope!(let tc, scope);
         crate::webidl::dom::domcore_elem_attr::clear_blocked_style_attr(tc, global, el);
         crate::webidl::core::v8_util::tc_reset_safe!(tc);

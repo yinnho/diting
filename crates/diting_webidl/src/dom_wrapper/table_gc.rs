@@ -5,8 +5,8 @@
 
 #[path = "table_gc_fast.rs"]
 mod fast;
-pub(super) use fast::{FxIntMap, FxIntSet, HotIframeTmplCache, wrapper_insert_fast};
-pub(crate) use fast::{alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
+pub(super) use fast::{FxIntMap, HotIframeTmplCache, wrapper_insert_fast};
+pub(crate) use fast::{FxIntSet, alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -744,11 +744,16 @@ fn drain_pending_gc_for_state_with_extra(
         };
     }
     let mut deferred_mo: Vec<i32> = Vec::new();
-    let mut checked_roots_pool =
-        fast::PooledCheckedRoots::take((pending.len() + watches.len()).min(4096));
-    let checked_roots = &mut checked_roots_pool.0;
-    let mut roots_to_free_pool = PooledNodeIds::take((pending.len() + watches.len()).min(2048));
-    let roots_to_free = &mut roots_to_free_pool.0;
+    let mut checked_roots_pool = fast::PooledCheckedRoots::take(
+        &state.checked_roots_pool,
+        (pending.len() + watches.len()).min(4096),
+    );
+    let checked_roots = &mut checked_roots_pool.set;
+    let mut roots_to_free_pool = PooledNodeIds::take(
+        &state.demote_free_pool,
+        (pending.len() + watches.len()).min(2048),
+    );
+    let roots_to_free = &mut roots_to_free_pool.vec;
     let mut first_non_leaf_idx: Option<usize> = None;
     let mut cr_buf: Vec<i32> = Vec::new();
     {
@@ -1095,12 +1100,15 @@ fn wrapper_demote_subtrees_inner(
                 .dom_core
                 .try_borrow()
                 .map_or(true, |c| c.mo_has_pending_records());
-        let mut roots_to_free_pool = PooledNodeIds::take(if reclaim_now && !mo_busy {
-            roots.len().min(2048)
-        } else {
-            0
-        });
-        let roots_to_free = &mut roots_to_free_pool.0;
+        let mut roots_to_free_pool = PooledNodeIds::take(
+            &st.demote_free_pool,
+            if reclaim_now && !mo_busy {
+                roots.len().min(2048)
+            } else {
+                0
+            },
+        );
+        let roots_to_free = &mut roots_to_free_pool.vec;
         let should_drain = {
             let mut t = st.dom_wrappers.borrow_mut();
             let pg = Rc::clone(&t.pending_gc);

@@ -23,7 +23,7 @@ use super::super::table::{
 /// and sets (avoids SipHash-1-3 overhead on `doc_root_nids`, `iframe_roots`,
 /// and `drain_pending_gc_for_state` sweeps).
 #[derive(Default)]
-pub(in super::super) struct FxIntHasher(u64);
+pub(crate) struct FxIntHasher(u64);
 
 impl Hasher for FxIntHasher {
     #[inline]
@@ -44,46 +44,40 @@ impl Hasher for FxIntHasher {
     }
 }
 
-pub(in super::super) type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
+pub(crate) type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
 pub(in super::super) type FxIntMap<V> = HashMap<i32, V, BuildHasherDefault<FxIntHasher>>;
 
-thread_local! {
-    static CHECKED_ROOTS_POOL: RefCell<FxIntSet> = RefCell::new(FxIntSet::default());
+pub(super) struct PooledCheckedRoots<'a> {
+    pub(super) set: FxIntSet,
+    pool: &'a RefCell<FxIntSet>,
 }
 
-pub(super) struct PooledCheckedRoots(pub(super) FxIntSet);
-
-impl PooledCheckedRoots {
+impl<'a> PooledCheckedRoots<'a> {
     #[inline]
-    pub(super) fn take(hint: usize) -> Self {
-        let mut s = CHECKED_ROOTS_POOL
-            .try_with(|p| {
-                p.try_borrow_mut()
-                    .map(|mut b| std::mem::take(&mut *b))
-                    .unwrap_or_default()
-            })
+    pub(super) fn take(pool: &'a RefCell<FxIntSet>, hint: usize) -> Self {
+        let mut set = pool
+            .try_borrow_mut()
+            .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default();
-        if s.capacity() < hint {
-            s.reserve(hint);
+        if set.capacity() < hint {
+            set.reserve(hint);
         }
-        Self(s)
+        Self { set, pool }
     }
 }
 
-impl Drop for PooledCheckedRoots {
+impl Drop for PooledCheckedRoots<'_> {
     fn drop(&mut self) {
-        self.0.clear();
-        if self.0.capacity() > 4096 {
-            self.0.shrink_to(1024);
+        self.set.clear();
+        if self.set.capacity() > 4096 {
+            self.set.shrink_to(1024);
         }
-        let set = std::mem::take(&mut self.0);
-        let _ = CHECKED_ROOTS_POOL.try_with(|p| {
-            if let Ok(mut b) = p.try_borrow_mut()
-                && b.capacity() < set.capacity()
-            {
-                *b = set;
-            }
-        });
+        let set = std::mem::take(&mut self.set);
+        if let Ok(mut b) = self.pool.try_borrow_mut()
+            && b.capacity() < set.capacity()
+        {
+            *b = set;
+        }
     }
 }
 
@@ -684,7 +678,7 @@ pub(super) fn has_live_in_subtree_fast(
     let live_words = t.live_bits.len();
     let cap = view.node_slot_count().min(200_000);
     let mut steps = 0usize;
-    let mut dfs_buf = [diting_dom::NodeId::new(0); 32];
+    let mut dfs_buf = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 32];
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
     let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
     let mut next_sub_root = Some(root_id);
@@ -789,7 +783,9 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
     q_guard: &mut Option<std::cell::RefMut<'_, Vec<i32>>>,
 ) -> bool {
     let mut need_sentinel = false;
-    let mut dfs_buf = [diting_dom::NodeId::new(0); 32];
+    let mut unarmed_pushed = 0usize;
+    let mut any_watch_added = false;
+    let mut dfs_buf = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 32];
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
     let live_words = t.live_bits.len();
     let single_if = t.single_iframe_root;
@@ -798,7 +794,20 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
     let mut uw_vec = uw_guard.as_deref_mut();
     let mut uwn_vec = uwn_guard.as_deref_mut();
     let mut q_vec = q_guard.as_deref_mut();
-    let mut reserved_watches = roots.len() < 8;
+    if roots.len() >= 8 {
+        if let Some(uwn) = uwn_vec.as_deref_mut() {
+            let want = (roots.len() * 4).min(2048);
+            if uwn.capacity() < uwn.len() + want {
+                uwn.reserve(want);
+            }
+        }
+        if let Some(uw) = uw_vec.as_deref_mut() {
+            let want = roots.len().min(512);
+            if uw.capacity() < uw.len() + want {
+                uw.reserve(want);
+            }
+        }
+    }
 
     for &r in roots {
         if r < 0 {
@@ -853,11 +862,11 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
-                    pg.note_unarmed_pushed(1);
-                    pg.has_watches.set(true);
+                    unarmed_pushed += 1;
+                    any_watch_added = true;
                 } else if let Some(u) = u_vec.as_deref_mut() {
                     u.push(r);
-                    pg.note_unarmed_pushed(1);
+                    unarmed_pushed += 1;
                 }
             }
             continue;
@@ -885,13 +894,6 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                     root_has_live = true;
                     root_needs_unarmed |= unarmed;
                     if let Some(uwn) = uwn_push.as_deref_mut() {
-                        if !reserved_watches {
-                            reserved_watches = true;
-                            uwn.reserve((roots.len() * 4).min(2048));
-                            if let Some(uw) = uw_vec.as_deref_mut() {
-                                uw.reserve(roots.len().min(512));
-                            }
-                        }
                         uwn.push(r);
                     }
                 }
@@ -918,13 +920,6 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                             root_has_live = true;
                             root_needs_unarmed |= unarmed;
                             if let Some(uwn) = uwn_push.as_deref_mut() {
-                                if !reserved_watches {
-                                    reserved_watches = true;
-                                    uwn.reserve((roots.len() * 4).min(2048));
-                                    if let Some(uw) = uw_vec.as_deref_mut() {
-                                        uw.reserve(roots.len().min(512));
-                                    }
-                                }
                                 uwn.push(raw_u as i32);
                             }
                         }
@@ -959,12 +954,12 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
-                    pg.note_unarmed_pushed(1);
-                    pg.has_watches.set(true);
+                    unarmed_pushed += 1;
+                    any_watch_added = true;
                     kept_watch = true;
                 } else if let Some(u) = u_vec.as_deref_mut() {
                     u.push(r);
-                    pg.note_unarmed_pushed(1);
+                    unarmed_pushed += 1;
                 }
             }
         } else if root_plain_detached {
@@ -978,6 +973,12 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
         if !kept_watch && let Some(uwn) = uwn_vec.as_deref_mut() {
             uwn.truncate(watch_start);
         }
+    }
+    if unarmed_pushed > 0 {
+        pg.note_unarmed_pushed(unarmed_pushed);
+    }
+    if any_watch_added {
+        pg.has_watches.set(true);
     }
     need_sentinel
 }
@@ -1023,15 +1024,16 @@ fn collect_node_shadow_tmpl(
 
 #[inline(always)]
 fn pop_dfs_buf(
-    dfs_buf: &[diting_dom::NodeId; 32],
+    dfs_buf: &[std::mem::MaybeUninit<diting_dom::NodeId>; 32],
     sp: &mut usize,
     dfs_overflow: &mut Vec<diting_dom::NodeId>,
 ) -> Option<diting_dom::NodeId> {
-    if let Some(next) = dfs_overflow.pop() {
-        Some(next)
+    if *sp == dfs_buf.len() && !dfs_overflow.is_empty() {
+        dfs_overflow.pop()
     } else if *sp > 0 {
         *sp -= 1;
-        Some(dfs_buf[*sp])
+        // SAFETY: `*sp` only increments after `dfs_buf[*sp].write(ns)`.
+        Some(unsafe { dfs_buf[*sp].assume_init() })
     } else {
         None
     }
@@ -1041,7 +1043,7 @@ fn pop_dfs_buf(
 fn step_dfs_buf(
     cur: diting_dom::NodeId,
     cn: &diting_dom::tree::Node,
-    dfs_buf: &mut [diting_dom::NodeId; 32],
+    dfs_buf: &mut [std::mem::MaybeUninit<diting_dom::NodeId>; 32],
     sp: &mut usize,
     dfs_overflow: &mut Vec<diting_dom::NodeId>,
 ) -> Option<diting_dom::NodeId> {
@@ -1052,7 +1054,7 @@ fn step_dfs_buf(
             && ns != cur
         {
             if *sp < dfs_buf.len() {
-                dfs_buf[*sp] = ns;
+                dfs_buf[*sp].write(ns);
                 *sp += 1;
             } else {
                 dfs_overflow.push(ns);
@@ -1133,7 +1135,7 @@ fn walk_demote_general_subtree<const FAST_DENSE: bool>(
     steps: &mut usize,
     cr_buf: &mut Vec<i32>,
     uwn_guard: &mut Option<std::cell::RefMut<'_, Vec<i32>>>,
-    dfs_buf: &mut [diting_dom::NodeId; 32],
+    dfs_buf: &mut [std::mem::MaybeUninit<diting_dom::NodeId>; 32],
     dfs_overflow: &mut Vec<diting_dom::NodeId>,
     extra_roots: &mut Vec<diting_dom::NodeId>,
 ) {
@@ -1250,7 +1252,7 @@ pub(super) fn wrapper_demote_subtrees_general(
     uwn_guard: &mut Option<std::cell::RefMut<'_, Vec<i32>>>,
     q_guard: &mut Option<std::cell::RefMut<'_, Vec<i32>>>,
 ) -> bool {
-    let mut dfs_buf = [diting_dom::NodeId::new(0); 32];
+    let mut dfs_buf = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 32];
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
     let mut extra_roots: Vec<diting_dom::NodeId> = Vec::new();
     let mut need_sentinel = false;

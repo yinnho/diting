@@ -156,10 +156,20 @@ macro_rules! webidl_cb {
 }
 pub(crate) use webidl_cb;
 
-/// Create an internalized one-byte ASCII V8 string.
-#[inline]
+/// Create an internalized one-byte ASCII V8 string, hitting the per-Isolate
+/// `PrivKeyMap::hot_istr` slot cache for the 96 hottest property names (zero
+/// `StringHasher::HashSequentialString` / `StringTable::TryLookupKey`).
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn istr<'s>(scope: &v8::PinScope<'s, '_>, bytes: &[u8]) -> Local<'s, v8::String> {
-    v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+    if bytes.is_empty() {
+        return v8::String::empty(scope);
+    }
+    match priv_slot::hot_istr_slot(bytes) {
+        Some(slot) => priv_slot::istr_hot_slot(scope, bytes, slot),
+        None => {
+            v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap()
+        }
+    }
 }
 
 /// Checked downcast from a V8 value/object handle to `v8::Object`.
@@ -341,128 +351,175 @@ pub(crate) fn as_set<'s>(val: impl Into<Local<'s, v8::Value>>) -> Option<Local<'
     Local::<v8::Set>::try_from(val.into()).ok()
 }
 
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn prop_key_fast<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::String> {
+    if name.len() <= 32 && name.is_ascii() {
+        istr(scope, name.as_bytes())
+    } else {
+        v8_str(scope, name)
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn get_prop_cached<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Value>> {
+    if name == "_OPS" {
+        return ops_obj(scope, obj).map(Into::into);
+    }
+    if let Some(pk) = internal_priv_key(name) {
+        return priv_get(scope, obj, pk);
+    }
+    if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
+        return priv_get(scope, obj, b"diting#iframeUrl");
+    }
+    let k = prop_key_fast(scope, name);
+    obj.get(scope, k.into())
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn set_prop_cached(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    if let Some(pk) = internal_priv_key(name) {
+        priv_set(scope, obj, pk, val);
+        return;
+    }
+    if name == "_url" && priv_has(scope, obj, b"diting#iframeUrl") {
+        priv_set(scope, obj, b"diting#iframeUrl", val);
+        return;
+    }
+    let k = prop_key_fast(scope, name);
+    let _ = obj.set(scope, k.into(), val);
+}
+
 /// Read property `name` on `obj` as a `v8::Object`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, obj, name).and_then(as_obj)
+    get_prop_cached(scope, obj, name).and_then(as_obj)
 }
 
 /// Read property `name` on `obj` as a `v8::Function`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    get_prop(scope, obj, name).and_then(as_fn)
+    get_prop_cached(scope, obj, name).and_then(as_fn)
 }
 
 /// Read property `name` on `obj` as a `v8::Array`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Array>> {
-    get_prop(scope, obj, name).and_then(as_arr)
+    get_prop_cached(scope, obj, name).and_then(as_arr)
 }
 
 /// Read property `name` on `obj` as a `v8::Map`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_map<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Map>> {
-    get_prop(scope, obj, name).and_then(as_map)
+    get_prop_cached(scope, obj, name).and_then(as_map)
 }
 
 /// Read property `name` on `obj` as a `v8::Set`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Set>> {
-    get_prop(scope, obj, name).and_then(as_set)
+    get_prop_cached(scope, obj, name).and_then(as_set)
 }
 
 /// Read property `name` on `obj` as a Rust `String`, returning `None` if not a JS string.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<String> {
-    get_prop(scope, obj, name)
+    get_prop_cached(scope, obj, name)
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
 }
 
 /// Read property `name` on `obj` and coerce via `to_rust_string_lossy`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_str_lossy(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<String> {
-    get_prop(scope, obj, name).map(|v| v.to_rust_string_lossy(scope))
+    get_prop_cached(scope, obj, name).map(|v| v.to_rust_string_lossy(scope))
 }
 
 /// Read property `name` on `obj`, run JS `ToString`, and return a Rust `String`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_to_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<String> {
-    get_prop(scope, obj, name)
+    get_prop_cached(scope, obj, name)
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
 }
 
 /// Read property `name` on `obj` as `f64` via `number_value`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_f64(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<f64> {
-    get_prop(scope, obj, name).and_then(|v| v.number_value(scope))
+    get_prop_cached(scope, obj, name).and_then(|v| v.number_value(scope))
 }
 
 /// Read property `name` on `obj` as `i32` via `int32_value`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_i32(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<i32> {
-    get_prop(scope, obj, name).and_then(|v| v.int32_value(scope))
+    get_prop_cached(scope, obj, name).and_then(|v| v.int32_value(scope))
 }
 
 /// Read property `name` on `obj` as `u32` via `uint32_value`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_u32(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<u32> {
-    get_prop(scope, obj, name).and_then(|v| v.uint32_value(scope))
+    get_prop_cached(scope, obj, name).and_then(|v| v.uint32_value(scope))
 }
 
 /// Read property `name` on `obj` as a JS boolean (`false` if missing/thrown).
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn prop_bool(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> bool {
-    get_prop(scope, obj, name).is_some_and(|v| v.boolean_value(scope))
+    get_prop_cached(scope, obj, name).is_some_and(|v| v.boolean_value(scope))
 }
 
 /// Unwrap an op reply that is natively a `v8::Object` (zero-JSON path),
@@ -614,7 +671,7 @@ pub(crate) fn idx_bool<'a>(
 }
 
 /// Set string property `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_prop_str(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -622,11 +679,11 @@ pub(crate) fn set_prop_str(
     val: &str,
 ) {
     let sv = v8_str(scope, val);
-    set_prop(scope, obj, name, sv.into());
+    set_prop_cached(scope, obj, name, sv.into());
 }
 
 /// Set boolean property `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_prop_bool(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -634,11 +691,11 @@ pub(crate) fn set_prop_bool(
     val: bool,
 ) {
     let bv = v8::Boolean::new(scope, val);
-    set_prop(scope, obj, name, bv.into());
+    set_prop_cached(scope, obj, name, bv.into());
 }
 
 /// Set `i32` property `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_prop_i32(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -646,11 +703,11 @@ pub(crate) fn set_prop_i32(
     val: i32,
 ) {
     let iv = v8::Integer::new(scope, val);
-    set_prop(scope, obj, name, iv.into());
+    set_prop_cached(scope, obj, name, iv.into());
 }
 
 /// Set `f64` property `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn set_prop_f64(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -658,7 +715,7 @@ pub(crate) fn set_prop_f64(
     val: f64,
 ) {
     let nv = v8::Number::new(scope, val);
-    set_prop(scope, obj, name, nv.into());
+    set_prop_cached(scope, obj, name, nv.into());
 }
 
 /// Read an object stored at index `idx` in a V8 callback context `Array`.
@@ -892,10 +949,16 @@ pub(crate) fn lift_slot_val<'s>(
     Some(super::runtime_shims::ensure_lift_slot(scope, obj))
 }
 
-/// Fetch or create a V8 `Private::for_api` key by name.
+/// Fetch or create a V8 `Private::for_api` key by name (routed through the
+/// per-Isolate `PrivKeyMap` cache for ASCII keys).
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
-    let s = v8::String::new(scope, name).unwrap();
-    v8::Private::for_api(scope, Some(s))
+    if name.is_ascii() {
+        priv_key_bytes(scope, name.as_bytes())
+    } else {
+        let s = v8::String::new(scope, name).unwrap();
+        v8::Private::for_api(scope, Some(s))
+    }
 }
 
 /// Create an already-rejected `Promise` carrying `err`.

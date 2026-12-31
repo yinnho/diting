@@ -8,6 +8,7 @@ use crate::webidl::core::v8_util::{
     set_prop_str, tc_reset_safe,
 };
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::webidl::core::convert::throw_type_error_in_caller_realm as throw_type_error;
 pub(crate) use crate::webidl::core::v8_util::priv_key;
@@ -22,40 +23,51 @@ pub(crate) const PRIV_SVG_SCRIPT_HREF: &str = "diting#svg_script_href";
 const PRIV_CRYPTO_NONCE: &str = "diting#crypto_nonce";
 const PRIV_TT_DEFAULT_POLICY: &str = "diting.tt.defaultPolicy";
 
+static ACTIVE_SKIP_ATTR_TT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_SKIP_DOC_TT_POLICY: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
-    static SKIP_ATTR_TT_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static SKIP_DOC_TT_POLICY_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static TT_SKIP_TLS: (Cell<u32>, Cell<u32>) = const { (Cell::new(0), Cell::new(0)) };
 }
 
-struct CellGuard(&'static std::thread::LocalKey<Cell<u32>>, u32);
-impl Drop for CellGuard {
+struct TtSkipGuard(u32, bool, Option<&'static AtomicUsize>);
+impl Drop for TtSkipGuard {
     fn drop(&mut self) {
-        self.0.with(|c| c.set(self.1));
+        TT_SKIP_TLS.with(|s| {
+            if self.1 {
+                s.1.set(self.0)
+            } else {
+                s.0.set(self.0)
+            }
+        });
+        if let Some(ctr) = self.2 {
+            ctr.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
 pub(crate) fn with_skip_attr_tt_check<R>(f: impl FnOnce() -> R) -> R {
-    let prev = SKIP_ATTR_TT_DEPTH.with(|c| c.replace(c.get().saturating_add(1)));
-    let _g = CellGuard(&SKIP_ATTR_TT_DEPTH, prev);
+    ACTIVE_SKIP_ATTR_TT.fetch_add(1, Ordering::Relaxed);
+    let prev = TT_SKIP_TLS.with(|s| s.0.replace(s.0.get().saturating_add(1)));
+    let _g = TtSkipGuard(prev, false, Some(&ACTIVE_SKIP_ATTR_TT));
     f()
 }
 
-/// Temporarily re-enable Trusted Types checks inside an enclosing
-/// `with_skip_attr_tt_check` scope (e.g., preparing a tainted `<script>` whose
-/// closing `</script>` arrived via `document.write()`).
 pub(crate) fn with_attr_tt_check_enabled<R>(f: impl FnOnce() -> R) -> R {
-    let prev = SKIP_ATTR_TT_DEPTH.with(|c| c.replace(0));
-    let _g = CellGuard(&SKIP_ATTR_TT_DEPTH, prev);
+    let prev = TT_SKIP_TLS.with(|s| s.0.replace(0));
+    let _g = TtSkipGuard(prev, false, None);
     f()
 }
 
+#[inline(always)]
 pub(crate) fn is_skip_attr_tt_check() -> bool {
-    SKIP_ATTR_TT_DEPTH.with(|c| c.get() > 0)
+    ACTIVE_SKIP_ATTR_TT.load(Ordering::Relaxed) != 0 && TT_SKIP_TLS.with(|s| s.0.get() > 0)
 }
 
 pub(crate) fn with_skip_doc_tt_policy_check<R>(f: impl FnOnce() -> R) -> R {
-    let prev = SKIP_DOC_TT_POLICY_DEPTH.with(|c| c.replace(c.get().saturating_add(1)));
-    let _g = CellGuard(&SKIP_DOC_TT_POLICY_DEPTH, prev);
+    ACTIVE_SKIP_DOC_TT_POLICY.fetch_add(1, Ordering::Relaxed);
+    let prev = TT_SKIP_TLS.with(|s| s.1.replace(s.1.get().saturating_add(1)));
+    let _g = TtSkipGuard(prev, true, Some(&ACTIVE_SKIP_DOC_TT_POLICY));
     f()
 }
 
@@ -406,7 +418,8 @@ fn adjust_setter_callsite_col(
 }
 
 pub(crate) fn format_callsite_sample(scope: &mut v8::PinScope<'_, '_>, sample: &str) -> String {
-    if SKIP_DOC_TT_POLICY_DEPTH.with(|c| c.get() > 0) {
+    if ACTIVE_SKIP_DOC_TT_POLICY.load(Ordering::Relaxed) != 0 && TT_SKIP_TLS.with(|s| s.1.get() > 0)
+    {
         return "\x01SW_SKIP\x01".to_string();
     }
     let (file, line, col) = capture_js_callsite(scope);

@@ -22,13 +22,26 @@ fn fast_hc_tag_id(name: &diting_dom::diting_html5ever::QualName) -> u8 {
     }
     match name.local {
         local_name!("div") => 1,
-        local_name!("span") => 2,
-        local_name!("p") => 3,
-        local_name!("a") => 4,
         local_name!("li") => 5,
         local_name!("input") => 9,
-        local_name!("button") => 10,
         local_name!("label") => 16,
+        local_name!("button") => 10,
+        local_name!("span") => 2,
+        local_name!("a") => 4,
+        local_name!("p") => 3,
+        local_name!("ul") => 6,
+        local_name!("strong") => 63,
+        local_name!("section") => 48,
+        local_name!("header") => 49,
+        local_name!("footer") => 50,
+        local_name!("img") => 8,
+        local_name!("tr") => 39,
+        local_name!("td") => 40,
+        local_name!("h1") => 55,
+        local_name!("h2") => 56,
+        local_name!("h3") => 57,
+        local_name!("article") => 53,
+        local_name!("form") | local_name!("select") | local_name!("script") => 0,
         _ => crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
     }
 }
@@ -116,7 +129,7 @@ fn populate_hc_fast_entry(
     };
     if kind_tag != 0 {
         let est = (owner_node.child_count as usize)
-            .saturating_mul(6)
+            .saturating_mul(8)
             .min(4096);
         if items.capacity() < est {
             items.reserve(est);
@@ -153,7 +166,7 @@ fn populate_hc_fast_entry(
                 cur = next;
                 continue;
             }
-            if !sib_overflow.is_empty() {
+            if sib_len == sib_inline.len() && !sib_overflow.is_empty() {
                 cur = sib_overflow.pop().unwrap();
             } else if sib_len > 0 {
                 sib_len -= 1;
@@ -245,7 +258,11 @@ fn hc_idx_simple_miss<'s>(
     };
     let mut t = tbl.borrow_mut();
     if is_strong {
-        t.insert_strong(scope, nid, el);
+        if let Some(idx) = crate::dom_wrapper::DomWrapperTable::dense_index(nid) {
+            t.insert_strong_absent_dense(scope, nid, idx, el);
+        } else {
+            t.insert_strong(scope, nid, el);
+        }
     } else {
         t.insert_weak(scope, nid, el);
     }
@@ -329,6 +346,7 @@ pub(super) fn hc_idx_simple_fast<'s>(
     enum MissStep {
         AllocReady {
             nid: i32,
+            dense_idx: Option<usize>,
             tag_id: u8,
             tmpl_ptr: *const v8::ObjectTemplate,
             is_strong: bool,
@@ -352,7 +370,15 @@ pub(super) fn hc_idx_simple_fast<'s>(
             let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
                 return Some(None);
             };
-            match t.get_ref(scope, nid) {
+            let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
+            let absent = if let Some(idx) = dense_idx
+                && !t.has_live_bit(idx)
+            {
+                Ok(None)
+            } else {
+                t.get_ref(scope, nid)
+            };
+            match absent {
                 Ok(Some(obj)) => return Some(Some(obj.into())),
                 Ok(None) => {
                     if tag_id == 0 {
@@ -367,6 +393,7 @@ pub(super) fn hc_idx_simple_fast<'s>(
                         ) {
                             Some((tmpl_ptr, is_strong)) => MissStep::AllocReady {
                                 nid,
+                                dense_idx,
                                 tag_id,
                                 tmpl_ptr,
                                 is_strong,
@@ -404,6 +431,7 @@ pub(super) fn hc_idx_simple_fast<'s>(
         MissStep::Fallback => None,
         MissStep::AllocReady {
             nid,
+            dense_idx,
             tag_id,
             tmpl_ptr,
             is_strong,
@@ -418,7 +446,11 @@ pub(super) fn hc_idx_simple_fast<'s>(
             };
             let mut t = tbl.borrow_mut();
             if is_strong {
-                t.insert_strong(scope, nid, el);
+                if let Some(idx) = dense_idx {
+                    t.insert_strong_absent_dense(scope, nid, idx, el);
+                } else {
+                    t.insert_strong(scope, nid, el);
+                }
             } else {
                 t.insert_weak(scope, nid, el);
             }

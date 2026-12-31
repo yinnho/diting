@@ -128,18 +128,50 @@ pub(crate) async fn fetch_url_walk(
         let hc = http_client.as_ref().expect("checked above");
         return match hc.fetch_file_url_checked(&parsed_file).await {
             Ok(resp) => {
-                use base64::Engine as _;
                 let raw = if method.eq_ignore_ascii_case("HEAD") {
                     Vec::new()
                 } else {
                     resp.body
                 };
                 let len = raw.len();
-                let body_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+                let ct = resp.headers.get("content-type").map(String::as_str);
                 let (body_str, exact_utf8) = match String::from_utf8(raw) {
                     Ok(s) => (s, true),
-                    Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
+                    Err(e) => {
+                        let b64 =
+                            super::fetch_ops::fetch_ops_preload::fast_base64_encode(e.as_bytes());
+                        return Ok(FetchWalkOutcome {
+                            resp: FetchOpResponse {
+                                status: resp.status,
+                                status_text: Some("OK".to_string()),
+                                url: url.clone(),
+                                final_url: Some(resp.url.to_string()),
+                                redirected: Some(false),
+                                redirect_chain: Some(Vec::new()),
+                                headers: resp.headers,
+                                response_type: Some("basic".to_string()),
+                                cors_tainted: Some(false),
+                                cors_exposed: Some(true),
+                                encoded_body_size: Some(len),
+                                decoded_body_size: Some(len),
+                                body_is_exact_utf8: false,
+                                body: Some(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                                body_base64: Some(b64),
+                                ..FetchOpResponse::default()
+                            },
+                            network: None,
+                        });
+                    }
                 };
+                let (body_b64, omit_b64) =
+                    super::fetch_ops::fetch_ops_preload::encode_optional_body_base64(
+                        deps.require_b64,
+                        &mode,
+                        &deps.intercept_resource_type,
+                        ct,
+                        Some(&body_str),
+                        body_str.as_bytes(),
+                    );
                 Ok(FetchWalkOutcome {
                     resp: FetchOpResponse {
                         status: resp.status,
@@ -154,9 +186,9 @@ pub(crate) async fn fetch_url_walk(
                         cors_exposed: Some(true),
                         encoded_body_size: Some(len),
                         decoded_body_size: Some(len),
-                        body_is_exact_utf8: exact_utf8,
+                        body_is_exact_utf8: exact_utf8 && omit_b64,
                         body: Some(body_str),
-                        body_base64: Some(body_b64),
+                        body_base64: (!omit_b64).then_some(body_b64),
                         ..FetchOpResponse::default()
                     },
                     network: None,

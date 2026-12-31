@@ -310,7 +310,11 @@ fn is_large_non_api_subresource(ev: &FetchNetworkEvent) -> bool {
 /// keyed `fetch-{N}`, LRU-bounded, so the CDP layer can emit Network events
 /// and resolve getResponseBody for fetch()/XHR traffic. Extracted from the
 /// walk so the sync driver can record after its worker thread returns.
-pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent) -> String {
+pub(super) fn record_fetch_network_event(
+    state: &OpState,
+    ev: &mut FetchNetworkEvent,
+    preserve_raw: bool,
+) -> String {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     gs.network_response_body_counter += 1;
@@ -325,11 +329,13 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
         && ev.body_size <= max_bytes
         && ev.body_size <= max_total_bytes
     {
-        let retained = match &ev.stored_text {
-            Some(text) => RetainedNetworkBody::Text(text.clone()),
-            None => {
-                RetainedNetworkBody::Binary(BASE64.decode(&ev.resp_body_base64).unwrap_or_default())
-            }
+        let retained = match ev.stored_text.take() {
+            Some(text) => RetainedNetworkBody::Text(text),
+            None => RetainedNetworkBody::Binary(if preserve_raw {
+                ev.raw_bytes.clone()
+            } else {
+                std::mem::take(&mut ev.raw_bytes)
+            }),
         };
         let stored_len = retained.len();
         if stored_len <= max_bytes && stored_len <= max_total_bytes {
@@ -1053,8 +1059,9 @@ pub(crate) fn op_fetch_url_body(
             ls.worker_wid = worker_wid.clone();
             super::fetch_stream::register_live_stream(&state, ls, &mut outcome.resp);
         }
-        if let Some(ev) = outcome.network.as_ref() {
-            let request_id = record_fetch_network_event(&state.borrow(), ev);
+        if let Some(ev) = outcome.network.as_mut() {
+            let preserve_raw = cfg!(feature = "screenshot") && is_image_dest;
+            let request_id = record_fetch_network_event(&state.borrow(), ev, preserve_raw);
             super::fetch_stream::tag_row_sec_fetch_dest(
                 &state.borrow(),
                 &request_id,
@@ -1082,13 +1089,10 @@ pub(crate) fn op_fetch_url_body(
             #[cfg(feature = "screenshot")]
             if is_image_dest
                 && outcome.resp.status == 200
-                && let Some(b64) = outcome.resp.body_base64.as_deref()
-                && !b64.is_empty()
-                && b64.len() <= 3 * 1024 * 1024
-                && let Ok(bytes) = BASE64.decode(b64.as_bytes())
-                && !bytes.is_empty()
-                && bytes.len() <= 2 * 1024 * 1024
+                && !ev.raw_bytes.is_empty()
+                && ev.raw_bytes.len() <= 2 * 1024 * 1024
             {
+                let bytes = std::mem::take(&mut ev.raw_bytes);
                 let shared = state.borrow().borrow::<SharedState>().clone();
                 let mut gs = shared.borrow_mut();
                 super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
@@ -1510,7 +1514,7 @@ mod tests {
 
         let raw_bin = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         let b64 = BASE64.encode(&raw_bin);
-        let ev = FetchNetworkEvent {
+        let mut ev = FetchNetworkEvent {
             url: "https://example.test/icon.png".to_string(),
             method: "GET".to_string(),
             status: 200,
@@ -1518,13 +1522,13 @@ mod tests {
             request_headers: HashMap::new(),
             body_size: raw_bin.len(),
             stored_text: None,
-            resp_body_base64: b64.clone(),
+            raw_bytes: raw_bin.clone(),
             final_url: "https://example.test/icon.png".to_string(),
             redirects: Vec::new(),
             started: 0.0,
             post_data: None,
         };
-        let rid = record_fetch_network_event(&op_state, &ev);
+        let rid = record_fetch_network_event(&op_state, &mut ev, false);
         {
             let gs = shared.borrow();
             let stored = gs.network_response_bodies.get(&rid).expect("binary stored");
@@ -1542,7 +1546,7 @@ mod tests {
         let big_script = "a".repeat(NON_CDP_SUBRESOURCE_BODY_CAP + 1024);
         let mut script_req_hdrs = HashMap::new();
         script_req_hdrs.insert("sec-fetch-dest".to_string(), "script".to_string());
-        let script_ev = FetchNetworkEvent {
+        let mut script_ev = FetchNetworkEvent {
             url: "https://example.test/chunk.js".to_string(),
             method: "GET".to_string(),
             status: 200,
@@ -1550,13 +1554,13 @@ mod tests {
             request_headers: script_req_hdrs,
             body_size: big_script.len(),
             stored_text: Some(big_script),
-            resp_body_base64: String::new(),
+            raw_bytes: Vec::new(),
             final_url: "https://example.test/chunk.js".to_string(),
             redirects: Vec::new(),
             started: 0.0,
             post_data: None,
         };
-        let script_rid = record_fetch_network_event(&op_state, &script_ev);
+        let script_rid = record_fetch_network_event(&op_state, &mut script_ev, false);
         assert!(
             !shared
                 .borrow()

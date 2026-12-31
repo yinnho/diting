@@ -1,7 +1,9 @@
 //! Preorder insertion/removal scan helpers directly producing [`DomScanPayload`].
 
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 
+use diting_dom::diting_html5ever::{LocalName, local_name};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::DomScanPayload;
@@ -178,18 +180,7 @@ pub(crate) fn diff_shadow_slots(
     signaled
 }
 
-fn append_template_content_nids(dom: &DomTree, all: &mut Vec<i32>) {
-    if !dom.read_view().has_template_hosts() {
-        return;
-    }
-    let mut stack: Vec<NodeId> = Vec::new();
-    for &raw in all.iter() {
-        if raw >= 0
-            && let Some(tc) = dom.template_contents_existing(NodeId::new(raw as u32))
-        {
-            stack.push(tc);
-        }
-    }
+fn append_template_roots(dom: &DomTree, mut stack: Vec<NodeId>, all: &mut Vec<i32>) {
     if stack.is_empty() {
         return;
     }
@@ -214,6 +205,176 @@ fn append_template_content_nids(dom: &DomTree, all: &mut Vec<i32>) {
     }
 }
 
+/// Fast O(1) static-atom classification for `scan_families` (zero `as_str()`
+/// and zero `contains('-')` byte scan for all common HTML/SVG tags).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn classify_insert_elem(
+    local: &LocalName,
+    nid: NodeId,
+    raw: i32,
+    in_shadow: bool,
+    scripts: &mut Vec<i32>,
+    links: &mut Vec<i32>,
+    styles: &mut Vec<i32>,
+    iframes: &mut Vec<i32>,
+    ce_candidates: &mut Vec<NodeId>,
+    has_base: &mut bool,
+    has_details: &mut bool,
+    has_sc_opt: &mut bool,
+) {
+    match *local {
+        local_name!("div")
+        | local_name!("span")
+        | local_name!("a")
+        | local_name!("p")
+        | local_name!("li")
+        | local_name!("ul")
+        | local_name!("img")
+        | local_name!("h1")
+        | local_name!("h2")
+        | local_name!("h3")
+        | local_name!("h4")
+        | local_name!("h5")
+        | local_name!("h6")
+        | local_name!("section")
+        | local_name!("article")
+        | local_name!("header")
+        | local_name!("footer")
+        | local_name!("nav")
+        | local_name!("main")
+        | local_name!("aside")
+        | local_name!("button")
+        | local_name!("input")
+        | local_name!("label")
+        | local_name!("strong")
+        | local_name!("em")
+        | local_name!("br")
+        | local_name!("hr")
+        | local_name!("b")
+        | local_name!("i")
+        | local_name!("small")
+        | local_name!("ol")
+        | local_name!("form")
+        | local_name!("tr")
+        | local_name!("td")
+        | local_name!("th")
+        | local_name!("tbody")
+        | local_name!("thead")
+        | local_name!("table")
+        | local_name!("figure")
+        | local_name!("figcaption")
+        | local_name!("time")
+        | local_name!("svg")
+        | local_name!("path")
+        | local_name!("g")
+        | local_name!("rect")
+        | local_name!("circle")
+        | local_name!("line")
+        | local_name!("canvas") => {}
+        local_name!("script") => {
+            if !in_shadow {
+                scripts.push(raw);
+            }
+        }
+        local_name!("link") => {
+            if !in_shadow {
+                links.push(raw);
+            }
+        }
+        local_name!("style") => {
+            if !in_shadow {
+                styles.push(raw);
+            }
+        }
+        local_name!("iframe") | local_name!("frame") => iframes.push(raw),
+        local_name!("base") => {
+            if !in_shadow {
+                *has_base = true;
+            }
+        }
+        local_name!("details") => {
+            if !in_shadow {
+                *has_details = true;
+            }
+        }
+        local_name!("option") => {
+            if !in_shadow {
+                *has_sc_opt = true;
+            }
+        }
+        _ => {
+            let s = local.as_str();
+            if s.as_bytes().contains(&b'-') {
+                ce_candidates.push(nid);
+            } else if !in_shadow && s == "selectedcontent" {
+                *has_sc_opt = true;
+            }
+        }
+    }
+}
+
+/// Fast O(1) static-atom classification for `scan_removal`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn classify_remove_elem(
+    local: &LocalName,
+    nid: NodeId,
+    in_shadow: bool,
+    has_ce_states: bool,
+    ce_candidates: &mut Vec<NodeId>,
+    has_base: &mut bool,
+    has_dialog: &mut bool,
+    has_link: &mut bool,
+    has_details: &mut bool,
+) {
+    match *local {
+        local_name!("div")
+        | local_name!("span")
+        | local_name!("a")
+        | local_name!("p")
+        | local_name!("li")
+        | local_name!("ul")
+        | local_name!("img")
+        | local_name!("h1")
+        | local_name!("h2")
+        | local_name!("h3")
+        | local_name!("section")
+        | local_name!("article")
+        | local_name!("header")
+        | local_name!("footer")
+        | local_name!("nav")
+        | local_name!("button")
+        | local_name!("input")
+        | local_name!("label")
+        | local_name!("strong")
+        | local_name!("em")
+        | local_name!("br")
+        | local_name!("form")
+        | local_name!("tr")
+        | local_name!("td")
+        | local_name!("tbody")
+        | local_name!("table")
+        | local_name!("svg")
+        | local_name!("path")
+        | local_name!("g")
+        | local_name!("rect") => {}
+        local_name!("base") => {
+            if !in_shadow {
+                *has_base = true;
+            }
+        }
+        local_name!("dialog") => *has_dialog = true,
+        local_name!("link") => *has_link = true,
+        local_name!("details") => *has_details = true,
+        _ => {
+            if has_ce_states && local.as_str().as_bytes().contains(&b'-') {
+                ce_candidates.push(nid);
+            }
+        }
+    }
+}
+
 pub(crate) fn scan_families(
     dom: &DomTree,
     root: NodeId,
@@ -231,24 +392,77 @@ pub(crate) fn scan_families(
             ..DomScanPayload::default()
         };
     };
-    // O(1) leaf fast path for Text / Comment nodes: never have children, shadow
-    // roots, template contents, special element tags, or custom-element names.
-    if matches!(
-        root_node.data,
-        NodeData::Text { .. } | NodeData::Comment { .. }
-    ) && root_node.first_child.is_none()
+    let raw_root = root.raw() as i32;
+    let has_shadow = view.has_shadow_roots();
+    let has_tmpl = view.has_template_hosts();
+
+    // O(1) leaf fast path (Text, Comment, or childless plain Element without shadow/template).
+    if root_node.first_child.is_none()
+        && (!has_shadow || view.shadow_root(root).is_none())
+        && (!has_tmpl
+            || !matches!(
+                root_node.data,
+                NodeData::Element {
+                    template_contents: Some(_),
+                    ..
+                }
+            ))
     {
+        let mut scripts = Vec::new();
+        let mut links = Vec::new();
+        let mut styles = Vec::new();
+        let mut iframes = Vec::new();
+        let mut ce_candidates = Vec::new();
+        let mut has_base = false;
+        let mut has_details = false;
+        let mut has_sc_opt = false;
+        if let NodeData::Element { name, .. } = &root_node.data {
+            classify_insert_elem(
+                &name.local,
+                root,
+                raw_root,
+                false,
+                &mut scripts,
+                &mut links,
+                &mut styles,
+                &mut iframes,
+                &mut ce_candidates,
+                &mut has_base,
+                &mut has_details,
+                &mut has_sc_opt,
+            );
+        }
+        let ce = if ce_candidates.is_empty() {
+            Vec::new()
+        } else {
+            insertion_ce_reactions_pre(&ce_candidates, conn, moved_conn, ce_states)
+        };
+        let dce = if moved_conn && !ce_candidates.is_empty() {
+            removal_ce_reactions_pre(&ce_candidates, ce_states)
+                .into_iter()
+                .map(|(nid, _)| nid)
+                .collect()
+        } else {
+            Vec::new()
+        };
         return DomScanPayload {
             conn,
             moved_conn,
-            a: vec![root.raw() as i32],
+            s: scripts,
+            l: links,
+            y: styles,
+            f: iframes,
+            a: vec![raw_root],
+            ce,
+            dce,
             nd: nd.touched.clone(),
+            has_base,
+            has_details,
+            has_sc_opt,
             ..DomScanPayload::default()
         };
     }
 
-    let has_shadow = view.has_shadow_roots();
-    let has_tmpl = view.has_template_hosts();
     let cap = view.node_slot_count().min(200_000);
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
@@ -256,67 +470,177 @@ pub(crate) fn scan_families(
     let mut iframes: Vec<i32> = Vec::new();
     let mut all: Vec<i32> = Vec::with_capacity(8);
     let mut ce_candidates: Vec<NodeId> = Vec::new();
+    let mut tmpl_roots: Vec<NodeId> = Vec::new();
     let mut has_base = false;
     let mut has_details = false;
     let mut has_sc_opt = false;
 
-    // Single preorder walk over light + shadow subtrees (`in_shadow = false` for
-    // `root`'s light subtree, `true` inside any attached `ShadowRoot`).
-    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
-    stack.push((root, false));
-    let mut steps = 0usize;
-    while let Some((nid, in_shadow)) = stack.pop() {
-        steps += 1;
-        if steps > cap {
-            break;
-        }
-        let Some(node) = view.get(nid) else {
-            continue;
-        };
-        let raw = nid.raw() as i32;
-        all.push(raw);
-        if let NodeData::Element { name, .. } = &node.data {
-            let local = name.local.as_str();
-            if local.contains('-') {
-                ce_candidates.push(nid);
+    if !has_shadow {
+        // Zero-heap-alloc single-fetch preorder walk using `first_child`/`next_sibling`.
+        let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<NodeId> = Vec::new();
+        let mut cur = root;
+        let mut cur_node_opt = Some(root_node);
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > cap {
+                break;
             }
-            if !in_shadow {
-                match local {
-                    "script" => scripts.push(raw),
-                    "link" => links.push(raw),
-                    "style" => styles.push(raw),
-                    "iframe" | "frame" => iframes.push(raw),
-                    "base" => has_base = true,
-                    "details" => has_details = true,
-                    "selectedcontent" | "option" => has_sc_opt = true,
-                    _ => {}
+            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                break;
+            };
+            let raw = cur.raw() as i32;
+            all.push(raw);
+            if let NodeData::Element {
+                name,
+                template_contents,
+                ..
+            } = &node.data
+            {
+                classify_insert_elem(
+                    &name.local,
+                    cur,
+                    raw,
+                    false,
+                    &mut scripts,
+                    &mut links,
+                    &mut styles,
+                    &mut iframes,
+                    &mut ce_candidates,
+                    &mut has_base,
+                    &mut has_details,
+                    &mut has_sc_opt,
+                );
+                if has_tmpl && let Some(tc) = *template_contents {
+                    tmpl_roots.push(tc);
                 }
-            } else if matches!(local, "iframe" | "frame") {
-                iframes.push(raw);
             }
-        }
-        // Push light children in reverse so preorder pops `first_child` first,
-        // and push `shadow_root` on top so shadow-including order matches
-        // `shadow_including_elements` identically.
-        if let Some(last) = node.last_child {
-            let mut c = Some(last);
-            let mut cs = 0usize;
-            while let Some(cid) = c {
-                cs += 1;
-                if cs > cap || cid == nid {
-                    break;
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp].write(sib);
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
                 }
-                stack.push((cid, in_shadow));
-                c = view.get(cid).and_then(|n| n.prev_sibling);
+                cur = child;
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if sp == stack.len() && !spill.is_empty() {
+                cur = spill.pop().unwrap();
+            } else if sp > 0 {
+                sp -= 1;
+                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                cur = unsafe { stack[sp].assume_init() };
+            } else {
+                break;
             }
         }
-        if has_shadow && let Some(sr) = view.shadow_root(nid) {
-            stack.push((sr, true));
+    } else {
+        // Shadow-including single-fetch preorder walk (shadow subtree before light children).
+        let mut stack = [const { MaybeUninit::<(NodeId, bool, bool)>::uninit() }; 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<(NodeId, bool, bool)> = Vec::new();
+        let mut cur = root;
+        let mut in_shadow = false;
+        let mut is_subroot = true;
+        let mut cur_node_opt = Some(root_node);
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                break;
+            };
+            let raw = cur.raw() as i32;
+            all.push(raw);
+            let mut sr_opt = None;
+            if let NodeData::Element {
+                name,
+                template_contents,
+                ..
+            } = &node.data
+            {
+                classify_insert_elem(
+                    &name.local,
+                    cur,
+                    raw,
+                    in_shadow,
+                    &mut scripts,
+                    &mut links,
+                    &mut styles,
+                    &mut iframes,
+                    &mut ce_candidates,
+                    &mut has_base,
+                    &mut has_details,
+                    &mut has_sc_opt,
+                );
+                if has_tmpl && let Some(tc) = *template_contents {
+                    tmpl_roots.push(tc);
+                }
+                sr_opt = view.shadow_root(cur);
+            }
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if is_subroot {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            let push_item = |item: (NodeId, bool, bool),
+                             stack: &mut [MaybeUninit<(NodeId, bool, bool)>; 64],
+                             sp: &mut usize,
+                             spill: &mut Vec<(NodeId, bool, bool)>| {
+                if *sp < stack.len() {
+                    stack[*sp].write(item);
+                    *sp += 1;
+                } else {
+                    spill.push(item);
+                }
+            };
+            if let Some(sr) = sr_opt {
+                if let Some(sib) = ns {
+                    push_item((sib, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                if let Some(child) = fc {
+                    push_item((child, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                cur = sr;
+                in_shadow = true;
+                is_subroot = true;
+            } else if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    push_item((sib, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                cur = child;
+                is_subroot = false;
+            } else if let Some(sib) = ns {
+                cur = sib;
+                is_subroot = false;
+            } else if sp == stack.len() && !spill.is_empty() {
+                (cur, in_shadow, is_subroot) = spill.pop().unwrap();
+            } else if sp > 0 {
+                sp -= 1;
+                // SAFETY: `sp` only increments after `stack[sp].write(...)`.
+                (cur, in_shadow, is_subroot) = unsafe { stack[sp].assume_init() };
+            } else {
+                break;
+            }
         }
     }
     drop(view);
-    if has_tmpl {
-        append_template_content_nids(dom, &mut all);
+    if !tmpl_roots.is_empty() {
+        append_template_roots(dom, tmpl_roots, &mut all);
     }
     let ce = if ce_candidates.is_empty() {
         Vec::new()
@@ -368,77 +692,231 @@ pub(crate) fn scan_removal(
             ..DomScanPayload::default()
         };
     };
-    // O(1) leaf fast path for Text / Comment nodes.
-    if matches!(
-        root_node.data,
-        NodeData::Text { .. } | NodeData::Comment { .. }
-    ) && root_node.first_child.is_none()
+    let raw_root = root.raw() as i32;
+    let has_shadow = view.has_shadow_roots();
+    let has_tmpl = view.has_template_hosts();
+    let has_ce_states = !ce_states.is_empty();
+
+    // O(1) leaf fast path.
+    if root_node.first_child.is_none()
+        && (!has_shadow || view.shadow_root(root).is_none())
+        && (!has_tmpl
+            || !matches!(
+                root_node.data,
+                NodeData::Element {
+                    template_contents: Some(_),
+                    ..
+                }
+            ))
     {
+        let mut elements = Vec::new();
+        let mut ce_candidates = Vec::new();
+        let mut has_base = false;
+        let mut has_dialog = false;
+        let mut has_link = false;
+        let mut has_details = false;
+        if let NodeData::Element { name, .. } = &root_node.data {
+            classify_remove_elem(
+                &name.local,
+                root,
+                false,
+                has_ce_states,
+                &mut ce_candidates,
+                &mut has_base,
+                &mut has_dialog,
+                &mut has_link,
+                &mut has_details,
+            );
+            elements.push(raw_root);
+        }
+        let ce = if ce_candidates.is_empty() {
+            Vec::new()
+        } else {
+            removal_ce_reactions_pre(&ce_candidates, ce_states)
+        };
         return DomScanPayload {
-            a: vec![root.raw() as i32],
+            ce,
+            e: elements,
+            a: vec![raw_root],
             nd: nd.touched.clone(),
+            has_base,
+            has_dialog,
+            has_link,
+            has_details,
             ..DomScanPayload::default()
         };
     }
 
-    let has_shadow = view.has_shadow_roots();
-    let has_tmpl = view.has_template_hosts();
-    let has_ce_states = !ce_states.is_empty();
     let cap = view.node_slot_count().min(200_000);
     let mut elements: Vec<i32> = Vec::with_capacity(8);
     let mut all: Vec<i32> = Vec::with_capacity(8);
     let mut ce_candidates: Vec<NodeId> = Vec::new();
+    let mut tmpl_roots: Vec<NodeId> = Vec::new();
     let mut has_base = false;
     let mut has_dialog = false;
     let mut has_link = false;
     let mut has_details = false;
 
-    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
-    stack.push((root, false));
-    let mut steps = 0usize;
-    while let Some((nid, in_shadow)) = stack.pop() {
-        steps += 1;
-        if steps > cap {
-            break;
-        }
-        let Some(node) = view.get(nid) else {
-            continue;
-        };
-        let raw = nid.raw() as i32;
-        all.push(raw);
-        if let NodeData::Element { name, .. } = &node.data {
-            let local = name.local.as_str();
-            if has_ce_states && local.contains('-') {
-                ce_candidates.push(nid);
+    if !has_shadow {
+        let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<NodeId> = Vec::new();
+        let mut cur = root;
+        let mut cur_node_opt = Some(root_node);
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > cap {
+                break;
             }
-            match local {
-                "base" if !in_shadow => has_base = true,
-                "dialog" => has_dialog = true,
-                "link" => has_link = true,
-                "details" => has_details = true,
-                _ => {}
-            }
-            elements.push(raw);
-        }
-        if let Some(last) = node.last_child {
-            let mut c = Some(last);
-            let mut cs = 0usize;
-            while let Some(cid) = c {
-                cs += 1;
-                if cs > cap || cid == nid {
-                    break;
+            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                break;
+            };
+            let raw = cur.raw() as i32;
+            all.push(raw);
+            if let NodeData::Element {
+                name,
+                template_contents,
+                ..
+            } = &node.data
+            {
+                classify_remove_elem(
+                    &name.local,
+                    cur,
+                    false,
+                    has_ce_states,
+                    &mut ce_candidates,
+                    &mut has_base,
+                    &mut has_dialog,
+                    &mut has_link,
+                    &mut has_details,
+                );
+                elements.push(raw);
+                if has_tmpl && let Some(tc) = *template_contents {
+                    tmpl_roots.push(tc);
                 }
-                stack.push((cid, in_shadow));
-                c = view.get(cid).and_then(|n| n.prev_sibling);
+            }
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp].write(sib);
+                        sp += 1;
+                    } else {
+                        spill.push(sib);
+                    }
+                }
+                cur = child;
+            } else if let Some(sib) = ns {
+                cur = sib;
+            } else if sp == stack.len() && !spill.is_empty() {
+                cur = spill.pop().unwrap();
+            } else if sp > 0 {
+                sp -= 1;
+                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                cur = unsafe { stack[sp].assume_init() };
+            } else {
+                break;
             }
         }
-        if has_shadow && let Some(sr) = view.shadow_root(nid) {
-            stack.push((sr, true));
+    } else {
+        let mut stack = [const { MaybeUninit::<(NodeId, bool, bool)>::uninit() }; 64];
+        let mut sp = 0usize;
+        let mut spill: Vec<(NodeId, bool, bool)> = Vec::new();
+        let mut cur = root;
+        let mut in_shadow = false;
+        let mut is_subroot = true;
+        let mut cur_node_opt = Some(root_node);
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
+                break;
+            };
+            let raw = cur.raw() as i32;
+            all.push(raw);
+            let mut sr_opt = None;
+            if let NodeData::Element {
+                name,
+                template_contents,
+                ..
+            } = &node.data
+            {
+                classify_remove_elem(
+                    &name.local,
+                    cur,
+                    in_shadow,
+                    has_ce_states,
+                    &mut ce_candidates,
+                    &mut has_base,
+                    &mut has_dialog,
+                    &mut has_link,
+                    &mut has_details,
+                );
+                elements.push(raw);
+                if has_tmpl && let Some(tc) = *template_contents {
+                    tmpl_roots.push(tc);
+                }
+                sr_opt = view.shadow_root(cur);
+            }
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if is_subroot {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            let push_item = |item: (NodeId, bool, bool),
+                             stack: &mut [MaybeUninit<(NodeId, bool, bool)>; 64],
+                             sp: &mut usize,
+                             spill: &mut Vec<(NodeId, bool, bool)>| {
+                if *sp < stack.len() {
+                    stack[*sp].write(item);
+                    *sp += 1;
+                } else {
+                    spill.push(item);
+                }
+            };
+            if let Some(sr) = sr_opt {
+                if let Some(sib) = ns {
+                    push_item((sib, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                if let Some(child) = fc {
+                    push_item((child, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                cur = sr;
+                in_shadow = true;
+                is_subroot = true;
+            } else if let Some(child) = fc {
+                if let Some(sib) = ns {
+                    push_item((sib, in_shadow, false), &mut stack, &mut sp, &mut spill);
+                }
+                cur = child;
+                is_subroot = false;
+            } else if let Some(sib) = ns {
+                cur = sib;
+                is_subroot = false;
+            } else if sp == stack.len() && !spill.is_empty() {
+                (cur, in_shadow, is_subroot) = spill.pop().unwrap();
+            } else if sp > 0 {
+                sp -= 1;
+                // SAFETY: `sp` only increments after `stack[sp].write(...)`.
+                (cur, in_shadow, is_subroot) = unsafe { stack[sp].assume_init() };
+            } else {
+                break;
+            }
         }
     }
     drop(view);
-    if has_tmpl {
-        append_template_content_nids(dom, &mut all);
+    if !tmpl_roots.is_empty() {
+        append_template_roots(dom, tmpl_roots, &mut all);
     }
     let ce = if ce_candidates.is_empty() {
         Vec::new()

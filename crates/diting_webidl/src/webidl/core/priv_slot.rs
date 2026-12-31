@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,194 +15,38 @@ use crate::webidl::finalize::finalize_window::{
     RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 
-#[derive(Default)]
-pub(crate) struct FxByteHasher(u64);
-
-impl Hasher for FxByteHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        let mut h = self.0;
-        while bytes.len() >= 8 {
-            let w = u64::from_ne_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let w = u64::from(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        const K: u64 = 0x517c_c1b7_2722_0a95;
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
-    }
-}
-
 /// Global monotonic generation counter bumped whenever any realm writes or
 /// deletes `diting#g:tz`, `diting#g:lang`, or `diting#g:locale` (or tears down
 /// a cached Intl/Date realm/isolate). Lets `intl_date::cb_proxy_trap` validate
 /// its per-thread persona cache with a single atomic load on the hot path.
 static INTL_PERSONA_GEN: AtomicU64 = AtomicU64::new(1);
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn intl_persona_gen() -> u64 {
     INTL_PERSONA_GEN.load(Ordering::Acquire)
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn bump_intl_persona_gen() {
     INTL_PERSONA_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_intl_persona_key(name: &[u8]) -> bool {
     matches!(name, b"diting#g:tz" | b"diting#g:lang" | b"diting#g:locale")
 }
+
+#[path = "v8_util/hot_keys.rs"]
+mod hot_keys;
+pub(crate) use hot_keys::{
+    FxByteHasher, HOT_ISTR_COUNT, HOT_PRIV_KEY_COUNT, hot_istr_slot, hot_priv_key_slot,
+    priv_key_hash,
+};
 
 const PRIV_KEY_CACHE_CAP: usize = 2048;
 const PRIV_CACHE_SETS: usize = 512;
 const PRIV_INLINE_CAP: usize = 32;
 const PRIV_EMPTY: u16 = u16::MAX;
-const HOT_PRIV_KEY_COUNT: usize = 64;
-
-/// Direct slot table for the 64 hottest `v8::Private` keys across
-/// DOM, Events, CSSOM, Animations, Collections, Canvas 2D, Trusted Types,
-/// Iframes, and Intl/Date.
-///
-/// Switches on `name.len()` and a discriminating tail/body byte before checking
-/// full slice equality (`==`, using optimized `memcmp` even in debug builds
-/// while still constant-folding compile-time literals in release builds).
-#[inline(always)]
-pub(crate) fn hot_priv_key_slot(name: &[u8]) -> Option<usize> {
-    let len = name.len();
-    if !(10..=24).contains(&len) || name[0] != b'd' {
-        return None;
-    }
-    match len {
-        10 => (name == b"diting#evx").then_some(26),
-        11 => match name[6] {
-            b'#' if name == b"diting#g:tz" => Some(15),
-            b':' if name == b"diting:ains" => Some(63),
-            _ => None,
-        },
-        12 => match name[7] {
-            b'g' if name == b"diting#g:ops" => Some(2),
-            b'e' if name == b"diting#ev-dp" => Some(27),
-            _ => None,
-        },
-        13 => match name[11] {
-            b'n' if name == b"diting#g:lang" => Some(16),
-            b'i' if name == b"diting#c2d_id" => Some(37),
-            b's' if name == b"diting#c2d_st" => Some(38),
-            b't' if name == b"diting#cs_ctx" => Some(50),
-            _ => None,
-        },
-        14 => match name[7] {
-            b'f' if name == b"diting#frameOn" => Some(32),
-            b'i' if name == b"diting#ib_rgba" => Some(43),
-            _ => None,
-        },
-        15 => match name[11] {
-            b'c' if name == b"diting#g:locale" => Some(17),
-            b'm' if name == b"diting#iframeEl" => Some(18),
-            b'r' if name == b"diting#et-order" => Some(30),
-            b'f' if name == b"diting#c2d_font" => Some(39),
-            b'a' if name == b"diting#c2d_attr" => Some(40),
-            b'd' if name == b"diting#children" => Some(49),
-            b'w' if name == b"diting#nl-owner" => Some(60),
-            _ => None,
-        },
-        16 => match name[13] {
-            b'd' if name == b"diting#owner_doc" => Some(3),
-            b's' if name == b"diting#g:focused" => Some(5),
-            b'W' if name == b"diting#iframeWin" => Some(19),
-            b'D' if name == b"diting#iframeDoc" => Some(20),
-            b'C' if name == b"diting#iframeCsp" => Some(21),
-            b'e' if name == b"diting#ev-itdesc" => Some(28),
-            b'e' if name == b"diting#incumbent" => Some(31),
-            b'y' if name == b"diting#c2d_style" => Some(41),
-            b'a' if name == b"diting#img_state" => Some(42),
-            b'c' if name == b"diting#s:raf_ctx" => Some(47),
-            _ => None,
-        },
-        17 => match name[10] {
-            b't' if name == b"diting#s:ptr_caps" => Some(34),
-            b'n' if name == b"diting#trans_last" => Some(48),
-            b's' if name == b"diting#g:cssNames" => Some(53),
-            b'l' if name == b"diting#coll_store" => Some(56),
-            b'o' if name == b"diting#s:coll_ctx" => Some(57),
-            _ => None,
-        },
-        18 => match name[7] {
-            b'g' if name == b"diting#g:tiFocused" => Some(6),
-            b'c' if name == b"diting#ctrl-labels" => Some(61),
-            _ => None,
-        },
-        19 => match name[12] {
-            b'c' if name == b"diting#g:patchSlots" => Some(0),
-            b'k' if name == b"diting#g:markNative" => Some(4),
-            b'x' if name == b"diting#ev-ctx-itget" => Some(29),
-            b'o' if name == b"diting#g:mkNodeList" => Some(46),
-            b'A' if name == b"diting#g:dtlAllocFn" => Some(55),
-            _ => None,
-        },
-        20 => match name[9] {
-            b'c' if name == b"diting#g:clickTarget" => Some(7),
-            b'm' if name == b"diting#dom-exception" => Some(33),
-            b'o' if name == b"diting:from_el_click" => Some(35),
-            b'a' if name == b"diting#static-nl-len" => Some(44),
-            b'd' if name == b"diting#g:domExcAlloc" => Some(58),
-            b'i' if name == b"diting#anim_last_ins" => Some(62),
-            _ => None,
-        },
-        21 => match name[11] {
-            b'M' if name == b"diting#g:inMoveBefore" => Some(8),
-            b'd' if name == b"diting#g:modalDialogs" => Some(11),
-            b'l' if name == b"diting#d:fullscreenEl" => Some(12),
-            b'u' if name == b"diting#g:touchEnabled" => Some(14),
-            b'a' if name == b"diting#tt_cached_head" => Some(22),
-            b'c' if name == b"diting#tt_script_text" => Some(24),
-            b'C' if name == b"diting#g:mkCollection" => Some(59),
-            _ => None,
-        },
-        22 => match name[9] {
-            b'h' if name == b"diting#g:hasForeignDoc" => Some(13),
-            b'n' if name == b"diting#g:nextSpvTarget" => Some(25),
-            b'a' if name == b"diting#static-nl-items" => Some(45),
-            _ => None,
-        },
-        23 => match name[7] {
-            b's' if name == b"diting#s:native_sr_slot" => Some(1),
-            b'g' if name == b"diting#g:openCloseables" => Some(10),
-            b'c' if name == b"diting#cs_default_proto" => Some(52),
-            _ => None,
-        },
-        24 => match name[11] {
-            b't' if name == b"diting#g:activeNodeIters" => Some(9),
-            b'c' if name == b"diting#tt_script_tainted" => Some(23),
-            b'i' if name == b"diting:ev_dispatch_stack" => Some(36),
-            b'h' if name == b"diting#cs_shared_handler" => Some(51),
-            b'a' if name == b"diting#g:staticNlAllocFn" => Some(54),
-            _ => None,
-        },
-        _ => None,
-    }
-}
 
 enum PrivKeyBytes {
     Inline([u8; PRIV_INLINE_CAP], u8),
@@ -210,7 +54,7 @@ enum PrivKeyBytes {
 }
 
 impl PrivKeyBytes {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn from_slice(s: &[u8]) -> Self {
         if s.len() <= PRIV_INLINE_CAP {
             let mut buf = [0u8; PRIV_INLINE_CAP];
@@ -221,7 +65,7 @@ impl PrivKeyBytes {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Inline(buf, len) => &buf[..*len as usize],
@@ -236,12 +80,12 @@ struct PrivKeyEntry {
     global: v8::Global<v8::Private>,
 }
 
-/// Direct-indexed L1-hot slot array for the 48 hottest private keys (zero
-/// hashing) + 512-set × 2-way direct cache (2 KB) with inline ≤32-byte keys
-/// backed by `entries` + lazy overflow `HashMap` (only populated on 3-way set
-/// collision).
+/// Direct-indexed L1-hot slot arrays for the 96 hottest private keys and 96
+/// hottest internalized ASCII strings (zero hashing) + 512-set × 2-way direct
+/// cache (2 KB) with inline ≤32-byte keys + lazy overflow `HashMap`.
 pub(crate) struct PrivKeyMap {
     hot: [Option<v8::Global<v8::Private>>; HOT_PRIV_KEY_COUNT],
+    hot_istr: [Option<v8::Global<v8::String>>; HOT_ISTR_COUNT],
     sets: [(u16, u16); PRIV_CACHE_SETS],
     entries: Vec<PrivKeyEntry>,
     overflow: HashMap<Box<[u8]>, u16, BuildHasherDefault<FxByteHasher>>,
@@ -251,6 +95,7 @@ impl Default for PrivKeyMap {
     fn default() -> Self {
         Self {
             hot: [const { None }; HOT_PRIV_KEY_COUNT],
+            hot_istr: [const { None }; HOT_ISTR_COUNT],
             sets: [(PRIV_EMPTY, PRIV_EMPTY); PRIV_CACHE_SETS],
             entries: Vec::new(),
             overflow: HashMap::default(),
@@ -258,62 +103,18 @@ impl Default for PrivKeyMap {
     }
 }
 
-#[inline(always)]
-fn priv_key_hash(name: &[u8]) -> u64 {
-    let len = name.len();
-    let tail = if len >= 8 {
-        let off = len - 8;
-        u64::from_ne_bytes([
-            name[off],
-            name[off + 1],
-            name[off + 2],
-            name[off + 3],
-            name[off + 4],
-            name[off + 5],
-            name[off + 6],
-            name[off + 7],
-        ])
-    } else if len >= 4 {
-        let off = len - 4;
-        u64::from(u32::from_ne_bytes([
-            name[off],
-            name[off + 1],
-            name[off + 2],
-            name[off + 3],
-        ]))
-    } else if len > 0 {
-        u64::from(name[0]) | (u64::from(name[len - 1]) << 8)
-    } else {
-        0
-    };
-    let head = if len >= 12 {
-        u64::from(u32::from_ne_bytes([name[7], name[8], name[9], name[10]]))
-    } else if len >= 4 {
-        u64::from(u32::from_ne_bytes([name[0], name[1], name[2], name[3]]))
-    } else {
-        0
-    };
-    let mid = if len >= 20 {
-        u64::from(u32::from_ne_bytes([name[11], name[12], name[13], name[14]]))
-    } else {
-        0
-    };
-    (tail ^ head.rotate_left(17) ^ mid.rotate_left(33) ^ (len as u64))
-        .wrapping_mul(0x517c_c1b7_2722_0a95)
-}
-
 impl PrivKeyMap {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn contains_key(&self, name: &[u8]) -> bool {
         self.get(name).is_some()
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn get(&self, name: &[u8]) -> Option<&v8::Global<v8::Private>> {
         let h = priv_key_hash(name);
         let (i0, i1) = self.sets[(h >> 55) as usize];
@@ -471,7 +272,58 @@ fn priv_key_bytes_cold<'s>(
     pk
 }
 
+#[cold]
+#[inline(never)]
+fn istr_hot_slot_cold<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    slot: usize,
+) -> Local<'s, v8::String> {
+    let s = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Internalized).unwrap();
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.priv_keys.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is owned by `PrivKeyCacheOwner` on this live Isolate.
+            let map_cell = unsafe { &*ptr };
+            let need = map_cell
+                .try_borrow()
+                .is_ok_and(|m| m.hot_istr[slot].is_none());
+            if need {
+                let g = v8::Global::new(scope, s);
+                if let Ok(mut m) = map_cell.try_borrow_mut()
+                    && m.hot_istr[slot].is_none()
+                {
+                    m.hot_istr[slot] = Some(g);
+                }
+            }
+        }
+    }
+    s
+}
+
 #[inline]
+pub(crate) fn istr_hot_slot<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    bytes: &[u8],
+    slot: usize,
+) -> Local<'s, v8::String> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let ptr = fp.priv_keys.get();
+        if !ptr.is_null() {
+            // SAFETY: `ptr` is nulled by `PrivKeyCacheOwner::drop` and
+            // `IsolateFastPtrs::invalidate`.
+            let map_cell = unsafe { &*ptr };
+            if let Ok(map) = map_cell.try_borrow()
+                && let Some(g) = map.hot_istr[slot].as_ref()
+            {
+                return Local::new(scope, g);
+            }
+        }
+    }
+    istr_hot_slot_cold(scope, bytes, slot)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn priv_key_hot_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &[u8],
@@ -494,7 +346,7 @@ fn priv_key_hot_slot<'s>(
     priv_key_bytes_cold(scope, name, Some(slot))
 }
 
-#[inline]
+#[inline(never)]
 fn priv_key_dynamic<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<'s, v8::Private> {
     if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
         let ptr = fp.priv_keys.get();
@@ -517,7 +369,7 @@ fn priv_key_dynamic<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<
 /// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`). Cached per-Isolate
 /// via `IsolateFastPtrs::priv_keys` with an O(1) direct-indexed hot-key table
 /// (zero hashing) and 512-set 2-way cache fallback for cold keys.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_key_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &[u8],
@@ -528,36 +380,81 @@ pub(crate) fn priv_key_bytes<'s>(
     }
 }
 
-#[inline]
+#[cold]
+#[inline(never)]
+fn priv_unwrap_proxy_cold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(super) fn priv_unwrapped<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if obj.is_proxy() {
-        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+        priv_unwrap_proxy_cold(scope, obj)
     } else {
         None
     }
 }
 
-/// Read hidden `v8::Private` slot `name` on `obj` (`None` if absent or `undefined`).
 #[inline]
-pub(crate) fn priv_get<'s>(
+fn priv_get_with_pk<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
-    name: &[u8],
+    pk: Local<'_, v8::Private>,
 ) -> Option<Local<'s, v8::Value>> {
-    let pk = priv_key_bytes(scope, name);
-    let v = if let Some(t) = priv_unwrapped(scope, obj) {
-        t.get_private(scope, pk)
+    let v = if obj.is_proxy() {
+        if let Some(t) = priv_unwrap_proxy_cold(scope, obj) {
+            t.get_private(scope, pk)
+        } else {
+            obj.get_private(scope, pk)
+        }
     } else {
         obj.get_private(scope, pk)
     };
     v.filter(|v| !v.is_undefined())
 }
 
+fn priv_get_hot<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    slot: usize,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = priv_key_hot_slot(scope, name, slot);
+    priv_get_with_pk(scope, obj, pk)
+}
+
+fn priv_get_cold_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let pk = priv_key_dynamic(scope, name);
+    priv_get_with_pk(scope, obj, pk)
+}
+
+/// Read hidden `v8::Private` slot `name` on `obj` (`None` if absent or `undefined`).
+/// `#[cfg_attr(not(debug_assertions), inline(always))]` lets `hot_priv_key_slot(name)` constant-fold at call sites
+/// so literal keys pass a constant slot index directly to `priv_get_hot`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn priv_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    match hot_priv_key_slot(name) {
+        Some(slot) => priv_get_hot(scope, obj, name, slot),
+        None => priv_get_cold_key(scope, obj, name),
+    }
+}
+
 /// Read hidden `v8::Private` slot `name` on `obj` as a `v8::Object`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
@@ -567,7 +464,7 @@ pub(crate) fn priv_get_obj<'s>(
 }
 
 /// Read hidden `v8::Private` slot `name` on an arbitrary JS value (`None` for primitives/null).
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
@@ -578,7 +475,7 @@ pub(crate) fn priv_get_val<'s>(
 }
 
 /// Read hidden `v8::Private` slot `name` on an arbitrary JS value as a `v8::Object`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_val_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
@@ -587,19 +484,46 @@ pub(crate) fn priv_get_val_obj<'s>(
     priv_get_val(scope, val, name).and_then(as_obj)
 }
 
+fn priv_set_hot(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    slot: usize,
+    val: Local<'_, v8::Value>,
+) {
+    let pk = priv_key_hot_slot(scope, name, slot);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.set_private(scope, pk, val);
+    } else {
+        let _ = obj.set_private(scope, pk, val);
+    }
+}
+
+fn priv_set_cold_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    val: Local<'_, v8::Value>,
+) {
+    let pk = priv_key_dynamic(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.set_private(scope, pk, val);
+    } else {
+        let _ = obj.set_private(scope, pk, val);
+    }
+}
+
 /// Set hidden `v8::Private` slot `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_set(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &[u8],
     val: Local<'_, v8::Value>,
 ) {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        let _ = t.set_private(scope, pk, val);
-    } else {
-        let _ = obj.set_private(scope, pk, val);
+    match hot_priv_key_slot(name) {
+        Some(slot) => priv_set_hot(scope, obj, name, slot, val),
+        None => priv_set_cold_key(scope, obj, name, val),
     }
     if is_intl_persona_key(name) {
         bump_intl_persona_gen();
@@ -607,7 +531,7 @@ pub(crate) fn priv_set(
 }
 
 /// Set hidden `v8::Private` slot `name` on an arbitrary JS value (no-op for primitives/null).
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_set_val(
     scope: &mut v8::PinScope<'_, '_>,
     target: Local<'_, v8::Value>,
@@ -620,7 +544,7 @@ pub(crate) fn priv_set_val(
 }
 
 /// Read hidden `v8::Private` slot `name` on `obj` as a `v8::Array`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
@@ -630,7 +554,7 @@ pub(crate) fn priv_get_arr<'s>(
 }
 
 /// Read hidden `v8::Private` slot `name` on `obj` as a `v8::Function`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
@@ -640,7 +564,7 @@ pub(crate) fn priv_get_fn<'s>(
 }
 
 /// Read hidden `v8::Private` slot `name` on `obj` as a `bool` (`false` if absent).
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_bool(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -650,7 +574,7 @@ pub(crate) fn priv_get_bool(
 }
 
 /// Read hidden `v8::Private` slot `name` on `obj` as an `i32`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_get_i32(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -695,18 +619,39 @@ pub(crate) fn priv_call<'s>(
     f.call(scope, obj.into(), args)
 }
 
+fn priv_delete_hot(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    slot: usize,
+) {
+    let pk = priv_key_hot_slot(scope, name, slot);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.delete_private(scope, pk);
+    } else {
+        let _ = obj.delete_private(scope, pk);
+    }
+}
+
+fn priv_delete_cold_key(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, name: &[u8]) {
+    let pk = priv_key_dynamic(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.delete_private(scope, pk);
+    } else {
+        let _ = obj.delete_private(scope, pk);
+    }
+}
+
 /// Delete hidden `v8::Private` slot `name` on `obj`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_delete(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &[u8],
 ) {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        let _ = t.delete_private(scope, pk);
-    } else {
-        let _ = obj.delete_private(scope, pk);
+    match hot_priv_key_slot(name) {
+        Some(slot) => priv_delete_hot(scope, obj, name, slot),
+        None => priv_delete_cold_key(scope, obj, name),
     }
     if is_intl_persona_key(name) {
         bump_intl_persona_gen();
@@ -804,18 +749,43 @@ pub(crate) fn priv_install_fn0<'s>(
     let _ = priv_install_fn(scope, global, priv_name, "", 0, cb, data);
 }
 
+fn priv_has_hot(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    slot: usize,
+) -> bool {
+    let pk = priv_key_hot_slot(scope, name, slot);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        t.has_private(scope, pk).unwrap_or(false)
+    } else {
+        obj.has_private(scope, pk).unwrap_or(false)
+    }
+}
+
+fn priv_has_cold_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> bool {
+    let pk = priv_key_dynamic(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        t.has_private(scope, pk).unwrap_or(false)
+    } else {
+        obj.has_private(scope, pk).unwrap_or(false)
+    }
+}
+
 /// Test whether `obj` carries hidden `v8::Private` slot `name`.
-#[inline]
+#[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) fn priv_has(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
     name: &[u8],
 ) -> bool {
-    let pk = priv_key_bytes(scope, name);
-    if let Some(t) = priv_unwrapped(scope, obj) {
-        t.has_private(scope, pk).unwrap_or(false)
-    } else {
-        obj.has_private(scope, pk).unwrap_or(false)
+    match hot_priv_key_slot(name) {
+        Some(slot) => priv_has_hot(scope, obj, name, slot),
+        None => priv_has_cold_key(scope, obj, name),
     }
 }
 
@@ -1526,6 +1496,38 @@ mod tests {
             b"diting#ctrl-labels",
             b"diting#anim_last_ins",
             b"diting:ains",
+            b"diting#g:incumbentWindow",
+            b"diting#g:beforeEventListener",
+            b"diting#g:domNative",
+            b"diting#g:ceDefsMap",
+            b"diting#g:inflightIframes",
+            b"diting#iframeUrl",
+            b"diting#g:cdataNids",
+            b"diting#g:io_ctx",
+            b"diting#g:writePendingHtml",
+            b"diting#g:slotChangeArmed",
+            b"diting#g:pendingSlotChange",
+            b"diting#classList",
+            b"diting#ev-ctor",
+            b"diting#ev-proto",
+            b"diting#g:frameEvent",
+            b"diting#g:inputNatives",
+            b"diting#g:dom_deferred",
+            b"diting#rawLiveVal",
+            b"diting#xoLen",
+            b"diting#g:hide_list",
+            b"diting#g:renderBlockers",
+            b"diting#g:rectAlloc",
+            b"diting#g:cssDeclAllocFn",
+            b"diting#g:cssPageDeclAllocFn",
+            b"diting#lift_slot",
+            b"diting#s:htctx",
+            b"diting#svg_bag",
+            b"diting#s:attr_ctx",
+            b"diting#nativeFn",
+            b"diting#nativeAlias",
+            b"diting#iframeName",
+            b"diting#iframeLoc",
         ];
         let mut seen = [false; HOT_PRIV_KEY_COUNT];
         for (expected, &k) in hot_keys.iter().enumerate() {
@@ -1535,6 +1537,113 @@ mod tests {
             seen[slot] = true;
         }
         assert_eq!(hot_priv_key_slot(b"diting#g:someColdCustomKey"), None);
+
+        let hot_istrs: [&[u8]; HOT_ISTR_COUNT] = [
+            b"prototype",
+            b"value",
+            b"length",
+            b"document",
+            b"get",
+            b"nodeType",
+            b"set",
+            b"configurable",
+            b"type",
+            b"name",
+            b"parentNode",
+            b"localName",
+            b"body",
+            b"kind",
+            b"enumerable",
+            b"error",
+            b"data",
+            b"status",
+            b"owner",
+            b"getAttribute",
+            b"constructor",
+            b"location",
+            b"src",
+            b"ownerDocument",
+            b"id",
+            b"Event",
+            b"setAttribute",
+            b"Reflect",
+            b"namespaceURI",
+            b"href",
+            b"done",
+            b"writable",
+            b"URL",
+            b"stream",
+            b"resolve",
+            b"origin",
+            b"open",
+            b"mode",
+            b"loaded",
+            b"composite",
+            b"auto",
+            b"_ownerDoc",
+            b"style",
+            b"started",
+            b"rec",
+            b"ready",
+            b"ownerElement",
+            b"override",
+            b"Object",
+            b"isConnected",
+            b"aborted",
+            b"setTimeout",
+            b"reason",
+            b"readyState",
+            b"props",
+            b"list",
+            b"headers",
+            b"h",
+            b"childNodes",
+            b"Promise",
+            b"documentElement",
+            b"performance",
+            b"tagName",
+            b"defaultView",
+            b"baseURI",
+            b"_root",
+            b"el",
+            b"stack",
+            b"DOMException",
+            b"EventTarget",
+            b"textContent",
+            b"url",
+            b"_sc",
+            b"width",
+            b"height",
+            b"children",
+            b"firstChild",
+            b"nextSibling",
+            b"className",
+            b"class",
+            b"target",
+            b"currentTarget",
+            b"bubbles",
+            b"cancelable",
+            b"composed",
+            b"fillStyle",
+            b"strokeStyle",
+            b"font",
+            b"globalAlpha",
+            b"lineWidth",
+            b"call",
+            b"apply",
+            b"toString",
+            b"Array",
+            b"Function",
+            b"Symbol",
+        ];
+        let mut seen_i = [false; HOT_ISTR_COUNT];
+        for (expected, &k) in hot_istrs.iter().enumerate() {
+            let slot = hot_istr_slot(k).expect("expected hot istr slot");
+            assert_eq!(slot, expected);
+            assert!(!seen_i[slot]);
+            seen_i[slot] = true;
+        }
+        assert_eq!(hot_istr_slot(b"someColdPropName"), None);
     }
 
     #[test]

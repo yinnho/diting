@@ -27,9 +27,8 @@ use diting_taffy::{
     DetailedLayoutInfo, Display, FlexboxItemStyle, Layout, LayoutBlockContainer,
     LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput,
     LayoutPartialTree, Line, NodeId, Point, Rect, RunMode, Size, SizingMode, Style, TaffyError,
-    TraversePartialTree, TraverseTree, compute_block_layout, compute_cached_layout,
-    compute_flexbox_layout, compute_grid_layout, compute_hidden_layout, compute_oof_layout,
-    compute_root_layout,
+    TraversePartialTree, TraverseTree, compute_block_layout, compute_flexbox_layout,
+    compute_grid_layout, compute_hidden_layout, compute_oof_layout, compute_root_layout,
 };
 use rustc_hash::FxHashSet;
 
@@ -857,7 +856,7 @@ impl<C> FlowTree<C> {
 mod oof;
 #[path = "flow_tree_round.rs"]
 mod round;
-use round::layout_bits_eq;
+use round::{layout_bits_eq, normalize_cache_input_node};
 
 /// A node's style as the algorithms read it: a full node's own, or a zero-alloc
 /// lightweight descriptor for a fixed-size word node backed by `FlowTree::blank`.
@@ -1013,39 +1012,6 @@ struct View<'a, C, M> {
     measure: M,
 }
 
-#[inline]
-fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) -> LayoutInput {
-    let mut norm = *input;
-    let style = &n.style;
-    let is_plain_block = !n.children.is_empty()
-        && ((style.display == Display::Block && style.flex_wrap != FlexWrap::Wrap)
-            || style.display == Display::FlowRoot);
-
-    // `compute_block_layout` never reads `inputs.available_space.height`
-    // (and never forwards it to children).
-    if is_plain_block && norm.known_dimensions.height.is_none() {
-        norm.available_space.height = AvailableSpace::MaxContent;
-    }
-
-    // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
-    // depend on it (all 4 Taffy algorithms only read `parent_size.height`
-    // for `size.height`, `min_size.height`, and `max_size.height`).
-    if norm.parent_size.height.is_some() {
-        let min_max_independent = !style.min_size.height.into_raw().uses_percentage()
-            && !style.max_size.height.into_raw().uses_percentage();
-        let size_independent = !style.size.height.into_raw().uses_percentage()
-            || (norm.sizing_mode == SizingMode::ContentSize
-                && norm.known_dimensions.width.is_some()
-                && norm.known_dimensions.height.is_some()
-                && norm.vertical_margins_are_collapsible == Line::FALSE);
-        if min_max_independent && size_independent {
-            norm.parent_size.height = None;
-        }
-    }
-
-    norm
-}
-
 impl<C, M> View<'_, C, M> {
     #[inline(always)]
     fn n(&self, id: NodeId) -> &Node<C> {
@@ -1125,45 +1091,54 @@ where
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             return compute_hidden_layout(self, id);
         }
-        compute_cached_layout(self, id, inputs, |view, id, inputs| {
-            let (display, has_children, flow, justify) = {
-                let n = view.n(id);
-                let d = n.style.display;
-                let hc = !n.children.is_empty();
-                (
-                    d,
-                    hc,
-                    hc && d == Display::Block && n.style.flex_wrap == FlexWrap::Wrap,
-                    n.style.justify_content,
-                )
-            };
-            let mut out = match (display, has_children) {
-                (Display::None, _) => compute_hidden_layout(view, id),
-                (Display::Block, true) if flow => block_ctx
-                    .as_deref()
-                    .filter(|c| c.has_active_floats(0.0))
-                    .and_then(|c| inline_flow::layout(view, id, inputs, c, justify))
-                    .unwrap_or_else(|| compute_flexbox_layout(view, id, inputs)),
-                (Display::Block, true) => compute_block_layout(view, id, inputs, block_ctx),
-                (Display::FlowRoot, true) => compute_block_layout(view, id, inputs, None),
-                (Display::Flex, true) => compute_flexbox_layout(view, id, inputs),
-                (Display::Grid, _) => compute_grid_layout(view, id, inputs),
-                (_, false) => {
-                    let View { tree, measure } = view;
-                    let n = match tree.nodes.get_mut(usize::from(id)).and_then(|n| n.as_mut()) {
-                        Some(n) => n,
-                        None => missing_live_node(),
-                    };
-                    measure(inputs, id, n.ctx.as_mut(), &n.style, block_ctx)
-                }
-            };
-            if inputs.run_mode == RunMode::PerformLayout
-                && (!out.oof_candidates.is_empty() || !view.n(id).hoisted.is_empty())
-            {
-                compute_oof_layout(view, id, &mut out);
+        // Single lookup: check cache, extract dispatch metadata, and normalize
+        // cache key ONCE instead of 4× `n(id)` + 2× `normalize_cache_input_node`.
+        let (cache_idx, norm, display, has_children, flow, justify) = {
+            let n = self.n(id);
+            let d = n.style.display;
+            let hc = !n.children.is_empty();
+            (
+                n.cache_idx,
+                normalize_cache_input_node(n, &inputs),
+                d,
+                hc,
+                hc && d == Display::Block && n.style.flex_wrap == FlexWrap::Wrap,
+                n.style.justify_content,
+            )
+        };
+        if cache_idx != NO_CACHE
+            && let Some(cached) = self.tree.caches[cache_idx as usize].get(&norm)
+        {
+            return cached;
+        }
+        let mut out = match (display, has_children) {
+            (Display::None, _) => compute_hidden_layout(self, id),
+            (Display::Block, true) if flow => block_ctx
+                .as_deref()
+                .filter(|c| c.has_active_floats(0.0))
+                .and_then(|c| inline_flow::layout(self, id, inputs, c, justify))
+                .unwrap_or_else(|| compute_flexbox_layout(self, id, inputs)),
+            (Display::Block, true) => compute_block_layout(self, id, inputs, block_ctx),
+            (Display::FlowRoot, true) => compute_block_layout(self, id, inputs, None),
+            (Display::Flex, true) => compute_flexbox_layout(self, id, inputs),
+            (Display::Grid, _) => compute_grid_layout(self, id, inputs),
+            (_, false) => {
+                let View { tree, measure } = self;
+                let n = match tree.nodes.get_mut(usize::from(id)).and_then(|n| n.as_mut()) {
+                    Some(n) => n,
+                    None => missing_live_node(),
+                };
+                measure(inputs, id, n.ctx.as_mut(), &n.style, block_ctx)
             }
-            out
-        })
+        };
+        if inputs.run_mode == RunMode::PerformLayout
+            && (!out.oof_candidates.is_empty() || !self.n(id).hoisted.is_empty())
+        {
+            compute_oof_layout(self, id, &mut out);
+        }
+        let idx = self.n(id).cache_idx;
+        self.store_cache_norm(id, idx, &norm, &out);
+        out
     }
 }
 

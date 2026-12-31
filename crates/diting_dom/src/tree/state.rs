@@ -352,6 +352,11 @@ impl DomTree {
     /// where attribute and tag selector names preserve ASCII case.
     pub fn is_xml_document(&self) -> bool {
         let inner = self.inner.borrow();
+        Self::is_xml_document_inner(&inner)
+    }
+
+    #[inline]
+    pub(crate) fn is_xml_document_inner(inner: &DomTreeInner) -> bool {
         let mutate_gen = inner.mutate_gen;
         if let Some((cached_gen, cached_val)) = inner.xml_doc_cache.get()
             && cached_gen == mutate_gen
@@ -359,7 +364,7 @@ impl DomTree {
             return cached_val;
         }
         let doc = inner.document;
-        let is_xml = if has_internal_flag(&inner, doc, KEY_XML_DOCUMENT) {
+        let is_xml = if has_internal_flag(inner, doc, KEY_XML_DOCUMENT) {
             true
         } else {
             let mut cur = inner
@@ -625,11 +630,6 @@ impl DomTree {
     /// `getElementById` would return for it. An empty string matches nothing.
     pub fn css_target(&self) -> String {
         self.inner.borrow().css_target.clone()
-    }
-
-    #[inline]
-    pub(crate) fn has_css_target(&self) -> bool {
-        !self.inner.borrow().css_target.is_empty()
     }
 
     /// Record the fragment from `location.hash` (leading `#` stripped,

@@ -160,6 +160,33 @@ pub(super) fn record_dense_hit(
     slot.push((node_idx, spec));
 }
 
+/// Fast hit emitter for [`super::sibling_share::SiblingShareCache::try_emit_hit`]:
+/// every `ri` cached in a share exemplar was already recorded (non-empty and in
+/// `touched_hits`) earlier in this pass, so skip emptiness check and `touched` push.
+#[inline(always)]
+pub(super) fn record_dense_hit_known_touched(
+    hits_by_rule: &mut [Vec<(usize, u32)>],
+    hits_unsorted: &mut [bool],
+    ri: usize,
+    node_idx: usize,
+    spec: u32,
+) {
+    debug_assert!(ri < hits_by_rule.len() && ri < hits_unsorted.len());
+    // SAFETY: `ri` came from a cached exemplar recorded earlier in this pass
+    // after `prepare_rule_slots` sized both slices identically.
+    let slot = unsafe { hits_by_rule.get_unchecked_mut(ri) };
+    debug_assert!(!slot.is_empty());
+    // SAFETY: exemplar already pushed at least one entry into `slot`.
+    let last_idx = unsafe { slot.get_unchecked(slot.len() - 1).0 };
+    if last_idx > node_idx {
+        // SAFETY: `ri < hits_unsorted.len()`.
+        unsafe {
+            *hits_unsorted.get_unchecked_mut(ri) = true;
+        }
+    }
+    slot.push((node_idx, spec));
+}
+
 #[inline]
 pub(super) fn record_dense_pseudo_hit(
     pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
@@ -177,6 +204,37 @@ pub(super) fn record_dense_pseudo_hit(
     let vec = &mut pair[pslot];
     if !vec.is_empty() && vec[vec.len() - 1].0 > node_idx {
         pseudo_unsorted[ri][pslot] = true;
+    }
+    vec.push((node_idx, spec));
+}
+
+#[inline(always)]
+pub(super) fn record_dense_pseudo_hit_known_touched(
+    pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
+    pseudo_unsorted: &mut [[bool; 2]],
+    ri: usize,
+    pslot: usize,
+    node_idx: usize,
+    spec: u32,
+) {
+    debug_assert!(ri < pseudo_by_rule.len() && ri < pseudo_unsorted.len() && pslot < 2);
+    // SAFETY: `ri` came from a cached exemplar recorded earlier in this pass
+    // after `prepare_rule_slots` sized both slices identically.
+    let vec = unsafe {
+        pseudo_by_rule
+            .get_unchecked_mut(ri)
+            .get_unchecked_mut(pslot)
+    };
+    debug_assert!(!vec.is_empty());
+    // SAFETY: exemplar already pushed at least one entry into `vec`.
+    let last_idx = unsafe { vec.get_unchecked(vec.len() - 1).0 };
+    if last_idx > node_idx {
+        // SAFETY: `ri < pseudo_unsorted.len()` and `pslot < 2`.
+        unsafe {
+            *pseudo_unsorted
+                .get_unchecked_mut(ri)
+                .get_unchecked_mut(pslot) = true;
+        }
     }
     vec.push((node_idx, spec));
 }

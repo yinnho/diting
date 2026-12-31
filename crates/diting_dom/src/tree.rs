@@ -67,6 +67,7 @@ pub struct Attribute {
 }
 
 impl Attribute {
+    #[inline(always)]
     pub fn qualified_name_eq(&self, name: &str) -> bool {
         match self.name.prefix.as_deref().filter(|p| !p.is_empty()) {
             Some(prefix) => {
@@ -415,20 +416,20 @@ pub(crate) struct DomTreeInner {
     pub(crate) quirks: bool,
     pub(crate) scripting_enabled: bool,
     /// The document's focused element — see [`DomTree::focused_node`].
-    focused_node: Option<NodeId>,
+    pub(crate) focused_node: Option<NodeId>,
     /// The element under the pointer — see [`DomTree::hovered_node`] (#152).
-    hovered_node: Option<NodeId>,
+    pub(crate) hovered_node: Option<NodeId>,
     /// The element mid-press (mousedown → mouseup window) — see
     /// [`DomTree::active_node`] (#152).
-    active_node: Option<NodeId>,
+    pub(crate) active_node: Option<NodeId>,
     /// Labeled control associated with an active `<label>` ancestor (HTML §4.16.3).
-    active_control: Option<NodeId>,
+    pub(crate) active_control: Option<NodeId>,
     /// True when `:active` came from keyboard Spacebar activation (matches only
     /// `active_node` itself, never ancestor elements like `<body>`/`<html>`).
     active_self_only: bool,
     /// Decoded URL fragment that `:target` matches. Empty means the
     /// document has no fragment, so nothing is the target.
-    css_target: String,
+    pub(crate) css_target: String,
     /// Text selection in a text-entry control as (node, start, end) — see
     /// [`DomTree::selection`].
     selection: Option<(NodeId, usize, usize)>,
@@ -1189,94 +1190,91 @@ impl DomTree {
     #[inline]
     pub fn new_plain_html_element(&self, local: LocalName, is_base: bool) -> NodeId {
         let mut inner = self.inner.borrow_mut();
-        let id = Self::alloc_slot(&mut inner);
         if is_base {
             inner.base_ever = true;
         }
-        inner.nodes[id.index()] = Some(Node {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            child_count: 0,
-            data: NodeData::Element {
-                name: QualName::new(None, diting_html5ever::ns!(html), local),
-                attrs: Vec::new(),
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
+        let id = Self::alloc_and_insert_node(
+            &mut inner,
+            Node {
+                parent: None,
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
+                child_count: 0,
+                data: NodeData::Element {
+                    name: QualName::new(None, diting_html5ever::ns!(html), local),
+                    attrs: Vec::new(),
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                },
             },
-        });
+        );
         inner.live_nodes += 1;
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         id
     }
 
-    #[inline]
-    fn alloc_slot(inner: &mut DomTreeInner) -> NodeId {
-        let slot = if let Some(slot) = inner.free_list.pop() {
-            dirty_bits::clear_slot(inner, slot as usize);
-            slot
+    #[inline(always)]
+    fn alloc_and_insert_node(inner: &mut DomTreeInner, node: Node) -> NodeId {
+        if let Some(slot) = inner.free_list.pop() {
+            let s = slot as usize;
+            dirty_bits::clear_slot(inner, s);
+            inner.nodes[s] = Some(node);
+            NodeId::from_slot(slot, inner.generations[s])
         } else {
-            let idx = inner.nodes.len() as u32;
-            inner.nodes.push(None);
-            if inner.generations.len() <= idx as usize {
-                inner.generations.resize(idx as usize + 1, 0);
-            }
+            let idx = inner.nodes.len();
+            inner.nodes.push(Some(node));
+            let gen_val = if idx < inner.generations.len() {
+                inner.generations[idx]
+            } else {
+                inner.generations.push(0);
+                0
+            };
             inner.attr_revs.push(0);
-            dirty_bits::ensure_slot(inner, idx as usize);
-            idx
-        };
-        NodeId::from_slot(slot, inner.generations[slot as usize])
+            if inner.dirty_bits.len() == idx {
+                inner.dirty_bits.push(0);
+            } else if idx >= inner.dirty_bits.len() {
+                inner.dirty_bits.resize(idx + 1, 0);
+            }
+            NodeId::from_slot(idx as u32, gen_val)
+        }
     }
 
     pub fn new_node(&self, data: NodeData) -> NodeId {
         let mut inner = self.inner.borrow_mut();
-        let id = Self::alloc_slot(&mut inner);
-
-        if let NodeData::Element {
+        let has_attrs = if let NodeData::Element {
             ref name,
             ref attrs,
             ..
         } = data
         {
-            if name.local.as_str() == "base" {
+            if name.local == diting_html5ever::local_name!("base") {
                 inner.base_ever = true;
             }
-            if id_index::is_named_doc_item_candidate(name, attrs) {
-                inner.named_doc_item_nodes.insert(id);
-            }
-            if let Some(id_attr) = attrs
-                .iter()
-                .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
-                && !id_attr.value.is_empty()
-            {
-                if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                    if existing != id {
-                        inner.id_index.remove(&id_attr.value);
-                        inner.fast_aux.bump_id_index_gen();
-                        inner.dup_ids.insert(id_attr.value.clone());
-                    }
-                } else if !inner.dup_ids.contains(&id_attr.value) {
-                    inner.id_index.insert(id_attr.value.clone(), id);
-                    inner.fast_aux.bump_id_index_gen();
-                }
-            }
+            !attrs.is_empty()
+        } else {
+            false
+        };
+        let id = Self::alloc_and_insert_node(
+            &mut inner,
+            Node {
+                parent: None,
+                first_child: None,
+                last_child: None,
+                prev_sibling: None,
+                next_sibling: None,
+                child_count: 0,
+                data,
+            },
+        );
+        if has_attrs {
+            id_index::register_new_node_attrs_cold(&mut inner, id);
         }
-
-        inner.nodes[id.index()] = Some(Node {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            child_count: 0,
-            data,
-        });
         inner.live_nodes += 1;
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);

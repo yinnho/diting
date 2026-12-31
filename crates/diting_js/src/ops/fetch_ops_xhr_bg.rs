@@ -5,8 +5,6 @@
 //! HTTP I/O and timeout deadlines progress even while the page/worker V8 thread
 //! is blocked in a synchronous JS long task (WHATWG XHR §4.6.3).
 
-#[cfg(feature = "screenshot")]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -269,8 +267,9 @@ pub(crate) async fn finish_timed_xhr_walk(
         ls.worker_wid = worker_wid.clone();
         super::super::fetch_stream::register_live_stream(&state, ls, &mut outcome.resp);
     }
-    if let Some(ev) = outcome.network.as_ref() {
-        let request_id = record_fetch_network_event(&state.borrow(), ev);
+    if let Some(ev) = outcome.network.as_mut() {
+        let preserve_raw = cfg!(feature = "screenshot") && is_image_dest;
+        let request_id = record_fetch_network_event(&state.borrow(), ev, preserve_raw);
         super::super::fetch_stream::tag_row_sec_fetch_dest(
             &state.borrow(),
             &request_id,
@@ -287,13 +286,10 @@ pub(crate) async fn finish_timed_xhr_walk(
         #[cfg(feature = "screenshot")]
         if is_image_dest
             && outcome.resp.status == 200
-            && let Some(b64) = outcome.resp.body_base64.as_deref()
-            && !b64.is_empty()
-            && b64.len() <= 3 * 1024 * 1024
-            && let Ok(bytes) = BASE64.decode(b64.as_bytes())
-            && !bytes.is_empty()
-            && bytes.len() <= 2 * 1024 * 1024
+            && !ev.raw_bytes.is_empty()
+            && ev.raw_bytes.len() <= 2 * 1024 * 1024
         {
+            let bytes = std::mem::take(&mut ev.raw_bytes);
             let shared = state.borrow().borrow::<SharedState>().clone();
             let mut gs = shared.borrow_mut();
             super::super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
@@ -449,9 +445,9 @@ pub(crate) fn run_sync_xhr_driver(
             rekey_js_network_row(state, &recorded, pre);
         }
     }
-    let outcome = result?;
-    if let Some(ev) = outcome.network.as_ref() {
-        let recorded = record_fetch_network_event(state, ev);
+    let mut outcome = result?;
+    if let Some(ev) = outcome.network.as_mut() {
+        let recorded = record_fetch_network_event(state, ev, false);
         super::super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
         if let Some(pre) = &intercept_row_id {
             rekey_js_network_row(state, &recorded, pre);

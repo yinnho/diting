@@ -69,18 +69,21 @@ pub struct PdfGlyph {
 type AsciiMasks = ([u64; 2], [u64; 2], Option<[u64; 2]>);
 type AdvanceCache = FxHashMap<(u64, u32, u8), FxHashMap<Box<str>, f32>>;
 
+const ASCII_FLAG_UNSAFE: u8 = 1 << 0;
+const ASCII_FLAG_LIG_FIRST: u8 = 1 << 1;
+const ASCII_FLAG_LIG_SECOND: u8 = 1 << 2;
+
 /// Precomputed bit-exact ASCII shaping table for one SFNT face (`0x20..=0x7E`):
 /// captures post-GSUB (`SingleSubst`) unscaled advances, conservative ligature
 /// pair triggers (`LigatureSubst`), and optional `95×95` GPOS `PairPos`
 /// horizontal kerning adjustments (`vf1=X_ADVANCE, vf2=0`). Any face with AAT
 /// shaping (`morx`/`kerx`/`kern`), variable axes (`fvar`), FeatureVariations,
 /// or unsupported ASCII lookups safely returns `None` and falls back to swash.
-struct AsciiFastTable {
+pub(crate) struct AsciiFastTable {
     upem: u16,
-    adv: [f32; 95],
-    unsafe_mask: [u64; 2],
-    lig_first: [u64; 2],
-    lig_second: [u64; 2],
+    has_lig: bool,
+    flags: [u8; 256],
+    adv: [f32; 256],
     kern: Option<Box<[i16; 95 * 95]>>,
 }
 
@@ -94,16 +97,6 @@ fn ot_u16(d: &[u8], off: usize) -> Option<u16> {
 fn ot_u32(d: &[u8], off: usize) -> Option<u32> {
     let b = d.get(off..off.checked_add(4)?)?;
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-#[inline]
-fn set_ascii_bit(mask: &mut [u64; 2], b: u8) {
-    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
-}
-
-#[inline]
-fn has_ascii_bit(mask: &[u64; 2], b: u8) -> bool {
-    b < 128 && (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
 }
 
 fn ot_coverage_index(data: &[u8], cov_off: usize, gid: u16) -> Option<u16> {
@@ -279,30 +272,30 @@ impl AsciiFastTable {
         }
         let cmap = font.charmap();
         let mut gids = [0u16; 95];
-        let mut unsafe_mask = [0u64; 2];
-        let (mut lig_first, mut lig_second) = ([0u64; 2], [0u64; 2]);
+        let mut flags = [ASCII_FLAG_UNSAFE; 256];
+        let mut has_lig = false;
         for (i, slot) in gids.iter_mut().enumerate() {
-            let b = (0x20 + i) as u8;
-            let gid = cmap.map(b as char);
+            let b = 0x20 + i;
+            let gid = cmap.map(b as u8 as char);
             *slot = gid;
-            if gid == 0 {
-                set_ascii_bit(&mut unsafe_mask, b);
+            if gid != 0 {
+                flags[b] = 0;
             }
         }
         let gdef = font.table(tag(b"GDEF"));
-        let mark_gdef_marks = |gids: &[u16; 95], unsafe_mask: &mut [u64; 2]| {
+        let mark_gdef_marks = |gids: &[u16; 95], flags: &mut [u8; 256]| {
             if let Some(gd) = gdef
                 && let Some(classes) = ot_u16(gd, 4).map(usize::from)
                 && classes != 0
             {
                 for (i, &gid) in gids.iter().enumerate() {
                     if gid != 0 && ot_class_def(gd, classes, gid) == 3 {
-                        set_ascii_bit(unsafe_mask, (0x20 + i) as u8);
+                        flags[0x20 + i] |= ASCII_FLAG_UNSAFE;
                     }
                 }
             }
         };
-        mark_gdef_marks(&gids, &mut unsafe_mask);
+        mark_gdef_marks(&gids, &mut flags);
 
         let mut gsub_has_vrt2 = false;
         if let Some(gsub) = font.table(tag(b"GSUB")) {
@@ -379,13 +372,14 @@ impl AsciiFastTable {
                                     let lig =
                                         lset.checked_add(ot_u16(gsub, lset + 2 + k * 2)? as usize)?;
                                     if ot_u16(gsub, lig + 2)? < 2 {
-                                        set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                        flags[0x20 + i] |= ASCII_FLAG_UNSAFE;
                                     } else {
                                         let comp0 = ot_u16(gsub, lig + 4)?;
                                         for (j, &g2) in gids.iter().enumerate() {
                                             if g2 == comp0 {
-                                                set_ascii_bit(&mut lig_first, (0x20 + i) as u8);
-                                                set_ascii_bit(&mut lig_second, (0x20 + j) as u8);
+                                                flags[0x20 + i] |= ASCII_FLAG_LIG_FIRST;
+                                                flags[0x20 + j] |= ASCII_FLAG_LIG_SECOND;
+                                                has_lig = true;
                                             }
                                         }
                                     }
@@ -395,7 +389,7 @@ impl AsciiFastTable {
                         2 | 3 => {
                             for (i, &gid) in gids.iter().enumerate() {
                                 if gid != 0 && ot_coverage_index(gsub, cov, gid).is_some() {
-                                    set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                    flags[0x20 + i] |= ASCII_FLAG_UNSAFE;
                                 }
                             }
                         }
@@ -403,13 +397,13 @@ impl AsciiFastTable {
                     }
                 }
             }
-            mark_gdef_marks(&gids, &mut unsafe_mask);
+            mark_gdef_marks(&gids, &mut flags);
         }
 
-        let mut adv = [0.0f32; 95];
-        for (a, &g) in adv.iter_mut().zip(&gids) {
+        let mut adv = [0.0f32; 256];
+        for (i, &g) in gids.iter().enumerate() {
             if g != 0 {
-                *a = gm.advance_width(g);
+                adv[0x20 + i] = gm.advance_width(g);
             }
         }
 
@@ -564,7 +558,7 @@ impl AsciiFastTable {
                         1 | 3 | 4 | 5 | 6 => {
                             for (i, &gid) in gids.iter().enumerate() {
                                 if gid != 0 && ot_coverage_index(gpos, cov, gid).is_some() {
-                                    set_ascii_bit(&mut unsafe_mask, (0x20 + i) as u8);
+                                    flags[0x20 + i] |= ASCII_FLAG_UNSAFE;
                                 }
                             }
                         }
@@ -576,44 +570,66 @@ impl AsciiFastTable {
 
         Some(Self {
             upem,
+            has_lig,
+            flags,
             adv,
-            unsafe_mask,
-            lig_first,
-            lig_second,
             kern,
         })
     }
 
+    /// Single-pass bit-exact ASCII shaping width using fused `[u8; 256]` flags
+    /// and `[f32; 256]` advance LUTs (zero range/bounds checks, exact per-glyph
+    /// IEEE-754 accumulation order matching `diting_swash`).
     #[inline]
-    fn advance_width(&self, bytes: &[u8], font_size: f32) -> Option<f32> {
+    pub(crate) fn advance_width(&self, bytes: &[u8], font_size: f32) -> Option<f32> {
         let len = bytes.len();
         if len == 0 {
             return Some(0.0);
         }
-        for (i, &b) in bytes.iter().enumerate() {
-            if !(0x20..=0x7E).contains(&b) || has_ascii_bit(&self.unsafe_mask, b) {
-                return None;
-            }
-            if has_ascii_bit(&self.lig_first, b)
-                && i + 1 < len
-                && has_ascii_bit(&self.lig_second, bytes[i + 1])
-            {
-                return None;
-            }
+        let b0 = bytes[0];
+        let f0 = self.flags[b0 as usize];
+        if (f0 & ASCII_FLAG_UNSAFE) != 0 {
+            return None;
         }
         let scale = font_size / self.upem as f32;
-        let mut total = 0.0f32;
+        if len == 1 {
+            return Some(self.adv[b0 as usize] * scale);
+        }
         if let Some(kern) = self.kern.as_deref() {
-            let mut prev = (bytes[0] - 0x20) as usize;
+            let mut total = 0.0f32;
+            let mut prev_b = b0;
+            let mut prev_lig = (f0 & ASCII_FLAG_LIG_FIRST) != 0;
             for &b in &bytes[1..] {
-                let cur = (b - 0x20) as usize;
-                total += (kern[prev * 95 + cur] as f32 + self.adv[prev]) * scale;
-                prev = cur;
+                let f = self.flags[b as usize];
+                if (f & ASCII_FLAG_UNSAFE) != 0 || (prev_lig && (f & ASCII_FLAG_LIG_SECOND) != 0) {
+                    return None;
+                }
+                prev_lig = (f & ASCII_FLAG_LIG_FIRST) != 0;
+                let p = (prev_b - 0x20) as usize;
+                let c = (b - 0x20) as usize;
+                total += (kern[p * 95 + c] as f32 + self.adv[prev_b as usize]) * scale;
+                prev_b = b;
             }
-            total += self.adv[prev] * scale;
+            total += self.adv[prev_b as usize] * scale;
+            return Some(total);
+        }
+        let mut total = self.adv[b0 as usize] * scale;
+        if !self.has_lig {
+            for &b in &bytes[1..] {
+                if (self.flags[b as usize] & ASCII_FLAG_UNSAFE) != 0 {
+                    return None;
+                }
+                total += self.adv[b as usize] * scale;
+            }
         } else {
-            for &b in bytes {
-                total += self.adv[(b - 0x20) as usize] * scale;
+            let mut prev_lig = (f0 & ASCII_FLAG_LIG_FIRST) != 0;
+            for &b in &bytes[1..] {
+                let f = self.flags[b as usize];
+                if (f & ASCII_FLAG_UNSAFE) != 0 || (prev_lig && (f & ASCII_FLAG_LIG_SECOND) != 0) {
+                    return None;
+                }
+                prev_lig = (f & ASCII_FLAG_LIG_FIRST) != 0;
+                total += self.adv[b as usize] * scale;
             }
         }
         Some(total)
@@ -1072,6 +1088,17 @@ impl FontBook {
     }
 
     #[inline]
+    pub(crate) fn ascii_fast_table(&self, bold: bool, mono: bool) -> Option<&AsciiFastTable> {
+        let tables = self.ascii_fast_tables();
+        let slot = if mono && self.mono.is_some() {
+            2
+        } else {
+            usize::from(bold)
+        };
+        tables[slot].as_ref()
+    }
+
+    #[inline]
     fn ascii_fast_advance(
         &self,
         text: &str,
@@ -1079,14 +1106,7 @@ impl FontBook {
         bold: bool,
         mono: bool,
     ) -> Option<f32> {
-        let tables = self.ascii_fast_tables();
-        let slot = if mono && self.mono.is_some() {
-            2
-        } else {
-            usize::from(bold)
-        };
-        tables[slot]
-            .as_ref()
+        self.ascii_fast_table(bold, mono)
             .and_then(|t| t.advance_width(text.as_bytes(), font_size))
     }
 
@@ -1362,11 +1382,15 @@ pub use raster::{TextRaster, clear_raster_cache};
 // pure-function block out so the file rides back under the layering
 // audit's god-file ratchet cap. Re-exports keep every existing
 // `text::Token` / `super::text::greedy_wrap` path working unchanged.
+mod tokenize;
+pub(crate) use tokenize::{tokenize_into, tokenize_preserved_ws};
 mod wrap;
 
+#[cfg(test)]
+pub(crate) use wrap::greedy_wrap_metrics;
 pub(crate) use wrap::{
-    SMALL_CAPS_RATIO, ShapedRun, cached_shaped_run, caps_case_runs, greedy_wrap_metrics,
-    line_clamp_bake, measure_text_leaf_shaped, truncate_tokens,
+    SMALL_CAPS_RATIO, ShapedRun, cached_shaped_run, caps_case_runs, line_clamp_bake,
+    measure_text_leaf_shaped, truncate_tokens,
 };
 pub use wrap::{Token, WrapLine, greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of};
 

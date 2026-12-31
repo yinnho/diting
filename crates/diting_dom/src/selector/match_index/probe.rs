@@ -21,7 +21,7 @@ use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
 pub(in crate::selector) use super::fast_match::RuleBuckets;
 use super::fast_match::{
-    FastEvalOutcome, FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state,
+    FastEvalOutcome, FastListPlan, STATE_SUBJ_FOCUS, WithinWideCache, active_tree_state_inner,
     bucket_compiled_rule, rule_gate_masks,
 };
 use super::invalidation::{AncBlooms, Bloom128, InvalidationTable, PseudoListPlans};
@@ -724,35 +724,43 @@ impl DomTree {
         pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
         mut static_candidates_out: Option<&mut Vec<NodeId>>,
     ) {
-        let is_xml = self.is_xml_document();
-        let active_state = active_tree_state(self);
-        let focused_node = self.focused_node();
+        let inner = self.borrow_inner();
+        let is_xml = DomTree::is_xml_document_inner(&inner);
+        let active_state = active_tree_state_inner(&inner);
+        let focused_node = inner.focused_node;
+        let hovered_node = if active_state != 0 {
+            inner.hovered_node
+        } else {
+            None
+        };
+        let active_node = if active_state != 0 {
+            inner.active_node
+        } else {
+            None
+        };
+        let active_control = if active_state != 0 {
+            inner.active_control
+        } else {
+            None
+        };
         let live_ptrs = LivePointers {
             focused: focused_node,
-            hovered: if active_state != 0 {
-                self.hovered_node()
-            } else {
-                None
-            },
-            active: if active_state != 0 {
-                self.active_node()
-            } else {
-                None
-            },
-            active_control: if active_state != 0 {
-                self.active_control()
-            } else {
-                None
-            },
+            hovered: hovered_node,
+            active: active_node,
+            active_control,
+            any_live: focused_node.is_some() || active_state != 0,
+            has_shadow_hosts: !inner.shadow_roots_by_host.is_empty(),
         };
-        let has_css_target = self.has_css_target();
-        let inner = self.borrow_inner();
+        let has_css_target = !inner.css_target.is_empty();
         let quirks_mode = if inner.quirks {
             QuirksMode::Quirks
         } else {
             QuirksMode::NoQuirks
         };
         let check_outer_shadow = isolate_outer_shadow && !inner.shadow_roots.is_empty();
+        let nodes = inner.nodes.as_slice();
+        let gens = inner.generations.as_slice();
+        let slot_cap = nodes.len().min(gens.len());
         let mut guard = ScratchGuard::take();
         let scratch = guard.0.as_mut().expect("scratch initialized");
         scratch.prepare_rule_slots(index.rules.len());
@@ -828,10 +836,14 @@ impl DomTree {
         for desc_id in probe_iter {
             candidates.clear();
             let idx = desc_id.index();
-            if inner.generations.get(idx).copied() != Some(desc_id.generation()) {
+            if idx >= slot_cap {
                 continue;
             }
-            let Some(Some(n)) = inner.nodes.get(idx) else {
+            // SAFETY: `idx < slot_cap <= gens.len().min(nodes.len())`.
+            if unsafe { *gens.get_unchecked(idx) } != desc_id.generation() {
+                continue;
+            }
+            let Some(n) = (unsafe { nodes.get_unchecked(idx) }).as_ref() else {
                 continue;
             };
             let NodeData::Element { name, attrs, .. } = &n.data else {
@@ -863,10 +875,13 @@ impl DomTree {
                         {
                             return (lr, lpe);
                         }
+                        let pi = p.index();
                         let res = if p == inner.document {
                             (true, None)
-                        } else if inner.generations.get(p.index()).copied() == Some(p.generation())
-                            && let Some(Some(pn)) = inner.nodes.get(p.index())
+                        } else if pi < slot_cap
+                            // SAFETY: `pi < slot_cap <= gens.len().min(nodes.len())`.
+                            && unsafe { *gens.get_unchecked(pi) } == p.generation()
+                            && let Some(pn) = (unsafe { nodes.get_unchecked(pi) }).as_ref()
                         {
                             match pn.data {
                                 NodeData::Element { .. } => (false, Some(p)),
@@ -907,10 +922,8 @@ impl DomTree {
                     live_ptrs,
                     hits_by_rule,
                     hits_unsorted,
-                    touched_hits,
                     pseudo_by_rule,
                     pseudo_unsorted,
-                    touched_pseudo,
                 ) {
                     PreMatchShareOutcome::Hit => continue,
                     PreMatchShareOutcome::MissEligible(p) => share_ctx = Some(p),
@@ -1047,7 +1060,8 @@ impl DomTree {
                                  common_parent: Bloom128,
                                  common_gp: Bloom128,
                                  blooms: &[SelectorBloomFilter],
-                                 list_opt: Option<&SelectorList<DitingSelector>>|
+                                 ri: usize,
+                                 list_kind: u8|
              -> Option<u32> {
                 match plan.eval_fast(
                     &inner,
@@ -1089,7 +1103,17 @@ impl DomTree {
                         if !fa.matches(common_mask, common_parent, common_gp) {
                             return None;
                         }
-                        let list = list_opt?;
+                        let list = match list_kind {
+                            0 => index.rules[ri].plain.as_ref(),
+                            1 => index.rules[ri]
+                                .routing
+                                .as_ref()
+                                .and_then(|rt| rt.before.as_ref()),
+                            _ => index.rules[ri]
+                                .routing
+                                .as_ref()
+                                .and_then(|rt| rt.after.as_ref()),
+                        }?;
                         // Verify at least one sub-selector passes static Bloom128
                         // (and active state) BEFORE syncing the 4 KB Servo AncestorBloom.
                         let start_idx = if blooms.len() == 1 {
@@ -1186,6 +1210,9 @@ impl DomTree {
             if record_exemplar {
                 for &ri in candidates.iter() {
                     entry_haz |= index.rule_hazards[ri];
+                    if (entry_haz & share_block_mask) != 0 {
+                        break;
+                    }
                 }
             }
             let cache_exemplar = record_exemplar && (entry_haz & share_block_mask) == 0;
@@ -1202,23 +1229,23 @@ impl DomTree {
                     rh.plain_parent_mask,
                     rh.plain_gp_mask,
                     &rh.plain,
-                    index.rules[ri].plain.as_ref(),
+                    ri,
+                    0,
                 ) {
                     record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
                     if cache_exemplar {
                         sibling_share.cur_plain.push((ri as u32, spec));
                     }
                 }
-                if let (Some(routing), Some(pp)) =
-                    (index.rules[ri].routing.as_ref(), rh.pseudo_plans.as_deref())
-                {
+                if let Some(pp) = rh.pseudo_plans.as_deref() {
                     if let Some(spec) = eval_plan(
                         &pp.before_plan,
                         pp.before_common_mask,
                         pp.before_parent_mask,
                         pp.before_gp_mask,
                         &rh.before,
-                        routing.before.as_ref(),
+                        ri,
+                        1,
                     ) {
                         record_dense_pseudo_hit(
                             pseudo_by_rule,
@@ -1239,7 +1266,8 @@ impl DomTree {
                         pp.after_parent_mask,
                         pp.after_gp_mask,
                         &rh.after,
-                        routing.after.as_ref(),
+                        ri,
+                        2,
                     ) {
                         record_dense_pseudo_hit(
                             pseudo_by_rule,
@@ -1272,6 +1300,10 @@ impl DomTree {
             }
         }
         drop(inner);
+
+        if hits.is_empty() && matches!(index.dup_expansion, DupExpansion::None) {
+            hits.reserve(touched_hits.len());
+        }
 
         // Flush dense hit buckets into `hits` / `pseudo_hits`, sorting only
         // rules whose elements arrived out of ascending slot-index order and

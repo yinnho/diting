@@ -13,33 +13,53 @@ pub(crate) const PRIV_CER_HAS_DEFS: &[u8] = b"diting#cerHasDefs";
 pub(crate) const PRIV_CER_HAS_EXTENDS: &[u8] = b"diting#cerHasExtends";
 pub(crate) const PRIV_CLS_NOT_FACE: &[u8] = b"diting#clsNotFace";
 
-thread_local! {
-    static CE_UPGRADE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static CE_MANUAL_TARGET_NON_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ACTIVE_CE_UPGRADE_OR_MANUAL: AtomicUsize = AtomicUsize::new(0);
+struct CeUpgradeTls(Cell<u32>, Cell<bool>);
+impl Drop for CeUpgradeTls {
+    fn drop(&mut self) {
+        if self.1.get() {
+            ACTIVE_CE_UPGRADE_OR_MANUAL.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
+thread_local! { static CE_UPGRADE_TLS: CeUpgradeTls = const { CeUpgradeTls(Cell::new(0), Cell::new(false)) }; }
 
 #[inline(always)]
 pub(crate) fn ce_upgrade_target_definitely_null() -> bool {
-    CE_UPGRADE_DEPTH.with(|d| d.get() == 0) && !CE_MANUAL_TARGET_NON_NULL.with(|b| b.get())
+    ACTIVE_CE_UPGRADE_OR_MANUAL.load(Ordering::Relaxed) == 0
+        || CE_UPGRADE_TLS.with(|s| s.0.get() == 0 && !s.1.get())
 }
 
 #[inline(always)]
 pub(crate) fn ce_manual_target_set(non_null: bool) {
-    CE_MANUAL_TARGET_NON_NULL.with(|b| b.set(non_null));
+    CE_UPGRADE_TLS.with(|s| {
+        if s.1.replace(non_null) != non_null {
+            if non_null {
+                ACTIVE_CE_UPGRADE_OR_MANUAL.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ACTIVE_CE_UPGRADE_OR_MANUAL.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 struct CeUpgradeGuard;
 impl CeUpgradeGuard {
     #[inline(always)]
     fn enter() -> Self {
-        CE_UPGRADE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        ACTIVE_CE_UPGRADE_OR_MANUAL.fetch_add(1, Ordering::Relaxed);
+        CE_UPGRADE_TLS.with(|s| s.0.set(s.0.get().saturating_add(1)));
         Self
     }
 }
 impl Drop for CeUpgradeGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        CE_UPGRADE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        CE_UPGRADE_TLS.with(|s| s.0.set(s.0.get().saturating_sub(1)));
+        ACTIVE_CE_UPGRADE_OR_MANUAL.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -68,11 +88,7 @@ pub(crate) const ST_ORIG_CREATE: u32 = 3;
 pub(crate) const ST_ORIG_NS: u32 = 4;
 pub(crate) const ST_ORIG_SHADOW: u32 = 5;
 
-pub(crate) use crate::webidl::core::v8_util::alloc_slot;
-
-pub(crate) use crate::webidl::core::v8_util::get_slot;
-
-pub(crate) use crate::webidl::core::v8_util::mk_i32_fn as mk_fn;
+pub(crate) use crate::webidl::core::v8_util::{alloc_slot, get_slot, mk_i32_fn as mk_fn};
 pub(crate) use crate::webidl::fetch::blob_form::call_method;
 
 #[inline]
@@ -134,23 +150,17 @@ pub(crate) fn get_state<'s>(
 
 pub(crate) fn is_valid_ce_name(name: &str) -> bool {
     let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
+    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) {
         return false;
     }
     let mut saw_hyphen = false;
     for c in chars {
-        if c.is_ascii_uppercase() {
+        if c.is_ascii_uppercase()
+            || matches!(c, '\0' | '\t' | '\n' | '\u{000C}' | '\r' | ' ' | '/' | '>')
+        {
             return false;
         }
-        if matches!(c, '\0' | '\t' | '\n' | '\u{000C}' | '\r' | ' ' | '/' | '>') {
-            return false;
-        }
-        if c == '-' {
-            saw_hyphen = true;
-        }
+        saw_hyphen |= c == '-';
     }
     saw_hyphen && !CE_RESERVED.contains(&name)
 }
