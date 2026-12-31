@@ -228,6 +228,7 @@ impl IframeContextRegistry {
         const LOW_MEM: usize = 96 * 1024 * 1024;
         const NODE_MOD: usize = 1_500;
         const NODE_MOD_BIG: usize = 4_500;
+        const NODE_DETACHED_CHURN: usize = 12_000;
         const NODE_CRIT: usize = 25_000;
         self.modules.remove(&id);
         iframe_fast_dispose_child_ctx(scope, id);
@@ -277,7 +278,7 @@ impl IframeContextRegistry {
             };
             let mem_critical = live_bytes > HIGH_MEM && cd_ok(1500);
             let node_crit = !mem_critical && unreclaimed >= NODE_CRIT;
-            let detached_churn = !mem_critical && growth >= NODE_CRIT && cd_ok(500);
+            let detached_churn = !mem_critical && growth >= NODE_DETACHED_CHURN && cd_ok(500);
             let node_mod = !mem_critical
                 && (node_crit
                     || detached_churn
