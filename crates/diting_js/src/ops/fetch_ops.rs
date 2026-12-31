@@ -778,7 +778,12 @@ pub(crate) fn op_fetch_url_body(
             site_chain: site_chain.clone(),
             initiator_url: initiator_url.clone(),
         };
-        let spawned = fetch_ops_xhr_bg::spawn_bg_fetch_walk(bg_deps, xhr_timeout_ms, !is_keepalive);
+        let spawned = fetch_ops_xhr_bg::spawn_bg_fetch_walk(
+            bg_deps,
+            xhr_timeout_ms,
+            !is_keepalive,
+            is_image_dest,
+        );
         return Box::pin(fetch_ops_xhr_bg::finish_timed_xhr_walk(
             state,
             spawned,

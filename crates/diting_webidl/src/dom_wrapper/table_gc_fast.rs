@@ -393,6 +393,49 @@ impl DomWrapperTable {
         Some((ptr, is_strong))
     }
 
+    /// Mutable zero-nested-`RefCell` variant of [`Self::resolve_hc_elem_template_ptr`]
+    /// for callers that already hold `&mut DomWrapperTable` (e.g. `hc_idx_simple_fast`),
+    /// indexing `hot_iframe_tmpls.get_mut()` directly and skipping `node_realm(nid)`
+    /// when `creation_realms` has zero per-node overrides.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn resolve_hc_elem_template_ptr_mut(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        nid: i32,
+        tag_id: u8,
+        root_nid: i32,
+        dom_rid: u32,
+    ) -> Option<(*const v8::ObjectTemplate, bool)> {
+        if root_nid >= 0
+            && root_nid == self.single_iframe_root
+            && (tag_id as usize) < HOT_IF_TAG_CAP
+        {
+            let rid = if self.creation_realms.has_any_tracked_nodes_or_attrs() {
+                let tbl_rid = self.creation_realms.node_realm(nid);
+                if tbl_rid != 0 { tbl_rid } else { dom_rid }
+            } else {
+                dom_rid
+            };
+            if rid != 0 {
+                let c = self.hot_iframe_tmpls.get_mut();
+                if c.root_nid == root_nid && c.rid == rid && !c.ctx_ptr.is_null() {
+                    let p = c.ptrs[tag_id as usize];
+                    if !p.is_null() {
+                        let cur_ctx = scope.get_current_context();
+                        // SAFETY: `c.ctx_ptr` points to `c.ctx_owner`, live in this isolate.
+                        if unsafe { &*c.ctx_ptr } == &*cur_ctx {
+                            return Some((p, true));
+                        }
+                    }
+                }
+                return self
+                    .resolve_wrap_template_ptr_iframe_miss(scope, nid, tag_id, root_nid, rid);
+            }
+        }
+        self.resolve_wrap_template_entry(scope, nid, tag_id, None, false, root_nid, dom_rid)
+            .map(|(_, ptr, is_strong)| (ptr, is_strong))
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_wrap_template_ptr_inner(
@@ -789,7 +832,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
     let live_words = t.live_bits.len();
     let single_if = t.single_iframe_root;
-    let has_doc_roots = t.single_doc_root != -1;
+    let single_doc = t.single_doc_root;
     let mut u_vec = u_guard.as_deref_mut();
     let mut uw_vec = uw_guard.as_deref_mut();
     let mut uwn_vec = uwn_guard.as_deref_mut();
@@ -838,7 +881,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                 };
             if !live {
                 if root_plain_detached {
-                    if has_doc_roots {
+                    if single_doc == r || single_doc == -2 {
                         t.remove_doc_root_nid(r);
                     }
                     roots_to_free.push(root_id);
@@ -858,6 +901,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         start: watch_start as u32,
                         len: 1,
                         scav_age: 0,
+                        major_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
@@ -950,6 +994,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         start: watch_start as u32,
                         len: wn_len as u32,
                         scav_age: 0,
+                        major_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
@@ -963,7 +1008,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                 }
             }
         } else if root_plain_detached {
-            if has_doc_roots {
+            if single_doc == r || single_doc == -2 {
                 t.remove_doc_root_nid(r);
             }
             roots_to_free.push(root_id);
@@ -1340,6 +1385,7 @@ pub(super) fn wrapper_demote_subtrees_general(
                         start: watch_start as u32,
                         len: 1,
                         scav_age: 0,
+                        major_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
@@ -1406,6 +1452,7 @@ pub(super) fn wrapper_demote_subtrees_general(
                         start: watch_start as u32,
                         len: wn_len as u32,
                         scav_age: 0,
+                        major_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });

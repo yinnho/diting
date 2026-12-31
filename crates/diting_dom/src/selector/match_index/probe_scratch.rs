@@ -347,3 +347,55 @@ pub(in crate::selector) fn matched_selector_specificity(
     }
     best
 }
+
+pub(super) fn is_in_shadow_tree(
+    inner: &crate::tree::DomTreeInner,
+    node: crate::tree::NodeId,
+) -> bool {
+    let mut cur = node;
+    for _ in 0..=inner.nodes.len() {
+        let Some(n) = inner.nodes.get(cur.index()).and_then(|n| n.as_ref()) else {
+            return false;
+        };
+        match n.parent {
+            Some(p) => cur = p,
+            None => return inner.shadow_roots.contains_key(&cur),
+        }
+    }
+    false
+}
+
+/// O(1) amortized outer-shadow check for `n.parent` using a 1-entry parent cache
+/// plus single-hop child->parent propagation (since `ShadowRoot` nodes always
+/// have `parent == None`).
+#[inline(always)]
+pub(super) fn parent_in_shadow_tree_cached(
+    inner: &crate::tree::DomTreeInner,
+    nodes: &[Option<crate::tree::Node>],
+    slot_cap: usize,
+    parent: Option<crate::tree::NodeId>,
+    last_shadow_parent: &mut Option<(crate::tree::NodeId, bool)>,
+) -> bool {
+    match parent {
+        None => false,
+        Some(p) if p == inner.document => false,
+        Some(p) => match *last_shadow_parent {
+            Some((lp, cached)) if lp == p => cached,
+            Some((lp, cached))
+                if p.index() < slot_cap
+                    // SAFETY: `p.index() < slot_cap <= nodes.len()`.
+                    && unsafe { nodes.get_unchecked(p.index()) }
+                        .as_ref()
+                        .is_some_and(|pn| pn.parent == Some(lp)) =>
+            {
+                *last_shadow_parent = Some((p, cached));
+                cached
+            }
+            _ => {
+                let res = is_in_shadow_tree(inner, p);
+                *last_shadow_parent = Some((p, res));
+                res
+            }
+        },
+    }
+}

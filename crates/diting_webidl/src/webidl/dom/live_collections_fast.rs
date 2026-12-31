@@ -150,7 +150,8 @@ fn populate_hc_fast_entry(
                         // Invariant: `sib_overflow` is always popped before `sib_inline`,
                         // so `sib_len < 64` guarantees `sib_overflow` is empty.
                         if sib_len < sib_inline.len() {
-                            sib_inline[sib_len].write(sib);
+                            // SAFETY: `sib_len < sib_inline.len()`.
+                            unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
                             sib_len += 1;
                         } else {
                             sib_overflow.push(sib);
@@ -171,7 +172,7 @@ fn populate_hc_fast_entry(
             } else if sib_len > 0 {
                 sib_len -= 1;
                 // SAFETY: `sib_len` only increments after `sib_inline[sib_len].write(sib)`.
-                cur = unsafe { sib_inline[sib_len].assume_init() };
+                cur = unsafe { sib_inline.get_unchecked(sib_len).assume_init() };
             } else {
                 break;
             }
@@ -215,11 +216,11 @@ fn hc_idx_simple_miss<'s>(
     realm_gen: u64,
     has_overrides: bool,
 ) -> Option<Option<Local<'s, v8::Value>>> {
-    let (nid, tag_id, tmpl_ptr, is_strong) = {
+    let mut t = tbl.borrow_mut();
+    let (nid, tag_id, root_nid, dom_rid) = {
         let dom_g = st.dom_tree.borrow();
         let dom = dom_g.as_ref()?;
         let rv = dom.read_view();
-        let mut t = tbl.borrow_mut();
         let cache = t
             .hc_fast_cache
             .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
@@ -230,12 +231,6 @@ fn hc_idx_simple_miss<'s>(
         };
         let root_nid = entry.root_nid;
         let root_rid = entry.root_rid;
-        if let Some(obj) = t.get(scope, nid) {
-            return Some(Some(obj.into()));
-        }
-        if tag_id == 0 {
-            return None;
-        }
         let dom_rid = if !has_overrides {
             root_rid
         } else {
@@ -244,19 +239,25 @@ fn hc_idx_simple_miss<'s>(
                 diting_dom::NodeId::new(root_nid as u32),
             )
         };
-        let (tmpl_ptr, is_strong) =
-            t.resolve_hc_elem_template_ptr(scope, nid, tag_id, root_nid, dom_rid)?;
-        (nid, tag_id, tmpl_ptr, is_strong)
+        (nid, tag_id, root_nid, dom_rid)
     };
+    if let Some(obj) = t.get(scope, nid) {
+        return Some(Some(obj.into()));
+    }
+    if tag_id == 0 {
+        return None;
+    }
+    let (tmpl_ptr, is_strong) =
+        t.resolve_hc_elem_template_ptr_mut(scope, nid, tag_id, root_nid, dom_rid)?;
     let brand = crate::dom_wrapper::dom_brand_with_tag(
         crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
         tag_id,
     );
-    // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
+    // SAFETY: `tmpl_ptr` points to a live template slot in `t` built by `build_dom_obj_template`
+    // (no JS callbacks/interceptors, so `new_instance` cannot re-enter or touch `tbl`).
     let el = unsafe {
         crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
     };
-    let mut t = tbl.borrow_mut();
     if is_strong {
         if let Some(idx) = crate::dom_wrapper::DomWrapperTable::dense_index(nid) {
             t.insert_strong_absent_dense(scope, nid, idx, el);
@@ -343,139 +344,99 @@ pub(super) fn hc_idx_simple_fast<'s>(
         dom_g.as_ref()?.hc_fast_stamp()
     };
 
-    enum MissStep {
-        AllocReady {
-            nid: i32,
-            dense_idx: Option<usize>,
-            tag_id: u8,
-            tmpl_ptr: *const v8::ObjectTemplate,
-            is_strong: bool,
-        },
-        ResolveOverrides {
-            nid: i32,
-            tag_id: u8,
-            root_nid: i32,
-            dead_weak: bool,
-        },
-        Fallback,
-        Miss,
-    }
-
-    let step = {
-        let t = tbl.borrow();
-        if let Some(cache) = t.hc_fast_cache.as_deref()
-            && cache[slot_idx].matches(owner_key, dom_ep, js_ep, realm_gen)
-        {
-            let entry = &cache[slot_idx];
-            let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
-                return Some(None);
-            };
-            let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
-            let absent = if let Some(idx) = dense_idx
-                && !t.has_live_bit(idx)
-            {
-                Ok(None)
-            } else {
-                t.get_ref(scope, nid)
-            };
-            match absent {
-                Ok(Some(obj)) => return Some(Some(obj.into())),
-                Ok(None) => {
-                    if tag_id == 0 {
-                        MissStep::Fallback
-                    } else if !has_overrides {
-                        match t.resolve_hc_elem_template_ptr(
-                            scope,
-                            nid,
-                            tag_id,
-                            entry.root_nid,
-                            entry.root_rid,
-                        ) {
-                            Some((tmpl_ptr, is_strong)) => MissStep::AllocReady {
-                                nid,
-                                dense_idx,
-                                tag_id,
-                                tmpl_ptr,
-                                is_strong,
-                            },
-                            None => MissStep::Fallback,
-                        }
-                    } else {
-                        MissStep::ResolveOverrides {
-                            nid,
-                            tag_id,
-                            root_nid: entry.root_nid,
-                            dead_weak: false,
-                        }
-                    }
-                }
-                Err(()) => {
-                    if tag_id == 0 {
-                        MissStep::Fallback
-                    } else {
-                        MissStep::ResolveOverrides {
-                            nid,
-                            tag_id,
-                            root_nid: entry.root_nid,
-                            dead_weak: true,
-                        }
-                    }
-                }
-            }
-        } else {
-            MissStep::Miss
+    let mut t = tbl.borrow_mut();
+    let (nid, tag_id, root_nid, root_rid) = {
+        let Some(cache) = t.hc_fast_cache.as_deref() else {
+            drop(t);
+            return hc_idx_simple_miss(
+                scope,
+                st,
+                tbl,
+                slot_idx,
+                owner_nid,
+                kind_tag,
+                index,
+                dom_ep,
+                js_ep,
+                realm_gen,
+                has_overrides,
+            );
+        };
+        let entry = &cache[slot_idx];
+        if !entry.matches(owner_key, dom_ep, js_ep, realm_gen) {
+            drop(t);
+            return hc_idx_simple_miss(
+                scope,
+                st,
+                tbl,
+                slot_idx,
+                owner_nid,
+                kind_tag,
+                index,
+                dom_ep,
+                js_ep,
+                realm_gen,
+                has_overrides,
+            );
         }
+        let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
+            return Some(None);
+        };
+        (nid, tag_id, entry.root_nid, entry.root_rid)
     };
 
-    match step {
-        MissStep::Fallback => None,
-        MissStep::AllocReady {
-            nid,
-            dense_idx,
-            tag_id,
-            tmpl_ptr,
-            is_strong,
-        } => {
-            let brand = crate::dom_wrapper::dom_brand_with_tag(
-                crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
-                tag_id,
-            );
-            // SAFETY: `tmpl_ptr` points to a live template slot in `tbl` built by `build_dom_obj_template`.
-            let el = unsafe {
-                crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
-            };
-            let mut t = tbl.borrow_mut();
-            if is_strong {
-                if let Some(idx) = dense_idx {
-                    t.insert_strong_absent_dense(scope, nid, idx, el);
-                } else {
-                    t.insert_strong(scope, nid, el);
-                }
-            } else {
-                t.insert_weak(scope, nid, el);
+    let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
+    let absent = if let Some(idx) = dense_idx
+        && !t.has_live_bit(idx)
+    {
+        Ok(None)
+    } else {
+        t.get_ref(scope, nid)
+    };
+    match absent {
+        Ok(Some(obj)) => return Some(Some(obj.into())),
+        Ok(None) => {}
+        Err(()) => {
+            if tag_id == 0 {
+                return None;
             }
-            Some(Some(el.into()))
+            let _ = t.get(scope, nid);
+            if has_overrides {
+                drop(t);
+                return hc_idx_simple_resolve_overrides(
+                    scope, st, tbl, nid, tag_id, root_nid, false,
+                );
+            }
         }
-        MissStep::ResolveOverrides {
-            nid,
-            tag_id,
-            root_nid,
-            dead_weak,
-        } => hc_idx_simple_resolve_overrides(scope, st, tbl, nid, tag_id, root_nid, dead_weak),
-        MissStep::Miss => hc_idx_simple_miss(
-            scope,
-            st,
-            tbl,
-            slot_idx,
-            owner_nid,
-            kind_tag,
-            index,
-            dom_ep,
-            js_ep,
-            realm_gen,
-            has_overrides,
-        ),
     }
+    if tag_id == 0 {
+        return None;
+    }
+    if has_overrides {
+        drop(t);
+        return hc_idx_simple_resolve_overrides(scope, st, tbl, nid, tag_id, root_nid, false);
+    }
+    let (tmpl_ptr, is_strong) =
+        t.resolve_hc_elem_template_ptr_mut(scope, nid, tag_id, root_nid, root_rid)?;
+    let brand = crate::dom_wrapper::dom_brand_with_tag(
+        crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+        tag_id,
+    );
+    // SAFETY: `tmpl_ptr` points to a live template slot in `t` built by `build_dom_obj_template`
+    // (no JS callbacks/interceptors, so `new_instance` cannot re-enter or touch `tbl`).
+    let el = unsafe {
+        crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
+    };
+    if is_strong {
+        if let Some(idx) = dense_idx {
+            t.insert_strong_absent_dense(scope, nid, idx, el);
+        } else {
+            t.insert_strong(scope, nid, el);
+        }
+    } else {
+        t.insert_weak(scope, nid, el);
+    }
+    Some(Some(el.into()))
 }
 
 #[inline]

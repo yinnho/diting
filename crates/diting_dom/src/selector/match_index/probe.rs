@@ -37,7 +37,7 @@ pub(super) use probe_scratch::compact_hit_maps;
 pub(in crate::selector) use probe_scratch::matched_selector_specificity;
 use probe_scratch::{
     ScratchGuard, insert_hit_vec, insert_pseudo_vec, matched_selector_specificity_fast,
-    record_dense_hit, record_dense_pseudo_hit,
+    parent_in_shadow_tree_cached, record_dense_hit, record_dense_pseudo_hit,
 };
 use sibling_share::{
     HAZ_DYNAMIC_NODE, HAZ_INTERACTION, HAZ_POS_SIBLING, LivePointers, PendingShare,
@@ -57,20 +57,6 @@ fn rule_has_part(r: &CompiledRule) -> bool {
                     .as_ref()
                     .is_some_and(|l| l.slice().iter().any(selector_has_part))
         })
-}
-
-fn is_in_shadow_tree(inner: &DomTreeInner, node: NodeId) -> bool {
-    let mut cur = node;
-    for _ in 0..=inner.nodes.len() {
-        let Some(n) = inner.nodes.get(cur.index()).and_then(|n| n.as_ref()) else {
-            return false;
-        };
-        match n.parent {
-            Some(p) => cur = p,
-            None => return inner.shadow_roots.contains_key(&cur),
-        }
-    }
-    false
 }
 
 /// How a probed leader rule index expands to duplicate rule indices that share
@@ -834,7 +820,6 @@ impl DomTree {
             || unkeyed_gated_needs_bloom
             || !index.buckets.root_only.is_empty();
         for desc_id in probe_iter {
-            candidates.clear();
             let idx = desc_id.index();
             if idx >= slot_cap {
                 continue;
@@ -849,21 +834,15 @@ impl DomTree {
             let NodeData::Element { name, attrs, .. } = &n.data else {
                 continue;
             };
-            let in_shadow_from_outer_doc = if check_outer_shadow {
-                match n.parent {
-                    None => false,
-                    Some(p) => match last_shadow_parent {
-                        Some((lp, cached)) if lp == p => cached,
-                        _ => {
-                            let res = is_in_shadow_tree(&inner, p);
-                            last_shadow_parent = Some((p, res));
-                            res
-                        }
-                    },
-                }
-            } else {
-                false
-            };
+            candidates.clear();
+            let in_shadow_from_outer_doc = check_outer_shadow
+                && parent_in_shadow_tree_cached(
+                    &inner,
+                    nodes,
+                    slot_cap,
+                    n.parent,
+                    &mut last_shadow_parent,
+                );
             if in_shadow_from_outer_doc && !index.has_part_rules {
                 continue;
             }
@@ -1223,30 +1202,34 @@ impl DomTree {
             }
             for &ri in candidates.iter() {
                 let rh = &index.rule_hashes[ri];
-                if let Some(spec) = eval_plan(
-                    &rh.plain_plan,
-                    rh.plain_common_mask,
-                    rh.plain_parent_mask,
-                    rh.plain_gp_mask,
-                    &rh.plain,
-                    ri,
-                    0,
-                ) {
+                if !matches!(rh.plain_plan, FastListPlan::Never)
+                    && let Some(spec) = eval_plan(
+                        &rh.plain_plan,
+                        rh.plain_common_mask,
+                        rh.plain_parent_mask,
+                        rh.plain_gp_mask,
+                        &rh.plain,
+                        ri,
+                        0,
+                    )
+                {
                     record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
                     if cache_exemplar {
                         sibling_share.cur_plain.push((ri as u32, spec));
                     }
                 }
                 if let Some(pp) = rh.pseudo_plans.as_deref() {
-                    if let Some(spec) = eval_plan(
-                        &pp.before_plan,
-                        pp.before_common_mask,
-                        pp.before_parent_mask,
-                        pp.before_gp_mask,
-                        &rh.before,
-                        ri,
-                        1,
-                    ) {
+                    if !matches!(pp.before_plan, FastListPlan::Never)
+                        && let Some(spec) = eval_plan(
+                            &pp.before_plan,
+                            pp.before_common_mask,
+                            pp.before_parent_mask,
+                            pp.before_gp_mask,
+                            &rh.before,
+                            ri,
+                            1,
+                        )
+                    {
                         record_dense_pseudo_hit(
                             pseudo_by_rule,
                             pseudo_unsorted,
@@ -1260,15 +1243,17 @@ impl DomTree {
                             sibling_share.cur_before.push((ri as u32, spec));
                         }
                     }
-                    if let Some(spec) = eval_plan(
-                        &pp.after_plan,
-                        pp.after_common_mask,
-                        pp.after_parent_mask,
-                        pp.after_gp_mask,
-                        &rh.after,
-                        ri,
-                        2,
-                    ) {
+                    if !matches!(pp.after_plan, FastListPlan::Never)
+                        && let Some(spec) = eval_plan(
+                            &pp.after_plan,
+                            pp.after_common_mask,
+                            pp.after_parent_mask,
+                            pp.after_gp_mask,
+                            &rh.after,
+                            ri,
+                            2,
+                        )
+                    {
                         record_dense_pseudo_hit(
                             pseudo_by_rule,
                             pseudo_unsorted,

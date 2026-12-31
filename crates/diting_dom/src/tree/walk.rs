@@ -210,19 +210,43 @@ impl DomTree {
         let Some(root_node) = nodes.get(node_id.index()).and_then(Option::as_ref) else {
             return Vec::new();
         };
-        let Some(mut cur) = root_node.first_child else {
+        let Some(first) = root_node.first_child else {
             return Vec::new();
         };
+        // Fast path for the common single-leaf-child element (e.g. `<span>text</span>`).
+        let Some(first_node) = nodes.get(first.index()).and_then(Option::as_ref) else {
+            return vec![first];
+        };
+        if first_node.first_child.is_none() && first_node.next_sibling.is_none() {
+            return vec![first];
+        }
         let max_nodes = nodes.len();
-        let hint = (root_node.child_count as usize).min(max_nodes).max(8);
+        let hint = if node_id == inner.document {
+            max_nodes.clamp(8, 2048)
+        } else {
+            (root_node.child_count as usize)
+                .saturating_mul(2)
+                .min(max_nodes)
+                .max(8)
+        };
         let mut result = Vec::with_capacity(hint);
         // Single-visit pre-order walk: load each node once, follow `first_child`
-        // / `next_sibling` directly, and push `next_sibling` onto the inline
-        // stack ONLY when a node has both a child and a next sibling (zero heap
-        // stack allocation up to depth 64; leaves never touch the stack).
-        let mut stack_buf = [NodeId::new(0); 64];
+        // / `next_sibling` directly, and push `next_sibling` onto an uninitialized
+        // inline stack ONLY when a node has both a child and a next sibling.
+        let mut stack_buf = [const { std::mem::MaybeUninit::<NodeId>::uninit() }; 64];
         let mut sp = 0usize;
         let mut spill: Vec<NodeId> = Vec::new();
+        result.push(first);
+        let mut cur = if let Some(child) = first_node.first_child {
+            if let Some(sib) = first_node.next_sibling {
+                stack_buf[0].write(sib);
+                sp = 1;
+            }
+            child
+        } else {
+            // `first_node.next_sibling` is guaranteed `Some` by the fast path above.
+            first_node.next_sibling.expect("checked above")
+        };
         loop {
             result.push(cur);
             if result.len() > max_nodes {
@@ -235,7 +259,7 @@ impl DomTree {
                 if let Some(child) = fc {
                     if let Some(sib) = ns {
                         if sp < stack_buf.len() {
-                            stack_buf[sp] = sib;
+                            stack_buf[sp].write(sib);
                             sp += 1;
                         } else {
                             spill.push(sib);
@@ -249,11 +273,12 @@ impl DomTree {
                     continue;
                 }
             }
-            if let Some(next) = spill.pop() {
-                cur = next;
+            if sp == stack_buf.len() && !spill.is_empty() {
+                cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
-                cur = stack_buf[sp];
+                // SAFETY: `sp` only increments after `stack_buf[sp].write(sib)`.
+                cur = unsafe { stack_buf[sp].assume_init() };
             } else {
                 break;
             }

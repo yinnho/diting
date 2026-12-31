@@ -4,7 +4,7 @@ use crate::style::{
     AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety,
     AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position,
 };
-use crate::style_helpers::TaffyMaxContent;
+use crate::style_helpers::{TaffyAuto, TaffyMaxContent};
 use crate::tree::{
     AxisStaticPosition, LayoutPartialTree, LayoutPartialTreeExt, NodeId, OofCandidate,
     OofCandidates, OofPositioningArea,
@@ -445,9 +445,11 @@ struct BlockItem {
     /// Whether margins can be collapsed through this item
     can_be_collapsed_through: bool,
 
-    /// Pending layout for in-flow non-floated items. Held back from `set_unrounded_layout` so the
-    /// post-loop `align-content` pass in `compute_inner` can shift `location.y` before commit.
-    final_layout: Option<Layout>,
+    /// Final committed/deferred border-box location for in-flow / floated items
+    /// (used to translate bubbled `oof_candidates` without storing a 104B `Layout`).
+    final_location: Point<f32>,
+    /// Whether `final_location` was populated (i.e. in-flow or floated item laid out).
+    has_final_layout: bool,
 
     /// Out-of-flow candidates bubbled out of this (in-flow) item's subtree. Anchors are relative
     /// to the item's border box until they are translated at merge time.
@@ -463,6 +465,8 @@ struct PreResolvedBlock {
     is_scroll_container: bool,
     /// Whether this box establishes a new block formatting context.
     establishes_new_bfc: bool,
+    /// Whether any raw `padding` or `border` edge uses a percentage or `calc()`.
+    has_pct_padding_or_border: bool,
     /// Resolved CSS `aspect-ratio`, if any.
     aspect_ratio: Option<f32>,
     /// Resolved padding edges in pixels.
@@ -529,12 +533,21 @@ pub fn compute_block_layout(
         || style.align_content().keyword != AlignContentKeyword::Normal
         || contain.establishes_independent_formatting_context();
     let aspect_ratio = style.aspect_ratio();
-    let padding = style
-        .padding()
-        .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let border = style
-        .border()
-        .resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let raw_padding = style.padding();
+    let raw_border = style.border();
+    let has_pct_padding_or_border = ((raw_padding.left.into_raw().tag()
+        | raw_padding.right.into_raw().tag()
+        | raw_padding.top.into_raw().tag()
+        | raw_padding.bottom.into_raw().tag()
+        | raw_border.left.into_raw().tag()
+        | raw_border.right.into_raw().tag()
+        | raw_border.top.into_raw().tag()
+        | raw_border.bottom.into_raw().tag())
+        & crate::style::CompactLength::PERCENTAGE_BIT)
+        != 0;
+    let padding =
+        raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border = padding + border;
     let padding_border_size = padding_border.sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox {
@@ -605,6 +618,7 @@ pub fn compute_block_layout(
         overflow,
         is_scroll_container,
         establishes_new_bfc,
+        has_pct_padding_or_border,
         aspect_ratio,
         padding,
         border,
@@ -674,7 +688,6 @@ fn compute_inner(
     let LayoutInput {
         known_dimensions,
         parent_size,
-        available_space,
         run_mode,
         vertical_margins_are_collapsible,
         ..
@@ -778,6 +791,91 @@ fn compute_inner(
         || pre.border.top > 0.0
         || pre.border.bottom > 0.0;
 
+    // Short-circuit BEFORE generating items when width is already known (e.g.
+    // via `aspect-ratio` transfer) and we only need size.
+    if run_mode == RunMode::ComputeSize {
+        if let (Some(width), Some(height)) = (known_dimensions.width, known_dimensions.height) {
+            return LayoutOutput::from_outer_size(Size { width, height });
+        }
+        if inputs.axis == RequestedAxis::Horizontal {
+            if let Some(width) = known_dimensions.width {
+                return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
+            }
+        }
+    }
+
+    // Fast streaming path: when container width is already known and
+    // `align-content` is `normal` (~95% of CSS blocks), stream children in a
+    // single pass with zero `InlineBlockItems` allocation. Keeping the fallback
+    // path in a separate `#[inline(never)]` function prevents `InlineBlockItems`
+    // from inflating every recursive block stack frame.
+    if let Some(container_outer_width) = known_dimensions.width {
+        if pre.align_content.keyword == AlignContentKeyword::Normal {
+            return compute_inner_known_width_normal_align(
+                tree,
+                node_id,
+                inputs,
+                pre,
+                block_ctx,
+                container_outer_width,
+                known_dimensions.height,
+                percentage_basis_dimensions.height,
+                container_content_box_size,
+                scrollbar_gutter,
+                content_box_inset,
+                size_height,
+                own_margins_collapse_with_children,
+                children_margins_adjoin_own_edges,
+                has_styles_preventing_being_collapsed_through,
+            );
+        }
+    }
+
+    compute_inner_fallback(
+        tree,
+        node_id,
+        inputs,
+        pre,
+        block_ctx,
+        known_dimensions,
+        percentage_basis_dimensions,
+        container_content_box_size,
+        scrollbar_gutter,
+        content_box_inset,
+        size_height,
+        own_margins_collapse_with_children,
+        children_margins_adjoin_own_edges,
+        has_styles_preventing_being_collapsed_through,
+    )
+}
+
+/// Fallback block layout for shrink-to-fit width (`known_dimensions.width.is_none()`)
+/// or non-`normal` `align-content`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compute_inner_fallback(
+    tree: &mut impl LayoutBlockContainer,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    pre: &PreResolvedBlock,
+    #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
+    known_dimensions: Size<Option<f32>>,
+    percentage_basis_dimensions: Size<Option<f32>>,
+    container_content_box_size: Size<Option<f32>>,
+    scrollbar_gutter: Rect<f32>,
+    content_box_inset: Rect<f32>,
+    size_height: Option<f32>,
+    own_margins_collapse_with_children: Line<bool>,
+    children_margins_adjoin_own_edges: Line<bool>,
+    has_styles_preventing_being_collapsed_through: bool,
+) -> LayoutOutput {
+    let LayoutInput {
+        parent_size,
+        available_space,
+        run_mode,
+        ..
+    } = inputs;
+
     // 1. Generate items
     let mut items = InlineBlockItems::new();
     let has_hidden_child = generate_item_list(tree, node_id, container_content_box_size, &mut items);
@@ -832,23 +930,31 @@ fn compute_inner(
     // (`parent_size`), not the box's own width. These only differ when the box has a
     // non-stretch width. Fall back to the box's own width when the parent size is
     // unknown (e.g. at the root of the layout tree).
-    let (resolved_padding, resolved_border) = if parent_size.width.is_some() {
-        (pre.padding, pre.border)
-    } else {
-        let style = tree.get_block_container_style(node_id);
-        let raw_padding = style.padding();
-        let raw_border = style.border();
-        drop(style);
-        (
-            raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| {
-                tree.calc(val, basis)
-            }),
-            raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| {
-                tree.calc(val, basis)
-            }),
-        )
-    };
+    let (resolved_padding, resolved_border) =
+        if parent_size.width.is_some() || !pre.has_pct_padding_or_border {
+            (pre.padding, pre.border)
+        } else {
+            let style = tree.get_block_container_style(node_id);
+            let raw_padding = style.padding();
+            let raw_border = style.border();
+            drop(style);
+            (
+                raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| {
+                    tree.calc(val, basis)
+                }),
+                raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| {
+                    tree.calc(val, basis)
+                }),
+            )
+        };
     let resolved_content_box_inset = resolved_padding + resolved_border + scrollbar_gutter;
+    let defer_for_align_content = run_mode == RunMode::PerformLayout
+        && pre.align_content.keyword != AlignContentKeyword::Normal;
+    let mut deferred_layouts: crate::util::sys::Vec<(usize, Layout)> = if defer_for_align_content {
+        crate::util::sys::new_vec_with_capacity(items.len())
+    } else {
+        crate::util::sys::Vec::new()
+    };
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let (
         mut inflow_overflow_rect,
@@ -860,6 +966,11 @@ fn compute_inner(
         tree,
         run_mode,
         &mut items,
+        if defer_for_align_content {
+            Some(&mut deferred_layouts)
+        } else {
+            None
+        },
         container_outer_width,
         container_percentage_resolution_height,
         content_box_inset,
@@ -906,7 +1017,7 @@ fn compute_inner(
         own_margins_collapse_with_children.end && !height_constrained_by_min_height;
 
     // Apply `align-content` to in-flow non-floated items if requested. The per-item layouts were
-    // held back in `item.final_layout` so that this step can shift `location.y` before tree commit.
+    // held back in `deferred_layouts` so that this step can shift `location.y` before tree commit.
     //
     // For block layout the entire stack of in-flow children is treated as a single alignment
     // subject. That means distribution keywords (`space-between`, `space-around`,
@@ -921,33 +1032,34 @@ fn compute_inner(
         let free_space = container_inner_height - inflow_content_height;
         let group_offset = compute_block_align_content_offset(pre.align_content, free_space);
         first_baseline = first_baseline.map(|baseline| baseline + group_offset);
-        for item in items.iter_mut() {
-            if let Some(layout) = item.final_layout.as_mut() {
+        if run_mode == RunMode::PerformLayout {
+            for (idx, layout) in deferred_layouts.iter_mut() {
                 layout.location.y += group_offset;
+                items[*idx].final_location.y = layout.location.y;
             }
-            // The static positions of out-of-flow children move with the in-flow content
-            if item.position.is_out_of_flow() {
-                item.static_position.y += group_offset;
+            for item in items.iter_mut() {
+                // The static positions of out-of-flow children move with the in-flow content
+                if item.position.is_out_of_flow() {
+                    item.static_position.y += group_offset;
+                }
             }
-        }
-        let any_in_flow = items.iter().any(|item| item.final_layout.is_some());
-        if any_in_flow {
-            #[cfg(feature = "content_size")]
-            {
-                inflow_overflow_rect = Rect::ZERO;
-                let overflow_container = ScrollableOverflowContainer {
-                    parent_is_scroll_container: pre.is_scroll_container,
-                    parent_size: final_outer_size
-                        - resolved_border.sum_axes()
-                        - scrollbar_gutter.sum_axes(),
-                    reversed: Point {
-                        x: pre.direction.is_rtl(),
-                        y: false,
-                    },
-                    padding: resolved_padding,
-                };
-                for item in items.iter() {
-                    if let Some(layout) = item.final_layout.as_ref() {
+            if !deferred_layouts.is_empty() {
+                #[cfg(feature = "content_size")]
+                {
+                    inflow_overflow_rect = Rect::ZERO;
+                    let overflow_container = ScrollableOverflowContainer {
+                        parent_is_scroll_container: pre.is_scroll_container,
+                        parent_size: final_outer_size
+                            - resolved_border.sum_axes()
+                            - scrollbar_gutter.sum_axes(),
+                        reversed: Point {
+                            x: pre.direction.is_rtl(),
+                            y: false,
+                        },
+                        padding: resolved_padding,
+                    };
+                    for (idx, layout) in deferred_layouts.iter() {
+                        let item = &items[*idx];
                         let contribution_location = Point {
                             x: layout.location.x - resolved_border.left - scrollbar_gutter.left,
                             y: layout.location.y - resolved_border.top,
@@ -1013,15 +1125,15 @@ fn compute_inner(
         return output;
     }
 
-    // 4. Commit deferred child layouts and collect out-of-flow candidates in document order
-    // (direct out-of-flow children plus candidates bubbled from in-flow children's subtrees)
-    // in a single pass. These are laid out by the out-of-flow positioning pass
+    // 4. Commit deferred child layouts (when `align-content != normal`) and collect out-of-flow
+    // candidates in document order (direct out-of-flow children plus candidates bubbled from
+    // in-flow children's subtrees). These are laid out by the out-of-flow positioning pass
     // (`compute_oof_layout`), which runs after this algorithm.
+    for (idx, layout) in deferred_layouts.iter() {
+        tree.set_unrounded_layout(items[*idx].node_id, layout);
+    }
     let mut candidates = OofCandidates::new();
     for item in items.iter_mut() {
-        if let Some(layout) = item.final_layout.as_ref() {
-            tree.set_unrounded_layout(item.node_id, layout);
-        }
         if item.position.is_out_of_flow() {
             // The static-position rectangle of an out-of-flow child of a block container spans
             // the container's content box in the inline axis, and is a zero-height line at the
@@ -1061,8 +1173,8 @@ fn compute_inner(
             });
         } else if !item.oof_candidates.is_empty() {
             // Translate anchors from item-relative to container-relative coordinates
-            if let Some(layout) = item.final_layout.as_ref() {
-                item.oof_candidates.translate(layout.location);
+            if item.has_final_layout {
+                item.oof_candidates.translate(item.final_location);
             }
             candidates.append(&mut item.oof_candidates);
         }
@@ -1213,6 +1325,7 @@ fn generate_item_list(
             && !contain.establishes_independent_formatting_context()
             && child_style.align_content().keyword == AlignContentKeyword::Normal;
 
+        let size_style = child_style.size();
         items.push(BlockItem {
             node_id: child_node_id,
             order,
@@ -1224,9 +1337,8 @@ fn generate_item_list(
             float,
             #[cfg(feature = "float_layout")]
             clear: child_style.clear(),
-            size_style: child_style.size(),
-            size: child_style
-                .size()
+            size_style,
+            size: size_style
                 .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
                 .maybe_apply_aspect_ratio(aspect_ratio)
                 .maybe_add(box_sizing_adjustment),
@@ -1247,7 +1359,11 @@ fn generate_item_list(
             direction: child_style.direction(),
             align_self: child_style.align_self(),
             justify_self: child_style.justify_self(),
-            inset: child_style.inset(),
+            inset: if position == Position::Relative {
+                child_style.inset()
+            } else {
+                Rect::AUTO
+            },
             margin: child_style.margin(),
             padding,
             border,
@@ -1257,7 +1373,8 @@ fn generate_item_list(
             computed_size: Size::zero(),
             static_position: Point::zero(),
             can_be_collapsed_through: false,
-            final_layout: None,
+            final_location: Point::zero(),
+            has_final_layout: false,
             oof_candidates: OofCandidates::new(),
         });
     }
@@ -1499,6 +1616,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     tree: &mut Tree,
     run_mode: RunMode,
     items: &mut [BlockItem],
+    mut deferred_layouts: Option<&mut crate::util::sys::Vec<(usize, Layout)>>,
     container_outer_width: f32,
     container_percentage_resolution_height: Option<f32>,
     content_box_inset: Rect<f32>,
@@ -1589,7 +1707,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     #[cfg(not(feature = "float_layout"))]
     let has_active_floats = false;
 
-    for item in items.iter_mut() {
+    for (item_idx, item) in items.iter_mut().enumerate() {
         if item.position.is_out_of_flow() {
             let x = match direction {
                 Direction::Ltr => resolved_content_box_inset.left,
@@ -1662,7 +1780,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     // collapse with the margins of its children
                     Line::FALSE,
                 );
-                item.oof_candidates = item_layout.oof_candidates.take();
+                if run_mode == RunMode::PerformLayout {
+                    item.oof_candidates = item_layout.oof_candidates.take();
+                }
                 let margin_box = item_layout.size + item_non_auto_margin.sum_axes();
 
                 // Floats that occur between collapsing margins are positioned as if they had an otherwise
@@ -1702,48 +1822,52 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 location.y += item_non_auto_margin.top;
                 location.x += item_non_auto_margin.left;
 
-                // A relatively positioned float is placed as a float first, then offset by its
-                // inset. The offset does not affect the placement of other content (CSS 2.2 9.4.3).
-                let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
-                location.x += inset_offset.x;
-                location.y += inset_offset.y;
+                if run_mode == RunMode::PerformLayout {
+                    // A relatively positioned float is placed as a float first, then offset by its
+                    // inset. The offset does not affect the placement of other content (CSS 2.2 9.4.3).
+                    let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+                    location.x += inset_offset.x;
+                    location.y += inset_offset.y;
 
-                // println!("BLOCK FLOATED BOX ({:?}) {:?}", item.node_id, float_direction);
-                // println!("w:{} h:{} x:{}, y:{}", margin_box.width, margin_box.height, location.x, location.y);
-
-                // Deferred to the post-loop pass in `compute_inner` (like in-flow items) so that
-                // `align-content` can shift `location.y` before the layout is committed.
-                item.final_layout = Some(Layout {
-                    order: item.order,
-                    size: item_layout.size,
-                    #[cfg(feature = "content_size")]
-                    scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
-                    scrollbar_size,
-                    location,
-                    padding: item.padding,
-                    border: item.border,
-                    margin: item_non_auto_margin,
-                });
-
-                #[cfg(feature = "content_size")]
-                {
-                    // TODO: Should the overflow of floated boxes count as "inflow_overflow_rect"
-                    // or should it be counted separately?
-                    let contribution_location = Point {
-                        x: location.x - resolved_content_box_inset.left + resolved_padding.left,
-                        y: location.y - resolved_border.top,
+                    let layout = Layout {
+                        order: item.order,
+                        size: item_layout.size,
+                        #[cfg(feature = "content_size")]
+                        scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
+                        scrollbar_size,
+                        location,
+                        padding: item.padding,
+                        border: item.border,
+                        margin: item_non_auto_margin,
                     };
-                    inflow_overflow_rect =
-                        inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
-                            contribution_location,
-                            item_layout.size,
-                            item_layout.scrollable_overflow_rect.rect(),
-                            item.border,
-                            item.overflow,
-                            item.contain,
-                            &overflow_container,
-                            item_non_auto_margin.map(|value| value.min(0.0)),
-                        ));
+                    item.final_location = location;
+                    item.has_final_layout = true;
+                    if let Some(ref mut deferred) = deferred_layouts {
+                        deferred.push((item_idx, layout));
+                    } else {
+                        tree.set_unrounded_layout(item.node_id, &layout);
+                    }
+
+                    #[cfg(feature = "content_size")]
+                    {
+                        // TODO: Should the overflow of floated boxes count as "inflow_overflow_rect"
+                        // or should it be counted separately?
+                        let contribution_location = Point {
+                            x: location.x - resolved_content_box_inset.left + resolved_padding.left,
+                            y: location.y - resolved_border.top,
+                        };
+                        inflow_overflow_rect =
+                            inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
+                                contribution_location,
+                                item_layout.size,
+                                item_layout.scrollable_overflow_rect.rect(),
+                                item.border,
+                                item.overflow,
+                                item.contain,
+                                &overflow_container,
+                                item_non_auto_margin.map(|value| value.min(0.0)),
+                            ));
+                    }
                 }
 
                 continue;
@@ -1910,7 +2034,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             let inputs = item_inputs(tree, stretch_width);
 
             #[cfg(feature = "float_layout")]
-            let clear_threshold = block_ctx.cleared_threshold(item.clear);
+            let clear_threshold = if item.clear != Clear::None && block_ctx.has_floats() {
+                block_ctx.cleared_threshold(item.clear)
+            } else {
+                None
+            };
             #[cfg(feature = "float_layout")]
             let clear_pos = clear_threshold.unwrap_or(f32::NEG_INFINITY);
             #[cfg(not(feature = "float_layout"))]
@@ -1963,7 +2091,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             } else {
                 tree.compute_child_layout(item.node_id, inputs)
             };
-            item.oof_candidates = item_layout.oof_candidates.take();
+            if run_mode == RunMode::PerformLayout {
+                item.oof_candidates = item_layout.oof_candidates.take();
+            }
             let final_size = item_layout.size;
 
             let top_margin_set = item_layout
@@ -2213,55 +2343,63 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     child_baseline.map(|baseline| location.y - inset_offset.y + baseline);
             }
 
-            // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
-            #[cfg(feature = "float_layout")]
-            let resolved_margin = {
-                let mut margin = resolved_margin;
-                if item_avoids_floats {
-                    if item_margin.left.is_none() {
-                        margin.left += float_avoiding_position.x - resolved_content_box_inset.left;
+            if run_mode == RunMode::PerformLayout {
+                // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
+                #[cfg(feature = "float_layout")]
+                let resolved_margin = {
+                    let mut margin = resolved_margin;
+                    if item_avoids_floats {
+                        if item_margin.left.is_none() {
+                            margin.left +=
+                                float_avoiding_position.x - resolved_content_box_inset.left;
+                        }
+                        if item_margin.right.is_none() {
+                            margin.right += container_outer_width
+                                - resolved_content_box_inset.right
+                                - float_avoiding_position.x
+                                - float_avoiding_width;
+                        }
                     }
-                    if item_margin.right.is_none() {
-                        margin.right += container_outer_width
-                            - resolved_content_box_inset.right
-                            - float_avoiding_position.x
-                            - float_avoiding_width;
-                    }
-                }
-                margin
-            };
-
-            // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
-            // `align-content` can shift `location.y` before the layout is committed to the tree.
-            item.final_layout = Some(Layout {
-                order: item.order,
-                size: item_layout.size,
-                #[cfg(feature = "content_size")]
-                scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
-                scrollbar_size,
-                location,
-                padding: item.padding,
-                border: item.border,
-                margin: resolved_margin,
-            });
-
-            #[cfg(feature = "content_size")]
-            {
-                let contribution_location = Point {
-                    x: location.x - resolved_content_box_inset.left + resolved_padding.left,
-                    y: location.y - resolved_border.top,
+                    margin
                 };
-                inflow_overflow_rect =
-                    inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
-                        contribution_location,
-                        final_size,
-                        item_layout.scrollable_overflow_rect.rect(),
-                        item.border,
-                        item.overflow,
-                        item.contain,
-                        &overflow_container,
-                        resolved_margin.map(|value| value.min(0.0)),
-                    ));
+
+                let layout = Layout {
+                    order: item.order,
+                    size: item_layout.size,
+                    #[cfg(feature = "content_size")]
+                    scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
+                    scrollbar_size,
+                    location,
+                    padding: item.padding,
+                    border: item.border,
+                    margin: resolved_margin,
+                };
+                item.final_location = location;
+                item.has_final_layout = true;
+                if let Some(ref mut deferred) = deferred_layouts {
+                    deferred.push((item_idx, layout));
+                } else {
+                    tree.set_unrounded_layout(item.node_id, &layout);
+                }
+
+                #[cfg(feature = "content_size")]
+                {
+                    let contribution_location = Point {
+                        x: location.x - resolved_content_box_inset.left + resolved_padding.left,
+                        y: location.y - resolved_border.top,
+                    };
+                    inflow_overflow_rect =
+                        inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
+                            contribution_location,
+                            final_size,
+                            item_layout.scrollable_overflow_rect.rect(),
+                            item.border,
+                            item.overflow,
+                            item.contain,
+                            &overflow_container,
+                            resolved_margin.map(|value| value.min(0.0)),
+                        ));
+                }
             }
 
             // Update first_child_top_margin_set
@@ -2348,4 +2486,1205 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
         last_child_bottom_margin_set,
         first_baseline,
     )
+}
+
+/// Resolve `position: relative` inset directly from raw `inset` without a [`BlockItem`].
+#[inline]
+fn resolve_relative_offset_raw(
+    raw_inset: Rect<LengthPercentageAuto>,
+    parent_size: Size<Option<f32>>,
+    direction: Direction,
+    tree: &impl LayoutPartialTree,
+) -> Point<f32> {
+    if raw_inset.left.is_auto()
+        && raw_inset.right.is_auto()
+        && raw_inset.top.is_auto()
+        && raw_inset.bottom.is_auto()
+    {
+        return Point::ZERO;
+    }
+    let inset = raw_inset.zip_size(parent_size, |p, s| {
+        p.maybe_resolve(s, |val, basis| tree.calc(val, basis))
+    });
+    let x = if direction.is_rtl() {
+        inset.right.map(|x| -x).or(inset.left)
+    } else {
+        inset.left.or(inset.right.map(|x| -x))
+    };
+    Point {
+        x: x.unwrap_or(0.0),
+        y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0),
+    }
+}
+
+/// Per-child style fields extracted in one short borrow of `tree` during the
+/// streaming single-pass block layout.
+struct StreamChildStyle {
+    /// Visible source-order index among non-hidden children.
+    order: u32,
+    /// Whether this child is a CSS table box.
+    is_table: bool,
+    /// Whether this child is a compressible replaced element.
+    is_compressible_replaced: bool,
+    /// Whether this child shares the container's block formatting context.
+    is_in_same_bfc: bool,
+    #[cfg(feature = "float_layout")]
+    /// Computed CSS `float` value.
+    float: Float,
+    #[cfg(feature = "float_layout")]
+    /// Computed CSS `clear` value.
+    clear: Clear,
+    /// Raw CSS `width`/`height` dimension style.
+    size_style: Size<Dimension>,
+    /// Resolved outer `width`/`height` (after aspect-ratio and box-sizing).
+    size: Size<Option<f32>>,
+    /// Resolved outer `min-width`/`min-height`.
+    min_size: Size<Option<f32>>,
+    /// Resolved outer `max-width`/`max-height`.
+    max_size: Size<Option<f32>>,
+    /// Computed `overflow` behavior along each axis.
+    overflow: Point<Overflow>,
+    /// Computed CSS `contain` flags.
+    contain: Contain,
+    /// Scrollbar gutter width in pixels.
+    scrollbar_width: f32,
+    /// Computed CSS `position` scheme.
+    position: Position,
+    /// Child inline writing direction.
+    child_direction: Direction,
+    /// Raw `justify-self` override, if any.
+    justify_self_raw: Option<AlignSelf>,
+    /// Raw `inset` edges (only populated for `position: relative`).
+    raw_inset: Rect<LengthPercentageAuto>,
+    /// Raw `margin` edges.
+    raw_margin: Rect<LengthPercentageAuto>,
+    /// Resolved padding edges in pixels.
+    padding: Rect<f32>,
+    /// Resolved border edges in pixels.
+    border: Rect<f32>,
+    /// Combined horizontal and vertical padding + border totals.
+    pb_sum: Size<f32>,
+}
+
+/// Cold helper for a floated child in the streaming single-pass block layout
+/// (kept out of the main recursive stack frame).
+#[cfg(feature = "float_layout")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn layout_stream_float_child<Tree: LayoutBlockContainer>(
+    tree: &mut Tree,
+    child_node_id: NodeId,
+    cs: &StreamChildStyle,
+    float_direction: FloatDirection,
+    is_perform: bool,
+    container_inner_width: f32,
+    container_percentage_resolution_height: Option<f32>,
+    child_parent_size: Size<Option<f32>>,
+    item_non_auto_margin: Rect<f32>,
+    item_non_auto_x_margin_sum: f32,
+    scrollbar_size: Size<f32>,
+    direction: Direction,
+    is_collapsing_with_first_margin_set: bool,
+    own_margins_collapse_start: bool,
+    committed_y_offset: f32,
+    active_collapsible_margin_set: CollapsibleMarginSet,
+    resolved_content_box_inset: Rect<f32>,
+    resolved_border: Rect<f32>,
+    #[cfg(feature = "content_size")] resolved_padding: Rect<f32>,
+    #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
+    #[cfg(feature = "content_size")] inflow_overflow_rect: &mut Rect<f32>,
+    candidates: &mut OofCandidates,
+    block_ctx: &mut BlockContext<'_>,
+) {
+    let available_width = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
+    let (item_known_width, item_available_width) = match resolve_sizing_keyword(
+        cs.size_style.width,
+        Some(available_width),
+        Some(container_inner_width),
+        |val, basis| tree.calc(val, basis),
+    ) {
+        Some(SizingKeywordResolution::Measure(available)) => (None, available),
+        Some(SizingKeywordResolution::Exact(width)) => (Some(width), AvailableSpace::Definite(width)),
+        None => (None, AvailableSpace::Definite(available_width)),
+    };
+    let item_known_height = resolve_stretch_height(
+        cs.size_style.height,
+        container_percentage_resolution_height,
+        item_non_auto_margin,
+        Line::FALSE,
+    );
+    let mut item_layout = tree.perform_child_layout(
+        child_node_id,
+        Size {
+            width: item_known_width,
+            height: item_known_height,
+        },
+        child_parent_size,
+        Size {
+            width: item_available_width,
+            height: AvailableSpace::MaxContent,
+        },
+        SizingMode::InherentSize,
+        Line::FALSE,
+    );
+    let margin_box = item_layout.size + item_non_auto_margin.sum_axes();
+    let adjoins_unresolved_strut =
+        is_collapsing_with_first_margin_set && own_margins_collapse_start;
+    let y_offset_for_float = if adjoins_unresolved_strut {
+        committed_y_offset
+    } else {
+        committed_y_offset + active_collapsible_margin_set.resolve()
+    };
+    let mut location = block_ctx.place_floated_box(
+        child_node_id.into(),
+        margin_box,
+        y_offset_for_float,
+        float_direction,
+        cs.clear,
+        adjoins_unresolved_strut,
+    );
+    if is_perform {
+        location.y += item_non_auto_margin.top;
+        location.x += item_non_auto_margin.left;
+        if cs.position == Position::Relative {
+            let inset_offset =
+                resolve_relative_offset_raw(cs.raw_inset, child_parent_size, direction, tree);
+            location.x += inset_offset.x;
+            location.y += inset_offset.y;
+        }
+        tree.set_unrounded_layout(
+            child_node_id,
+            &Layout {
+                order: cs.order,
+                size: item_layout.size,
+                #[cfg(feature = "content_size")]
+                scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
+                scrollbar_size,
+                location,
+                padding: cs.padding,
+                border: cs.border,
+                margin: item_non_auto_margin,
+            },
+        );
+        let mut child_cands = item_layout.oof_candidates.take();
+        if !child_cands.is_empty() {
+            child_cands.translate(location);
+            candidates.append(&mut child_cands);
+        }
+        #[cfg(feature = "content_size")]
+        {
+            let contribution_location = Point {
+                x: location.x - resolved_content_box_inset.left + resolved_padding.left,
+                y: location.y - resolved_border.top,
+            };
+            *inflow_overflow_rect =
+                inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
+                    contribution_location,
+                    item_layout.size,
+                    item_layout.scrollable_overflow_rect.rect(),
+                    cs.border,
+                    cs.overflow,
+                    cs.contain,
+                    overflow_container,
+                    item_non_auto_margin.map(|value| value.min(0.0)),
+                ));
+        }
+    }
+}
+
+/// Commit a non-floated child's layout and update scrollable overflow during the
+/// streaming single-pass block layout (keeps `Layout` [104B] off the recursive frame).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn commit_stream_child_layout<Tree: LayoutBlockContainer>(
+    tree: &mut Tree,
+    child_node_id: NodeId,
+    cs: &StreamChildStyle,
+    item_layout: &mut LayoutOutput,
+    location: Point<f32>,
+    resolved_margin: Rect<f32>,
+    resolved_content_box_inset: Rect<f32>,
+    resolved_border: Rect<f32>,
+    #[cfg(feature = "content_size")] resolved_padding: Rect<f32>,
+    #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
+    #[cfg(feature = "content_size")] inflow_overflow_rect: &mut Rect<f32>,
+    candidates: &mut OofCandidates,
+) {
+    let scrollbar_size = Size {
+        width: if cs.overflow.y == Overflow::Scroll {
+            cs.scrollbar_width
+        } else {
+            0.0
+        },
+        height: if cs.overflow.x == Overflow::Scroll {
+            cs.scrollbar_width
+        } else {
+            0.0
+        },
+    };
+    tree.set_unrounded_layout(
+        child_node_id,
+        &Layout {
+            order: cs.order,
+            size: item_layout.size,
+            #[cfg(feature = "content_size")]
+            scrollable_overflow_rect: item_layout.scrollable_overflow_rect,
+            scrollbar_size,
+            location,
+            padding: cs.padding,
+            border: cs.border,
+            margin: resolved_margin,
+        },
+    );
+    let mut child_cands = item_layout.oof_candidates.take();
+    if !child_cands.is_empty() {
+        child_cands.translate(location);
+        candidates.append(&mut child_cands);
+    }
+    #[cfg(feature = "content_size")]
+    {
+        let contribution_location = Point {
+            x: location.x - resolved_content_box_inset.left + resolved_padding.left,
+            y: location.y - resolved_border.top,
+        };
+        *inflow_overflow_rect =
+            inflow_overflow_rect.union(compute_scrollable_overflow_contribution(
+                contribution_location,
+                item_layout.size,
+                item_layout.scrollable_overflow_rect.rect(),
+                cs.border,
+                cs.overflow,
+                cs.contain,
+                overflow_container,
+                resolved_margin.map(|value| value.min(0.0)),
+            ));
+    }
+}
+
+/// Single-pass zero-allocation block layout when the container's width is already known
+/// and `align-content` is `normal`. Bit-exact equivalent to `generate_item_list` +
+/// `perform_final_layout_on_in_flow_children` + step 4/5 without allocating `BlockItem`s.
+#[allow(clippy::too_many_arguments)]
+fn compute_inner_known_width_normal_align<Tree: LayoutBlockContainer>(
+    tree: &mut Tree,
+    node_id: NodeId,
+    inputs: LayoutInput,
+    pre: &PreResolvedBlock,
+    #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
+    container_outer_width: f32,
+    known_height: Option<f32>,
+    percentage_basis_height: Option<f32>,
+    container_content_box_size: Size<Option<f32>>,
+    scrollbar_gutter: Rect<f32>,
+    content_box_inset: Rect<f32>,
+    size_height: Option<f32>,
+    own_margins_collapse_with_children: Line<bool>,
+    children_margins_adjoin_own_edges: Line<bool>,
+    has_styles_preventing_being_collapsed_through: bool,
+) -> LayoutOutput {
+    let run_mode = inputs.run_mode;
+    let is_perform = run_mode == RunMode::PerformLayout;
+    let parent_size_in = inputs.parent_size;
+
+    let container_percentage_resolution_height =
+        percentage_basis_height.or(if inputs.sizing_mode == SizingMode::InherentSize {
+            size_height.maybe_max(pre.min_size.height)
+        } else {
+            None
+        });
+
+    let (resolved_padding, resolved_border) =
+        if parent_size_in.width.is_some() || !pre.has_pct_padding_or_border {
+            (pre.padding, pre.border)
+        } else {
+            let style = tree.get_block_container_style(node_id);
+            let raw_padding = style.padding();
+            let raw_border = style.border();
+            drop(style);
+            (
+                raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| {
+                    tree.calc(val, basis)
+                }),
+                raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| {
+                    tree.calc(val, basis)
+                }),
+            )
+        };
+    let resolved_content_box_inset = resolved_padding + resolved_border + scrollbar_gutter;
+    let container_inner_width =
+        (container_outer_width - resolved_content_box_inset.horizontal_axis_sum()).max(0.0);
+
+    #[cfg(feature = "content_size")]
+    let overflow_container = ScrollableOverflowContainer {
+        parent_is_scroll_container: pre.is_scroll_container,
+        parent_size: Size {
+            width: container_inner_width + resolved_padding.horizontal_axis_sum(),
+            height: 0.0,
+        },
+        reversed: Point {
+            x: pre.direction.is_rtl(),
+            y: false,
+        },
+        padding: resolved_padding,
+    };
+
+    let child_percentage_resolution_height = container_percentage_resolution_height
+        .maybe_sub(resolved_content_box_inset.vertical_axis_sum());
+    let child_parent_size = Size {
+        width: Some(container_inner_width),
+        height: child_percentage_resolution_height,
+    };
+    let child_available_space = Size {
+        width: AvailableSpace::Definite(container_inner_width),
+        height: AvailableSpace::MaxContent,
+    };
+
+    #[cfg(feature = "float_layout")]
+    if block_ctx.is_bfc_root() {
+        block_ctx.set_width(container_outer_width);
+        block_ctx.apply_content_box_inset(FloatInsets::new(
+            resolved_content_box_inset.left,
+            resolved_content_box_inset.right,
+        ));
+    }
+
+    #[cfg(feature = "float_layout")]
+    if !own_margins_collapse_with_children.start {
+        block_ctx.commit_strut();
+    }
+
+    #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
+    let mut inflow_overflow_rect = Rect::ZERO;
+    let mut committed_y_offset = resolved_content_box_inset.top;
+    let mut y_offset_for_absolute = resolved_content_box_inset.top;
+    let mut first_child_top_margin_set = CollapsibleMarginSet::ZERO;
+    let mut active_collapsible_margin_set = CollapsibleMarginSet::ZERO;
+    let mut is_collapsing_with_first_margin_set = true;
+    let mut first_baseline: Option<f32> = None;
+    let mut active_margin_set_has_clearance = false;
+    let mut all_in_flow_children_can_be_collapsed_through = true;
+    let mut has_hidden_child = false;
+    let mut visible_order: u32 = 0;
+    let mut candidates = OofCandidates::new();
+
+    #[cfg(feature = "float_layout")]
+    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
+    #[cfg(not(feature = "float_layout"))]
+    let has_active_floats = false;
+
+    let direction = pre.direction;
+    let text_align = pre.text_align;
+    let justify_items = pre.justify_items;
+    let child_count = tree.child_count(node_id);
+
+    for raw_idx in 0..child_count {
+        let child_node_id = tree.get_child_id(node_id, raw_idx);
+        let cs = {
+            let child_style = tree.get_block_child_style(child_node_id);
+            if child_style.box_generation_mode() == BoxGenerationMode::None {
+                has_hidden_child = true;
+                continue;
+            }
+            let order = visible_order;
+            visible_order += 1;
+            let position = child_style.position();
+            if position.is_out_of_flow() {
+                if is_perform {
+                    let justify_self = child_style
+                        .justify_self()
+                        .unwrap_or(justify_items)
+                        .resolve_self_relative(child_style.direction(), direction, true);
+                    let align_self = child_style
+                        .align_self()
+                        .unwrap_or(AlignItems::NORMAL)
+                        .resolve_self_relative(child_style.direction(), direction, false);
+                    let inline_area = Line {
+                        start: resolved_content_box_inset.left,
+                        end: container_outer_width - resolved_content_box_inset.right,
+                    };
+                    let block_area = Line {
+                        start: y_offset_for_absolute,
+                        end: y_offset_for_absolute,
+                    };
+                    candidates.push(OofCandidate {
+                        node: child_node_id,
+                        order,
+                        position,
+                        static_position: Point {
+                            x: AxisStaticPosition::from_alignment(
+                                justify_self,
+                                inline_area,
+                                direction.is_rtl(),
+                            ),
+                            y: AxisStaticPosition::from_alignment(align_self, block_area, false),
+                        },
+                    });
+                }
+                continue;
+            }
+            let aspect_ratio = child_style.aspect_ratio();
+            let padding = child_style
+                .padding()
+                .resolve_or_zero(container_content_box_size.width, |val, basis| {
+                    tree.calc(val, basis)
+                });
+            let border = child_style
+                .border()
+                .resolve_or_zero(container_content_box_size.width, |val, basis| {
+                    tree.calc(val, basis)
+                });
+            let pb_sum = (padding + border).sum_axes();
+            let box_sizing_adjustment = if child_style.box_sizing() == BoxSizing::ContentBox {
+                pb_sum
+            } else {
+                Size::ZERO
+            };
+            let overflow = child_style.overflow();
+            #[cfg(feature = "float_layout")]
+            let float = child_style.float();
+            #[cfg(feature = "float_layout")]
+            let is_not_floated = float == Float::None;
+            #[cfg(not(feature = "float_layout"))]
+            let is_not_floated = true;
+
+            let is_block = child_style.is_block();
+            let is_table = child_style.is_table();
+            let is_compressible_replaced = child_style.is_compressible_replaced();
+            let is_scroll_container =
+                overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+            let contain = child_style.contain();
+            let is_in_same_bfc = is_block
+                && !is_table
+                && is_not_floated
+                && !is_scroll_container
+                && !contain.establishes_independent_formatting_context()
+                && child_style.align_content().keyword == AlignContentKeyword::Normal;
+
+            let size_style = child_style.size();
+            let size = size_style
+                .maybe_resolve(container_content_box_size, |val, basis| {
+                    tree.calc(val, basis)
+                })
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adjustment);
+            let min_size = child_style
+                .min_size()
+                .maybe_resolve(container_content_box_size, |val, basis| {
+                    tree.calc(val, basis)
+                })
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adjustment);
+            let max_size = child_style
+                .max_size()
+                .maybe_resolve(container_content_box_size, |val, basis| {
+                    tree.calc(val, basis)
+                })
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adjustment);
+            let raw_inset = if position == Position::Relative {
+                child_style.inset()
+            } else {
+                Rect::AUTO
+            };
+            StreamChildStyle {
+                order,
+                is_table,
+                is_compressible_replaced,
+                is_in_same_bfc,
+                #[cfg(feature = "float_layout")]
+                float,
+                #[cfg(feature = "float_layout")]
+                clear: child_style.clear(),
+                size_style,
+                size,
+                min_size,
+                max_size,
+                overflow,
+                contain,
+                scrollbar_width: child_style.scrollbar_width(),
+                position,
+                child_direction: child_style.direction(),
+                justify_self_raw: child_style.justify_self(),
+                raw_inset,
+                raw_margin: child_style.margin(),
+                padding,
+                border,
+                pb_sum,
+            }
+        };
+
+        let item_margin = cs.raw_margin.map(|margin| {
+            margin.resolve_to_option(container_inner_width, |val, basis| tree.calc(val, basis))
+        });
+        let item_non_auto_margin = item_margin.map(|m| m.unwrap_or(0.0));
+        let item_non_auto_x_margin_sum = item_non_auto_margin.horizontal_axis_sum();
+
+        #[cfg(feature = "float_layout")]
+        if let Some(float_direction) = cs.float.float_direction() {
+            has_active_floats = true;
+            let scrollbar_size = Size {
+                width: if cs.overflow.y == Overflow::Scroll {
+                    cs.scrollbar_width
+                } else {
+                    0.0
+                },
+                height: if cs.overflow.x == Overflow::Scroll {
+                    cs.scrollbar_width
+                } else {
+                    0.0
+                },
+            };
+            layout_stream_float_child(
+                tree,
+                child_node_id,
+                &cs,
+                float_direction,
+                is_perform,
+                container_inner_width,
+                container_percentage_resolution_height,
+                child_parent_size,
+                item_non_auto_margin,
+                item_non_auto_x_margin_sum,
+                scrollbar_size,
+                direction,
+                is_collapsing_with_first_margin_set,
+                own_margins_collapse_with_children.start,
+                committed_y_offset,
+                active_collapsible_margin_set,
+                resolved_content_box_inset,
+                resolved_border,
+                #[cfg(feature = "content_size")]
+                resolved_padding,
+                #[cfg(feature = "content_size")]
+                &overflow_container,
+                #[cfg(feature = "content_size")]
+                &mut inflow_overflow_rect,
+                &mut candidates,
+                block_ctx,
+            );
+            continue;
+        }
+
+        let justify_self = cs
+            .justify_self_raw
+            .unwrap_or(justify_items)
+            .resolve_self_relative(cs.child_direction, direction, true);
+        let is_stretch = justify_self.keyword == AlignItemsKeyword::Stretch;
+        let non_stretch_justify_self = match justify_self.keyword {
+            AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch => None,
+            _ => Some(justify_self),
+        };
+
+        let mut y_margin_offset: f32 = 0.0;
+        #[cfg(feature = "float_layout")]
+        let mut item_avoids_floats = false;
+        #[cfg(feature = "float_layout")]
+        let mut item_pushed_below_float = false;
+
+        let (stretch_width, float_avoiding_position, float_avoiding_width) = if cs.is_in_same_bfc {
+            (
+                (container_inner_width - item_non_auto_x_margin_sum).max(0.0),
+                Point { x: 0.0, y: 0.0 },
+                0.0,
+            )
+        } else {
+            'block: {
+                if !is_collapsing_with_first_margin_set
+                    || !own_margins_collapse_with_children.start
+                {
+                    y_margin_offset = active_collapsible_margin_set
+                        .collapse_with_margin(item_non_auto_margin.top)
+                        .resolve();
+                }
+                let min_y = committed_y_offset + y_margin_offset;
+
+                #[cfg(feature = "float_layout")]
+                if has_active_floats || block_ctx.has_active_floats(min_y) {
+                    let x_margins =
+                        FloatInsets::new(item_non_auto_margin.left, item_non_auto_margin.right);
+                    let min_auto_width = -item_non_auto_x_margin_sum;
+                    let min_height = cs
+                        .size
+                        .height
+                        .maybe_clamp(cs.min_size.height, cs.max_size.height)
+                        .or(cs.min_size.height)
+                        .unwrap_or(0.0)
+                        .max(cs.pb_sum.height);
+                    let mut slot_segment = None;
+                    let slot = loop {
+                        let slot = block_ctx.find_bfc_slot(
+                            min_y,
+                            min_height,
+                            x_margins,
+                            direction,
+                            cs.clear,
+                            slot_segment,
+                        );
+                        let Some(segment_id) = slot.segment_id else {
+                            break slot;
+                        };
+                        let width = cs
+                            .size
+                            .width
+                            .unwrap_or(slot.stretch_width.max(min_auto_width).max(0.0))
+                            .maybe_clamp(cs.min_size.width, cs.max_size.width);
+                        if width <= slot.border_width + FIT_TOLERANCE {
+                            break slot;
+                        }
+                        slot_segment = Some(segment_id);
+                    };
+
+                    if slot.y > min_y {
+                        item_pushed_below_float = true;
+                    }
+                    has_active_floats = slot.segment_id.is_some();
+                    item_avoids_floats = true;
+                    let stretch_width = slot.stretch_width.max(min_auto_width).max(0.0);
+                    break 'block (
+                        stretch_width,
+                        Point {
+                            x: slot.x,
+                            y: slot.y,
+                        },
+                        slot.border_width,
+                    );
+                }
+
+                if !has_active_floats {
+                    let stretch_width =
+                        (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
+                    break 'block (
+                        stretch_width,
+                        Point {
+                            x: resolved_content_box_inset.left,
+                            y: min_y,
+                        },
+                        container_inner_width,
+                    );
+                }
+
+                unreachable!("One of the above cases will always be hit");
+            }
+        };
+
+        let item_known_dimensions = if (cs.is_table || cs.is_compressible_replaced) && !is_stretch {
+            Size::NONE
+        } else {
+            let is_fit_content = non_stretch_justify_self.is_some();
+            let width_style = if is_fit_content && cs.size_style.width.is_auto() {
+                Dimension::fit_content()
+            } else {
+                cs.size_style.width
+            };
+            let keyword_width = if width_style.into_raw().is_sizing_keyword() {
+                resolve_sizing_keyword(
+                    width_style,
+                    Some(stretch_width),
+                    Some(container_inner_width),
+                    |val, basis| tree.calc(val, basis),
+                )
+                .map(|resolution| match resolution {
+                    SizingKeywordResolution::Exact(width) => width,
+                    SizingKeywordResolution::Measure(item_available_width) => tree
+                        .measure_child_size(
+                            child_node_id,
+                            Size::NONE,
+                            child_parent_size,
+                            Size {
+                                width: item_available_width,
+                                height: AvailableSpace::MaxContent,
+                            },
+                            SizingMode::InherentSize,
+                            crate::AbsoluteAxis::Horizontal,
+                            if cs.is_in_same_bfc {
+                                Line::TRUE
+                            } else {
+                                Line::FALSE
+                            },
+                        ),
+                })
+            } else {
+                None
+            };
+            let keyword_height = resolve_stretch_height(
+                cs.size_style.height,
+                container_percentage_resolution_height,
+                item_non_auto_margin,
+                children_margins_adjoin_own_edges,
+            );
+            cs.size
+                .map_width(|width| {
+                    Some(
+                        width
+                            .or(keyword_width)
+                            .unwrap_or(stretch_width)
+                            .maybe_clamp(cs.min_size.width, cs.max_size.width),
+                    )
+                })
+                .map_height(|height| height.or(keyword_height))
+                .maybe_clamp(cs.min_size, cs.max_size)
+        };
+
+        let child_inputs = LayoutInput {
+            run_mode,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: item_known_dimensions,
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            parent_size: child_parent_size,
+            available_space: child_available_space
+                .map_width(|_| AvailableSpace::Definite(stretch_width)),
+            vertical_margins_are_collapsible: if cs.is_in_same_bfc {
+                Line::TRUE
+            } else {
+                Line::FALSE
+            },
+        };
+
+        #[cfg(feature = "float_layout")]
+        let clear_threshold = if cs.clear != Clear::None && block_ctx.has_floats() {
+            block_ctx.cleared_threshold(cs.clear)
+        } else {
+            None
+        };
+        #[cfg(feature = "float_layout")]
+        let clear_pos = clear_threshold.unwrap_or(f32::NEG_INFINITY);
+        #[cfg(not(feature = "float_layout"))]
+        let clear_pos = f32::NEG_INFINITY;
+
+        #[cfg(feature = "float_layout")]
+        let mut child_float_contribution = f32::NEG_INFINITY;
+
+        let mut item_layout = if cs.is_in_same_bfc {
+            let width = child_inputs
+                .known_dimensions
+                .width
+                .unwrap_or(stretch_width)
+                .max(cs.pb_sum.width);
+            let inset_left = item_non_auto_margin.left + content_box_inset.left;
+            let inset_right = container_outer_width - width - inset_left;
+            let insets = FloatInsets::new(inset_left, inset_right);
+            let estimated_y = committed_y_offset
+                + active_collapsible_margin_set
+                    .collapse_with_margin(item_non_auto_margin.top)
+                    .resolve();
+            let mut child_block_ctx = block_ctx.sub_context(estimated_y.max(clear_pos), insets);
+            let output = tree.compute_block_child_layout(
+                child_node_id,
+                child_inputs,
+                Some(&mut child_block_ctx),
+            );
+            #[cfg(feature = "float_layout")]
+            {
+                child_float_contribution = child_block_ctx.floated_content_height_contribution();
+                let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
+                block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
+            }
+            output
+        } else {
+            tree.compute_child_layout(child_node_id, child_inputs)
+        };
+        let final_size = item_layout.size;
+
+        let top_margin_set = item_layout
+            .top_margin
+            .collapse_with_margin(item_margin.top.unwrap_or(0.0));
+        let bottom_margin_set = item_layout
+            .bottom_margin
+            .collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
+
+        let free_x_space = f32_max(0.0, stretch_width - final_size.width);
+        let auto_margin_count =
+            item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
+        let x_axis_auto_margin_size = if auto_margin_count > 0 {
+            free_x_space / auto_margin_count as f32
+        } else {
+            0.0
+        };
+        let resolved_margin = Rect {
+            left: item_margin.left.unwrap_or(x_axis_auto_margin_size),
+            right: item_margin.right.unwrap_or(x_axis_auto_margin_size),
+            top: item_margin.top.unwrap_or(0.0),
+            bottom: item_margin.bottom.unwrap_or(0.0),
+        };
+
+        let inset_offset = if cs.position == Position::Relative {
+            resolve_relative_offset_raw(cs.raw_inset, child_parent_size, direction, tree)
+        } else {
+            Point::ZERO
+        };
+
+        if cs.is_in_same_bfc
+            && (!is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start)
+        {
+            y_margin_offset = active_collapsible_margin_set
+                .collapse_with_set(top_margin_set)
+                .resolve();
+        }
+
+        #[cfg(feature = "float_layout")]
+        let mut has_clearance = false;
+        #[cfg(not(feature = "float_layout"))]
+        let has_clearance = false;
+        #[cfg(feature = "float_layout")]
+        if cs.is_in_same_bfc {
+            if let Some(threshold) = clear_threshold {
+                let hypothetical_y = committed_y_offset
+                    + active_collapsible_margin_set
+                        .collapse_with_set(top_margin_set)
+                        .resolve();
+                let forced_clearance = block_ctx.has_adjoining_float(cs.clear);
+                if forced_clearance || hypothetical_y < threshold {
+                    has_clearance = true;
+                    let escaped_margin = if is_collapsing_with_first_margin_set
+                        && own_margins_collapse_with_children.start
+                    {
+                        active_collapsible_margin_set.resolve()
+                    } else {
+                        0.0
+                    };
+                    y_margin_offset = threshold - committed_y_offset - escaped_margin;
+                }
+            }
+        }
+
+        let item_can_be_collapsed_through =
+            item_layout.margins_can_collapse_through && !has_clearance;
+        all_in_flow_children_can_be_collapsed_through &= item_can_be_collapsed_through;
+
+        let mut location = if cs.is_in_same_bfc {
+            Point {
+                x: match direction {
+                    Direction::Ltr => {
+                        resolved_content_box_inset.left + inset_offset.x + resolved_margin.left
+                    }
+                    Direction::Rtl => {
+                        container_outer_width
+                            - resolved_content_box_inset.right
+                            - final_size.width
+                            - resolved_margin.right
+                            + inset_offset.x
+                    }
+                },
+                y: committed_y_offset + y_margin_offset + inset_offset.y,
+            }
+        } else {
+            #[cfg(feature = "float_layout")]
+            let (extra_margin_left, extra_margin_right) = if item_avoids_floats {
+                (
+                    resolved_margin.left - item_non_auto_margin.left,
+                    resolved_margin.right - item_non_auto_margin.right,
+                )
+            } else {
+                (resolved_margin.left, resolved_margin.right)
+            };
+            #[cfg(not(feature = "float_layout"))]
+            let (extra_margin_left, extra_margin_right) =
+                (resolved_margin.left, resolved_margin.right);
+
+            Point {
+                x: match direction {
+                    Direction::Ltr => {
+                        float_avoiding_position.x + extra_margin_left + inset_offset.x
+                    }
+                    Direction::Rtl => {
+                        float_avoiding_position.x + float_avoiding_width
+                            - final_size.width
+                            - extra_margin_right
+                            + inset_offset.x
+                    }
+                },
+                y: float_avoiding_position.y + inset_offset.y,
+            }
+        };
+
+        #[cfg(feature = "float_layout")]
+        if cs.is_in_same_bfc {
+            block_ctx.add_child_floated_content_height_contribution(
+                location.y - inset_offset.y + child_float_contribution,
+            );
+        }
+
+        if is_perform {
+            let has_auto_x_margin = auto_margin_count > 0;
+            let item_outer_width = item_layout.size.width + resolved_margin.horizontal_axis_sum();
+            if let (Some(justify_self), false) = (non_stretch_justify_self, has_auto_x_margin) {
+                #[cfg(feature = "float_layout")]
+                let (container_start, free_x_space) = if item_avoids_floats {
+                    (
+                        float_avoiding_position.x - resolved_margin.left,
+                        float_avoiding_width - item_layout.size.width,
+                    )
+                } else {
+                    (
+                        resolved_content_box_inset.left,
+                        container_inner_width - item_outer_width,
+                    )
+                };
+                #[cfg(not(feature = "float_layout"))]
+                let (container_start, free_x_space) = (
+                    resolved_content_box_inset.left,
+                    container_inner_width - item_outer_width,
+                );
+
+                let keyword =
+                    if matches!(justify_self.safety, AlignmentSafety::Safe) && free_x_space < 0.0 {
+                        AlignItemsKeyword::Start
+                    } else {
+                        justify_self.keyword
+                    };
+                let align_to_end = match keyword {
+                    AlignItemsKeyword::Center => None,
+                    AlignItemsKeyword::End
+                    | AlignItemsKeyword::FlexEnd
+                    | AlignItemsKeyword::SelfEnd => Some(true),
+                    _ => Some(false),
+                };
+                let offset = match align_to_end {
+                    None => free_x_space / 2.0,
+                    Some(end) if end != direction.is_rtl() => free_x_space,
+                    Some(_) => 0.0,
+                };
+                location.x = container_start + resolved_margin.left + inset_offset.x + offset;
+            } else if non_stretch_justify_self.is_none() && item_outer_width < container_inner_width
+            {
+                let free_x_space = container_inner_width - item_outer_width;
+                match (text_align, direction) {
+                    (TextAlign::Auto, _)
+                    | (TextAlign::LegacyLeft, Direction::Ltr)
+                    | (TextAlign::LegacyRight, Direction::Rtl) => {}
+                    (TextAlign::LegacyLeft, Direction::Rtl) => location.x -= free_x_space,
+                    (TextAlign::LegacyRight, Direction::Ltr) => location.x += free_x_space,
+                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += free_x_space / 2.0,
+                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= free_x_space / 2.0,
+                }
+            }
+        }
+
+        if first_baseline.is_none() {
+            let child_baseline = child_first_baseline(
+                item_layout.baselines.first,
+                item_layout.size.height,
+                cs.overflow.y,
+            );
+            first_baseline = child_baseline.map(|baseline| location.y - inset_offset.y + baseline);
+        }
+
+        if is_perform {
+            #[cfg(feature = "float_layout")]
+            let resolved_margin = {
+                let mut margin = resolved_margin;
+                if item_avoids_floats {
+                    if item_margin.left.is_none() {
+                        margin.left += float_avoiding_position.x - resolved_content_box_inset.left;
+                    }
+                    if item_margin.right.is_none() {
+                        margin.right += container_outer_width
+                            - resolved_content_box_inset.right
+                            - float_avoiding_position.x
+                            - float_avoiding_width;
+                    }
+                }
+                margin
+            };
+
+            commit_stream_child_layout(
+                tree,
+                child_node_id,
+                &cs,
+                &mut item_layout,
+                location,
+                resolved_margin,
+                resolved_content_box_inset,
+                resolved_border,
+                #[cfg(feature = "content_size")]
+                resolved_padding,
+                #[cfg(feature = "content_size")]
+                &overflow_container,
+                #[cfg(feature = "content_size")]
+                &mut inflow_overflow_rect,
+                &mut candidates,
+            );
+        }
+
+        #[cfg(feature = "float_layout")]
+        if is_collapsing_with_first_margin_set && item_pushed_below_float {
+            is_collapsing_with_first_margin_set = false;
+        }
+        if is_collapsing_with_first_margin_set && has_clearance {
+            is_collapsing_with_first_margin_set = false;
+        } else if is_collapsing_with_first_margin_set {
+            if item_can_be_collapsed_through {
+                first_child_top_margin_set = first_child_top_margin_set
+                    .collapse_with_set(top_margin_set)
+                    .collapse_with_set(bottom_margin_set);
+            } else {
+                first_child_top_margin_set =
+                    first_child_top_margin_set.collapse_with_set(top_margin_set);
+                is_collapsing_with_first_margin_set = false;
+            }
+        }
+
+        if item_can_be_collapsed_through {
+            active_collapsible_margin_set = active_collapsible_margin_set
+                .collapse_with_set(top_margin_set)
+                .collapse_with_set(bottom_margin_set);
+            y_offset_for_absolute = committed_y_offset + item_layout.size.height + y_margin_offset;
+        } else {
+            committed_y_offset = location.y - inset_offset.y + item_layout.size.height;
+            if has_clearance && item_layout.margins_can_collapse_through {
+                committed_y_offset -= top_margin_set.resolve();
+                active_collapsible_margin_set =
+                    top_margin_set.collapse_with_set(bottom_margin_set);
+                active_margin_set_has_clearance = true;
+            } else {
+                active_collapsible_margin_set = bottom_margin_set;
+                active_margin_set_has_clearance = false;
+            }
+            y_offset_for_absolute = committed_y_offset + active_collapsible_margin_set.resolve();
+            #[cfg(feature = "float_layout")]
+            block_ctx.commit_strut();
+        }
+    }
+
+    let last_child_bottom_margin_set = if active_margin_set_has_clearance {
+        CollapsibleMarginSet::ZERO
+    } else {
+        active_collapsible_margin_set
+    };
+    let bottom_y_margin_offset = if active_margin_set_has_clearance {
+        active_collapsible_margin_set.resolve()
+    } else if own_margins_collapse_with_children.end
+        || (is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start)
+    {
+        0.0
+    } else {
+        last_child_bottom_margin_set.resolve()
+    };
+
+    committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
+    let mut intrinsic_outer_height = f32_max(0.0, committed_y_offset);
+
+    #[cfg(feature = "float_layout")]
+    if block_ctx.is_bfc_root() || pre.establishes_new_bfc {
+        intrinsic_outer_height = intrinsic_outer_height.max(
+            block_ctx.floated_content_height_contribution() + resolved_content_box_inset.bottom,
+        );
+    }
+
+    let container_outer_height = known_height
+        .unwrap_or(intrinsic_outer_height.maybe_clamp(pre.min_size.height, pre.max_size.height))
+        .maybe_max(Some(pre.padding_border_size.height));
+    let final_outer_size = Size {
+        width: container_outer_width,
+        height: container_outer_height,
+    };
+
+    let height_constrained_by_min_height =
+        matches!(pre.min_size.height, Some(h) if h > 0.0 && h >= container_outer_height);
+    let own_bottom_margin_collapses_with_children =
+        own_margins_collapse_with_children.end && !height_constrained_by_min_height;
+
+    let can_be_collapsed_through = !has_styles_preventing_being_collapsed_through
+        && container_outer_height == 0.0
+        && all_in_flow_children_can_be_collapsed_through;
+
+    let mut output = LayoutOutput {
+        size: final_outer_size,
+        #[cfg(feature = "content_size")]
+        scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
+        baselines: Baselines::from_first(first_baseline),
+        top_margin: if own_margins_collapse_with_children.start {
+            first_child_top_margin_set
+        } else {
+            CollapsibleMarginSet::from_margin(pre.margin_top)
+        },
+        bottom_margin: if own_bottom_margin_collapses_with_children {
+            last_child_bottom_margin_set
+        } else {
+            CollapsibleMarginSet::from_margin(pre.margin_bottom)
+        },
+        margins_can_collapse_through: can_be_collapsed_through,
+        oof_candidates: OofCandidates::NONE,
+        oof_positioning_area: None,
+    };
+
+    if !is_perform {
+        return output;
+    }
+
+    let absolute_position_inset = resolved_border + scrollbar_gutter;
+    let absolute_position_area = final_outer_size - absolute_position_inset.sum_axes();
+    let absolute_position_offset = Point {
+        x: absolute_position_inset.left,
+        y: absolute_position_inset.top,
+    };
+    output.oof_candidates = candidates;
+    output.oof_positioning_area = Some(OofPositioningArea {
+        size: absolute_position_area,
+        offset: absolute_position_offset,
+    });
+
+    #[cfg(feature = "content_size")]
+    {
+        let client_width = (final_outer_size.width
+            - resolved_border.horizontal_axis_sum()
+            - scrollbar_gutter.horizontal_axis_sum())
+        .max(0.0);
+        if direction.is_rtl() {
+            inflow_overflow_rect = inflow_overflow_rect.union(Rect {
+                right: client_width,
+                ..Rect::ZERO
+            });
+        }
+        if pre.is_scroll_container {
+            inflow_overflow_rect = inflow_overflow_rect.union(Rect {
+                left: if direction.is_rtl() {
+                    (client_width - resolved_padding.left).min(0.0)
+                } else {
+                    0.0
+                },
+                right: if direction.is_rtl() {
+                    client_width
+                } else {
+                    resolved_padding.right
+                },
+                top: 0.0,
+                bottom: resolved_padding.bottom,
+            });
+        }
+        output.scrollable_overflow_rect = finalize_scrollable_overflow(
+            inflow_overflow_rect,
+            final_outer_size - resolved_border.sum_axes() - scrollbar_gutter.sum_axes(),
+            Point {
+                x: direction.is_rtl(),
+                y: false,
+            },
+            pre.is_scroll_container,
+        );
+    }
+
+    if has_hidden_child {
+        for order in 0..child_count {
+            let child = tree.get_child_id(node_id, order);
+            let child_style = tree.get_block_child_style(child);
+            if child_style.box_generation_mode() == BoxGenerationMode::None {
+                drop(child_style);
+                tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
+                tree.perform_child_layout(
+                    child,
+                    Size::NONE,
+                    Size::NONE,
+                    Size::MAX_CONTENT,
+                    SizingMode::InherentSize,
+                    Line::FALSE,
+                );
+            }
+        }
+    }
+
+    output
 }

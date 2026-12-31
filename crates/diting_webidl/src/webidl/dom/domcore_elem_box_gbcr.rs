@@ -40,11 +40,29 @@ pub(super) fn classify_box_tag(scope: &v8::PinScope<'_, '_>, nid: i32) -> BoxTag
 }
 
 #[inline]
+pub(super) fn classify_box_tag_fast(
+    scope: &v8::PinScope<'_, '_>,
+    nid: i32,
+    tag_id: u8,
+) -> BoxTagClass {
+    // Packed KNOWN_HTML_TAG_ID: 13 = option, 22 = body, 23 = html.
+    // Any other non-zero known HTML tag cannot be html/body/option (zero DomTree borrow!).
+    if tag_id != 0 {
+        return match tag_id {
+            22 | 23 => BoxTagClass::HtmlOrBody,
+            13 => BoxTagClass::Option,
+            _ => BoxTagClass::Normal,
+        };
+    }
+    classify_box_tag(scope, nid)
+}
+
+#[inline]
 pub(super) fn check_elem_brand_nid_fast(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     require_html: bool,
-) -> Option<Option<i32>> {
+) -> Option<(Option<i32>, u8)> {
     if let Some((nid_raw, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         let want = if require_html {
             crate::dom_wrapper::DOM_BRAND_HTML
@@ -52,12 +70,13 @@ pub(super) fn check_elem_brand_nid_fast(
             crate::dom_wrapper::DOM_BRAND_ELEMENT
         };
         if (b & want) != 0 {
-            return Some((nid_raw >= 0).then_some(nid_raw));
+            let tag_id = crate::dom_wrapper::dom_brand_tag_id(b);
+            return Some(((nid_raw >= 0).then_some(nid_raw), tag_id));
         }
         crate::webidl::core::convert::illegal_invocation(scope);
         return None;
     }
-    super::fast::check_elem_brand_nid(scope, this, require_html)
+    super::fast::check_elem_brand_nid(scope, this, require_html).map(|nid| (nid, 0))
 }
 
 struct StackFmtBuf {
@@ -139,6 +158,7 @@ fn format_ivp_stack(buf: &mut StackFmtBuf, ivp: Option<(f32, f32, bool)>) -> boo
 pub(super) fn try_fast_geom_get(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
+    tag_id: u8,
     mode: i32,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
 ) -> bool {
@@ -212,7 +232,7 @@ pub(super) fn try_fast_geom_get(
                 }
             }
         }
-        7 | 8 if classify_box_tag(scope, nid) != BoxTagClass::HtmlOrBody => {
+        7 | 8 if classify_box_tag_fast(scope, nid, tag_id) != BoxTagClass::HtmlOrBody => {
             let axis_w = mode == 7;
             let fast_se = crate::layout_host::with_layout_host_ref(scope, |h| {
                 let ivp = match h.cached_iframe_viewport(nid)? {

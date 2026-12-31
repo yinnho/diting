@@ -627,6 +627,358 @@ fn try_create_plain_html_elem_in_iframe<'s>(
     Some(el)
 }
 
+const PRIV_DOC_PROTO: &[u8] = b"diting#g:docProto";
+
+#[inline]
+fn iframe_root_quick_match(scope: &v8::PinScope<'_, '_>, root_nid: i32, sel: &str) -> Option<bool> {
+    let b = sel.as_bytes();
+    if b.is_empty() || !sel.is_ascii() {
+        return None;
+    }
+    if b.iter().any(|&c| {
+        matches!(
+            c,
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b'\x0C'
+                | b','
+                | b':'
+                | b'['
+                | b']'
+                | b'*'
+                | b'>'
+                | b'+'
+                | b'~'
+                | b'\\'
+                | b'|'
+                | b'('
+                | b')'
+        )
+    }) {
+        return None;
+    }
+    if let Some(id_want) = sel.strip_prefix('#') {
+        if id_want.is_empty() || id_want.as_bytes().iter().any(|&c| c == b'.' || c == b'#') {
+            return None;
+        }
+        return with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let node = rv.get(diting_dom::NodeId::new(root_nid as u32))?;
+            let Some(attr_id) = node.get_attribute("id") else {
+                return Some(false);
+            };
+            if h.0.is_quirks() {
+                return Some(attr_id.eq_ignore_ascii_case(id_want));
+            }
+            Some(attr_id == id_want)
+        })
+        .flatten();
+    }
+    if let Some(cls_want) = sel.strip_prefix('.') {
+        if cls_want.is_empty() || cls_want.as_bytes().iter().any(|&c| c == b'.' || c == b'#') {
+            return None;
+        }
+        return with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let node = rv.get(diting_dom::NodeId::new(root_nid as u32))?;
+            let Some(attr_cls) = node.get_attribute("class") else {
+                return Some(false);
+            };
+            let quirks = h.0.is_quirks();
+            Some(attr_cls.split([' ', '\t', '\n', '\r', '\x0C']).any(|tok| {
+                if quirks {
+                    tok.eq_ignore_ascii_case(cls_want)
+                } else {
+                    tok == cls_want
+                }
+            }))
+        })
+        .flatten();
+    }
+    if b[0].is_ascii_alphabetic()
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let el = rv
+                .get(diting_dom::NodeId::new(root_nid as u32))?
+                .as_element()?;
+            let loc = el.local.as_str();
+            if h.0.is_xml_document() {
+                Some(loc == sel)
+            } else {
+                Some(loc.eq_ignore_ascii_case(sel))
+            }
+        })
+        .flatten();
+    }
+    None
+}
+
+pub(super) fn iframe_root_matches_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    root: Local<'_, v8::Object>,
+    root_nid: Option<i32>,
+    sel_v: Local<'_, v8::Value>,
+    sel_str: &str,
+) -> bool {
+    if let Some(nid) = root_nid.filter(|&n| n >= 0) {
+        if let Some(hit) = iframe_root_quick_match(scope, nid, sel_str) {
+            return hit;
+        }
+        if let Some(hit) =
+            crate::webidl::dom::domcore_query_fast::matches_fast_in_scope(scope, nid, sel_str)
+        {
+            return hit;
+        }
+        if !sel_str.as_bytes().contains(&b':') {
+            return crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.matches_selector(nid, sel_str)
+            })
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        }
+    }
+    v8::tc_scope!(let tc, scope);
+    let m = call_method(tc, root, "matches", &[sel_v]).is_some_and(|v| v.boolean_value(tc));
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+        return false;
+    }
+    m
+}
+
+pub(super) fn handle_iframe_doc_get_elem_by_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    rv.set_null();
+    let arg0 = args.get(0);
+    let mut id_buf = [0u8; 128];
+    let id_owned: String;
+    let id: &str = if let Ok(s) = Local::<v8::String>::try_from(arg0) {
+        if s.length() == 0 {
+            return;
+        }
+        if let Some(a) = v8_str_ascii_fast(scope, s, &mut id_buf) {
+            a
+        } else {
+            id_owned = s.to_rust_string_lossy(scope);
+            &id_owned
+        }
+    } else {
+        id_owned = arg0.to_rust_string_lossy(scope);
+        &id_owned
+    };
+    if id.is_empty() {
+        return;
+    }
+    if let Some(Some(nid)) = super::iframe_doc_get_element_by_id_nid(scope, this, id) {
+        let nid_i = nid.raw() as i32;
+        if let Some(obj) = wrapper_get_fast(scope, nid_i) {
+            rv.set(obj.into());
+            return;
+        }
+        let global = scope.get_current_context().global(scope);
+        let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+        rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+            scope, top_g, nid_i,
+        ));
+    }
+}
+
+pub(super) fn handle_iframe_doc_query_selector(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    is_all: bool,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    let name = if is_all {
+        "querySelectorAll"
+    } else {
+        "querySelector"
+    };
+    if args.length() < 1 {
+        let msg = format!(
+            "Failed to execute '{name}' on 'Document': 1 argument required, but only 0 present."
+        );
+        crate::webidl::svg::svg_values::throw_type_in_realm(scope, this, &msg);
+        return;
+    }
+    let Some(sel_s) = crate::webidl::dom::domcore_elem_query::arg_as_v8_string(scope, args.get(0))
+    else {
+        return;
+    };
+    let Some(root) = iframe_doc_root_obj_fast(scope, this) else {
+        return;
+    };
+    let mut sel_buf = [0u8; 256];
+    let sel_owned: String;
+    let sel_str: &str = match v8_str_ascii_fast(scope, sel_s, &mut sel_buf) {
+        Some(a) => a,
+        None => {
+            sel_owned = sel_s.to_rust_string_lossy(scope);
+            &sel_owned
+        }
+    };
+    if sel_str.as_bytes().contains(&b':') && sel_str.trim() == ":root" {
+        if !is_all {
+            rv.set(root.into());
+        } else {
+            let global = scope.get_current_context().global(scope);
+            let top_g =
+                iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+            let arr = v8::Array::new(scope, 1);
+            arr.set_index(scope, 0, root.into());
+            if let Some(nl) = super::wrap_iframe_nodelist(scope, global, this, top_g, arr) {
+                rv.set(nl);
+            }
+        }
+        return;
+    }
+    let root_nid = iframe_doc_root_nid_fast(scope, this);
+    let root_matches = iframe_root_matches_fast(scope, root, root_nid, sel_s.into(), sel_str);
+    if !is_all && root_matches {
+        rv.set(root.into());
+        return;
+    }
+    // Zero-global direct path for `iframe.contentDocument.querySelector(...)`
+    // on non-pseudo selectors (hot in NewsSite-Next / NewsSite-Nuxt / PerfD).
+    if !is_all
+        && let Some(rnid) = root_nid.filter(|&n| n >= 0)
+        && !sel_str.as_bytes().contains(&b':')
+    {
+        let Some(res) = crate::webidl::dom::domcore_elem_query::query_selector_hit_in_scope(
+            scope, rnid, sel_str,
+        ) else {
+            rv.set_null();
+            return;
+        };
+        let hit_opt = match res {
+            Ok(h) => h,
+            Err(msg) => {
+                crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+                    scope,
+                    root,
+                    &msg,
+                    "SyntaxError",
+                );
+                return;
+            }
+        };
+        let Some(hit) = hit_opt else {
+            rv.set_null();
+            return;
+        };
+        if hit.is_script {
+            let global = scope.get_current_context().global(scope);
+            let top_g =
+                iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+            if let Some((ceil, map_v)) =
+                crate::webidl::dom::domcore_elem_query::parser_script_filter(scope, top_g)
+            {
+                let id_v: Local<v8::Value> = v8::Integer::new(scope, hit.nid).into();
+                if crate::webidl::dom::domcore_elem_query::parser_map_idx(scope, map_v, id_v)
+                    .is_some_and(|idx| idx > ceil)
+                {
+                    if let Some(nl) = call_method(scope, root, "querySelectorAll", &[sel_s.into()])
+                        .and_then(as_obj)
+                    {
+                        rv.set(
+                            nl.get_index(scope, 0)
+                                .filter(|v| v.boolean_value(scope))
+                                .unwrap_or_else(|| v8::null(scope).into()),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        rv.set(crate::webidl::dom::domcore_elem_query::wrap_query_hit_fast(
+            scope, hit,
+        ));
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+    let res = if let Some(rnid) = root_nid {
+        let rnid_v: Local<v8::Value> = v8::Integer::new(scope, rnid).into();
+        if is_all {
+            crate::webidl::dom::domcore_elem_query::query_selector_all_on(
+                scope,
+                top_g,
+                root,
+                rnid_v,
+                sel_s.into(),
+            )
+        } else {
+            crate::webidl::dom::domcore_elem_query::query_selector_on(
+                scope,
+                top_g,
+                root,
+                rnid_v,
+                sel_s.into(),
+            )
+        }
+    } else {
+        call_method(scope, root, name, &[sel_s.into()])
+    };
+    if let Some(r) = res {
+        if is_all
+            && root_matches
+            && let Some(ro) = as_obj(r)
+            && let Some(nl) = super::prepend_root_nodelist(scope, global, this, top_g, root, ro)
+        {
+            rv.set(nl);
+            return;
+        }
+        rv.set(r);
+    }
+}
+
+pub(super) fn handle_iframe_doc_by_tag_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(root) = iframe_doc_root_obj_fast(scope, this) else {
+        return;
+    };
+    let arg0 = args.get(0);
+    let mut tag_buf = [0u8; 64];
+    let tag_owned: String;
+    let tag_s: &str = if let Ok(s) = Local::<v8::String>::try_from(arg0) {
+        if let Some(a) = v8_str_ascii_fast(scope, s, &mut tag_buf) {
+            a
+        } else {
+            tag_owned = s.to_rust_string_lossy(scope);
+            &tag_owned
+        }
+    } else {
+        tag_owned = arg0.to_rust_string_lossy(scope);
+        &tag_owned
+    };
+    let include_root = tag_s == "*" || tag_s.eq_ignore_ascii_case("html");
+    if let Some(r) = call_method(scope, root, "querySelectorAll", &[arg0]) {
+        if include_root && let Some(ro) = as_obj(r) {
+            let global = scope.get_current_context().global(scope);
+            let top_g =
+                iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+            if let Some(nl) = super::prepend_root_nodelist(scope, global, this, top_g, root, ro) {
+                rv.set(nl);
+                return;
+            }
+        }
+        rv.set(r);
+    }
+}
+
 #[inline(never)]
 fn iframe_doc_create_slow(
     scope: &mut v8::PinScope<'_, '_>,
@@ -645,9 +997,14 @@ fn iframe_doc_create_slow(
         _ => "createEvent",
     };
     let res = if op == 7 || op == 8 {
-        prop_obj(scope, global, "Document")
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj)
+        let doc_proto = priv_get_obj(scope, global, PRIV_DOC_PROTO).or_else(|| {
+            let dp = prop_obj(scope, global, "Document")
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)?;
+            priv_set(scope, global, PRIV_DOC_PROTO, dp.into());
+            Some(dp)
+        });
+        doc_proto
             .and_then(|dp| get_prop(scope, dp, mname))
             .and_then(as_fn)
             .and_then(|f| {

@@ -134,12 +134,20 @@ pub(super) fn match_hot_start_tag(
                 Some((local_name!("span"), 0, false, 4, b' ', pack_cw(b"span")))
             } else if (w & M5) == pack_le(b"span>") {
                 Some((local_name!("span"), 0, false, 4, b'>', pack_cw(b"span")))
+            } else if (w & M7) == pack_le(b"strong>") {
+                Some((local_name!("strong"), 0, false, 6, b'>', pack_cw(b"strong")))
             } else {
                 None
             }
         }
-        b'a' if (w & M2) == pack_le(b"a ") => {
-            Some((local_name!("a"), TAG_FLAG_A, false, 1, b' ', pack_cw(b"a")))
+        b'a' => {
+            if (w & M2) == pack_le(b"a ") {
+                Some((local_name!("a"), TAG_FLAG_A, false, 1, b' ', pack_cw(b"a")))
+            } else if (w & M2) == pack_le(b"a>") {
+                Some((local_name!("a"), TAG_FLAG_A, false, 1, b'>', pack_cw(b"a")))
+            } else {
+                None
+            }
         }
         b'p' => {
             if (w & M2) == pack_le(b"p>") {
@@ -254,7 +262,7 @@ pub(super) fn parse_one_attr<const NO_SPECIAL: bool>(
                 if w == pack_le(b"checked>")
                     || (w == pack_le(b"checked ")
                         && i + 8 < len
-                        && bytes[i + 8].is_ascii_alphabetic())
+                        && (bytes[i + 8] == b'>' || bytes[i + 8].is_ascii_alphabetic()))
                 {
                     return Some(AttrStep::Attr(
                         Attribute {
@@ -288,11 +296,49 @@ pub(super) fn parse_one_attr<const NO_SPECIAL: bool>(
                     next_i,
                 ));
             }
-            b'd' if w == pack_le(b"data-id=") && i + 8 < len && bytes[i + 8] == b'"' => {
-                let (v, next_i) = parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 9, b'"')?;
+            b'd' => {
+                if w == pack_le(b"data-id=") && i + 8 < len && bytes[i + 8] == b'"' {
+                    let (v, next_i) =
+                        parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 9, b'"')?;
+                    return Some(AttrStep::Attr(
+                        Attribute {
+                            name: QualName::new(None, ns!(), atom_data_id.clone()),
+                            value: v,
+                        },
+                        next_i,
+                    ));
+                }
+                if w == pack_le(b"data-pri")
+                    && i + 15 <= len
+                    && read_u64_le_at(bytes, i + 7) == pack_le(b"iority=\"")
+                {
+                    let (v, next_i) =
+                        parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 15, b'"')?;
+                    return Some(AttrStep::Attr(
+                        Attribute {
+                            name: QualName::new(None, ns!(), atom_data_priority.clone()),
+                            value: v,
+                        },
+                        next_i,
+                    ));
+                }
+            }
+            b'n' if (w & M6) == pack_le(b"name=\"") => {
+                let (v, next_i) = parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 6, b'"')?;
+                stats.has_named_attr = true;
                 return Some(AttrStep::Attr(
                     Attribute {
-                        name: QualName::new(None, ns!(), atom_data_id.clone()),
+                        name: QualName::new(None, ns!(), local_name!("name")),
+                        value: v,
+                    },
+                    next_i,
+                ));
+            }
+            b'f' if (w & 0x0000_00FF_FFFF_FFFF) == pack_le(b"for=\"") => {
+                let (v, next_i) = parse_quoted_attr_val::<NO_SPECIAL>(html, bytes, i + 5, b'"')?;
+                return Some(AttrStep::Attr(
+                    Attribute {
+                        name: QualName::new(None, ns!(), local_name!("for")),
                         value: v,
                     },
                     next_i,

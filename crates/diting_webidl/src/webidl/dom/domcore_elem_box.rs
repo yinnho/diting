@@ -484,11 +484,12 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     }
     let this = args.this();
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    let Some(nid_opt) = gbcr_fast::check_elem_brand_nid_fast(scope, this, mode <= 4) else {
+    let Some((nid_opt, tag_id)) = gbcr_fast::check_elem_brand_nid_fast(scope, this, mode <= 4)
+    else {
         return;
     };
     if let Some(nid) = nid_opt
-        && gbcr_fast::try_fast_geom_get(scope, nid, mode, &mut rv)
+        && gbcr_fast::try_fast_geom_get(scope, nid, tag_id, mode, &mut rv)
     {
         return;
     }
@@ -678,7 +679,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         return;
     }
     let this = args.this();
-    let Some(nid_opt) = gbcr_fast::check_elem_brand_nid_fast(scope, this, false) else {
+    let Some((nid_opt, tag_id)) = gbcr_fast::check_elem_brand_nid_fast(scope, this, false) else {
         return;
     };
     let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
@@ -688,7 +689,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     // resolves iframe viewport + layout rect in ONE `with_layout_host_ref` borrow
     // (zero `Rc` clone) and runs the transition snapshot probe AFTER layout is warm.
     if let Some(nid) = nid_opt {
-        let tag_cls = gbcr_fast::classify_box_tag(scope, nid);
+        let tag_cls = gbcr_fast::classify_box_tag_fast(scope, nid, tag_id);
         match gbcr_fast::query_fast_gbcr(scope, nid, tag_cls) {
             gbcr_fast::FastGbcr::Rect((x, y, w, h), ivp) => {
                 gbcr_fast::maybe_snapshot_gbcr_transition(
@@ -799,7 +800,8 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
             gbcr_fast::maybe_snapshot_gbcr_transition(scope, global, this, Some(nid), None, false);
             if w == 0.0
                 && h == 0.0
-                && gbcr_fast::classify_box_tag(scope, nid) == gbcr_fast::BoxTagClass::Option
+                && gbcr_fast::classify_box_tag_fast(scope, nid, tag_id)
+                    == gbcr_fast::BoxTagClass::Option
                 && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this)
             {
                 rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
@@ -808,7 +810,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
             rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
             return;
         }
-        if gbcr_fast::classify_box_tag(scope, nid) == gbcr_fast::BoxTagClass::Option
+        if gbcr_fast::classify_box_tag_fast(scope, nid, tag_id) == gbcr_fast::BoxTagClass::Option
             && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this)
         {
             rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));

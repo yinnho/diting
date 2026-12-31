@@ -939,26 +939,45 @@ pub(crate) fn purge_taffy_subtree_side_maps(
     root_tnid: diting_taffy::tree::NodeId,
 ) {
     let old_nodes = super::collect_taffy_subtree(&solved.taffy_tree, root_tnid);
-    let old_text_src = Rc::make_mut(&mut solved.text_src);
+    let mut old_text_src =
+        (!solved.text_src.is_empty()).then(|| Rc::make_mut(&mut solved.text_src));
     let mut old_float_lines =
         (!solved.float_lines.is_empty()).then(|| Rc::make_mut(&mut solved.float_lines));
+    let has_flattened = !solved.flattened.is_empty();
+    let has_static_pos = !solved.static_pos.is_empty();
+    let has_collapsed = !solved.collapsed_edges.is_empty();
+    let has_images = !solved.images.is_empty();
+    let has_baseline_shifts = !solved.baseline_shifts.is_empty();
+    let has_run_wrappers = !solved.run_wrappers.is_empty();
     for old_t in old_nodes {
         if let Some(old_dom) = solved.node_map.remove(&old_t) {
             if dom_to_taffy.get(&old_dom) == Some(&old_t) {
                 dom_to_taffy.remove(&old_dom);
             }
             stale_cands.push(old_dom);
-            if let Some(old_kids) = solved.flattened.remove(&old_dom) {
+            if has_flattened && let Some(old_kids) = solved.flattened.remove(&old_dom) {
                 collect_cache.unregister_flattened(old_dom, &old_kids);
             }
-            solved.static_pos.remove(&old_dom);
-            solved.collapsed_edges.remove(&old_dom);
-            solved.images.remove(&old_dom);
+            if has_static_pos {
+                solved.static_pos.remove(&old_dom);
+            }
+            if has_collapsed {
+                solved.collapsed_edges.remove(&old_dom);
+            }
+            if has_images {
+                solved.images.remove(&old_dom);
+            }
         }
-        solved.baseline_shifts.remove(&old_t);
-        solved.run_wrappers.remove(&old_t);
+        if has_baseline_shifts {
+            solved.baseline_shifts.remove(&old_t);
+        }
+        if has_run_wrappers {
+            solved.run_wrappers.remove(&old_t);
+        }
         collect_cache.remove(old_t);
-        old_text_src.remove(&old_t);
+        if let Some(ref mut ts) = old_text_src {
+            ts.remove(&old_t);
+        }
         if let Some(ref mut fl) = old_float_lines {
             fl.remove(&old_t);
         }

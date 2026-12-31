@@ -42,9 +42,7 @@ use crate::incremental_solve_helpers::{
     taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_collect::{SubtreeCollectCache, layout_collect_geometry_incremental_shared};
-use crate::layout_solve::{
-    ImageDecodeMode, SolvedGeometry, compute_baseline_shifts, layout_solve_rooted_core,
-};
+use crate::layout_solve::{ImageDecodeMode, SolvedGeometry, compute_baseline_shifts};
 use crate::style_tree::{SharedStyleMap, StyleTree};
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
@@ -1073,13 +1071,22 @@ impl PersistentLayoutSession {
                     ) {
                         return None;
                     }
+                    let (hf, hs, hc) = (
+                        !solved_mut.flattened.is_empty(),
+                        !solved_mut.static_pos.is_empty(),
+                        !solved_mut.collapsed_edges.is_empty(),
+                    );
                     for dom_k in subtree_doms {
                         stale_cands.push(dom_k);
-                        if let Some(old_kids) = solved_mut.flattened.remove(&dom_k) {
-                            self.collect_cache.unregister_flattened(dom_k, &old_kids);
+                        if hf && let Some(k) = solved_mut.flattened.remove(&dom_k) {
+                            self.collect_cache.unregister_flattened(dom_k, &k);
                         }
-                        solved_mut.static_pos.remove(&dom_k);
-                        solved_mut.collapsed_edges.remove(&dom_k);
+                        if hs {
+                            solved_mut.static_pos.remove(&dom_k);
+                        }
+                        if hc {
+                            solved_mut.collapsed_edges.remove(&dom_k);
+                        }
                     }
                     solved_mut.has_any_table |= sub_table_meta.has_any_table;
                     solved_mut
@@ -1195,13 +1202,22 @@ impl PersistentLayoutSession {
                         &mut stale_cands,
                         old_tnid,
                     );
+                    let (hf, hs, hc) = (
+                        !solved_mut.flattened.is_empty(),
+                        !solved_mut.static_pos.is_empty(),
+                        !solved_mut.collapsed_edges.is_empty(),
+                    );
                     for dom_k in subtree_doms {
                         stale_cands.push(dom_k);
-                        if let Some(old_kids) = solved_mut.flattened.remove(&dom_k) {
-                            self.collect_cache.unregister_flattened(dom_k, &old_kids);
+                        if hf && let Some(k) = solved_mut.flattened.remove(&dom_k) {
+                            self.collect_cache.unregister_flattened(dom_k, &k);
                         }
-                        solved_mut.static_pos.remove(&dom_k);
-                        solved_mut.collapsed_edges.remove(&dom_k);
+                        if hs {
+                            solved_mut.static_pos.remove(&dom_k);
+                        }
+                        if hc {
+                            solved_mut.collapsed_edges.remove(&dom_k);
+                        }
                     }
                     solved_mut.has_any_table |= sub_table_meta.has_any_table;
                     solved_mut
@@ -1432,61 +1448,13 @@ impl PersistentLayoutSession {
         }
         Some(!ran_local_harvest)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_cold_solve_keep_caches(
-        &mut self,
-        tree: &DomTree,
-        fonts: &FontBook,
-        viewport: (f32, f32),
-        image_cache: &PersistentImageCache,
-        decode_mode: ImageDecodeMode,
-        network_bytes: Option<&HashMap<String, Arc<Vec<u8>>>>,
-        base_url: Option<&str>,
-        root_id: Option<NodeId>,
-    ) {
-        // Drop previous `SolvedGeometry` BEFORE `layout_solve_rooted_core` so
-        // its warm `FlowTree` chunks & cache buffer recycle straight into the
-        // new pass without triggering `madvise` or doubling peak RSS.
-        drop(self.solved.take());
-        let (solved, vp, dom_of) = layout_solve_rooted_core(
-            tree,
-            self.style_tree.styles(),
-            fonts,
-            viewport.0,
-            viewport.1,
-            network_bytes,
-            base_url,
-            root_id,
-            Some(image_cache),
-            decode_mode,
-            true,
-        );
-        self.dom_to_taffy = dom_of;
-        self.collect_cache.clear();
-        self.last_can_incremental_solve = solved.icb_node.is_some() && !solved.floats_continued;
-        self.last_vp_scrollbar = vp;
-        self.solved = Some(solved);
-        let paint_dirty_set: FxHashSet<NodeId> = self.pending_dirty_paint.iter().copied().collect();
-        let removed = self.pending_removed.clone();
-        self.collect_into_output(
-            tree,
-            fonts,
-            viewport.0,
-            None,
-            &paint_dirty_set,
-            &removed,
-            &[],
-            None,
-            false,
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diting_fonts::font_book;
+    use crate::layout_solve::layout_solve_rooted_core;
     use crate::{
         compute_styles_timed, compute_styles_timed_within, layout_collect_geometry, layout_solve,
         layout_solve_rooted,

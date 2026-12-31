@@ -1289,7 +1289,7 @@ pub(crate) fn node_value_set_impl(
 ) {
     let t = host_or_prop_node_type(scope, this);
     if matches!(t, 3 | 4 | 7 | 8) {
-        let global = scope.get_current_context().global(scope);
+        let global = resolve_top_global(scope);
         let sv = if val.is_null_or_undefined() {
             v8::String::empty(scope)
         } else {

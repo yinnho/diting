@@ -21,6 +21,29 @@ pub(super) fn normalize_cache_input_node<C>(n: &Node<C>, input: &LayoutInput) ->
         norm.available_space.height = AvailableSpace::MaxContent;
     }
 
+    // Drop `parent_size.width` whenever `style`'s horizontal/box-model sizing
+    // cannot depend on it (all 4 Taffy algorithms only read `parent_size.width`
+    // for `size.width`, `min_size.width`, `max_size.width`, `padding`, `border`,
+    // and block vertical `margin`).
+    if norm.parent_size.width.is_some() {
+        let width_tags = style.size.width.into_raw().tag()
+            | style.min_size.width.into_raw().tag()
+            | style.max_size.width.into_raw().tag()
+            | style.padding.left.into_raw().tag()
+            | style.padding.right.into_raw().tag()
+            | style.padding.top.into_raw().tag()
+            | style.padding.bottom.into_raw().tag()
+            | style.border.left.into_raw().tag()
+            | style.border.right.into_raw().tag()
+            | style.border.top.into_raw().tag()
+            | style.border.bottom.into_raw().tag()
+            | style.margin.top.into_raw().tag()
+            | style.margin.bottom.into_raw().tag();
+        if (width_tags & diting_taffy::style::CompactLength::PERCENTAGE_BIT) == 0 {
+            norm.parent_size.width = None;
+        }
+    }
+
     // Drop `parent_size.height` whenever `style`'s vertical sizing cannot
     // depend on it (all 4 Taffy algorithms only read `parent_size.height`
     // for `size.height`, `min_size.height`, and `max_size.height`).
@@ -66,6 +89,375 @@ impl<C, M> View<'_, C, M> {
         } else {
             self.tree.caches[idx as usize].store_ref(norm, out);
         }
+    }
+
+    /// Zero-allocation bit-exact fast path for pure-[`Word`] row flex containers
+    /// (inline text runs with `Display::Block + FlexWrap::Wrap` or
+    /// `Display::Flex + FlexWrap::{Wrap, NoWrap}`). Bypasses `FlexItem` heap
+    /// allocation and generic 16-step flexbox layout while matching
+    /// `compute_flexbox_layout` bit-for-bit on `LayoutOutput` and every word's
+    /// unrounded `Layout`. Returns `None` to fall back on any non-trivial style
+    /// or shrinking/overflow case.
+    pub(super) fn try_compute_word_row(
+        &mut self,
+        id: NodeId,
+        inputs: LayoutInput,
+    ) -> Option<LayoutOutput> {
+        use diting_taffy::RequestedAxis;
+        use diting_taffy::style::{
+            AlignContentKeyword, AlignItemsKeyword, AlignmentSafety, FlexDirection,
+        };
+        use diting_taffy::tree::{
+            Baselines, OofCandidates, OofPositioningArea, ScrollableOverflow,
+        };
+
+        let (is_wrap, justify_kw, align_content_stretch, child_count) = {
+            let n = self.n(id);
+            // O(1) fast reject for regular element flex containers: almost all
+            // non-text flex boxes fail on the first child's `WORD` bit.
+            if n.children.is_empty()
+                || word_index(n.children[0]).is_none()
+                || !n.children[1..].iter().all(|&c| word_index(c).is_some())
+            {
+                return None;
+            }
+            let s = &n.style;
+            if s.flex_direction != FlexDirection::Row
+                || !matches!(s.flex_wrap, FlexWrap::Wrap | FlexWrap::NoWrap)
+                || s.direction != Direction::Ltr
+                || s.aspect_ratio.is_some()
+                || s.contain != Contain::NONE
+                || s.overflow.x != Overflow::Visible
+                || s.overflow.y != Overflow::Visible
+                || !s.gap.width.into_raw().is_zero()
+                || !s.gap.height.into_raw().is_zero()
+                || !s.padding.left.into_raw().is_zero()
+                || !s.padding.right.into_raw().is_zero()
+                || !s.padding.top.into_raw().is_zero()
+                || !s.padding.bottom.into_raw().is_zero()
+                || !s.border.left.into_raw().is_zero()
+                || !s.border.right.into_raw().is_zero()
+                || !s.border.top.into_raw().is_zero()
+                || !s.border.bottom.into_raw().is_zero()
+                || !s.size.width.is_auto()
+                || !s.size.height.is_auto()
+                || !s.min_size.width.is_auto()
+                || !s.min_size.height.is_auto()
+                || !s.max_size.width.is_auto()
+                || !s.max_size.height.is_auto()
+                || !matches!(
+                    s.align_items.keyword,
+                    AlignItemsKeyword::Normal
+                        | AlignItemsKeyword::Stretch
+                        | AlignItemsKeyword::FlexStart
+                        | AlignItemsKeyword::Start
+                )
+                || !matches!(
+                    s.align_content.keyword,
+                    AlignContentKeyword::Normal
+                        | AlignContentKeyword::Stretch
+                        | AlignContentKeyword::FlexStart
+                        | AlignContentKeyword::Start
+                )
+                || !matches!(
+                    s.justify_content.keyword,
+                    AlignContentKeyword::Normal
+                        | AlignContentKeyword::FlexStart
+                        | AlignContentKeyword::Start
+                        | AlignContentKeyword::FlexEnd
+                        | AlignContentKeyword::End
+                        | AlignContentKeyword::Center
+                )
+                || (matches!(s.justify_content.safety, AlignmentSafety::Safe)
+                    && !matches!(
+                        s.justify_content.keyword,
+                        AlignContentKeyword::Normal
+                            | AlignContentKeyword::FlexStart
+                            | AlignContentKeyword::Start
+                    ))
+            {
+                return None;
+            }
+            (
+                s.flex_wrap == FlexWrap::Wrap,
+                s.justify_content.keyword,
+                matches!(
+                    s.align_content.keyword,
+                    AlignContentKeyword::Normal | AlignContentKeyword::Stretch
+                ),
+                n.children.len(),
+            )
+        };
+
+        let known = inputs.known_dimensions;
+        // When the parent passed an indefinite `known.width`, `flexbox` disables wrapping.
+        let known_width_definite =
+            inputs.known_dimensions_are_definite.width || known.width.is_none();
+        let effective_wrap = is_wrap && known_width_definite;
+
+        if inputs.run_mode == RunMode::ComputeSize {
+            if let Size {
+                width: Some(width),
+                height: Some(height),
+            } = known
+            {
+                return Some(LayoutOutput::from_outer_size(Size { width, height }));
+            }
+            if inputs.axis == RequestedAxis::Horizontal
+                && let Some(width) = known.width
+            {
+                return Some(LayoutOutput::from_outer_size(Size { width, height: 0.0 }));
+            }
+        }
+
+        let avail_w = match known.width {
+            Some(w) => AvailableSpace::Definite(w.max(0.0)),
+            None => match inputs.available_space.width {
+                AvailableSpace::Definite(w) => AvailableSpace::Definite(w.max(0.0)),
+                other => other,
+            },
+        };
+
+        // Pass 1: compute line breaks and outer dimensions with zero heap allocation.
+        // Stack buffer stores `(end_child_idx, line_width, line_height)` for up to 32 lines.
+        let mut lines: [(usize, f32, f32); 32] = [(0, 0.0, 0.0); 32];
+        let mut line_count = 0usize;
+        let mut longest_line = 0.0f32;
+        let mut total_line_h = 0.0f32;
+        let mut any_unpinned_overflow = false;
+        let mut first_word_h = 0.0f32;
+
+        {
+            let parent_slot = usize::from(id);
+            let children = &self
+                .tree
+                .nodes
+                .get(parent_slot)
+                .and_then(|n| n.as_ref())
+                .expect("live")
+                .children;
+            let words = &self.tree.words;
+
+            if !effective_wrap || avail_w == AvailableSpace::MaxContent {
+                let mut sum_w = 0.0f32;
+                let mut max_h = 0.0f32;
+                let mut any_unpinned = false;
+                for (i, &cid) in children.iter().enumerate() {
+                    let w = words
+                        .get(word_index(cid).expect("checked word"))
+                        .and_then(|x| x.as_ref())
+                        .expect("live word");
+                    let ww = w.size.width.max(0.0);
+                    let wh = w.size.height.max(0.0);
+                    if i == 0 {
+                        first_word_h = wh;
+                    }
+                    sum_w += ww;
+                    max_h = max_h.max(wh);
+                    if !w.pinned {
+                        any_unpinned = true;
+                    }
+                }
+                let outer_w = known.width.unwrap_or(sum_w).max(0.0);
+                if sum_w > outer_w && any_unpinned {
+                    any_unpinned_overflow = true;
+                }
+                lines[0] = (child_count, sum_w, max_h);
+                line_count = 1;
+                longest_line = sum_w;
+                total_line_h = max_h;
+            } else if avail_w == AvailableSpace::MinContent {
+                if inputs.run_mode == RunMode::PerformLayout {
+                    return None;
+                }
+                let mut max_w = 0.0f32;
+                for &cid in children.iter() {
+                    let w = words
+                        .get(word_index(cid).expect("checked word"))
+                        .and_then(|x| x.as_ref())
+                        .expect("live word");
+                    max_w = max_w.max(w.size.width.max(0.0));
+                    total_line_h += w.size.height.max(0.0);
+                }
+                let outer_w = known.width.unwrap_or(max_w).max(0.0);
+                if inputs.axis == RequestedAxis::Horizontal {
+                    return Some(LayoutOutput::from_outer_size(Size {
+                        width: outer_w,
+                        height: 0.0,
+                    }));
+                }
+                let outer_h = known.height.unwrap_or(total_line_h).max(0.0);
+                return Some(LayoutOutput::from_outer_size(Size {
+                    width: outer_w,
+                    height: outer_h,
+                }));
+            } else if let AvailableSpace::Definite(limit) = avail_w {
+                let mut line_len = 0.0f32;
+                let mut line_h = 0.0f32;
+                let mut in_line = 0usize;
+                for (i, &cid) in children.iter().enumerate() {
+                    let w = words
+                        .get(word_index(cid).expect("checked word"))
+                        .and_then(|x| x.as_ref())
+                        .expect("live word");
+                    let ww = w.size.width.max(0.0);
+                    let wh = w.size.height.max(0.0);
+                    if i == 0 {
+                        first_word_h = wh;
+                    }
+                    let next_len = line_len + ww;
+                    if next_len > limit && in_line != 0 {
+                        if line_count < lines.len() {
+                            lines[line_count] = (i, line_len, line_h);
+                        }
+                        line_count += 1;
+                        longest_line = longest_line.max(line_len);
+                        total_line_h += line_h;
+                        line_len = ww;
+                        line_h = wh;
+                        in_line = 1;
+                        if ww > limit && !w.pinned {
+                            any_unpinned_overflow = true;
+                        }
+                    } else {
+                        line_len = next_len;
+                        line_h = line_h.max(wh);
+                        in_line += 1;
+                        if in_line == 1 && ww > limit && !w.pinned {
+                            any_unpinned_overflow = true;
+                        }
+                    }
+                }
+                if line_count < lines.len() {
+                    lines[line_count] = (child_count, line_len, line_h);
+                }
+                line_count += 1;
+                longest_line = longest_line.max(line_len);
+                total_line_h += line_h;
+            }
+        }
+
+        if any_unpinned_overflow {
+            return None;
+        }
+
+        let outer_w = known
+            .width
+            .unwrap_or_else(|| {
+                if effective_wrap
+                    && matches!(avail_w, AvailableSpace::Definite(_))
+                    && line_count > 1
+                {
+                    longest_line.max(avail_w.into_option().unwrap_or(0.0))
+                } else {
+                    longest_line
+                }
+            })
+            .max(0.0);
+
+        if inputs.run_mode == RunMode::ComputeSize {
+            if inputs.axis == RequestedAxis::Horizontal {
+                return Some(LayoutOutput::from_outer_size(Size {
+                    width: outer_w,
+                    height: 0.0,
+                }));
+            }
+            let outer_h = known.height.unwrap_or(total_line_h).max(0.0);
+            return Some(LayoutOutput::from_outer_size(Size {
+                width: outer_w,
+                height: outer_h,
+            }));
+        }
+
+        // PerformLayout: bail on >32 lines or multi-line stretched align-content
+        // so the generic flexbox solver handles those rare cases.
+        if line_count > lines.len() {
+            return None;
+        }
+        let outer_h = known.height.unwrap_or(total_line_h).max(0.0);
+        if align_content_stretch && line_count > 1 && outer_h > total_line_h {
+            return None;
+        }
+
+        // Pass 2: commit word layouts directly and compute scrollable overflow.
+        let mut overflow_rect = Rect::ZERO;
+        let mut cur_y = 0.0f32;
+        let mut start = 0usize;
+        let mut any_round_dirty = false;
+        let parent_slot = usize::from(id);
+        {
+            let FlowTree { nodes, words, .. } = self.tree;
+            let children = &nodes
+                .get(parent_slot)
+                .and_then(|n| n.as_ref())
+                .expect("live")
+                .children;
+            for &(end, line_w, line_h) in &lines[..line_count] {
+                let free_x = outer_w - line_w;
+                let mut cur_x = match justify_kw {
+                    AlignContentKeyword::Center => free_x / 2.0,
+                    AlignContentKeyword::End | AlignContentKeyword::FlexEnd => free_x,
+                    _ => 0.0,
+                };
+                for (order, &cid) in children[start..end].iter().enumerate() {
+                    let wi = word_index(cid).expect("checked word");
+                    let w = words
+                        .get_mut(wi)
+                        .and_then(|x| x.as_mut())
+                        .expect("live word");
+                    let ww = w.size.width.max(0.0);
+                    let wh = w.size.height.max(0.0);
+                    let layout = Layout {
+                        order: (start + order) as u32,
+                        size: Size {
+                            width: ww,
+                            height: wh,
+                        },
+                        scrollable_overflow_rect: ScrollableOverflow::ZERO,
+                        scrollbar_size: Size::ZERO,
+                        location: Point { x: cur_x, y: cur_y },
+                        padding: Rect::ZERO,
+                        border: Rect::ZERO,
+                        margin: Rect::ZERO,
+                    };
+                    if w.round_dirty || !layout_bits_eq(&w.unrounded, &layout) {
+                        w.unrounded = layout;
+                        w.round_dirty = true;
+                        any_round_dirty = true;
+                    }
+                    if ww > 0.0 && wh > 0.0 {
+                        overflow_rect = overflow_rect.union(Rect {
+                            left: cur_x,
+                            right: cur_x + ww,
+                            top: cur_y,
+                            bottom: cur_y + wh,
+                        });
+                    }
+                    cur_x += ww;
+                }
+                cur_y += line_h;
+                start = end;
+            }
+        }
+        if any_round_dirty {
+            self.tree.mark_round_dirty(id);
+        }
+
+        let container_size = Size {
+            width: outer_w,
+            height: outer_h,
+        };
+        let mut out = LayoutOutput::from_sizes_and_baselines(
+            container_size,
+            ScrollableOverflow::new(overflow_rect, Point { x: false, y: false }),
+            Baselines::from_first(Some(first_word_h)),
+        );
+        out.oof_candidates = OofCandidates::NONE;
+        out.oof_positioning_area = Some(OofPositioningArea {
+            size: container_size,
+            offset: Point::ZERO,
+        });
+        Some(out)
     }
 }
 
@@ -802,6 +1194,183 @@ mod pool_tests {
         let snap = tree.collect_node_snapshot(n0).unwrap();
         assert!(!snap.is_word);
         assert_eq!(snap.ctx, Some(&42));
+    }
+
+    #[test]
+    fn wave19d_try_compute_word_row_bit_exact_with_flexbox() {
+        use diting_taffy::RequestedAxis;
+        use diting_taffy::style::{AlignItems, JustifyContent};
+
+        let word_sets: &[&[(f32, f32, bool)]] = &[
+            &[(40.0, 16.0, false)],
+            &[
+                (42.5, 16.0, false),
+                (5.0, 16.0, false),
+                (63.25, 18.0, false),
+                (5.0, 16.0, false),
+                (78.75, 16.0, false),
+                (5.0, 16.0, false),
+                (31.0, 14.0, false),
+            ],
+            &[
+                (120.0, 20.0, true),
+                (85.5, 20.0, true),
+                (0.0, 0.0, false),
+                (45.25, 24.0, false),
+            ],
+        ];
+        for words in word_sets {
+            for &wrap in &[FlexWrap::Wrap, FlexWrap::NoWrap] {
+                for &justify in &[
+                    JustifyContent::NORMAL,
+                    JustifyContent::FLEX_START,
+                    JustifyContent::CENTER,
+                    JustifyContent::FLEX_END,
+                ] {
+                    for &rm in &[RunMode::ComputeSize, RunMode::PerformLayout] {
+                        for &axis in &[
+                            RequestedAxis::Both,
+                            RequestedAxis::Horizontal,
+                            RequestedAxis::Vertical,
+                        ] {
+                            for &kd in &[
+                                Size {
+                                    width: None,
+                                    height: None,
+                                },
+                                Size {
+                                    width: Some(150.0),
+                                    height: None,
+                                },
+                                Size {
+                                    width: Some(150.0),
+                                    height: Some(80.0),
+                                },
+                                Size {
+                                    width: Some(90.0),
+                                    height: None,
+                                },
+                            ] {
+                                for &avail_w in &[
+                                    AvailableSpace::MinContent,
+                                    AvailableSpace::MaxContent,
+                                    AvailableSpace::Definite(120.0),
+                                    AvailableSpace::Definite(300.0),
+                                ] {
+                                    let st = Style {
+                                        display: Display::Block,
+                                        flex_wrap: wrap,
+                                        align_items: AlignItems::FLEX_START,
+                                        justify_content: justify,
+                                        ..Style::default()
+                                    };
+                                    let mut t_fast: FlowTree<u32> = FlowTree::new();
+                                    let mut t_ref: FlowTree<u32> = FlowTree::new();
+                                    let mut w_fast = Vec::new();
+                                    let mut w_ref = Vec::new();
+                                    for (i, &(ww, wh, pin)) in words.iter().enumerate() {
+                                        let wf = t_fast.new_word(ww, wh, i as u32);
+                                        let wr = t_ref.new_word(ww, wh, i as u32);
+                                        if pin {
+                                            t_fast.pin_shrink(wf);
+                                            t_ref.pin_shrink(wr);
+                                        }
+                                        w_fast.push(wf);
+                                        w_ref.push(wr);
+                                    }
+                                    let r_fast =
+                                        t_fast.new_with_children(st.clone(), &w_fast).unwrap();
+                                    let r_ref = t_ref.new_with_children(st, &w_ref).unwrap();
+                                    let inp = LayoutInput {
+                                        run_mode: rm,
+                                        sizing_mode: SizingMode::InherentSize,
+                                        axis,
+                                        known_dimensions: kd,
+                                        known_dimensions_are_definite: Size {
+                                            width: true,
+                                            height: true,
+                                        },
+                                        parent_size: Size {
+                                            width: Some(400.0),
+                                            height: None,
+                                        },
+                                        available_space: Size {
+                                            width: avail_w,
+                                            height: AvailableSpace::MaxContent,
+                                        },
+                                        vertical_margins_are_collapsible: Line::FALSE,
+                                    };
+                                    fn dummy_measure(
+                                        _: LayoutInput,
+                                        _: NodeId,
+                                        _: Option<&mut u32>,
+                                        _: &Style,
+                                        _: Option<&mut BlockContext<'_>>,
+                                    ) -> LayoutOutput {
+                                        LayoutOutput::HIDDEN
+                                    }
+                                    let mut vf = View {
+                                        tree: &mut t_fast,
+                                        measure: dummy_measure,
+                                    };
+                                    let mut vr = View {
+                                        tree: &mut t_ref,
+                                        measure: dummy_measure,
+                                    };
+                                    let expected = compute_flexbox_layout(&mut vr, r_ref, inp);
+                                    let actual =
+                                        vf.try_compute_word_row(r_fast, inp).unwrap_or_else(|| {
+                                            compute_flexbox_layout(&mut vf, r_fast, inp)
+                                        });
+                                    assert_eq!(
+                                        actual.size.width.to_bits(),
+                                        expected.size.width.to_bits(),
+                                        "width mismatch wrap={wrap:?} justify={justify:?} rm={rm:?} axis={axis:?} kd={kd:?} avail_w={avail_w:?}"
+                                    );
+                                    assert_eq!(
+                                        actual.size.height.to_bits(),
+                                        expected.size.height.to_bits(),
+                                        "height mismatch wrap={wrap:?} justify={justify:?} rm={rm:?} axis={axis:?} kd={kd:?} avail_w={avail_w:?}"
+                                    );
+                                    if rm == RunMode::PerformLayout {
+                                        assert_eq!(
+                                            actual.scrollable_overflow_rect,
+                                            expected.scrollable_overflow_rect,
+                                            "overflow mismatch wrap={wrap:?} justify={justify:?} kd={kd:?} avail_w={avail_w:?}"
+                                        );
+                                        assert_eq!(
+                                            actual.baselines.first.map(f32::to_bits),
+                                            expected.baselines.first.map(f32::to_bits),
+                                            "baseline mismatch"
+                                        );
+                                        for (&wf, &wr) in w_fast.iter().zip(w_ref.iter()) {
+                                            let lf = t_fast
+                                                .words
+                                                .get(word_index(wf).unwrap())
+                                                .unwrap()
+                                                .as_ref()
+                                                .unwrap()
+                                                .unrounded;
+                                            let lr = t_ref
+                                                .words
+                                                .get(word_index(wr).unwrap())
+                                                .unwrap()
+                                                .as_ref()
+                                                .unwrap()
+                                                .unrounded;
+                                            assert!(
+                                                layout_bits_eq(&lf, &lr),
+                                                "word layout mismatch: fast={lf:?} ref={lr:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

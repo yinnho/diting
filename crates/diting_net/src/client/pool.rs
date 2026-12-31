@@ -315,7 +315,7 @@ fn build_client_inner(
                 .build(),
         )
         .pool_idle_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(16)
         .pool_max_size(128)
         .tcp_keepalive(Duration::from_secs(30));
 

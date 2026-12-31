@@ -248,8 +248,9 @@ pub(in crate::selector) struct RuleBuckets {
     by_id_first_mask: [u64; 2],
     by_attr_has_class: bool,
     by_attr_has_id: bool,
-    /// Interned `LocalName` lookup mirror of `by_tag` (zero string hashing via
-    /// `PrecomputedHash` on lowercase HTML/SVG tags).
+    /// Interned `LocalName` lookup mirrors of `by_attr` / `by_tag` (zero string
+    /// hashing via `PrecomputedHash` on lowercase HTML/SVG names).
+    by_attr_local: FxHashMap<LocalName, Box<[u32]>>,
     by_tag_local: FxHashMap<LocalName, Box<[u32]>>,
     /// Inline fast-path tables when `by_attr` / `by_tag` / `by_class` have `1..=4`
     /// keys (common in `SubBuckets` & Complex-DOM), avoiding `FxHashMap` probes.
@@ -338,9 +339,18 @@ impl RuleBuckets {
         self.unkeyed_gated.shrink_to_fit();
 
         let mut attr_mask = 0u64;
-        for k in self.by_attr.keys() {
+        let mut attr_local = if self.by_attr.len() > 4 {
+            FxHashMap::with_capacity_and_hasher(self.by_attr.len(), Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        for (k, v) in &self.by_attr {
             attr_mask |= 1u64 << k.len().min(63);
+            if self.by_attr.len() > 4 {
+                attr_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
+            }
         }
+        attr_local.shrink_to_fit();
         self.by_attr_len_mask = attr_mask;
         self.by_attr_has_class = self.by_attr.contains_key("class");
         self.by_attr_has_id = self.by_attr.contains_key("id");
@@ -353,6 +363,7 @@ impl RuleBuckets {
         } else {
             Box::default()
         };
+        self.by_attr_local = attr_local;
 
         let mut tag_mask = 0u64;
         let mut tag_local =
@@ -502,31 +513,32 @@ impl RuleBuckets {
         if is_root && !self.root_only.is_empty() {
             push_slice(&self.root_only, candidates, &mut need_sort);
         }
-        let local = local_name.as_str();
-        if !self.by_tag.is_empty()
-            && (self.by_tag_len_mask == 0
-                || (self.by_tag_len_mask & (1u64 << local.len().min(63))) != 0)
-        {
-            if !self.by_tag_small.is_empty() {
-                for (k, rules) in self.by_tag_small.iter() {
-                    if *local_name == *k
-                        || (local.len() == k.len() && local.eq_ignore_ascii_case(k.as_str()))
-                    {
-                        push_slice(rules, candidates, &mut need_sort);
-                        break;
-                    }
-                }
-            } else if let Some(rules) = self.by_tag_local.get(local_name) {
-                push_slice(rules, candidates, &mut need_sort);
-            } else if self.by_tag_local.is_empty()
-                || local.as_bytes().iter().any(u8::is_ascii_uppercase)
+        if !self.by_tag.is_empty() {
+            let local = local_name.as_str();
+            if self.by_tag_len_mask == 0
+                || (self.by_tag_len_mask & (1u64 << local.len().min(63))) != 0
             {
-                let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
-                    if let Some(rules) = bucket.get(key) {
-                        push_slice(rules, candidates, &mut need_sort);
+                if !self.by_tag_small.is_empty() {
+                    for (k, rules) in self.by_tag_small.iter() {
+                        if *local_name == *k
+                            || (local.len() == k.len() && local.eq_ignore_ascii_case(k.as_str()))
+                        {
+                            push_slice(rules, candidates, &mut need_sort);
+                            break;
+                        }
                     }
-                };
-                probe_ascii_lower(&self.by_tag, local, &mut probe);
+                } else if let Some(rules) = self.by_tag_local.get(local_name) {
+                    push_slice(rules, candidates, &mut need_sort);
+                } else if self.by_tag_local.is_empty()
+                    || local.as_bytes().iter().any(u8::is_ascii_uppercase)
+                {
+                    let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
+                        if let Some(rules) = bucket.get(key) {
+                            push_slice(rules, candidates, &mut need_sort);
+                        }
+                    };
+                    probe_ascii_lower(&self.by_tag, local, &mut probe);
+                }
             }
         }
         let check_attr = !self.by_attr.is_empty();
@@ -538,22 +550,21 @@ impl RuleBuckets {
         {
             let attr_len_mask = self.by_attr_len_mask;
             for attr in attrs {
-                let no_prefix = attr.name.prefix.as_deref().is_none_or(str::is_empty);
-                let is_class =
-                    class_val.is_none() && no_prefix && attr.name.local == local_name!("class");
+                let al = &attr.name.local;
+                let is_class = class_val.is_none()
+                    && *al == local_name!("class")
+                    && attr.name.prefix.as_deref().is_none_or(str::is_empty);
                 let is_id = !is_class
                     && id_val.is_none()
-                    && no_prefix
-                    && attr.name.local == local_name!("id");
+                    && *al == local_name!("id")
+                    && attr.name.prefix.as_deref().is_none_or(str::is_empty);
                 if check_attr {
                     let skip_class_id = (is_class && !self.by_attr_has_class && attr_len_mask != 0)
                         || (is_id && !self.by_attr_has_id && attr_len_mask != 0);
                     if !skip_class_id
-                        && (attr_len_mask == 0
-                            || (attr_len_mask & (1u64 << attr.name.local.len().min(63))) != 0)
+                        && (attr_len_mask == 0 || (attr_len_mask & (1u64 << al.len().min(63))) != 0)
                     {
                         if !self.by_attr_small.is_empty() {
-                            let al = &attr.name.local;
                             let astr = al.as_str();
                             for (k, rules) in self.by_attr_small.iter() {
                                 if *al == *k
@@ -564,13 +575,17 @@ impl RuleBuckets {
                                     break;
                                 }
                             }
-                        } else {
+                        } else if let Some(rules) = self.by_attr_local.get(al) {
+                            push_slice(rules, candidates, &mut need_sort);
+                        } else if self.by_attr_local.is_empty()
+                            || al.as_str().as_bytes().iter().any(u8::is_ascii_uppercase)
+                        {
                             let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
                                 if let Some(rules) = bucket.get(key) {
                                     push_slice(rules, candidates, &mut need_sort);
                                 }
                             };
-                            probe_ascii_lower(&self.by_attr, attr.name.local.as_str(), &mut probe);
+                            probe_ascii_lower(&self.by_attr, al.as_str(), &mut probe);
                         }
                     }
                 }

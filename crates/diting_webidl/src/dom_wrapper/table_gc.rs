@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use v8::Local;
 
-use super::table::gc_epochs::{PooledNodeIds, arm_weak_finalizer};
+use super::table::gc_epochs::{PooledNodeIds, WatchRequeueGuards, arm_weak_finalizer};
 use super::table::iframe_fast::with_fast_realm_mut;
 use super::table::{
     DENSE_SLOT_CAP, DomWrapperTable, PENDING_GC_AUTO_BATCH, PendingGcQueue, WrapperSlot,
@@ -180,7 +180,7 @@ impl DomWrapperTable {
     /// True if `nid` currently maps to a live wrapper. Cleans up dead weak
     /// slots in place; upgrades surviving unarmed `Weak` to `WeakArmed` ONLY
     /// when `arm_survivors` is true (a GC cycle actually fired since last drain).
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub(super) fn is_live_or_arm(&mut self, nid: i32, arm_survivors: bool) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
             return self.has_live_bit(idx) && self.check_dense_slot(idx, nid, arm_survivors);
@@ -684,7 +684,7 @@ fn drain_pending_gc_for_state_with_extra(
             tbl.c2d_weaks.remove(&id);
         }
     }
-    let (arm_survivors, survivors_to_old_gen) = {
+    let plan = {
         let tbl = state.dom_wrappers.borrow();
         if tbl.gc_defer_depth.get() > 0 || !tbl.has_pending_gc() {
             return false;
@@ -703,31 +703,12 @@ fn drain_pending_gc_for_state_with_extra(
         if core.mo_has_pending_records() {
             let mut set = HashSet::new();
             if !core.mo_collect_pending_nids(&mut set) {
-                let tbl = state.dom_wrappers.borrow();
-                let pg = &tbl.pending_gc;
-                if let Ok(mut q) = pg.queue.try_borrow_mut() {
-                    q.extend(pending);
-                }
-                if !watches.is_empty()
-                    && let (Ok(mut wq), Ok(mut wnq)) = (
-                        pg.watch_queue.try_borrow_mut(),
-                        pg.watch_nids_queue.try_borrow_mut(),
-                    )
-                {
-                    let base = wnq.len() as u32;
-                    wnq.extend(watch_nids);
-                    wq.extend(watches.into_iter().map(|mut w| {
-                        w.start = w.start.saturating_add(base);
-                        pg.watch_bloom.note_old_gen(w.root);
-                        w
-                    }));
-                    pg.has_watches.set(true);
-                }
-                pg.flag.set(true);
-                if arm_survivors {
-                    pg.needs_arm.set(true);
-                    pg.auto_drain_ready.set(true);
-                }
+                state.dom_wrappers.borrow().pending_gc.restore_mo_aborted(
+                    pending,
+                    watches,
+                    watch_nids,
+                    plan.arm_old_survivors,
+                );
                 return false;
             }
             (!set.is_empty()).then_some(set)
@@ -771,116 +752,133 @@ fn drain_pending_gc_for_state_with_extra(
         let cur_wrap_epoch = tbl.detached_child_wrap_gen;
         let cur_attach_epoch = view.detached_orphan_attach_gen();
         let watch_fast_ok = mo_pinned.is_none() && !has_cr;
-        let effective_arm = arm_survivors || !tbl.pending_gc.is_epochs_hooked();
+        let pg = Rc::clone(&tbl.pending_gc);
+        let epochs_hooked = pg.is_epochs_hooked();
         let mut requeue_unarmed: Vec<i32> = Vec::new();
-        for w in watches {
-            if w.root < 0 || w.root == doc_nid || tbl.is_iframe_root(w.root) {
-                continue;
-            }
-            let root_id = diting_dom::NodeId::new(w.root as u32);
-            let start = w.start as usize;
-            let end = start.saturating_add(w.len as usize).min(watch_nids.len());
-            let Some(root_node) = view.get(root_id) else {
-                tbl.clear_dead_weak(w.root);
-                for &wnid in &watch_nids[start..end] {
-                    tbl.clear_dead_weak(wnid);
-                }
-                checked_roots.insert(w.root);
-                continue;
-            };
-            let is_frag_or_doc = matches!(
-                root_node.data,
-                diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
-            );
-            if root_node.parent.is_some()
-                || (is_frag_or_doc
-                    && ((has_shadow && view.shadow_host(root_id).is_some())
-                        || (has_tmpl && view.template_host(root_id).is_some())))
-            {
-                continue;
-            }
-            if !checked_roots.insert(w.root) {
-                continue;
-            }
-            let has_children = root_node.first_child.is_some();
-            if watch_fast_ok && w.wrap_epoch == cur_wrap_epoch && w.attach_epoch == cur_attach_epoch
-            {
-                // `watch_nids[start..end]` holds every wrapper that existed in
-                // `w.root`'s subtree at demote time, and neither wrap nor attach
-                // epochs moved since. On Minor Scavenge (`!effective_arm`), dead
-                // young-gen subtrees free immediately while surviving wrappers
-                // move to `old_gen_watches` without premature `WeakArmed` churn.
-                if tbl.is_live_or_arm(w.root, effective_arm) {
-                    if !effective_arm {
-                        tbl.pending_gc.requeue_surviving_watch(
-                            w.root,
-                            &watch_nids[start..end],
-                            w.wrap_epoch,
-                            w.attach_epoch,
-                            w.scav_age,
-                            survivors_to_old_gen,
-                        );
-                    }
+        let mut requeue_major1: Vec<i32> = Vec::new();
+        if !watches.is_empty() {
+            let mut watch_requeue = WatchRequeueGuards::new(&pg);
+            for w in watches {
+                if w.root < 0 || w.root == doc_nid || tbl.is_iframe_root(w.root) {
                     continue;
                 }
-                let mut any_live = false;
-                for &wnid in &watch_nids[start..end] {
-                    if wnid == w.root {
-                        continue;
+                let root_id = diting_dom::NodeId::new(w.root as u32);
+                let start = w.start as usize;
+                let end = start.saturating_add(w.len as usize).min(watch_nids.len());
+                let Some(root_node) = view.get(root_id) else {
+                    tbl.clear_dead_weak(w.root);
+                    for &wnid in &watch_nids[start..end] {
+                        tbl.clear_dead_weak(wnid);
                     }
-                    if tbl.is_live_or_arm(wnid, false)
-                        && dom_subtree_root_view(&view, wnid, has_shadow, has_tmpl) == w.root
-                    {
-                        if effective_arm {
-                            let _ = tbl.is_live_or_arm(wnid, true);
-                        } else {
-                            tbl.pending_gc.requeue_surviving_watch(
+                    checked_roots.insert(w.root);
+                    continue;
+                };
+                let is_frag_or_doc = matches!(
+                    root_node.data,
+                    diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
+                );
+                if root_node.parent.is_some()
+                    || (is_frag_or_doc
+                        && ((has_shadow && view.shadow_host(root_id).is_some())
+                            || (has_tmpl && view.template_host(root_id).is_some())))
+                {
+                    continue;
+                }
+                if !checked_roots.insert(w.root) {
+                    continue;
+                }
+                let has_children = root_node.first_child.is_some();
+                let next_major_age = w.major_age.saturating_add(plan.major_delta);
+                let arm_w = if !epochs_hooked {
+                    true
+                } else if plan.major_delta > 0 {
+                    next_major_age >= 2
+                } else {
+                    plan.arm_old_survivors
+                };
+                if watch_fast_ok
+                    && w.wrap_epoch == cur_wrap_epoch
+                    && w.attach_epoch == cur_attach_epoch
+                {
+                    if tbl.is_live_or_arm(w.root, arm_w) {
+                        if !arm_w {
+                            watch_requeue.push(
                                 w.root,
                                 &watch_nids[start..end],
                                 w.wrap_epoch,
                                 w.attach_epoch,
                                 w.scav_age,
-                                survivors_to_old_gen,
+                                next_major_age,
+                                plan.on_scavenge,
                             );
                         }
-                        any_live = true;
-                        break;
+                        continue;
+                    }
+                    let mut any_live = false;
+                    for (off, &wnid) in watch_nids[start..end].iter().enumerate() {
+                        if wnid == w.root {
+                            continue;
+                        }
+                        if tbl.is_live_or_arm(wnid, false)
+                            && dom_subtree_root_view(&view, wnid, has_shadow, has_tmpl) == w.root
+                        {
+                            if arm_w {
+                                let _ = tbl.is_live_or_arm(wnid, true);
+                            } else {
+                                watch_requeue.push(
+                                    w.root,
+                                    &watch_nids[start + off..end],
+                                    w.wrap_epoch,
+                                    w.attach_epoch,
+                                    w.scav_age,
+                                    next_major_age,
+                                    plan.on_scavenge,
+                                );
+                            }
+                            any_live = true;
+                            break;
+                        }
+                    }
+                    if !any_live {
+                        tbl.remove_doc_root_nid(w.root);
+                        if has_children && first_non_leaf_idx.is_none() {
+                            first_non_leaf_idx = Some(roots_to_free.len());
+                        }
+                        roots_to_free.push(root_id);
+                    }
+                    continue;
+                }
+                let before = roots_to_free.len();
+                let handled = check_subtree_and_queue_free(
+                    &mut tbl,
+                    &view,
+                    w.root,
+                    mo_pinned.as_ref(),
+                    has_shadow,
+                    has_tmpl,
+                    shadow_check,
+                    arm_w,
+                    has_cr,
+                    &mut cr_buf,
+                    roots_to_free,
+                    &mut deferred_mo,
+                );
+                if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
+                    first_non_leaf_idx = Some(before);
+                }
+                if !handled && !arm_w {
+                    if next_major_age >= 1 {
+                        requeue_major1.push(w.root);
+                    } else {
+                        requeue_unarmed.push(w.root);
                     }
                 }
-                if !any_live {
-                    tbl.remove_doc_root_nid(w.root);
-                    if has_children && first_non_leaf_idx.is_none() {
-                        first_non_leaf_idx = Some(roots_to_free.len());
-                    }
-                    roots_to_free.push(root_id);
-                }
-                continue;
             }
-            let before = roots_to_free.len();
-            let handled = check_subtree_and_queue_free(
-                &mut tbl,
-                &view,
-                w.root,
-                mo_pinned.as_ref(),
-                has_shadow,
-                has_tmpl,
-                shadow_check,
-                effective_arm,
-                has_cr,
-                &mut cr_buf,
-                roots_to_free,
-                &mut deferred_mo,
-            );
-            if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
-                first_non_leaf_idx = Some(before);
-            }
-            if !handled && !effective_arm {
-                requeue_unarmed.push(w.root);
-            }
+            watch_requeue.finish();
         }
         let mut last_parent: i32 = -1;
         let mut last_root: i32 = -1;
-        for nid in pending {
+        for (p_idx, nid) in pending.into_iter().enumerate() {
             if nid < 0
                 || tbl.is_strong_ref(nid)
                 || (!checked_roots.is_empty() && checked_roots.contains(&nid))
@@ -898,9 +896,20 @@ fn drain_pending_gc_for_state_with_extra(
                     continue;
                 }
             }
-            if tbl.is_live_or_arm(nid, effective_arm) {
-                if !effective_arm {
-                    requeue_unarmed.push(nid);
+            let arm_p = if !epochs_hooked || plan.major_delta >= 2 {
+                true
+            } else if plan.major_delta == 1 {
+                p_idx < plan.queue_arm_end
+            } else {
+                plan.arm_old_survivors && p_idx < plan.queue_arm_end
+            };
+            if tbl.is_live_or_arm(nid, arm_p) {
+                if !arm_p {
+                    if plan.major_delta > 0 {
+                        requeue_major1.push(nid);
+                    } else {
+                        requeue_unarmed.push(nid);
+                    }
                 }
                 continue;
             }
@@ -962,7 +971,7 @@ fn drain_pending_gc_for_state_with_extra(
                 has_shadow,
                 has_tmpl,
                 shadow_check,
-                effective_arm,
+                arm_p,
                 has_cr,
                 &mut cr_buf,
                 roots_to_free,
@@ -976,15 +985,21 @@ fn drain_pending_gc_for_state_with_extra(
             {
                 first_non_leaf_idx = Some(before);
             }
-            if !handled && !effective_arm {
-                requeue_unarmed.push(root);
+            if !handled && !arm_p {
+                if plan.major_delta > 0 {
+                    requeue_major1.push(root);
+                } else {
+                    requeue_unarmed.push(root);
+                }
             }
         }
         if !requeue_unarmed.is_empty() {
-            tbl.pending_gc
-                .requeue_surviving_roots(&requeue_unarmed, survivors_to_old_gen);
+            pg.requeue_surviving_roots(&requeue_unarmed, plan.on_scavenge);
         }
-        tbl.pending_gc.refresh_has_watches();
+        if !requeue_major1.is_empty() {
+            pg.requeue_major1_roots(&requeue_major1);
+        }
+        pg.refresh_has_watches();
         if has_cr && !cr_buf.is_empty() {
             tbl.creation_realms.purge_nids_slice(&cr_buf);
         }
@@ -1730,5 +1745,103 @@ mod wave7_gc_tests {
             "detached shadow root must not be orphaned after a !arm_survivors drain"
         );
         assert!(dom.get_node(host).is_none());
+    }
+
+    #[test]
+    fn wave19c_two_major_gc_grace_avoids_floating_garbage_weak_armed_and_reclaims_cleanly() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc = dom.document();
+        let body = mk_el(&dom, "body");
+        dom.append_child(doc, body);
+
+        let li_float = mk_el(&dom, "li");
+        let div_float = mk_el(&dom, "div");
+        dom.append_child(li_float, div_float);
+        dom.append_child(body, li_float);
+
+        let li_rooted = mk_el(&dom, "li");
+        let div_rooted = mk_el(&dom, "div");
+        dom.append_child(li_rooted, div_rooted);
+        dom.append_child(body, li_rooted);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        let mut keep_float: Option<v8::Global<v8::Object>> = None;
+        let mut keep_rooted: Option<v8::Global<v8::Object>> = None;
+
+        vm.with_scope(|scope| {
+            super::super::table::sync_isolate_fast_ptrs(scope);
+            {
+                v8::scope!(let inner, scope);
+                let wf = v8::Object::new(inner);
+                let wr = v8::Object::new(inner);
+                keep_float = Some(v8::Global::new(inner, wf));
+                keep_rooted = Some(v8::Global::new(inner, wr));
+                super::super::table::wrapper_insert_strong(inner, li_float.raw() as i32, wf);
+                super::super::table::wrapper_insert_strong(inner, li_rooted.raw() as i32, wr);
+                dom.detach(li_float);
+                dom.detach(li_rooted);
+                wrapper_demote_and_reclaim_subtrees(
+                    inner,
+                    &[li_float.raw() as i32, li_rooted.raw() as i32],
+                );
+            }
+            // Run a real V8 GC and simulate `major_delta == 1` (single incremental
+            // Mark-Sweep-Compact cycle, unlike `low_memory_notification` which loops
+            // multiple Major GCs internally) while both wrappers are still alive.
+            let prev_major =
+                with_wrappers_ref(scope, |t| t.borrow().pending_gc.last_major_gen.get()).unwrap();
+            scope.low_memory_notification();
+            let _ = with_wrappers_ref(scope, |t| {
+                if let Some(ep) = t.borrow().pending_gc.epochs.get() {
+                    ep.major_gen.set(prev_major.wrapping_add(1));
+                }
+            });
+            let _ = super::super::table::drain_pending_gc(scope);
+            let diag1 = with_wrappers_ref(scope, |t| t.borrow().diag_summary()).unwrap();
+            assert_eq!(
+                diag1.4, 0,
+                "1 Major GC must NOT prematurely arm floating-garbage watches into WeakArmed"
+            );
+            assert!(dom.get_node(li_float).is_some());
+            assert!(dom.get_node(li_rooted).is_some());
+        });
+
+        // Floating garbage drops before Major GC #2 -> must die cleanly with 0 WeakArmed!
+        drop(keep_float);
+        vm.with_scope(|scope| {
+            let prev_major =
+                with_wrappers_ref(scope, |t| t.borrow().pending_gc.last_major_gen.get()).unwrap();
+            scope.low_memory_notification();
+            let _ = with_wrappers_ref(scope, |t| {
+                if let Some(ep) = t.borrow().pending_gc.epochs.get() {
+                    ep.major_gen.set(prev_major.wrapping_add(1));
+                }
+            });
+            assert!(super::super::table::drain_pending_gc(scope));
+            assert!(
+                dom.get_node(li_float).is_none(),
+                "floating garbage freed on Major GC #2 without ever arming"
+            );
+            assert!(dom.get_node(div_float).is_none());
+            // Truly rooted watch survived 2 Major GCs -> NOW armed!
+            assert!(dom.get_node(li_rooted).is_some());
+            let diag2 = with_wrappers_ref(scope, |t| t.borrow().diag_summary()).unwrap();
+            assert_eq!(
+                diag2.4, 1,
+                "genuinely rooted watch surviving 2 Major GCs must upgrade to WeakArmed"
+            );
+        });
+
+        // Dropping the truly rooted watch reclaims it cleanly via its armed finalizer.
+        drop(keep_rooted);
+        vm.with_scope(|scope| {
+            for _ in 0..2 {
+                scope.low_memory_notification();
+                let _ = super::super::table::drain_pending_gc(scope);
+            }
+        });
+        assert!(dom.get_node(li_rooted).is_none());
+        assert!(dom.get_node(div_rooted).is_none());
     }
 }

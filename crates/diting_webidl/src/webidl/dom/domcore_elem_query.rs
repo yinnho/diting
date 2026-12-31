@@ -18,6 +18,9 @@ pub(crate) use super::domcore_elem_aria::{
 use super::domcore_node::{
     nid_i32, nid_val, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_node,
 };
+pub(crate) use super::domcore_query_fast::direct::{
+    arg_as_v8_string, query_selector_hit_in_scope, wrap_query_hit_fast,
+};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::html::htmlelem_core::def_own_hidden;
 use crate::webidl::svg::svg_values::{svg_dmth, svg_throw_dom, svg_throw_type};
@@ -787,7 +790,7 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
         nid_i32(scope, this)
     };
     let s_arg = args.get(0);
-    let s_v8 = s_arg.to_string(scope)?;
+    let s_v8 = super::domcore_query_fast::direct::arg_as_v8_string(scope, s_arg)?;
     let mut s_buf = [0u8; 256];
     let s_owned: String;
     let s_rust: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, s_v8, &mut s_buf) {

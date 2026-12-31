@@ -251,7 +251,7 @@ fn dtl_write_str_meta(
     let attr_v = v8_str(scope, attr);
     let jv = v8_str(scope, val);
     if meta.owner_nid.is_some() || dtl_elem_nid(scope, el).is_some() {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         super::domcore_elem_attr::set_element_attr_native(
             scope,
             global,
@@ -463,7 +463,7 @@ webidl_cb!(fn cb_dtl_value_set(scope, args) {
     }
     if let Some(vs) = args.get(0).to_string(scope) {
         let ak = v8_str(scope, &attr);
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         if meta.owner_nid.is_some() || dtl_elem_nid(scope, el).is_some() {
             super::domcore_elem_attr::set_element_attr_native(
                 scope,

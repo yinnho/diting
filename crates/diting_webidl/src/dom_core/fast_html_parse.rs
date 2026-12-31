@@ -244,7 +244,7 @@ fn parse_quoted_attr_val<const NO_SPECIAL: bool>(
 
 const NONE_IDX: u32 = BATCH_NONE;
 
-struct FastParseScratch {
+pub(crate) struct FastParseScratch {
     nodes: Vec<BatchNode>,
     attrs_buf: Vec<Attribute>,
     ids: Vec<NodeId>,
@@ -255,7 +255,7 @@ struct FastParseScratch {
 }
 
 impl FastParseScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             nodes: Vec::new(),
             attrs_buf: Vec::with_capacity(16),
@@ -461,21 +461,20 @@ fn push_batch_node(
     idx
 }
 
-thread_local! {
-    static FAST_PARSE_SCRATCH: RefCell<FastParseScratch> = RefCell::new(FastParseScratch::new());
-}
-
-fn with_fast_scratch<R>(f: impl FnOnce(&mut FastParseScratch) -> R) -> R {
-    FAST_PARSE_SCRATCH.with(|cell| {
-        if let Ok(mut guard) = cell.try_borrow_mut() {
-            let res = f(&mut guard);
-            guard.reset();
-            res
-        } else {
-            let mut local = FastParseScratch::new();
-            f(&mut local)
-        }
-    })
+#[inline(always)]
+fn with_fast_scratch<R>(
+    scratch_cell: Option<&RefCell<FastParseScratch>>,
+    f: impl FnOnce(&mut FastParseScratch) -> R,
+) -> R {
+    if let Some(cell) = scratch_cell
+        && let Ok(mut guard) = cell.try_borrow_mut()
+    {
+        let res = f(&mut guard);
+        guard.reset();
+        return res;
+    }
+    let mut local = FastParseScratch::new();
+    f(&mut local)
 }
 
 /// Core single-pass parser writing into flat reusable `FastParseScratch` nodes
@@ -1235,6 +1234,7 @@ pub(crate) fn is_safe_fast_context_node(node: &diting_dom::tree::Node) -> bool {
 /// old_stylesheet_elems, old_has_id)` summary from `mutate_html.rs` so the fused
 /// single-borrow replacement skips scanning both old and new subtrees.
 pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
+    scratch_cell: Option<&RefCell<FastParseScratch>>,
     dom: &DomTree,
     target: NodeId,
     html: &str,
@@ -1284,7 +1284,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
         return Some(FastParseStats::default());
     }
 
-    with_fast_scratch(|scratch| {
+    with_fast_scratch(scratch_cell, |scratch| {
         let stats = parse_into_scratch(scratch, html)?;
         let new_has_named_doc_item =
             stats.has_named_attr && ((stats.html_flags & HTML_HAS_IMG) != 0 || stats.has_form_tag);
@@ -1324,7 +1324,15 @@ pub(crate) fn try_fast_replace_fragment_into(
     html: &str,
     detach_existing: bool,
 ) -> Option<FastParseStats> {
-    try_fast_replace_fragment_into_with_old_summary(dom, target, html, detach_existing, None, false)
+    try_fast_replace_fragment_into_with_old_summary(
+        None,
+        dom,
+        target,
+        html,
+        detach_existing,
+        None,
+        false,
+    )
 }
 
 /// Fast single-pass HTML fragment parser appending into `target` in `dom`.
@@ -1342,6 +1350,7 @@ pub(crate) fn try_fast_parse_fragment_into(
 /// optional leading `<!DOCTYPE html>` and falls back to `html5ever` on any
 /// document-structure tags (`<html>`, `<head>`, `<body>`, `<script>`, etc.).
 pub(crate) fn try_fast_parse_detached_html(
+    scratch_cell: Option<&RefCell<FastParseScratch>>,
     dom: &DomTree,
     target: NodeId,
     html: &str,
@@ -1378,7 +1387,7 @@ pub(crate) fn try_fast_parse_detached_html(
         return None;
     }
 
-    with_fast_scratch(|scratch| {
+    with_fast_scratch(scratch_cell, |scratch| {
         let stats = if !rest.is_empty() {
             parse_into_scratch(scratch, rest)?
         } else {
@@ -1869,7 +1878,7 @@ mod tests {
         ] {
             let dom = DomTree::new();
             let root = dom.new_plain_html_element(LocalName::from("html"), false);
-            let res = try_fast_parse_detached_html(&dom, root, html, Vec::new());
+            let res = try_fast_parse_detached_html(None, &dom, root, html, Vec::new());
             assert_eq!(res.is_some(), expect_fast, "html={html:?}");
             if let Some(r) = res {
                 assert_eq!(r.quirks, expect_quirks, "quirks for {html:?}");
@@ -2050,6 +2059,31 @@ mod tests {
         eprintln!(
             "TodoMVC-jQuery 100-item parse_into_scratch ({} bytes, {} nodes): {per_iter_us:.1} us/iter",
             html.len(),
+            scratch.nodes.len()
+        );
+
+        // Exact Speedometer 3.1 TodoMVC-jQuery Handlebars template (data-priority,
+        // leading space in " completed", trailing space before `>` on uncompleted input,
+        // 12-20 space indentation).
+        let mut real_html = String::with_capacity(40_000);
+        for i in 0..100 {
+            let cls = if i % 2 == 0 { " completed" } else { "" };
+            let chk = if i % 2 == 0 { "checked" } else { "" };
+            let prio = i % 3;
+            real_html.push_str(&format!(
+                "\n            <li class=\"{cls}\" data-id=\"da727230-2bc8-4f73-b0df-bfe6697a07{i:02}\" data-priority=\"{prio}\">\n                <div class=\"view\">\n                    <input class=\"toggle\" type=\"checkbox\" {chk}>\n                    <label>Something to do {i}</label>\n                    <button class=\"destroy\"></button>\n                </div>\n                <input class=\"edit\" value=\"Something to do {i}\">\n            </li>"
+            ));
+        }
+        assert_fragment_parity(&real_html, true);
+        assert!(parse_into_scratch(&mut scratch, &real_html).is_some());
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            assert!(parse_into_scratch(&mut scratch, &real_html).is_some());
+        }
+        let real_us = t1.elapsed().as_micros() as f64 / f64::from(iters);
+        eprintln!(
+            "Speedometer 3.1 EXACT TodoMVC-jQuery 100-item ({} bytes, {} nodes): {real_us:.1} us/iter",
+            real_html.len(),
             scratch.nodes.len()
         );
     }

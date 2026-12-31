@@ -184,6 +184,15 @@ pub struct DomCore {
     pub already_started_scripts: RefCell<HashSet<NodeId>>,
     pub ext_sheets: Rc<RefCell<VersionedExtSheets>>,
     pub sheet_link_claims: Rc<RefCell<HashMap<NodeId, String>>>,
+    /// Per-realm reusable scratch buffers for `fast_html_parse` (zero TLS).
+    pub(crate) fast_parse_scratch: RefCell<fast_html_parse::FastParseScratch>,
+    /// 4-slot ring of `(dom_tree_id, target, within_ss_ep, main_ss_ep)` recording
+    /// detached targets whose last `innerHTML` succeeded via `fast_html_parse`
+    /// with zero `<style>`/`<link>` descendants, letting repeat `innerHTML`
+    /// skip full descendant stylesheet scans in O(1) while both stylesheet
+    /// epochs remain unchanged.
+    no_ss_inner_html: Cell<[(u64, NodeId, u64, u64); 4]>,
+    no_ss_cursor: Cell<u8>,
 }
 
 impl Default for DomCore {
@@ -207,6 +216,63 @@ impl DomCore {
             already_started_scripts: RefCell::new(HashSet::new()),
             ext_sheets: Rc::new(RefCell::new(VersionedExtSheets::new())),
             sheet_link_claims: Rc::new(RefCell::new(HashMap::new())),
+            fast_parse_scratch: RefCell::new(fast_html_parse::FastParseScratch::new()),
+            no_ss_inner_html: Cell::new([(0, NodeId::new(0), 0, 0); 4]),
+            no_ss_cursor: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn no_ss_target_matches(
+        &self,
+        tree_id: u64,
+        target: NodeId,
+        within_ss_ep: u64,
+        main_ss_ep: u64,
+    ) -> bool {
+        let slots = self.no_ss_inner_html.get();
+        for &(tid, nid, w_ep, m_ep) in &slots {
+            if tid == tree_id && nid == target && w_ep == within_ss_ep && m_ep == main_ss_ep {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_no_ss_target(
+        &self,
+        tree_id: u64,
+        target: NodeId,
+        within_ss_ep: u64,
+        main_ss_ep: u64,
+    ) {
+        let mut slots = self.no_ss_inner_html.get();
+        for slot in &mut slots {
+            if slot.0 == tree_id && slot.1 == target {
+                *slot = (tree_id, target, within_ss_ep, main_ss_ep);
+                self.no_ss_inner_html.set(slots);
+                return;
+            }
+        }
+        let cur = (self.no_ss_cursor.get() as usize) & 3;
+        slots[cur] = (tree_id, target, within_ss_ep, main_ss_ep);
+        self.no_ss_cursor.set(((cur + 1) & 3) as u8);
+        self.no_ss_inner_html.set(slots);
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_no_ss_target(&self, tree_id: u64, target: NodeId) {
+        let mut slots = self.no_ss_inner_html.get();
+        let mut changed = false;
+        for slot in &mut slots {
+            if slot.0 == tree_id && slot.1 == target {
+                slot.0 = 0;
+                changed = true;
+            }
+        }
+        if changed {
+            self.no_ss_inner_html.set(slots);
         }
     }
 
@@ -724,8 +790,9 @@ pub(crate) fn with_dom_core_tree_host_by_addr<R>(
     .flatten()
 }
 
-#[inline]
-pub(crate) fn with_dom_core_ref<R>(
+#[cold]
+#[inline(never)]
+fn with_dom_core_ref_cold<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&DomCore) -> R,
 ) -> Option<R> {
@@ -742,7 +809,24 @@ pub(crate) fn with_dom_core_ref<R>(
 }
 
 #[inline]
-pub(crate) fn with_dom_core_and_tree<R>(
+pub(crate) fn with_dom_core_ref<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let st_ptr = fp.realm_state.get();
+        if !st_ptr.is_null() {
+            let st = unsafe { &*st_ptr };
+            let guard = st.dom_core.borrow();
+            return Some(f(guard.as_ref()));
+        }
+    }
+    with_dom_core_ref_cold(scope, f)
+}
+
+#[cold]
+#[inline(never)]
+fn with_dom_core_and_tree_cold<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&DomCore, &DomTree) -> R,
 ) -> Option<R> {
@@ -762,7 +846,26 @@ pub(crate) fn with_dom_core_and_tree<R>(
 }
 
 #[inline]
-pub(crate) fn with_dom_core_tree_host<R>(
+pub(crate) fn with_dom_core_and_tree<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore, &DomTree) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let st_ptr = fp.realm_state.get();
+        if !st_ptr.is_null() {
+            let st = unsafe { &*st_ptr };
+            let dom_guard = st.dom_tree.borrow();
+            let dom = dom_guard.as_ref()?;
+            let core_guard = st.dom_core.borrow();
+            return Some(f(core_guard.as_ref(), dom));
+        }
+    }
+    with_dom_core_and_tree_cold(scope, f)
+}
+
+#[cold]
+#[inline(never)]
+fn with_dom_core_tree_host_cold<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&DomCore, &DomTree, Option<&dyn LayoutStyleHost>) -> R,
 ) -> Option<R> {
@@ -786,6 +889,25 @@ pub(crate) fn with_dom_core_tree_host<R>(
         &dom,
         host.as_deref(),
     ))
+}
+
+#[inline]
+pub(crate) fn with_dom_core_tree_host<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn LayoutStyleHost>) -> R,
+) -> Option<R> {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let st_ptr = fp.realm_state.get();
+        if !st_ptr.is_null() {
+            let st = unsafe { &*st_ptr };
+            let dom_guard = st.dom_tree.borrow();
+            let dom = dom_guard.as_ref()?;
+            let core_guard = st.dom_core.borrow();
+            let host_guard = st.layout_host.borrow();
+            return Some(f(core_guard.as_ref(), dom, host_guard.as_deref()));
+        }
+    }
+    with_dom_core_tree_host_cold(scope, f)
 }
 
 #[cfg(test)]

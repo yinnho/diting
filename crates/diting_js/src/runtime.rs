@@ -359,6 +359,10 @@ pub(crate) fn v8_flags_before_first_isolate() {
         if maglev_count > 0 {
             v8::V8::set_flags_from_string(&format!("--invocation-count-for-maglev={maglev_count}"));
         }
+        let max_semi_space_mb = env_knobs::js_max_semi_space_mb();
+        if max_semi_space_mb > 0 {
+            v8::V8::set_flags_from_string(&format!("--max-semi-space-size={max_semi_space_mb}"));
+        }
         v8::V8::set_flags_from_string("--memory-reducer");
         // V8 15.2 isolate-group.cc unconditionally creates a MemoryPool on
         // non-sandbox builds and defaults `memory_pool_share_memory_on_teardown`

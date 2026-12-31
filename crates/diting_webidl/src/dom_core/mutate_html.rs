@@ -512,6 +512,15 @@ pub(crate) fn set_inner_html_impl(
     } else {
         (true, true, false)
     };
+    let tree_id = dom.tree_id();
+    let skip_detached_ss_scan = !collect_detached_nids
+        && core.no_ss_target_matches(
+            tree_id,
+            target,
+            dom.within_stylesheet_epoch(),
+            dom.stylesheet_epoch(),
+        )
+        && !dom.subtree_has_shadow_roots(target);
     let (
         target_connected,
         is_html_elem,
@@ -548,7 +557,11 @@ pub(crate) fn set_inner_html_impl(
         {
             if !collect_detached_nids {
                 let need_inline = target_connected && dom_has_inline;
-                let need_ss = !target_connected || dom_has_ss;
+                let need_ss = if !target_connected {
+                    !skip_detached_ss_scan
+                } else {
+                    dom_has_ss
+                };
                 let need_id = !target_connected && !can_skip_old_id;
                 let stop_on_first_ss = !target_connected && !need_id;
                 let (det_roots, summary) = collect_direct_roots_and_stats_view(
@@ -636,6 +649,7 @@ pub(crate) fn set_inner_html_impl(
     let mut need_named_register = true;
     let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && safe_fast_ctx {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
+            Some(&core.fast_parse_scratch),
             dom,
             target,
             html,
@@ -650,11 +664,22 @@ pub(crate) fn set_inner_html_impl(
         if is_style_elem && (had_children || !html.is_empty()) {
             invalidate_style_elem_cssom(core, dom, host, target);
         }
+        if !target_connected && (stats.html_flags & crate::dom_wrapper::HTML_HAS_STYLE) == 0 {
+            core.record_no_ss_target(
+                tree_id,
+                target,
+                dom.within_stylesheet_epoch(),
+                dom.stylesheet_epoch(),
+            );
+        } else {
+            core.clear_no_ss_target(tree_id, target);
+        }
         // Fast parser rejects `<script>` and `<template>`, so skip script walk
         // and skip `NamedRegistry` walk when no `id`/`name` attributes were parsed.
         need_named_register = stats.has_named_attr;
         Some((stats.html_flags, stats.has_is_attr))
     } else {
+        core.clear_no_ss_target(tree_id, target);
         if had_children && dom.replace_children_fast(target, &[]).is_none() {
             for &raw in &detached_roots {
                 dom.detach(NodeId::new(raw as u32));
@@ -871,8 +896,13 @@ pub(crate) fn parse_detached_html(
         Vec::new()
     };
     if !allow_dsd
-        && let Some(mut fast) =
-            super::fast_html_parse::try_fast_parse_detached_html(dom, target, html, Vec::new())
+        && let Some(mut fast) = super::fast_html_parse::try_fast_parse_detached_html(
+            Some(&core.fast_parse_scratch),
+            dom,
+            target,
+            html,
+            Vec::new(),
+        )
     {
         fast.detached = detached;
         return fast;
@@ -1097,5 +1127,69 @@ mod tests {
         );
         assert_eq!(hw_full.detached_roots.len(), 2);
         assert_eq!(hw_full.detached.len(), 4);
+    }
+
+    #[test]
+    fn wave19c_no_ss_target_cache_hits_and_invalidates_on_descendant_style_or_shadow() {
+        let core = DomCore::new();
+        let dom = DomTree::new();
+        let iframe_root = mk_el(&dom, "html", &[]);
+        let body = mk_el(&dom, "body", &[]);
+        let ul = mk_el(&dom, "ul", &[]);
+        dom.append_child(iframe_root, body);
+        dom.append_child(body, ul);
+        dom.set_subdoc_root(iframe_root, true);
+
+        let html = "<li><div><label>one</label></div></li>";
+        let _ = core.set_inner_html_opts(&dom, None, ul.raw() as i32, html, false, false);
+        assert!(core.no_ss_target_matches(
+            dom.tree_id(),
+            ul,
+            dom.within_stylesheet_epoch(),
+            dom.stylesheet_epoch()
+        ));
+
+        // Inserting `<style>` into a nested descendant `<li>` bumps `within_stylesheet_epoch`
+        // and MUST invalidate the cache so the next `ul.innerHTML` bumps it again on removal.
+        let li = dom.children(ul)[0];
+        let _ = core.set_inner_html_opts(
+            &dom,
+            None,
+            li.raw() as i32,
+            "<style>.x{color:red}</style>",
+            false,
+            false,
+        );
+        assert!(!core.no_ss_target_matches(
+            dom.tree_id(),
+            ul,
+            dom.within_stylesheet_epoch(),
+            dom.stylesheet_epoch()
+        ));
+        let ss_with_style = dom.within_stylesheet_epoch();
+        let _ = core.set_inner_html_opts(&dom, None, ul.raw() as i32, html, false, false);
+        assert!(
+            dom.within_stylesheet_epoch() > ss_with_style,
+            "removing nested <style> via ul.innerHTML must still bump within_stylesheet_epoch"
+        );
+
+        // Fresh fast write re-arms the cache; attaching a shadow root under `ul` invalidates.
+        assert!(core.no_ss_target_matches(
+            dom.tree_id(),
+            ul,
+            dom.within_stylesheet_epoch(),
+            dom.stylesheet_epoch()
+        ));
+        let li2 = dom.children(ul)[0];
+        let sr = dom
+            .attach_shadow_root(li2, diting_dom::ShadowRootMode::Open)
+            .unwrap();
+        dom.append_child(sr, mk_el(&dom, "style", &[]));
+        assert!(!core.no_ss_target_matches(
+            dom.tree_id(),
+            ul,
+            dom.within_stylesheet_epoch(),
+            dom.stylesheet_epoch()
+        ));
     }
 }

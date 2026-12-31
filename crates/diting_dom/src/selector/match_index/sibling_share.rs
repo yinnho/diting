@@ -279,6 +279,10 @@ pub(super) struct SiblingShareCache {
     table: Box<[ShareSlot; TABLE_SIZE]>,
     epoch: u32,
     next_equiv_id: u32,
+    /// True once any exemplar in this pass fell back to `sib_scope` while a
+    /// `cousin_scope` was available (`HAZ_ANC_NON_EQUIV != 0`), allowing
+    /// `lookup_slot` to skip the redundant second probe on misses otherwise.
+    has_sib_fallback: bool,
     /// Fixed-size L1-resident direct-mapped `(epoch, node_idx, equiv_id)` table
     /// assigned during the current probe pass (zero per-pass allocation/resize
     /// even when `DomTree::nodes.len()` grows large across long-lived sessions).
@@ -298,6 +302,7 @@ impl SiblingShareCache {
             table: Box::new([ShareSlot::default(); TABLE_SIZE]),
             epoch: 0,
             next_equiv_id: 1,
+            has_sib_fallback: false,
             node_equiv: Box::new([EquivSlot::default(); EQUIV_TABLE_SIZE]),
             plain_arena: Vec::with_capacity(256),
             before_arena: Vec::with_capacity(64),
@@ -322,6 +327,7 @@ impl SiblingShareCache {
             self.epoch = 1;
         }
         self.next_equiv_id = 1;
+        self.has_sib_fallback = false;
         self.plain_arena.clear();
         self.before_arena.clear();
         self.after_arena.clear();
@@ -394,8 +400,8 @@ impl SiblingShareCache {
         cousin_scope: Option<u64>,
         elem_hash: u64,
     ) -> Option<usize> {
-        if let Some(cs) = cousin_scope
-            && let Some(pos) = self.probe_scope(
+        if let Some(cs) = cousin_scope {
+            if let Some(pos) = self.probe_scope(
                 inner,
                 node,
                 name,
@@ -405,9 +411,12 @@ impl SiblingShareCache {
                 elem_has_style,
                 cs,
                 mix_scope_hash(cs, elem_hash),
-            )
-        {
-            return Some(pos);
+            ) {
+                return Some(pos);
+            }
+            if !self.has_sib_fallback {
+                return None;
+            }
         }
         self.probe_scope(
             inner,
@@ -467,10 +476,12 @@ impl SiblingShareCache {
             if s_name.local != name.local || s_name.ns != name.ns {
                 continue;
             }
-            let skip_style =
-                ignore_style && (elem_has_style || (slot.flags & FLAG_SAMPLE_HAS_STYLE) != 0);
-            if !attrs_equal(attrs, s_attrs, skip_style) {
-                continue;
+            if !(attrs.is_empty() && s_attrs.is_empty()) {
+                let skip_style =
+                    ignore_style && (elem_has_style || (slot.flags & FLAG_SAMPLE_HAS_STYLE) != 0);
+                if !attrs_equal(attrs, s_attrs, skip_style) {
+                    continue;
+                }
             }
             let need = slot.check_mask;
             if need != 0 {
@@ -936,6 +947,9 @@ impl SiblingShareCache {
         let store_scope = if (entry_haz & HAZ_ANC_NON_EQUIV) == 0 {
             pending.cousin_scope.unwrap_or(pending.sib_scope)
         } else {
+            if pending.cousin_scope.is_some() {
+                self.has_sib_fallback = true;
+            }
             pending.sib_scope
         };
         self.insert(

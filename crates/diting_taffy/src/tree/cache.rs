@@ -94,17 +94,9 @@ struct CacheKey {
 }
 
 impl CacheKey {
-    /// Placeholder key for unoccupied `measure_entries` slots (never read while
-    /// the slot's bit in `Cache::occupied_entries` is clear).
-    const EMPTY: Self = Self {
-        kd_available_space: 0,
-        parent_size: 0,
-        known_dimensions_are_definite: 0,
-    };
-
+    /// Return the parent size with the extra bits that encode the requested axis masked out
     #[inline(always)]
     #[allow(dead_code)]
-    /// Return the parent size with the extra bits that encode the requested axis masked out
     fn parent_size(&self) -> u64 {
         self.parent_size & NON_SIGN_BITS_MASK
     }
@@ -112,12 +104,14 @@ impl CacheKey {
     /// Return the parent size with the extra bits that encode the requested axis masked out
     /// And the y-axis value masked out
     #[inline(always)]
+    #[allow(dead_code)]
     fn x_axis_parent_size(&self) -> u64 {
         self.parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
     }
 
     /// Return the bits that encode the requested axis
     #[inline(always)]
+    #[allow(dead_code)]
     fn requested_axis_bits(&self) -> u64 {
         self.parent_size & BOTH_SIGN_BITS_MASK
     }
@@ -126,9 +120,9 @@ impl CacheKey {
     /// Sizes computed for a single axis may contain garbage values in the other axis, so an entry
     /// is only usable if it was computed for the same axis (or for both axes).
     #[inline(always)]
+    #[allow(dead_code)]
     fn size_is_valid_for(&self, other: &CacheKey) -> bool {
-        let entry_axis = self.requested_axis_bits();
-        entry_axis == BOTH_SIGN_BITS_MASK || entry_axis == other.requested_axis_bits()
+        (other.requested_axis_bits() & !self.parent_size) == 0
     }
 }
 
@@ -208,56 +202,64 @@ pub fn cache_mode_change_evictions() -> usize {
     MODE_CHANGE_EVICTIONS.with(|count| count.get())
 }
 
-/// Cached result of a `RunMode::ComputeSize` measurement, including block/leaf
-/// margin-collapse metadata so blocks with vertical margins or self-collapsing
-/// heights remain cacheable across incremental and nested Flex/Grid solves.
+/// Bitmask covering `known_dimensions_are_definite` bits (`bit 0 = width`, `bit 1 = height`).
+const DEFINITE_BITS_MASK: u8 = 0b0011;
+/// Bit set when `top_margin != ZERO || bottom_margin != ZERO || margins_can_collapse_through`.
+const HAS_MARGIN_META_BIT: u8 = 0b0100;
+/// Bit set when `margins_can_collapse_through` is true.
+const COLLAPSE_THROUGH_BIT: u8 = 0b1000;
+
+/// Compact 32-byte cold payload for a `RunMode::ComputeSize` cache slot.
+/// Kept separate from the hot `measure_kd` / `measure_flags` arrays so misses
+/// and probes scan only Cache Line 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct MeasureOutput {
+struct MeasureRest {
+    /// Encoded `parent_size` (non-sign bits) + `RequestedAxis` (sign bits 63 & 31).
+    parent_size: u64,
     /// Measured outer border-box dimensions.
     size: Size<f32>,
     /// Collapsible top margin propagated out of the measured box.
     top_margin: CollapsibleMarginSet,
     /// Collapsible bottom margin propagated out of the measured box.
     bottom_margin: CollapsibleMarginSet,
-    /// Whether vertical margins can collapse through this box.
-    margins_can_collapse_through: bool,
 }
 
-impl MeasureOutput {
-    /// Placeholder measurement for unoccupied `measure_entries` slots.
+impl MeasureRest {
+    /// Placeholder payload for unoccupied `measure` slots.
     const EMPTY: Self = Self {
+        parent_size: 0,
         size: Size::ZERO,
         top_margin: CollapsibleMarginSet::ZERO,
         bottom_margin: CollapsibleMarginSet::ZERO,
-        margins_can_collapse_through: false,
     };
 
-    /// Extract a compact cached `MeasureOutput` from a `LayoutOutput`.
+    /// Build `(flags, MeasureRest)` from a key and `LayoutOutput`.
     #[inline(always)]
-    fn from_layout_output(out: &LayoutOutput) -> Self {
-        Self {
-            size: out.size,
-            top_margin: out.top_margin,
-            bottom_margin: out.bottom_margin,
-            margins_can_collapse_through: out.margins_can_collapse_through,
-        }
+    fn from_key_and_output(key: CacheKey, out: &LayoutOutput) -> (u8, Self) {
+        let has_margin_meta = out.margins_can_collapse_through
+            || out.top_margin != CollapsibleMarginSet::ZERO
+            || out.bottom_margin != CollapsibleMarginSet::ZERO;
+        let flags = key.known_dimensions_are_definite
+            | ((has_margin_meta as u8) * HAS_MARGIN_META_BIT)
+            | ((out.margins_can_collapse_through as u8) * COLLAPSE_THROUGH_BIT);
+        (
+            flags,
+            Self {
+                parent_size: key.parent_size,
+                size: out.size,
+                top_margin: out.top_margin,
+                bottom_margin: out.bottom_margin,
+            },
+        )
     }
 
-    /// Returns `true` when this measurement carries non-trivial vertical margin-collapse metadata.
+    /// Reconstruct a `LayoutOutput` from this cached measurement and its packed flags.
     #[inline(always)]
-    fn has_margin_meta(&self) -> bool {
-        self.margins_can_collapse_through
-            || self.top_margin != CollapsibleMarginSet::ZERO
-            || self.bottom_margin != CollapsibleMarginSet::ZERO
-    }
-
-    /// Reconstruct a `LayoutOutput` from this cached measurement.
-    #[inline(always)]
-    fn into_layout_output(self) -> LayoutOutput {
+    fn into_layout_output(self, flags: u8) -> LayoutOutput {
         let mut out = LayoutOutput::from_outer_size(self.size);
         out.top_margin = self.top_margin;
         out.bottom_margin = self.bottom_margin;
-        out.margins_can_collapse_through = self.margins_can_collapse_through;
+        out.margins_can_collapse_through = (flags & COLLAPSE_THROUGH_BIT) != 0;
         out
     }
 }
@@ -271,35 +273,34 @@ pub(crate) struct CacheEntry<T> {
     content: T,
 }
 
-impl CacheEntry<MeasureOutput> {
-    /// Placeholder entry for unoccupied `measure_entries` slots.
-    const EMPTY: Self = Self {
-        key: CacheKey::EMPTY,
-        content: MeasureOutput::EMPTY,
-    };
-}
-
-/// A cache for caching the results of a sizing a Grid Item or Flexbox Item
+/// A cache for caching the results of a sizing a Grid Item or Flexbox Item.
+///
+/// Field layout is ordered hot-first (`#[repr(C)]`): metadata + `measure_flags`
+/// + `measure_kd[0..6]` fit in Cache Line 0, so `Cache::get` scans without
+/// touching the cold 32-byte `measure_rest` payloads until a `kd` match hits.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Cache {
-    /// The cache entry for the node's final layout
-    final_layout_entry: Option<CacheEntry<LayoutOutput>>,
-    /// The cache entries for the node's preliminary size measurements (valid
-    /// entries are indicated by [`Self::occupied_entries`], eliminating per-slot
-    /// `Option` tags and 400-byte array zeroing on [`Self::clear`]).
-    measure_entries: [CacheEntry<MeasureOutput>; CACHE_SIZE],
-    /// Bitmask of occupied slots in `measure_entries` (bit `i` is set iff slot `i` is populated)
+    /// Bitmask of occupied measure slots (bit `i` is set iff slot `i` is populated)
     occupied_entries: u16,
     /// Tracks which measure entries have been used since the eviction cursor last passed them
     recently_used_entries: u16,
-    /// The next measure entry to consider replacing
-    next_measure_entry: u8,
     /// Tracks if all cache entries are empty
     is_empty: bool,
     /// The `sizing_mode` and `vertical_margins_are_collapsible` inputs that all of the cache's
     /// entries were computed with. Results are only retrieved for inputs that have the same mode,
     /// and storing a result that was computed with a different mode drops the existing entries.
     mode: CacheMode,
+    /// The next measure entry to consider replacing
+    next_measure_entry: u8,
+    /// Packed per-slot definiteness + margin-metadata flags
+    measure_flags: [u8; CACHE_SIZE],
+    /// Hot `kd_available_space` keys for the 9 measure slots (SoA layout)
+    measure_kd: [u64; CACHE_SIZE],
+    /// The cache entry for the node's final layout
+    final_layout_entry: Option<CacheEntry<LayoutOutput>>,
+    /// Cold payloads for the 9 measure slots (32 bytes each, zero padding)
+    measure_rest: [MeasureRest; CACHE_SIZE],
 }
 
 impl PartialEq for Cache {
@@ -317,7 +318,10 @@ impl PartialEq for Cache {
         while mask != 0 {
             let index = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.measure_entries[index] != other.measure_entries[index] {
+            if self.measure_kd[index] != other.measure_kd[index]
+                || self.measure_flags[index] != other.measure_flags[index]
+                || self.measure_rest[index] != other.measure_rest[index]
+            {
                 return false;
             }
         }
@@ -335,13 +339,15 @@ impl Cache {
     /// Create a new empty cache
     pub const fn new() -> Self {
         Self {
-            final_layout_entry: None,
-            measure_entries: [CacheEntry::<MeasureOutput>::EMPTY; CACHE_SIZE],
             occupied_entries: 0,
             recently_used_entries: 0,
-            next_measure_entry: 0,
             is_empty: true,
             mode: CacheMode::INITIAL,
+            next_measure_entry: 0,
+            measure_flags: [0; CACHE_SIZE],
+            measure_kd: [0; CACHE_SIZE],
+            final_layout_entry: None,
+            measure_rest: [MeasureRest::EMPTY; CACHE_SIZE],
         }
     }
 
@@ -376,23 +382,35 @@ impl Cache {
                     return None;
                 }
                 let key = CacheKey::from(input);
+                let kd = key.kd_available_space;
+                let def = key.known_dimensions_are_definite;
+                let req_axis = key.parent_size & BOTH_SIGN_BITS_MASK;
+                let need_y_parent = input.axis != RequestedAxis::Horizontal;
+                const X_PARENT_MASK: u64 = X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK;
+                let key_x_parent = key.parent_size & X_PARENT_MASK;
+                let key_both_parent = key.parent_size & NON_SIGN_BITS_MASK;
                 while mask != 0 {
                     let index = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let entry = &self.measure_entries[index];
-                    if entry.key.kd_available_space == key.kd_available_space
-                        && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
-                        && entry.key.size_is_valid_for(&key)
-                    {
-                        let parent_ok =
-                            if entry.content.has_margin_meta() && input.axis != RequestedAxis::Horizontal {
-                                entry.key.parent_size() == key.parent_size()
-                            } else {
-                                entry.key.x_axis_parent_size() == key.x_axis_parent_size()
-                            };
-                        if parent_ok {
-                            self.recently_used_entries |= 1 << index;
-                            return Some(entry.content.into_layout_output());
+                    if self.measure_kd[index] == kd {
+                        let flags = self.measure_flags[index];
+                        if (flags & DEFINITE_BITS_MASK) == def {
+                            let rest = self.measure_rest[index];
+                            if (req_axis & !rest.parent_size) == 0 {
+                                let parent_ok =
+                                    if need_y_parent && (flags & HAS_MARGIN_META_BIT) != 0 {
+                                        (rest.parent_size & NON_SIGN_BITS_MASK) == key_both_parent
+                                    } else {
+                                        (rest.parent_size & X_PARENT_MASK) == key_x_parent
+                                    };
+                                if parent_ok {
+                                    let bit = 1u16 << index;
+                                    if (self.recently_used_entries & bit) == 0 {
+                                        self.recently_used_entries |= bit;
+                                    }
+                                    return Some(rest.into_layout_output(flags));
+                                }
+                            }
                         }
                     }
                 }
@@ -403,16 +421,21 @@ impl Cache {
         }
     }
 
-    /// Store a `RunMode::ComputeSize` entry in `measure_entries`.
+    /// Store a `RunMode::ComputeSize` entry in the measure slots.
     #[inline]
-    fn store_measure(&mut self, key: CacheKey, measured: MeasureOutput) {
+    fn store_measure(&mut self, key: CacheKey, out: &LayoutOutput) {
         self.is_empty = false;
+        let (flags, rest) = MeasureRest::from_key_and_output(key, out);
         let mut mask = self.occupied_entries;
         while mask != 0 {
             let index = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.measure_entries[index].key == key {
-                self.measure_entries[index].content = measured;
+            if self.measure_kd[index] == key.kd_available_space
+                && (self.measure_flags[index] & DEFINITE_BITS_MASK) == key.known_dimensions_are_definite
+                && self.measure_rest[index].parent_size == key.parent_size
+            {
+                self.measure_flags[index] = flags;
+                self.measure_rest[index] = rest;
                 self.recently_used_entries |= 1 << index;
                 return;
             }
@@ -427,7 +450,9 @@ impl Cache {
             }
         }
         let entry_index = self.next_measure_entry as usize;
-        self.measure_entries[entry_index] = CacheEntry { key, content: measured };
+        self.measure_kd[entry_index] = key.kd_available_space;
+        self.measure_flags[entry_index] = flags;
+        self.measure_rest[entry_index] = rest;
         self.occupied_entries |= 1 << entry_index;
         self.recently_used_entries |= 1 << entry_index;
         self.next_measure_entry += 1;
@@ -458,14 +483,14 @@ impl Cache {
                 self.final_layout_entry = Some(CacheEntry { key, content: layout_output });
             }
             RunMode::ComputeSize => {
-                self.store_measure(key, MeasureOutput::from_layout_output(&layout_output));
+                self.store_measure(key, &layout_output);
             }
             RunMode::PerformHiddenLayout => {}
         }
     }
 
     /// Store a computed layout by reference, avoiding `LayoutOutput::clone()` on
-    /// `RunMode::ComputeSize` calls where only the compact [`MeasureOutput`] is saved.
+    /// `RunMode::ComputeSize` calls where only the compact measure payload is saved.
     #[inline]
     pub fn store_ref(&mut self, input: &LayoutInput, layout_output: &LayoutOutput) {
         if input.run_mode == RunMode::PerformHiddenLayout {
@@ -487,7 +512,7 @@ impl Cache {
                 self.final_layout_entry = Some(CacheEntry { key, content: layout_output.clone() });
             }
             RunMode::ComputeSize => {
-                self.store_measure(key, MeasureOutput::from_layout_output(layout_output));
+                self.store_measure(key, layout_output);
             }
             RunMode::PerformHiddenLayout => {}
         }

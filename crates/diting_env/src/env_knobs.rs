@@ -277,9 +277,9 @@ pub fn js_heap_mb() -> usize {
 }
 
 /// Initial per-isolate V8 old-space size (MB), applied process-wide via
-/// `--initial-old-space-size` before the first isolate (`DITING_JS_INITIAL_HEAP_MB`).
-/// Keeps V8's initial old-space floor tight while [`js_heap_mb`] preserves full
-/// burst headroom for heavy commerce SPAs. `0` disables the flag (capped at 4096).
+/// `v8::CreateParams::heap_limits` (`DITING_JS_INITIAL_HEAP_MB`). Keeps V8's
+/// initial old-space floor tight while [`js_heap_mb`] preserves full burst
+/// headroom for heavy commerce SPAs. `0` disables the flag (capped at 4096).
 pub fn js_initial_old_space_mb() -> usize {
     parse_usize_knob_with(
         std::env::var("DITING_JS_INITIAL_HEAP_MB").ok().as_deref(),
@@ -290,16 +290,30 @@ pub fn js_initial_old_space_mb() -> usize {
 
 /// Invocation threshold before V8's Maglev mid-tier JIT compiles a function,
 /// applied process-wide via `--invocation-count-for-maglev` before the first
-/// isolate (`DITING_JS_MAGLEV_INVOCATION_COUNT`). Raising it above V8's desktop
-/// default (400) avoids compiling cold/one-shot page-boot scripts into JIT code
-/// space. `0` keeps V8's built-in default (capped at 100_000).
+/// isolate (`DITING_JS_MAGLEV_INVOCATION_COUNT`). Defaults to `400` (matching
+/// V8/Chrome's desktop default so hot app code compiles promptly instead of
+/// stalling in Ignition/Sparkplug). `0` keeps V8's built-in default (capped
+/// at 100_000).
 pub fn js_maglev_invocation_count() -> usize {
     parse_usize_knob_with(
         std::env::var("DITING_JS_MAGLEV_INVOCATION_COUNT")
             .ok()
             .as_deref(),
         100_000,
-        2_000,
+        400,
+    )
+}
+
+/// Maximum size of one young-generation semi-space (MB), applied process-wide
+/// via `--max-semi-space-size` before the first isolate
+/// (`DITING_JS_MAX_SEMI_SPACE_MB`). Defaults to `0` (V8's native 64-bit
+/// desktop sizing — capping lower shrinks young gen and hurts allocation-heavy
+/// SPAs; operators on memory-constrained hosts can set `8`/`16`, capped at 64).
+pub fn js_max_semi_space_mb() -> usize {
+    parse_usize_knob_with(
+        std::env::var("DITING_JS_MAX_SEMI_SPACE_MB").ok().as_deref(),
+        64,
+        0,
     )
 }
 
@@ -930,27 +944,35 @@ mod tests {
         let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _r1 = EnvRestore::take("DITING_JS_INITIAL_HEAP_MB");
         let _r2 = EnvRestore::take("DITING_JS_MAGLEV_INVOCATION_COUNT");
+        let _r2b = EnvRestore::take("DITING_JS_MAX_SEMI_SPACE_MB");
 
         // Defaults when unset.
         assert_eq!(super::js_initial_old_space_mb(), 32);
-        assert_eq!(super::js_maglev_invocation_count(), 2_000);
+        assert_eq!(super::js_maglev_invocation_count(), 400);
+        assert_eq!(super::js_max_semi_space_mb(), 0);
 
         // 0 explicitly disables / keeps V8 default.
         set_env("DITING_JS_INITIAL_HEAP_MB", "0");
         set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", "0");
+        set_env("DITING_JS_MAX_SEMI_SPACE_MB", "0");
         assert_eq!(super::js_initial_old_space_mb(), 0);
         assert_eq!(super::js_maglev_invocation_count(), 0);
+        assert_eq!(super::js_max_semi_space_mb(), 0);
 
         // Valid values (including whitespace and boundary caps).
         set_env("DITING_JS_INITIAL_HEAP_MB", " 64 ");
         set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", " 4000 ");
+        set_env("DITING_JS_MAX_SEMI_SPACE_MB", " 32 ");
         assert_eq!(super::js_initial_old_space_mb(), 64);
         assert_eq!(super::js_maglev_invocation_count(), 4_000);
+        assert_eq!(super::js_max_semi_space_mb(), 32);
 
         set_env("DITING_JS_INITIAL_HEAP_MB", "4096");
         set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", "100000");
+        set_env("DITING_JS_MAX_SEMI_SPACE_MB", "64");
         assert_eq!(super::js_initial_old_space_mb(), 4_096);
         assert_eq!(super::js_maglev_invocation_count(), 100_000);
+        assert_eq!(super::js_max_semi_space_mb(), 64);
 
         // Over-cap or malformed values fall back to defaults.
         for bad in ["4097", "-1", "abc", ""] {
@@ -965,8 +987,16 @@ mod tests {
             set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", bad);
             assert_eq!(
                 super::js_maglev_invocation_count(),
-                2_000,
+                400,
                 "{bad:?} should fall back to default Maglev invocation count"
+            );
+        }
+        for bad in ["65", "-1", "nope", "   "] {
+            set_env("DITING_JS_MAX_SEMI_SPACE_MB", bad);
+            assert_eq!(
+                super::js_max_semi_space_mb(),
+                0,
+                "{bad:?} should fall back to default max semi-space MiB"
             );
         }
 

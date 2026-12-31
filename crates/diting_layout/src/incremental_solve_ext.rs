@@ -1201,4 +1201,53 @@ impl super::PersistentLayoutSession {
         self.pending_structural_change = false;
         self.pending_full_rebuild = false;
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_cold_solve_keep_caches(
+        &mut self,
+        tree: &DomTree,
+        fonts: &crate::text::FontBook,
+        viewport: (f32, f32),
+        image_cache: &crate::image::PersistentImageCache,
+        decode_mode: crate::layout_solve::ImageDecodeMode,
+        network_bytes: Option<&std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>>,
+        base_url: Option<&str>,
+        root_id: Option<NodeId>,
+    ) {
+        // Drop previous `SolvedGeometry` BEFORE `layout_solve_rooted_core` so
+        // its warm `FlowTree` chunks & cache buffer recycle straight into the
+        // new pass without triggering `madvise` or doubling peak RSS.
+        drop(self.solved.take());
+        let (solved, vp, dom_of) = crate::layout_solve::layout_solve_rooted_core(
+            tree,
+            self.style_tree.styles(),
+            fonts,
+            viewport.0,
+            viewport.1,
+            network_bytes,
+            base_url,
+            root_id,
+            Some(image_cache),
+            decode_mode,
+            true,
+        );
+        self.dom_to_taffy = dom_of;
+        self.collect_cache.clear();
+        self.last_can_incremental_solve = solved.icb_node.is_some() && !solved.floats_continued;
+        self.last_vp_scrollbar = vp;
+        self.solved = Some(solved);
+        let paint_dirty_set: FxHashSet<NodeId> = self.pending_dirty_paint.iter().copied().collect();
+        let removed = self.pending_removed.clone();
+        self.collect_into_output(
+            tree,
+            fonts,
+            viewport.0,
+            None,
+            &paint_dirty_set,
+            &removed,
+            &[],
+            None,
+            false,
+        );
+    }
 }

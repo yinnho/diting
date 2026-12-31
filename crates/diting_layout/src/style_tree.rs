@@ -1136,6 +1136,7 @@ impl StyleTree {
                 );
             }
 
+            let has_force_descend = has_shadows && !force_descend.is_empty();
             let child_force_subtree =
                 frame.force_subtree || (bits & DIRTY_STYLE_SUBTREE) != 0 || sr_force_subtree;
             let should_descend = child_inherited_changed
@@ -1144,7 +1145,7 @@ impl StyleTree {
                 || (bits & DIRTY_STYLE_DESCENDANT) != 0
                 || sr_descendant_dirty
                 || force_here
-                || (has_shadows && force_descend.contains(&frame.nid));
+                || (has_force_descend && force_descend.contains(&frame.nid));
             if !should_descend {
                 continue;
             }
@@ -1155,9 +1156,11 @@ impl StyleTree {
             // Collect element children (crossing shadow roots & `<slot>` assignments)
             // in reverse order onto DFS stack reusing the active `DomReadView` borrow.
             // `register_inherit_face` runs lazily only when at least one child is pushed.
+            let check_slots =
+                has_shadows && (self.tree_has_slots || self.structural_change || staged_structural);
+            let parent_is_slot = check_slots && view.is_html_slot_element(frame.nid);
             let mut prune_slot_fallbacks = false;
-            if has_shadows
-                && view.is_html_slot_element(frame.nid)
+            if parent_is_slot
                 && view
                     .assigned_nodes(frame.nid)
                     .is_some_and(|a| !a.is_empty())
@@ -1173,9 +1176,11 @@ impl StyleTree {
                 let mut cur = view.get(container).and_then(|n| n.last_child);
                 let mut steps = 0usize;
                 let filter_clean = !child_inherited_changed && !child_force_subtree;
-                let fast_clean_light = !has_shadows
-                    && !self.structural_change
+                let fast_clean = !self.structural_change
                     && !staged_structural
+                    && !sr_force_subtree
+                    && !has_force_descend
+                    && !parent_is_slot
                     && frame.depth < MAX_DEPTH - 2;
                 let push_child = |stack: &mut Vec<IncFrame>,
                                   share_cache: &mut StyleShareCache,
@@ -1204,7 +1209,7 @@ impl StyleTree {
                         parent_non_inh_dirty: nid_d,
                     });
                 };
-                if !has_shadows && filter_clean && !child_non_inh_changed {
+                if !check_slots && !has_force_descend && filter_clean && !child_non_inh_changed {
                     while let Some(cid) = cur {
                         steps += 1;
                         if steps > cap {
@@ -1214,7 +1219,7 @@ impl StyleTree {
                         cur = cn.prev_sibling;
                         if !cn.is_element()
                             || ((view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
-                                && (fast_clean_light || self.styles.contains_key(&cid)))
+                                && (fast_clean || self.styles.contains_key(&cid)))
                         {
                             continue;
                         }
@@ -1237,14 +1242,17 @@ impl StyleTree {
                         }
                         let Some(cn) = view.get(cid) else { break };
                         cur = cn.prev_sibling;
-                        if !cn.is_element() {
+                        let Some(el) = cn.as_element() else {
                             continue;
-                        }
-                        if has_shadows && view.is_html_slot_element(cid) {
+                        };
+                        if check_slots
+                            && el.local.as_str() == "slot"
+                            && &*el.ns == "http://www.w3.org/1999/xhtml"
+                        {
                             let slot_clean = filter_clean
                                 && !child_non_inh_changed
                                 && (view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
-                                && !force_descend.contains(&cid)
+                                && !(has_force_descend && force_descend.contains(&cid))
                                 && self.styles.contains_key(&cid);
                             let inh = child_inherited_changed || child_non_inh_changed;
                             if let Some(assigned) = view.assigned_nodes(cid) {
@@ -1252,7 +1260,7 @@ impl StyleTree {
                                     if !view.get(a).is_some_and(|n| n.is_element())
                                         || (slot_clean
                                             && (view.dirty_bits(a) & DIRTY_STYLE_MASK) == 0
-                                            && !force_descend.contains(&a)
+                                            && !(has_force_descend && force_descend.contains(&a))
                                             && self.styles.contains_key(&a))
                                     {
                                         continue;
@@ -1288,11 +1296,10 @@ impl StyleTree {
                             continue;
                         }
                         let mut child_inh_flag = child_inherited_changed;
-                        if filter_clean && (!has_shadows || !force_descend.contains(&cid)) {
+                        if filter_clean && !(has_force_descend && force_descend.contains(&cid)) {
                             let dirty_bits = view.dirty_bits(cid) & DIRTY_STYLE_MASK;
                             if !child_non_inh_changed {
-                                if dirty_bits == 0
-                                    && (fast_clean_light || self.styles.contains_key(&cid))
+                                if dirty_bits == 0 && (fast_clean || self.styles.contains_key(&cid))
                                 {
                                     continue;
                                 }

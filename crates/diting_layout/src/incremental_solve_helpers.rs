@@ -261,26 +261,29 @@ pub(crate) fn composed_parent_of(tree: &DomTree, id: NodeId) -> Option<NodeId> {
     tree.read_view().composed_parent(id)
 }
 
-fn is_opaque_replaced_leaf(tree: &DomTree, id: NodeId) -> bool {
-    tree.with_node(id, |n| {
-        n.as_element().is_some_and(|e| {
-            matches!(
-                e.local.as_str(),
-                "svg"
-                    | "img"
-                    | "input"
-                    | "textarea"
-                    | "select"
-                    | "canvas"
-                    | "video"
-                    | "audio"
-                    | "iframe"
-                    | "object"
-                    | "embed"
-            )
-        })
+#[inline]
+fn is_opaque_replaced_leaf_node(n: &diting_dom::tree::Node) -> bool {
+    n.as_element().is_some_and(|e| {
+        matches!(
+            e.local.as_str(),
+            "svg"
+                | "img"
+                | "input"
+                | "textarea"
+                | "select"
+                | "canvas"
+                | "video"
+                | "audio"
+                | "iframe"
+                | "object"
+                | "embed"
+        )
     })
-    .unwrap_or(false)
+}
+
+pub(crate) fn is_opaque_replaced_leaf(tree: &DomTree, id: NodeId) -> bool {
+    tree.with_node(id, is_opaque_replaced_leaf_node)
+        .unwrap_or(false)
 }
 
 fn is_table_inner_tag(tag: &str) -> bool {
@@ -696,46 +699,55 @@ pub(crate) fn node_is_incremental_safe(
     root_id: NodeId,
     within_sr: Option<NodeId>,
 ) -> bool {
-    node_is_incremental_safe_ext(tree, styles, id, root_id, within_sr, false)
+    node_is_incremental_safe_ext(tree, styles, id, None, root_id, within_sr, false)
+}
+
+#[inline]
+fn classify_incremental_tag(n: &diting_dom::tree::Node, is_sr: bool) -> u8 {
+    let Some(el) = n.as_element() else {
+        return 0;
+    };
+    let tag = el.local.as_str();
+    if is_table_inner_tag(tag) {
+        if is_sr {
+            return 2;
+        }
+        if matches!(tag, "td" | "th")
+            && n.get_attribute("rowspan")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .is_some_and(|r| r > 1)
+        {
+            return 2;
+        }
+        return 0;
+    }
+    if is_replaced_tag(tag) {
+        let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas" | "img")
+            || (tag == "input"
+                && !n
+                    .get_attribute("type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")));
+        return if simple { 1 } else { 2 };
+    }
+    0
 }
 
 fn node_is_incremental_safe_ext(
     tree: &DomTree,
     styles: &SharedStyleMap,
     id: NodeId,
+    node_opt: Option<&diting_dom::tree::Node>,
     root_id: NodeId,
     within_sr: Option<NodeId>,
     allow_external_abs: bool,
 ) -> bool {
     let is_sr = matches!(within_sr, Some(sr) if id == sr);
-    let tag_kind = tree
-        .with_node(id, |n| {
-            let tag = n.as_element()?.local.as_str();
-            if is_table_inner_tag(tag) {
-                if is_sr {
-                    return Some(2u8);
-                }
-                if matches!(tag, "td" | "th")
-                    && n.get_attribute("rowspan")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .is_some_and(|r| r > 1)
-                {
-                    return Some(2u8);
-                }
-                return Some(0u8);
-            }
-            if is_replaced_tag(tag) {
-                let simple = matches!(tag, "textarea" | "select" | "svg" | "canvas" | "img")
-                    || (tag == "input"
-                        && !n
-                            .get_attribute("type")
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")));
-                return Some(if simple { 1u8 } else { 2u8 });
-            }
-            Some(0u8)
-        })
-        .flatten()
-        .unwrap_or(0);
+    let tag_kind = match node_opt {
+        Some(n) => classify_incremental_tag(n, is_sr),
+        None => tree
+            .with_node(id, |n| classify_incremental_tag(n, is_sr))
+            .unwrap_or(0),
+    };
     if tag_kind == 2 {
         return false;
     }
@@ -932,7 +944,7 @@ pub(crate) fn validate_and_collect_splice_doms(
         diting_taffy::tree::NodeId,
     )>,
 ) -> bool {
-    let mut check_elem = |nid: NodeId| -> bool {
+    let mut check_elem = |nid: NodeId, node_opt: Option<&diting_dom::tree::Node>| -> bool {
         let mut allow_ext_abs = false;
         if let Some(sr_t) = old_sr_tnid
             && nid != sr
@@ -962,7 +974,15 @@ pub(crate) fn validate_and_collect_splice_doms(
                 return false;
             }
         }
-        node_is_incremental_safe_ext(tree, styles, nid, root_id, Some(sr), allow_ext_abs)
+        node_is_incremental_safe_ext(
+            tree,
+            styles,
+            nid,
+            node_opt,
+            root_id,
+            Some(sr),
+            allow_ext_abs,
+        )
     };
     let has_shadows = tree.subtree_has_shadow_roots(sr);
     let cap = tree.node_slot_count().saturating_add(16);
@@ -978,11 +998,11 @@ pub(crate) fn validate_and_collect_splice_doms(
                 continue;
             };
             if node.is_element() {
-                if !check_elem(nid) {
+                if !check_elem(nid, Some(node)) {
                     return false;
                 }
                 out_doms.push(nid);
-                if is_opaque_replaced_leaf(tree, nid) {
+                if is_opaque_replaced_leaf_node(node) {
                     continue;
                 }
             }
@@ -1000,7 +1020,7 @@ pub(crate) fn validate_and_collect_splice_doms(
             return false;
         }
         if tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
-            if !check_elem(nid) {
+            if !check_elem(nid, None) {
                 return false;
             }
             out_doms.push(nid);
@@ -1133,7 +1153,7 @@ pub(crate) fn collect_composed_subtree_elements(
             };
             if node.is_element() {
                 out.push(nid);
-                if is_opaque_replaced_leaf(tree, nid) {
+                if is_opaque_replaced_leaf_node(node) {
                     continue;
                 }
             }

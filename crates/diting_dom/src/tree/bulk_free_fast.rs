@@ -239,15 +239,20 @@ impl DomReadView<'_> {
 }
 
 impl DomFastAux {
-    #[inline]
-    pub(in super::super) fn reserve_root_realms(&mut self, extra: usize) {
-        self.root_default_realms.reserve(extra);
+    #[inline(always)]
+    pub(in super::super) fn reserve_root_realms(&mut self, _extra: usize) {
+        // `DenseRootRealms` is indexed by dense arena slot and stays warm at
+        // steady-state arena watermark with zero per-batch rehashing.
     }
 
-    #[inline]
+    #[inline(always)]
     pub(in super::super) fn set_root_realm_no_ref(&mut self, root: NodeId, rid: u32) -> bool {
-        let prev = self.root_default_realms.insert(root, rid);
+        let (prev, changed) = self.root_default_realms.insert(root, rid);
+        if !changed {
+            return false;
+        }
         if prev == Some(rid) {
+            self.realm_gen = self.realm_gen.wrapping_add(1);
             return false;
         }
         if let Some(old) = prev {
@@ -266,12 +271,9 @@ impl DomFastAux {
         self.realm_gen = self.realm_gen.wrapping_add(1);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn remove_root_realm_no_ref(&mut self, root: NodeId) -> u32 {
-        if self.root_default_realms.is_empty() {
-            return 0;
-        }
-        self.root_default_realms.remove(&root).unwrap_or(0)
+        self.root_default_realms.remove(root)
     }
 
     #[inline]
@@ -483,17 +485,21 @@ fn for_each_special_node(inner: &DomTreeInner, st: &BulkFreeState, mut f: impl F
 
 #[inline(always)]
 fn is_special_slot(
+    id: NodeId,
     idx: usize,
     special_min: usize,
     special_span: usize,
     special_mask: u64,
     special_bits: &[u64],
+    special_bloom: Option<&[u64; 4]>,
 ) -> bool {
     let rel = idx.wrapping_sub(special_min);
     if rel > special_span {
         return false;
     }
-    if special_bits.is_empty() {
+    if let Some(bloom) = special_bloom {
+        IdIndexFilter::bloom_bits_hit(bloom, id)
+    } else if special_bits.is_empty() {
         ((special_mask >> (idx & 63)) & 1) != 0
     } else {
         ((special_bits[rel >> 6] >> (rel & 63)) & 1) != 0
@@ -625,6 +631,7 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
     special_span: usize,
     special_mask: u64,
     special_bits: &[u64],
+    special_bloom: Option<&[u64; 4]>,
     within_min: usize,
     within_gens: &[u8],
     within_bits: &[u64],
@@ -681,7 +688,15 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
         }
         if !NO_SPECIAL_OR_ID
             && (st.has_shadow || has_tmpl)
-            && is_special_slot(r_idx, special_min, special_span, special_mask, special_bits)
+            && is_special_slot(
+                root,
+                r_idx,
+                special_min,
+                special_span,
+                special_mask,
+                special_bits,
+                special_bloom,
+            )
             && ((st.has_shadow && inner.shadow_roots.contains_key(&root))
                 || (has_tmpl && inner.template_hosts_by_contents.contains_key(&root)))
         {
@@ -806,15 +821,19 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     }
                 }
                 if !NO_SPECIAL_OR_ID
-                    && (idx.wrapping_sub(special_min) <= special_span || has_tmpl || track_sac)
+                    && (idx.wrapping_sub(special_min) <= special_span
+                        || (has_tmpl && tc_opt.is_some())
+                        || track_sac)
                 {
                     if (has_tmpl && tc_opt.is_some())
                         || is_special_slot(
+                            cur,
                             idx,
                             special_min,
                             special_span,
                             special_mask,
                             special_bits,
+                            special_bloom,
                         )
                     {
                         st.has_tmpl = has_tmpl;
@@ -924,7 +943,10 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
     }
 
     // Collapse all rare tables into a slot range + register mask (<= 16 entries
-    // or span < 64) or reusable exact slot bitset (0% false positives).
+    // or span < 64), reusable exact slot bitset (<= 4096 words), or 256-bit
+    // zero-false-negative Bloom filter (any slot span) so sparse multi-suite
+    // side tables stay on the hoisted `plain_fast` loop without falling back
+    // to `free_detached_subtrees_general`.
     let mut special_min = usize::MAX;
     let mut special_max = 0usize;
     let mut special_mask = 0u64;
@@ -938,20 +960,29 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
     }
     let mut special_bits: Vec<u64> = Vec::new();
     let mut took_bits = false;
+    let mut special_bloom_buf = [0u64; 4];
+    let mut use_special_bloom = false;
     if special_total > 16 && special_max.saturating_sub(special_min) >= 64 {
         let words = ((special_max - special_min) >> 6) + 1;
-        if words > 4096 {
-            return false;
+        if words <= 4096 {
+            special_bits = std::mem::take(&mut inner.fast_aux.special_bits);
+            took_bits = true;
+            special_bits.clear();
+            special_bits.resize(words, 0);
+            for_each_special_node(inner, st, |nid| {
+                let rel = nid.index() - special_min;
+                special_bits[rel >> 6] |= 1u64 << (rel & 63);
+            });
+        } else {
+            let mut bmin = u32::MAX;
+            let mut bmax = 0u32;
+            for_each_special_node(inner, st, |nid| {
+                IdIndexFilter::bloom_insert(&mut bmin, &mut bmax, &mut special_bloom_buf, nid);
+            });
+            use_special_bloom = true;
         }
-        special_bits = std::mem::take(&mut inner.fast_aux.special_bits);
-        took_bits = true;
-        special_bits.clear();
-        special_bits.resize(words, 0);
-        for_each_special_node(inner, st, |nid| {
-            let rel = nid.index() - special_min;
-            special_bits[rel >> 6] |= 1u64 << (rel & 63);
-        });
     }
+    let special_bloom = use_special_bloom.then_some(&special_bloom_buf);
 
     if !st.id_filter_built {
         st.id_filter = IdIndexFilter::build_id_index_cached(inner, roots);
@@ -970,33 +1001,53 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
     } else {
         (slot_cap, 0)
     };
+    let no_special_or_id = special_total == 0
+        && !st.has_tmpl
+        && !st.has_shadow
+        && matches!(st.id_filter, IdIndexFilter::Empty);
 
     if st.check_within_match_nodes {
         let within_min = st.within_min_slot;
         let within_gens = std::mem::take(&mut inner.fast_aux.within_slot_gens);
         let within_bits = std::mem::take(&mut inner.fast_aux.within_bits);
-        free_detached_subtrees_plain_loop::<true, false>(
-            inner,
-            st,
-            roots,
-            doc,
-            slot_cap,
-            has_root_realms,
-            eff_special_min,
-            eff_special_span,
-            special_mask,
-            &special_bits,
-            within_min,
-            &within_gens,
-            &within_bits,
-        );
+        if no_special_or_id {
+            free_detached_subtrees_plain_loop::<true, true>(
+                inner,
+                st,
+                roots,
+                doc,
+                slot_cap,
+                has_root_realms,
+                slot_cap,
+                0,
+                0,
+                &[],
+                None,
+                within_min,
+                &within_gens,
+                &within_bits,
+            );
+        } else {
+            free_detached_subtrees_plain_loop::<true, false>(
+                inner,
+                st,
+                roots,
+                doc,
+                slot_cap,
+                has_root_realms,
+                eff_special_min,
+                eff_special_span,
+                special_mask,
+                &special_bits,
+                special_bloom,
+                within_min,
+                &within_gens,
+                &within_bits,
+            );
+        }
         inner.fast_aux.within_slot_gens = within_gens;
         inner.fast_aux.within_bits = within_bits;
-    } else if special_total == 0
-        && !st.has_tmpl
-        && !st.has_shadow
-        && matches!(st.id_filter, IdIndexFilter::Empty)
-    {
+    } else if no_special_or_id {
         free_detached_subtrees_plain_loop::<false, true>(
             inner,
             st,
@@ -1008,6 +1059,7 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
             0,
             0,
             &[],
+            None,
             0,
             &[],
             &[],
@@ -1024,6 +1076,7 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
             eff_special_span,
             special_mask,
             &special_bits,
+            special_bloom,
             0,
             &[],
             &[],
@@ -1044,6 +1097,10 @@ pub(super) fn free_detached_subtrees_general(
     slot_cap: usize,
     has_root_realms: bool,
 ) {
+    if !st.id_filter_built {
+        st.id_filter = IdIndexFilter::build_id_index_cached(inner, roots);
+        st.id_filter_built = true;
+    }
     let start_freed = st.freed_count;
     let mut min_free_word = usize::MAX;
     let mut stack_buf = [NodeId::new(0); 32];
@@ -1701,5 +1758,57 @@ mod wave10b_bulk_free_tests {
         for nid in all_nodes {
             assert!(tree.get_node(nid).is_none());
         }
+    }
+
+    #[test]
+    fn wave19c_dense_root_realms_slot_recycling_and_single_root_transitions_exact() {
+        let tree = DomTree::new();
+        let iframe = mk_el(&tree, "html");
+        let ul = mk_el(&tree, "ul");
+        tree.append_child(iframe, ul);
+        tree.stamp_subtree_realm(iframe, 11, true);
+        assert_eq!(
+            tree.inner.borrow().fast_aux.single_root_realm,
+            Some((iframe, 11))
+        );
+        assert_eq!(tree.read_view().realm_ref_count(11), 1);
+
+        // Repeatedly attach, detach (populating 100 detached root realms), and bulk-free
+        // across 5 cycles so the exact same arena slots recycle across generations.
+        for _ in 0..5 {
+            let mut kids = Vec::with_capacity(100);
+            for _ in 0..100 {
+                let li = mk_el(&tree, "li");
+                let div = mk_el(&tree, "div");
+                tree.append_child(li, div);
+                tree.append_child(ul, li);
+                kids.push(li);
+            }
+            // Match iframe `innerHTML`: newly parsed children inherit iframe realm 11.
+            tree.stamp_subtree_realm(ul, 11, false);
+            let (old, _) = tree.replace_children_fast(ul, &[]).unwrap();
+            assert_eq!(old.len(), 100);
+            assert_eq!(tree.inner.borrow().fast_aux.single_root_realm, None);
+            assert_eq!(tree.read_view().realm_ref_count(11), 101);
+            for &o in &old {
+                assert_eq!(tree.read_view().effective_node_realm(o), 11);
+            }
+            assert!(tree.free_detached_subtrees_bulk(&old));
+            // After freeing all 100 detached roots, `single_root_realm` MUST snap back
+            // to `Some((iframe, 11))` and `realm_ref_count(11)` MUST return to 1!
+            assert_eq!(
+                tree.inner.borrow().fast_aux.single_root_realm,
+                Some((iframe, 11))
+            );
+            assert_eq!(tree.read_view().realm_ref_count(11), 1);
+            // Stale NodeIds from freed roots must read realm 0, never alias.
+            for &o in &old {
+                assert_eq!(tree.read_view().root_default_realm(o), 0);
+            }
+        }
+        assert!(tree.free_detached_subtrees_bulk(&[iframe]));
+        assert!(tree.inner.borrow().fast_aux.root_default_realms.is_empty());
+        assert_eq!(tree.inner.borrow().fast_aux.single_root_realm, None);
+        assert_eq!(tree.read_view().realm_ref_count(11), 0);
     }
 }

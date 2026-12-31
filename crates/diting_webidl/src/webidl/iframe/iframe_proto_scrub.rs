@@ -32,6 +32,9 @@ struct ScrubCtx<'s> {
     k_value: Local<'s, v8::String>,
     k_get: Local<'s, v8::String>,
     k_set: Local<'s, v8::String>,
+    k_writable: Local<'s, v8::String>,
+    k_enum: Local<'s, v8::String>,
+    k_cfg: Local<'s, v8::String>,
     pk_fn_realm_win: Local<'s, v8::Private>,
     pk_disposed: Local<'s, v8::Private>,
 }
@@ -172,28 +175,47 @@ fn scrub_child_proto_iframe_props(
             }
         });
         if let Some(hdesc) = host_desc_opt {
-            let is_data = hdesc
-                .get(tc, sc.k_get.into())
-                .is_none_or(|v| v.is_undefined())
-                && hdesc
-                    .get(tc, sc.k_set.into())
-                    .is_none_or(|v| v.is_undefined());
+            let hget = hdesc.get(tc, sc.k_get.into());
+            let hset = hdesc.get(tc, sc.k_set.into());
+            let is_data =
+                hget.is_none_or(|v| v.is_undefined()) && hset.is_none_or(|v| v.is_undefined());
             let mut restored = false;
-            if is_data && let Some(hval) = hdesc.get(tc, sc.k_value.into()) {
-                let mut attrs = PropertyAttribute::NONE;
-                for (name, flag) in [
-                    (b"writable" as &[u8], PropertyAttribute::READ_ONLY),
-                    (b"enumerable", PropertyAttribute::DONT_ENUM),
-                    (b"configurable", PropertyAttribute::DONT_DELETE),
-                ] {
+            if is_data {
+                if let Some(hval) = hdesc.get(tc, sc.k_value.into()) {
+                    let mut attrs = PropertyAttribute::NONE;
                     if hdesc
-                        .get(tc, istr(tc, name).into())
+                        .get(tc, sc.k_writable.into())
                         .is_some_and(|v| !v.boolean_value(tc))
                     {
-                        attrs = attrs | flag;
+                        attrs = attrs | PropertyAttribute::READ_ONLY;
                     }
+                    if hdesc
+                        .get(tc, sc.k_enum.into())
+                        .is_some_and(|v| !v.boolean_value(tc))
+                    {
+                        attrs = attrs | PropertyAttribute::DONT_ENUM;
+                    }
+                    if hdesc
+                        .get(tc, sc.k_cfg.into())
+                        .is_some_and(|v| !v.boolean_value(tc))
+                    {
+                        attrs = attrs | PropertyAttribute::DONT_DELETE;
+                    }
+                    restored = cp.define_own_property(tc, k_name, hval, attrs) == Some(true);
                 }
-                restored = cp.define_own_property(tc, k_name, hval, attrs) == Some(true);
+            } else {
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                let mut pdesc = v8::PropertyDescriptor::new_from_get_set(
+                    hget.unwrap_or(undef),
+                    hset.unwrap_or(undef),
+                );
+                if let Some(ev) = hdesc.get(tc, sc.k_enum.into()) {
+                    pdesc.set_enumerable(ev.boolean_value(tc));
+                }
+                if let Some(cv) = hdesc.get(tc, sc.k_cfg.into()) {
+                    pdesc.set_configurable(cv.boolean_value(tc));
+                }
+                restored = cp.define_property(tc, k_name, &pdesc) == Some(true);
             }
             if !restored && let Some(def_fn) = sc.define_prop {
                 let _ = def_fn.call(tc, sc.obj_ctor.into(), &[cp.into(), k, hdesc.into()]);
@@ -260,6 +282,9 @@ fn clear_child_proto_map_in_top(
             k_value: istr(scope, b"value"),
             k_get: istr(scope, b"get"),
             k_set: istr(scope, b"set"),
+            k_writable: istr(scope, b"writable"),
+            k_enum: istr(scope, b"enumerable"),
+            k_cfg: istr(scope, b"configurable"),
             pk_fn_realm_win: priv_key_bytes(scope, super::iframe_win_native::PRIV_FN_REALM_WIN),
             pk_disposed: priv_key_bytes(scope, super::iframe_context::PRIV_IFRAME_DISPOSED),
         });

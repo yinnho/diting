@@ -226,7 +226,7 @@ pub(crate) fn el_class_name_set_impl(
             return;
         }
         let ak = istr(scope, b"class");
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         super::domcore_elem_attr::set_element_attr_native(
             scope,
             global,
@@ -237,7 +237,7 @@ pub(crate) fn el_class_name_set_impl(
         return;
     }
     let ak = istr(scope, b"class");
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     super::domcore_elem_attr::set_element_attr_native(scope, global, this, ak.into(), val_arg);
 }
 

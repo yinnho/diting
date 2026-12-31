@@ -16,6 +16,151 @@ use super::fast::IdIndexFilter;
 /// slot inherits its root's default creation realm (no per-node override).
 pub(crate) const REALM_OVERRIDE_NONE: u32 = u32::MAX;
 
+/// Dense slot-indexed map from detached/subdoc root `NodeId` -> nonzero
+/// creation `realm_id: u32`, replacing `FxHashMap<NodeId, u32>` to eliminate
+/// all hashing and table growth on iframe `innerHTML` / `replaceChildren`
+/// detaches and bulk frees.
+///
+/// Each slot packs `0` (empty) or `((generation as u64) << 32) | (rid as u64)`:
+/// because `rid` is strictly nonzero, `0` unambiguously denotes absence and
+/// generation tags prevent stale-`NodeId` aliasing.
+#[derive(Default)]
+pub(crate) struct DenseRootRealms {
+    slots: Vec<u64>,
+    occupied_bits: Vec<u64>,
+    len: usize,
+}
+
+impl DenseRootRealms {
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_to(&mut self, idx: usize) {
+        let new_len = idx + 1;
+        self.slots.resize(new_len, 0);
+        let need_words = (new_len + 63) >> 6;
+        if self.occupied_bits.len() < need_words {
+            self.occupied_bits.resize(need_words, 0);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self, root: NodeId) -> u32 {
+        let idx = root.index();
+        if idx >= self.slots.len() {
+            return 0;
+        }
+        // SAFETY: `idx < self.slots.len()`.
+        let v = unsafe { *self.slots.get_unchecked(idx) };
+        if v != 0 && ((v >> 32) as u8) == root.generation() {
+            v as u32
+        } else {
+            0
+        }
+    }
+
+    /// Insert nonzero `rid` for `root`. Returns `(prev_rid, changed)` where
+    /// `prev_rid` is `Some(old_rid)` if the slot previously held an entry
+    /// (so callers keep `realm_ref_counts` exact even across recycled slots)
+    /// and `changed` is true whenever the packed `(gen, rid)` value changed.
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, root: NodeId, rid: u32) -> (Option<u32>, bool) {
+        debug_assert_ne!(rid, 0);
+        let idx = root.index();
+        if idx >= self.slots.len() {
+            self.grow_to(idx);
+        }
+        let packed = (u64::from(root.generation()) << 32) | u64::from(rid);
+        // SAFETY: `idx < self.slots.len()` and `(idx >> 6) < self.occupied_bits.len()`.
+        unsafe {
+            let slot = self.slots.get_unchecked_mut(idx);
+            let prev = *slot;
+            if prev == packed {
+                return (Some(rid), false);
+            }
+            *slot = packed;
+            if prev == 0 {
+                *self.occupied_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
+                self.len += 1;
+                (None, true)
+            } else {
+                (Some(prev as u32), true)
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn remove(&mut self, root: NodeId) -> u32 {
+        if self.len == 0 {
+            return 0;
+        }
+        let idx = root.index();
+        if idx >= self.slots.len() {
+            return 0;
+        }
+        // SAFETY: `idx < self.slots.len()` and `(idx >> 6) < self.occupied_bits.len()`.
+        unsafe {
+            let slot = self.slots.get_unchecked_mut(idx);
+            let prev = *slot;
+            if prev == 0 || ((prev >> 32) as u8) != root.generation() {
+                return 0;
+            }
+            *slot = 0;
+            *self.occupied_bits.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
+            self.len -= 1;
+            if self.len == 0 {
+                self.clear_empty_cold();
+            }
+            prev as u32
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_empty_cold(&mut self) {
+        self.slots.clear();
+        self.occupied_bits.clear();
+        if self.slots.capacity() > 16_384 {
+            self.slots.shrink_to(2048);
+            self.occupied_bits.shrink_to(32);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.slots.clear();
+        self.occupied_bits.clear();
+    }
+
+    #[inline]
+    pub(crate) fn only_entry(&self) -> Option<(NodeId, u32)> {
+        if self.len != 1 {
+            return None;
+        }
+        for (wi, &word) in self.occupied_bits.iter().enumerate() {
+            if word != 0 {
+                let idx = (wi << 6) + (word.trailing_zeros() as usize);
+                if let Some(&v) = self.slots.get(idx)
+                    && v != 0
+                {
+                    return Some((NodeId::from_slot(idx as u32, (v >> 32) as u8), v as u32));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Auxiliary fast-path state owned by [`DomTreeInner`]:
 /// - O(1) root-inherited creation realms (`root_default_realms` + dense
 ///   slot-indexed `node_realm_overrides` + exact `realm_ref_counts`) so
@@ -29,7 +174,7 @@ pub(crate) const REALM_OVERRIDE_NONE: u32 = u32::MAX;
 ///   at most once per `set_within_match_cache` call.
 #[derive(Default)]
 pub(crate) struct DomFastAux {
-    pub(crate) root_default_realms: FxHashMap<NodeId, u32>,
+    pub(crate) root_default_realms: DenseRootRealms,
     pub(crate) single_root_realm: Option<(NodeId, u32)>,
     /// Dense slot-indexed per-node creation realm override (`REALM_OVERRIDE_NONE`
     /// when absent). Kept empty whenever `node_realm_override_count == 0`,
@@ -99,14 +244,7 @@ impl DomFastAux {
 
     #[inline]
     pub(super) fn refresh_single_root(&mut self) {
-        self.single_root_realm = if self.root_default_realms.len() == 1 {
-            self.root_default_realms
-                .iter()
-                .next()
-                .map(|(&k, &v)| (k, v))
-        } else {
-            None
-        };
+        self.single_root_realm = self.root_default_realms.only_entry();
     }
 
     #[inline]
@@ -123,19 +261,21 @@ impl DomFastAux {
             }
             self.dec_realm_ref(srid);
             self.inc_realm_ref(rid);
-            self.root_default_realms.insert(root, rid);
+            let _ = self.root_default_realms.insert(root, rid);
             self.single_root_realm = Some((root, rid));
             self.realm_gen = self.realm_gen.wrapping_add(1);
             return;
         }
-        let prev = self.root_default_realms.insert(root, rid);
-        if prev == Some(rid) {
+        let (prev, changed) = self.root_default_realms.insert(root, rid);
+        if !changed {
             return;
         }
-        if let Some(old) = prev {
-            self.dec_realm_ref(old);
+        if prev != Some(rid) {
+            if let Some(old) = prev {
+                self.dec_realm_ref(old);
+            }
+            self.inc_realm_ref(rid);
         }
-        self.inc_realm_ref(rid);
         self.realm_gen = self.realm_gen.wrapping_add(1);
         if self.root_default_realms.len() == 1 {
             self.single_root_realm = Some((root, rid));
@@ -159,9 +299,10 @@ impl DomFastAux {
             self.realm_gen = self.realm_gen.wrapping_add(1);
             return srid;
         }
-        let Some(old) = self.root_default_realms.remove(&root) else {
+        let old = self.root_default_realms.remove(root);
+        if old == 0 {
             return 0;
-        };
+        }
         self.dec_realm_ref(old);
         self.refresh_single_root();
         self.realm_gen = self.realm_gen.wrapping_add(1);
@@ -248,7 +389,7 @@ impl DomFastAux {
         if let Some((sr, rid)) = self.single_root_realm {
             return if sr == root { rid } else { 0 };
         }
-        self.root_default_realms.get(&root).copied().unwrap_or(0)
+        self.root_default_realms.get(root)
     }
 }
 

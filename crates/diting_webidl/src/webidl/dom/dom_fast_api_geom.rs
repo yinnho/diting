@@ -124,11 +124,8 @@ pub(crate) fn try_throw_dom_exc_pure(
     msg: &str,
     name: &str,
 ) -> bool {
-    let cur_g = scope.get_current_context().global(scope);
-    let alloc_fn = priv_get_fn(scope, cur_g, PRIV_DOM_EXC_ALLOC).or_else(|| {
-        let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-        priv_get_fn(scope, top_g, PRIV_DOM_EXC_ALLOC)
-    });
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let alloc_fn = priv_get_fn(scope, top_g, PRIV_DOM_EXC_ALLOC);
     if let Some(alloc_fn) = alloc_fn
         && let Some(obj) = alloc_fn.new_instance(scope, &[])
     {
@@ -453,7 +450,12 @@ fn fast_node_contains_slow(
     node_contains_slow_in_scope(scope, recv, other)
 }
 
-webidl_cb!(pub(crate) fn cb_node_contains_native(scope, args, mut rv) {
+#[inline]
+pub(crate) fn node_contains_cb_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     if args.length() < 1 {
         throw_type_pure(
             scope,
@@ -465,6 +467,10 @@ webidl_cb!(pub(crate) fn cb_node_contains_native(scope, args, mut rv) {
     let other = args.get(0);
     let res = node_contains_slow_in_scope(scope, recv, other);
     rv.set_bool(res);
+}
+
+webidl_cb!(pub(crate) fn cb_node_contains_native(scope, args, mut rv) {
+    node_contains_cb_inner(scope, &args, &mut rv);
 });
 
 unsafe extern "C" fn fast_node_contains(
@@ -603,7 +609,12 @@ define_fast_cfunc!(
         fast_el_has_attr(V8Value, SeqOneByteString, CallbackOptions) -> Bool;
 );
 
-webidl_cb!(pub(crate) fn cb_el_has_attr_native(scope, args, mut rv) {
+#[inline]
+pub(crate) fn el_has_attr_cb_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     if args.length() < 1 {
         throw_type_pure(
             scope,
@@ -612,6 +623,7 @@ webidl_cb!(pub(crate) fn cb_el_has_attr_native(scope, args, mut rv) {
         return;
     }
     let this = args.this();
+    // fast-path: falls back to proxy-aware `dom_node_nid_and_brand`.
     let Some((nid, brand)) =
         dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
     else {
@@ -637,10 +649,20 @@ webidl_cb!(pub(crate) fn cb_el_has_attr_native(scope, args, mut rv) {
     };
     let has = with_fast_dom_tree(scope, |h| has_attr_in_dom(h, nid, brand, name)).unwrap_or(false);
     rv.set_bool(has);
+}
+
+webidl_cb!(pub(crate) fn cb_el_has_attr_native(scope, args, mut rv) {
+    el_has_attr_cb_inner(scope, &args, &mut rv);
 });
 
-webidl_cb!(pub(crate) fn cb_el_has_attrs_native(scope, args, mut rv) {
+#[inline]
+pub(crate) fn el_has_attrs_cb_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     let this = args.this();
+    // fast-path: falls back to proxy-aware `dom_node_nid_and_brand`.
     let Some((nid, brand)) =
         dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
     else {
@@ -653,6 +675,10 @@ webidl_cb!(pub(crate) fn cb_el_has_attrs_native(scope, args, mut rv) {
     }
     let has = with_fast_dom_tree(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
     rv.set_bool(has);
+}
+
+webidl_cb!(pub(crate) fn cb_el_has_attrs_native(scope, args, mut rv) {
+    el_has_attrs_cb_inner(scope, &args, &mut rv);
 });
 
 #[inline(never)]
@@ -835,7 +861,12 @@ define_fast_cfunc!(
         fast_dtl_contains(V8Value, SeqOneByteString, CallbackOptions) -> Bool;
 );
 
-webidl_cb!(pub(crate) fn cb_dtl_contains_native(scope, args, mut rv) {
+#[inline]
+pub(crate) fn dtl_contains_cb_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -893,6 +924,10 @@ webidl_cb!(pub(crate) fn cb_dtl_contains_native(scope, args, mut rv) {
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     rv.set_bool(raw_attr_contains_token(&raw_s, &tok));
+}
+
+webidl_cb!(pub(crate) fn cb_dtl_contains_native(scope, args, mut rv) {
+    dtl_contains_cb_inner(scope, &args, &mut rv);
 });
 
 // ---------------------------------------------------------------------------
@@ -1052,7 +1087,12 @@ def_fast_domrect_get!(
     fast_domrect_h_get => FAST_DOMRECT_H_GET (BRAND_RECT, BRAND_RECT, 3),
 );
 
-webidl_cb!(pub(crate) fn cb_domrect_get(scope, args, mut rv) {
+#[inline]
+pub(crate) fn domrect_get_cb_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     let code = args.data().int32_value(scope).unwrap_or(0);
     let (min_b, max_b, mode) = if code >= 8 {
         (BRAND_RECT, BRAND_RECT, (code - 8) as u8)
@@ -1062,11 +1102,35 @@ webidl_cb!(pub(crate) fn cb_domrect_get(scope, args, mut rv) {
     if let Some(val) = read_domrect_field_pure(scope, args.this().into(), min_b, max_b, mode) {
         rv.set_double(val);
     }
+}
+
+webidl_cb!(pub(crate) fn cb_domrect_get(scope, args, mut rv) {
+    domrect_get_cb_inner(scope, &args, &mut rv);
 });
 
 // ---------------------------------------------------------------------------
 // 6. Element.prototype.scrollTop=/scrollLeft=/scrollTo/scrollBy (`Type::Void`)
 // ---------------------------------------------------------------------------
+
+/// Execute a scroll mutation helper inside `top_ctx` when invoked from a
+/// `child_ctx` Fast API so lazy `top_global` registries (`PRIV_SCROLLED_ELS`,
+/// scroll timer callbacks) never allocate objects in a dying iframe context.
+#[inline]
+fn run_scroll_in_top_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>),
+) {
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let cur_g = scope.get_current_context().global(scope);
+    if !cur_g.strict_equals(top_g.into())
+        && let Some(top_ctx) = top_g.get_creation_context(scope)
+    {
+        let tscope = &mut v8::ContextScope::new(scope, top_ctx);
+        f(tscope);
+    } else {
+        f(scope);
+    }
+}
 
 unsafe extern "C" fn fast_el_scroll_top_set(
     recv: Local<v8::Value>,
@@ -1081,7 +1145,9 @@ unsafe extern "C" fn fast_el_scroll_top_set(
             throw_type_pure(scope, "Illegal invocation");
             return;
         };
-        super::super::domcore_elem_scroll::el_scroll_pos_set_f64(scope, obj, false, val);
+        run_scroll_in_top_ctx(scope, |sc| {
+            super::super::domcore_elem_scroll::el_scroll_pos_set_f64(sc, obj, false, val);
+        });
     });
 }
 
@@ -1098,7 +1164,9 @@ unsafe extern "C" fn fast_el_scroll_left_set(
             throw_type_pure(scope, "Illegal invocation");
             return;
         };
-        super::super::domcore_elem_scroll::el_scroll_pos_set_f64(scope, obj, true, val);
+        run_scroll_in_top_ctx(scope, |sc| {
+            super::super::domcore_elem_scroll::el_scroll_pos_set_f64(sc, obj, true, val);
+        });
     });
 }
 
@@ -1116,7 +1184,9 @@ unsafe extern "C" fn fast_el_scroll_to(
             throw_type_pure(scope, "Illegal invocation");
             return;
         };
-        super::super::domcore_elem_scroll::el_scroll_to_f64(scope, obj, x, y);
+        run_scroll_in_top_ctx(scope, |sc| {
+            super::super::domcore_elem_scroll::el_scroll_to_f64(sc, obj, x, y);
+        });
     });
 }
 
@@ -1134,7 +1204,9 @@ unsafe extern "C" fn fast_el_scroll_by(
             throw_type_pure(scope, "Illegal invocation");
             return;
         };
-        super::super::domcore_elem_scroll::el_scroll_by_f64(scope, obj, dx, dy);
+        run_scroll_in_top_ctx(scope, |sc| {
+            super::super::domcore_elem_scroll::el_scroll_by_f64(sc, obj, dx, dy);
+        });
     });
 }
 

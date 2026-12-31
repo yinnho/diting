@@ -271,7 +271,47 @@ fn classify_insert_elem(
         | local_name!("rect")
         | local_name!("circle")
         | local_name!("line")
-        | local_name!("canvas") => {}
+        | local_name!("canvas")
+        | local_name!("picture")
+        | local_name!("source")
+        | local_name!("use")
+        | local_name!("defs")
+        | local_name!("symbol")
+        | local_name!("polygon")
+        | local_name!("polyline")
+        | local_name!("ellipse")
+        | local_name!("meta")
+        | local_name!("title")
+        | local_name!("noscript")
+        | local_name!("template")
+        | local_name!("dl")
+        | local_name!("dt")
+        | local_name!("dd")
+        | local_name!("pre")
+        | local_name!("code")
+        | local_name!("blockquote")
+        | local_name!("select")
+        | local_name!("textarea")
+        | local_name!("fieldset")
+        | local_name!("legend")
+        | local_name!("optgroup")
+        | local_name!("video")
+        | local_name!("audio")
+        | local_name!("track")
+        | local_name!("sup")
+        | local_name!("sub")
+        | local_name!("mark")
+        | local_name!("abbr")
+        | local_name!("cite")
+        | local_name!("q")
+        | local_name!("s")
+        | local_name!("u")
+        | local_name!("del")
+        | local_name!("ins")
+        | local_name!("caption")
+        | local_name!("colgroup")
+        | local_name!("col")
+        | local_name!("tfoot") => {}
         local_name!("script") => {
             if !in_shadow {
                 scripts.push(raw);
@@ -339,26 +379,89 @@ fn classify_remove_elem(
         | local_name!("h1")
         | local_name!("h2")
         | local_name!("h3")
+        | local_name!("h4")
+        | local_name!("h5")
+        | local_name!("h6")
         | local_name!("section")
         | local_name!("article")
         | local_name!("header")
         | local_name!("footer")
         | local_name!("nav")
+        | local_name!("main")
+        | local_name!("aside")
         | local_name!("button")
         | local_name!("input")
         | local_name!("label")
         | local_name!("strong")
         | local_name!("em")
         | local_name!("br")
+        | local_name!("hr")
+        | local_name!("b")
+        | local_name!("i")
+        | local_name!("small")
+        | local_name!("ol")
         | local_name!("form")
         | local_name!("tr")
         | local_name!("td")
+        | local_name!("th")
         | local_name!("tbody")
+        | local_name!("thead")
         | local_name!("table")
+        | local_name!("figure")
+        | local_name!("figcaption")
+        | local_name!("time")
         | local_name!("svg")
         | local_name!("path")
         | local_name!("g")
-        | local_name!("rect") => {}
+        | local_name!("rect")
+        | local_name!("circle")
+        | local_name!("line")
+        | local_name!("canvas")
+        | local_name!("picture")
+        | local_name!("source")
+        | local_name!("use")
+        | local_name!("defs")
+        | local_name!("symbol")
+        | local_name!("polygon")
+        | local_name!("polyline")
+        | local_name!("ellipse")
+        | local_name!("meta")
+        | local_name!("title")
+        | local_name!("noscript")
+        | local_name!("template")
+        | local_name!("dl")
+        | local_name!("dt")
+        | local_name!("dd")
+        | local_name!("pre")
+        | local_name!("code")
+        | local_name!("blockquote")
+        | local_name!("select")
+        | local_name!("textarea")
+        | local_name!("fieldset")
+        | local_name!("legend")
+        | local_name!("optgroup")
+        | local_name!("option")
+        | local_name!("style")
+        | local_name!("script")
+        | local_name!("iframe")
+        | local_name!("frame")
+        | local_name!("video")
+        | local_name!("audio")
+        | local_name!("track")
+        | local_name!("sup")
+        | local_name!("sub")
+        | local_name!("mark")
+        | local_name!("abbr")
+        | local_name!("cite")
+        | local_name!("q")
+        | local_name!("s")
+        | local_name!("u")
+        | local_name!("del")
+        | local_name!("ins")
+        | local_name!("caption")
+        | local_name!("colgroup")
+        | local_name!("col")
+        | local_name!("tfoot") => {}
         local_name!("base") => {
             if !in_shadow {
                 *has_base = true;
@@ -464,11 +567,14 @@ pub(crate) fn scan_families(
     }
 
     let cap = view.node_slot_count().min(200_000);
+    let init_cap = (root_node.child_count as usize)
+        .saturating_mul(4)
+        .clamp(16, cap.max(16));
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
     let mut iframes: Vec<i32> = Vec::new();
-    let mut all: Vec<i32> = Vec::with_capacity(8);
+    let mut all: Vec<i32> = Vec::with_capacity(init_cap);
     let mut ce_candidates: Vec<NodeId> = Vec::new();
     let mut tmpl_roots: Vec<NodeId> = Vec::new();
     let mut has_base = false;
@@ -476,33 +582,20 @@ pub(crate) fn scan_families(
     let mut has_sc_opt = false;
 
     if !has_shadow {
-        // Zero-heap-alloc single-fetch preorder walk using `first_child`/`next_sibling`.
-        let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
-        let mut sp = 0usize;
-        let mut spill: Vec<NodeId> = Vec::new();
-        let mut cur = root;
-        let mut cur_node_opt = Some(root_node);
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
-                break;
-            };
-            let raw = cur.raw() as i32;
-            all.push(raw);
+        // Peel `root_node` before the descendant loop to eliminate per-node
+        // `cur_node_opt.take()` and `cur == root` branches.
+        if cap > 0 {
+            all.push(raw_root);
             if let NodeData::Element {
                 name,
                 template_contents,
                 ..
-            } = &node.data
+            } = &root_node.data
             {
                 classify_insert_elem(
                     &name.local,
-                    cur,
-                    raw,
+                    root,
+                    raw_root,
                     false,
                     &mut scripts,
                     &mut links,
@@ -517,32 +610,69 @@ pub(crate) fn scan_families(
                     tmpl_roots.push(tc);
                 }
             }
-            let fc = node.first_child.filter(|&c| c != cur);
-            let ns = if cur == root {
-                None
-            } else {
-                node.next_sibling.filter(|&s| s != cur)
-            };
-            if let Some(child) = fc {
-                if let Some(sib) = ns {
-                    if sp < stack.len() {
-                        stack[sp].write(sib);
-                        sp += 1;
+            if let Some(mut cur) = root_node.first_child.filter(|&c| c != root) {
+                let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
+                let mut sp = 0usize;
+                let mut spill: Vec<NodeId> = Vec::new();
+                let mut steps = 1usize;
+                loop {
+                    steps += 1;
+                    if steps > cap {
+                        break;
+                    }
+                    let Some(node) = view.get(cur) else {
+                        break;
+                    };
+                    let raw = cur.raw() as i32;
+                    all.push(raw);
+                    if let NodeData::Element {
+                        name,
+                        template_contents,
+                        ..
+                    } = &node.data
+                    {
+                        classify_insert_elem(
+                            &name.local,
+                            cur,
+                            raw,
+                            false,
+                            &mut scripts,
+                            &mut links,
+                            &mut styles,
+                            &mut iframes,
+                            &mut ce_candidates,
+                            &mut has_base,
+                            &mut has_details,
+                            &mut has_sc_opt,
+                        );
+                        if has_tmpl && let Some(tc) = *template_contents {
+                            tmpl_roots.push(tc);
+                        }
+                    }
+                    let fc = node.first_child.filter(|&c| c != cur);
+                    let ns = node.next_sibling.filter(|&s| s != cur);
+                    if let Some(child) = fc {
+                        if let Some(sib) = ns {
+                            if sp < stack.len() {
+                                stack[sp].write(sib);
+                                sp += 1;
+                            } else {
+                                spill.push(sib);
+                            }
+                        }
+                        cur = child;
+                    } else if let Some(sib) = ns {
+                        cur = sib;
+                    } else if sp == stack.len() && !spill.is_empty() {
+                        cur = spill.pop().unwrap();
+                    } else if sp > 0 {
+                        sp -= 1;
+                        // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                        cur = unsafe { stack[sp].assume_init() };
                     } else {
-                        spill.push(sib);
+                        break;
                     }
                 }
-                cur = child;
-            } else if let Some(sib) = ns {
-                cur = sib;
-            } else if sp == stack.len() && !spill.is_empty() {
-                cur = spill.pop().unwrap();
-            } else if sp > 0 {
-                sp -= 1;
-                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
-                cur = unsafe { stack[sp].assume_init() };
-            } else {
-                break;
             }
         }
     } else {
@@ -748,8 +878,11 @@ pub(crate) fn scan_removal(
     }
 
     let cap = view.node_slot_count().min(200_000);
-    let mut elements: Vec<i32> = Vec::with_capacity(8);
-    let mut all: Vec<i32> = Vec::with_capacity(8);
+    let init_cap = (root_node.child_count as usize)
+        .saturating_mul(4)
+        .clamp(16, cap.max(16));
+    let mut elements: Vec<i32> = Vec::with_capacity(init_cap);
+    let mut all: Vec<i32> = Vec::with_capacity(init_cap);
     let mut ce_candidates: Vec<NodeId> = Vec::new();
     let mut tmpl_roots: Vec<NodeId> = Vec::new();
     let mut has_base = false;
@@ -758,31 +891,17 @@ pub(crate) fn scan_removal(
     let mut has_details = false;
 
     if !has_shadow {
-        let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
-        let mut sp = 0usize;
-        let mut spill: Vec<NodeId> = Vec::new();
-        let mut cur = root;
-        let mut cur_node_opt = Some(root_node);
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            let Some(node) = cur_node_opt.take().or_else(|| view.get(cur)) else {
-                break;
-            };
-            let raw = cur.raw() as i32;
-            all.push(raw);
+        if cap > 0 {
+            all.push(raw_root);
             if let NodeData::Element {
                 name,
                 template_contents,
                 ..
-            } = &node.data
+            } = &root_node.data
             {
                 classify_remove_elem(
                     &name.local,
-                    cur,
+                    root,
                     false,
                     has_ce_states,
                     &mut ce_candidates,
@@ -791,37 +910,72 @@ pub(crate) fn scan_removal(
                     &mut has_link,
                     &mut has_details,
                 );
-                elements.push(raw);
+                elements.push(raw_root);
                 if has_tmpl && let Some(tc) = *template_contents {
                     tmpl_roots.push(tc);
                 }
             }
-            let fc = node.first_child.filter(|&c| c != cur);
-            let ns = if cur == root {
-                None
-            } else {
-                node.next_sibling.filter(|&s| s != cur)
-            };
-            if let Some(child) = fc {
-                if let Some(sib) = ns {
-                    if sp < stack.len() {
-                        stack[sp].write(sib);
-                        sp += 1;
+            if let Some(mut cur) = root_node.first_child.filter(|&c| c != root) {
+                let mut stack = [const { MaybeUninit::<NodeId>::uninit() }; 64];
+                let mut sp = 0usize;
+                let mut spill: Vec<NodeId> = Vec::new();
+                let mut steps = 1usize;
+                loop {
+                    steps += 1;
+                    if steps > cap {
+                        break;
+                    }
+                    let Some(node) = view.get(cur) else {
+                        break;
+                    };
+                    let raw = cur.raw() as i32;
+                    all.push(raw);
+                    if let NodeData::Element {
+                        name,
+                        template_contents,
+                        ..
+                    } = &node.data
+                    {
+                        classify_remove_elem(
+                            &name.local,
+                            cur,
+                            false,
+                            has_ce_states,
+                            &mut ce_candidates,
+                            &mut has_base,
+                            &mut has_dialog,
+                            &mut has_link,
+                            &mut has_details,
+                        );
+                        elements.push(raw);
+                        if has_tmpl && let Some(tc) = *template_contents {
+                            tmpl_roots.push(tc);
+                        }
+                    }
+                    let fc = node.first_child.filter(|&c| c != cur);
+                    let ns = node.next_sibling.filter(|&s| s != cur);
+                    if let Some(child) = fc {
+                        if let Some(sib) = ns {
+                            if sp < stack.len() {
+                                stack[sp].write(sib);
+                                sp += 1;
+                            } else {
+                                spill.push(sib);
+                            }
+                        }
+                        cur = child;
+                    } else if let Some(sib) = ns {
+                        cur = sib;
+                    } else if sp == stack.len() && !spill.is_empty() {
+                        cur = spill.pop().unwrap();
+                    } else if sp > 0 {
+                        sp -= 1;
+                        // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                        cur = unsafe { stack[sp].assume_init() };
                     } else {
-                        spill.push(sib);
+                        break;
                     }
                 }
-                cur = child;
-            } else if let Some(sib) = ns {
-                cur = sib;
-            } else if sp == stack.len() && !spill.is_empty() {
-                cur = spill.pop().unwrap();
-            } else if sp > 0 {
-                sp -= 1;
-                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
-                cur = unsafe { stack[sp].assume_init() };
-            } else {
-                break;
             }
         }
     } else {

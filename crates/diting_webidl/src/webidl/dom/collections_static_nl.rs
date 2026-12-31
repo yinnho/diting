@@ -17,24 +17,28 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_static_nl_make, cb_static_nl_len, cb_static_nl_item,
 );
 
+#[inline]
 fn static_nl_len_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting#static-nl-len",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    v8::Private::for_api(scope, Some(k))
+    crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#static-nl-len")
 }
 
+#[inline]
 fn static_nl_items_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting#static-nl-items",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    v8::Private::for_api(scope, Some(k))
+    crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#static-nl-items")
+}
+
+#[inline]
+fn format_u32_stack(mut n: u32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[pos..]
 }
 
 // ---------------------------------------------------------------------------
@@ -45,21 +49,28 @@ webidl_cb!(fn cb_static_nl_make(scope, global, args, mut rv) -> Option<()> {
     let nl = super::dom_shims_events::alloc_nodelist_obj(scope, global)?;
 
     let mut len = 0u32;
-    let items_copy = v8::Array::new(scope, 0);
-    if let Some(els) = as_obj(args.get(0)) {
+    let els_opt = as_obj(args.get(0));
+    if let Some(els) = els_opt {
         let lk = istr(scope, b"length");
         len = els
             .get(scope, lk.into())
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0)
             .min(1_000_000);
+    }
+    let items_copy = v8::Array::new(scope, len.min(i32::MAX as u32) as i32);
+    if let Some(els) = els_opt {
+        let mut idx_buf = [0u8; 16];
         for i in 0..len {
             if scope.is_execution_terminating() {
                 break;
             }
             if let Some(v) = els.get_index(scope, i) {
                 items_copy.set_index(scope, i, v);
-                if let Some(ik) = v8::String::new(scope, &i.to_string()) {
+                let idx_bytes = format_u32_stack(i, &mut idx_buf);
+                if let Some(ik) =
+                    v8::String::new_from_one_byte(scope, idx_bytes, v8::NewStringType::Normal)
+                {
                     let _ = nl.define_own_property(scope, ik.into(), v, PropertyAttribute::READ_ONLY);
                 }
             }

@@ -80,7 +80,7 @@ impl HoistedByteScanner {
     pub(super) fn find_qt(self, bytes: &[u8], start: usize) -> usize {
         #[cfg(target_arch = "aarch64")]
         {
-            find_byte_neon_hoisted(bytes, start, b'"', self.v_qt)
+            find_qt_swar_then_neon_hoisted(bytes, start, self.v_qt)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -129,6 +129,33 @@ impl HoistedByteScanner {
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
+fn find_qt_swar_then_neon_hoisted(
+    bytes: &[u8],
+    start: usize,
+    v_qt: std::arch::aarch64::uint8x16_t,
+) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const S_QT: u64 = (b'"' as u64) * LO;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    if start + 8 <= len {
+        // Fast 8-byte GPR SWAR probe for short HTML attribute values (`"1"`,
+        // `"view"`, `"toggle"`, `"destroy"`, `"edit"`), avoiding NEON->GPR
+        // cross-domain transfer latency on Apple Silicon.
+        let w = unsafe { (ptr.add(start) as *const u64).read_unaligned().to_le() };
+        let x = w ^ S_QT;
+        let m = (x.wrapping_sub(LO) & !x) & HI;
+        if m != 0 {
+            return start + (m.trailing_zeros() >> 3) as usize;
+        }
+        return find_byte_neon_hoisted(bytes, start + 8, b'"', v_qt);
+    }
+    find_byte_neon_hoisted(bytes, start, b'"', v_qt)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
 fn find_byte_neon_hoisted(
     bytes: &[u8],
     start: usize,
@@ -141,8 +168,25 @@ fn find_byte_neon_hoisted(
     let len = bytes.len();
     let mut i = start;
     let ptr = bytes.as_ptr();
-    // SAFETY: NEON is mandatory on aarch64; every 16-byte load is guarded by `i + 16 <= len`.
+    // SAFETY: NEON is mandatory on aarch64; every 16/32-byte load is bounds-checked.
     unsafe {
+        while i + 32 <= len {
+            let m0 = vceqq_u8(vld1q_u8(ptr.add(i)), v_stop);
+            let m1 = vceqq_u8(vld1q_u8(ptr.add(i + 16)), v_stop);
+            let lo = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(m0),
+            )));
+            if lo != 0 {
+                return i + (lo.trailing_zeros() >> 2) as usize;
+            }
+            let hi = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(m1),
+            )));
+            if hi != 0 {
+                return i + 16 + (hi.trailing_zeros() >> 2) as usize;
+            }
+            i += 32;
+        }
         while i + 16 <= len {
             let m = vceqq_u8(vld1q_u8(ptr.add(i)), v_stop);
             let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
@@ -418,21 +462,6 @@ impl InlineAttrs3 {
     }
 
     #[inline(always)]
-    fn has_dup(&self, local: &LocalName) -> bool {
-        for j in 0..self.len {
-            // SAFETY: slots `0..self.len` are initialized.
-            if unsafe { self.buf.get_unchecked(j).assume_init_ref() }
-                .name
-                .local
-                == *local
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline(always)]
     fn push_unchecked(&mut self, attr: Attribute) {
         debug_assert!(self.len < 3);
         unsafe { self.buf.get_unchecked_mut(self.len) }.write(attr);
@@ -461,6 +490,19 @@ impl InlineAttrs3 {
         self.len = 0;
         // SAFETY: slot 0 is initialized and `self.len` reset to 0 before return.
         unsafe { self.buf[0].assume_init_read() }
+    }
+
+    #[inline(always)]
+    fn take_two(mut self) -> (Attribute, Attribute) {
+        debug_assert_eq!(self.len, 2);
+        self.len = 0;
+        // SAFETY: slots 0..2 are initialized and `self.len` reset to 0 before return.
+        unsafe {
+            (
+                self.buf[0].assume_init_read(),
+                self.buf[1].assume_init_read(),
+            )
+        }
     }
 
     #[inline(always)]
@@ -544,16 +586,20 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
     let len = bytes.len();
     let mut acc = InlineAttrs3::new();
     const M4: u64 = 0x0000_0000_FFFF_FFFF;
+    const M5: u64 = 0x0000_00FF_FFFF_FFFF;
     const M6: u64 = 0x0000_FFFF_FFFF_FFFF;
     const M7: u64 = 0x00FF_FFFF_FFFF_FFFF;
     const K_CLASS: u8 = 0;
     const K_TYPE: u8 = 1;
     const K_VALUE: u8 = 2;
     const K_DATA_ID: u8 = 3;
-    const K_HREF: u8 = 4;
-    const K_ID: u8 = 5;
-    const K_STYLE: u8 = 6;
-    const K_CHECKED: u8 = 7;
+    const K_DATA_PRIORITY: u8 = 4;
+    const K_HREF: u8 = 5;
+    const K_ID: u8 = 6;
+    const K_STYLE: u8 = 7;
+    const K_NAME: u8 = 8;
+    const K_FOR: u8 = 9;
+    const K_CHECKED: u8 = 10;
     loop {
         if i < len && bytes[i] <= b' ' {
             while i < len && is_ascii_ws(bytes[i]) {
@@ -581,7 +627,7 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
                 b'c' if w == pack_le(b"checked>")
                     || (w == pack_le(b"checked ")
                         && i + 8 < len
-                        && bytes[i + 8].is_ascii_alphabetic()) =>
+                        && (bytes[i + 8] == b'>' || bytes[i + 8].is_ascii_alphabetic())) =>
                 {
                     Some((K_CHECKED, i + 7))
                 }
@@ -590,9 +636,17 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
                 b'd' if w == pack_le(b"data-id=") && i + 8 < len && bytes[i + 8] == b'"' => {
                     Some((K_DATA_ID, i + 9))
                 }
+                b'd' if w == pack_le(b"data-pri")
+                    && i + 15 <= len
+                    && read_u64_le_at(bytes, i + 7) == pack_le(b"iority=\"") =>
+                {
+                    Some((K_DATA_PRIORITY, i + 15))
+                }
                 b'h' if (w & M6) == pack_le(b"href=\"") => Some((K_HREF, i + 6)),
                 b'i' if (w & M4) == pack_le(b"id=\"") => Some((K_ID, i + 4)),
                 b's' if (w & M7) == pack_le(b"style=\"") => Some((K_STYLE, i + 7)),
+                b'n' if (w & M6) == pack_le(b"name=\"") => Some((K_NAME, i + 6)),
+                b'f' if (w & M5) == pack_le(b"for=\"") => Some((K_FOR, i + 5)),
                 _ => None,
             }
         } else {
@@ -618,6 +672,8 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
                     stats.has_style_attr = true;
                     stats.inline_style_count += 1;
                     stats.html_flags |= HTML_HAS_STYLE_ATTR;
+                } else if kind == K_NAME {
+                    stats.has_named_attr = true;
                 }
                 v
             };
@@ -626,9 +682,12 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
                 K_TYPE => local_name!("type"),
                 K_VALUE => local_name!("value"),
                 K_DATA_ID => atom_data_id.clone(),
+                K_DATA_PRIORITY => atom_data_priority.clone(),
                 K_HREF => local_name!("href"),
                 K_ID => local_name!("id"),
                 K_STYLE => local_name!("style"),
+                K_NAME => local_name!("name"),
+                K_FOR => local_name!("for"),
                 _ => local_name!("checked"),
             };
             Attribute {
@@ -655,9 +714,11 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
                 }
             }
         };
-        // Direct 1-attr and 2-attr exits (cover `<div class="view">`, `<button class="destroy">`,
-        // `<li data-id="..." class="...">`, `<input class="toggle" type="checkbox">`,
-        // `<input class="edit" value="...">`) without staging into `InlineAttrs3`.
+        // Direct 1-attr, 2-attr, and 3-attr exits (cover `<div class="view">`,
+        // `<button class="destroy">`, `<input class="toggle" type="checkbox" >`,
+        // `<input class="toggle" type="checkbox" checked>`, `<input class="edit" value="...">`,
+        // `<li class="..." data-id="..." data-priority="...">`) without staging the
+        // final attribute into `InlineAttrs3` and copying back out.
         if acc.len == 0 && i < len {
             let nb = bytes[i];
             if nb == b'>' {
@@ -673,50 +734,73 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
             continue;
         }
         if acc.len == 1 {
-            if acc.has_dup(&attr.name.local) {
+            // SAFETY: `acc.len == 1`, slot 0 is initialized.
+            if unsafe { acc.buf.get_unchecked(0).assume_init_ref() }
+                .name
+                .local
+                == attr.name.local
+            {
                 return None;
             }
-            if i < len && bytes[i] == b'>' {
-                return Some((vec![acc.take_one(), attr], i + 1, false));
-            }
-            acc.push_unchecked(attr);
-        } else if acc.len < 3 {
-            if acc.has_dup(&attr.name.local) {
-                return None;
-            }
-            acc.push_unchecked(attr);
-        } else {
-            let (a0, a1, a2) = acc.take_all_3();
-            return parse_remaining_attrs::<NO_SPECIAL>(
-                html,
-                bytes,
-                i,
-                IN_SVG,
-                is_input_tag,
-                stats,
-                name_buf,
-                attrs_buf,
-                atom_data_id,
-                atom_data_priority,
-                atom_focusable,
-                a0,
-                a1,
-                a2,
-                attr,
-            );
-        }
-        if i < len {
-            let nb = bytes[i];
-            if nb == b'>' {
-                return Some((acc.into_vec(), i + 1, false));
-            }
-            if nb == b' ' {
-                i += 1;
-                if i < len && bytes[i] == b'>' {
-                    return Some((acc.into_vec(), i + 1, false));
+            if i < len {
+                let nb = bytes[i];
+                if nb == b'>' {
+                    return Some((vec![acc.take_one(), attr], i + 1, false));
+                }
+                if nb == b' ' {
+                    i += 1;
+                    if i < len && bytes[i] == b'>' {
+                        return Some((vec![acc.take_one(), attr], i + 1, false));
+                    }
                 }
             }
+            acc.push_unchecked(attr);
+            continue;
         }
+        if acc.len == 2 {
+            // SAFETY: `acc.len == 2`, slots 0 and 1 are initialized.
+            let dup = unsafe {
+                acc.buf.get_unchecked(0).assume_init_ref().name.local == attr.name.local
+                    || acc.buf.get_unchecked(1).assume_init_ref().name.local == attr.name.local
+            };
+            if dup {
+                return None;
+            }
+            if i < len {
+                let nb = bytes[i];
+                if nb == b'>' {
+                    let (a0, a1) = acc.take_two();
+                    return Some((vec![a0, a1, attr], i + 1, false));
+                }
+                if nb == b' ' {
+                    i += 1;
+                    if i < len && bytes[i] == b'>' {
+                        let (a0, a1) = acc.take_two();
+                        return Some((vec![a0, a1, attr], i + 1, false));
+                    }
+                }
+            }
+            acc.push_unchecked(attr);
+            continue;
+        }
+        let (a0, a1, a2) = acc.take_all_3();
+        return parse_remaining_attrs::<NO_SPECIAL>(
+            html,
+            bytes,
+            i,
+            IN_SVG,
+            is_input_tag,
+            stats,
+            name_buf,
+            attrs_buf,
+            atom_data_id,
+            atom_data_priority,
+            atom_focusable,
+            a0,
+            a1,
+            a2,
+            attr,
+        );
     }
 }
 
@@ -817,16 +901,18 @@ mod tests {
         assert_eq!(dom_fe.inner_html(u_fe), dom_re.inner_html(u_re));
 
         // Microbenchmark: 200 iterations of 100-item jQuery HTML parse (260,000 nodes).
+        let scratch_cell = std::cell::RefCell::new(super::super::FastParseScratch::new());
         let t0 = std::time::Instant::now();
         for _ in 0..200 {
-            let st =
-                super::super::with_fast_scratch(|sc| super::super::parse_into_scratch(sc, &html));
+            let st = super::super::with_fast_scratch(Some(&scratch_cell), |sc| {
+                super::super::parse_into_scratch(sc, &html)
+            });
             assert!(st.is_some());
         }
         let elapsed_fast = t0.elapsed();
         let t1 = std::time::Instant::now();
         for _ in 0..200 {
-            let st = super::super::with_fast_scratch(|sc| {
+            let st = super::super::with_fast_scratch(Some(&scratch_cell), |sc| {
                 super::super::parse_into_scratch(sc, &html_ent)
             });
             assert!(st.is_some());

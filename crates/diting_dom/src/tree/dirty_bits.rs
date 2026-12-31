@@ -4,6 +4,8 @@
 //! Kept in its own module so `tree.rs` and `tree/state.rs` stay well under the
 //! layering audit's god-file cap (ARCHITECTURE.md §6).
 
+use std::mem::MaybeUninit;
+
 use super::{DomTree, DomTreeInner, MatchDirty, NodeId};
 
 /// This node's own style needs recomputation (attribute, inline style, or rule change).
@@ -54,8 +56,10 @@ pub(crate) fn parent_or_shadow_host(inner: &DomTreeInner, id: NodeId) -> Option<
     let node = inner.nodes.get(id.index()).and_then(Option::as_ref)?;
     if let Some(p) = node.parent {
         Some(p)
-    } else {
+    } else if !inner.shadow_roots.is_empty() {
         inner.shadow_roots.get(&id).map(|sr| sr.host)
+    } else {
+        None
     }
 }
 
@@ -65,11 +69,21 @@ pub(crate) fn parent_or_shadow_host(inner: &DomTreeInner, id: NodeId) -> Option<
 /// propagated bits, giving O(depth) worst-case and O(1) amortized cost.
 #[inline]
 pub(crate) fn mark_dirty_inner(inner: &mut DomTreeInner, id: NodeId, flags: u8) {
-    if flags == 0 || !is_live_slot(inner, id) {
+    if flags == 0 {
         return;
     }
     let slot = id.index();
-    ensure_slot(inner, slot);
+    if inner.generations.get(slot).copied() != Some(id.generation()) {
+        return;
+    }
+    let first_parent = match inner.nodes.get(slot).and_then(Option::as_ref) {
+        Some(n) => n.parent,
+        None => return,
+    };
+    let nodes_len = inner.nodes.len();
+    if inner.dirty_bits.len() < nodes_len {
+        inner.dirty_bits.resize(nodes_len, 0);
+    }
     inner.dirty_bits[slot] |= flags;
 
     let mut prop = 0u8;
@@ -83,22 +97,41 @@ pub(crate) fn mark_dirty_inner(inner: &mut DomTreeInner, id: NodeId, flags: u8) 
         return;
     }
 
-    let max_steps = inner.nodes.len();
+    let DomTreeInner {
+        nodes,
+        dirty_bits,
+        shadow_roots,
+        ..
+    } = inner;
+    let has_shadows = !shadow_roots.is_empty();
+    let mut cur = match first_parent {
+        Some(p) => Some(p),
+        None if has_shadows => shadow_roots.get(&id).map(|sr| sr.host),
+        None => None,
+    };
     let mut steps = 0usize;
-    let mut cur = parent_or_shadow_host(inner, id);
     while let Some(anc) = cur {
         steps += 1;
-        if steps > max_steps {
+        if steps > nodes_len {
             break;
         }
         let s = anc.index();
-        ensure_slot(inner, s);
-        let prev = inner.dirty_bits[s];
+        if s >= dirty_bits.len() {
+            break;
+        }
+        let prev = dirty_bits[s];
         if (prev & prop) == prop {
             break;
         }
-        inner.dirty_bits[s] = prev | prop;
-        cur = parent_or_shadow_host(inner, anc);
+        dirty_bits[s] = prev | prop;
+        cur = match nodes.get(s).and_then(Option::as_ref) {
+            Some(n) => match n.parent {
+                Some(p) => Some(p),
+                None if has_shadows => shadow_roots.get(&anc).map(|sr| sr.host),
+                None => None,
+            },
+            None => None,
+        };
     }
 }
 
@@ -156,35 +189,57 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
         desc_mask |= DIRTY_LAYOUT_DESCENDANT;
     }
 
-    let cap = inner.nodes.len().saturating_add(16);
+    let DomTreeInner {
+        nodes,
+        dirty_bits,
+        shadow_roots_by_host,
+        ..
+    } = inner;
+    let has_shadows = !shadow_roots_by_host.is_empty();
+    let cap = nodes.len().saturating_add(16);
+    let check_mask = mask | desc_mask;
+    let clear_style = (mask & DIRTY_STYLE_MASK) != 0;
     let mut steps = 0usize;
-    let mut stack = Vec::with_capacity(16);
-    stack.push(root);
-    while let Some(nid) = stack.pop() {
+    let mut stack_buf = [const { MaybeUninit::<NodeId>::uninit() }; 64];
+    let mut sp = 1usize;
+    stack_buf[0].write(root);
+    let mut spill: Vec<NodeId> = Vec::new();
+    while sp > 0 || !spill.is_empty() {
+        let nid = if sp == stack_buf.len() && !spill.is_empty() {
+            spill.pop().unwrap()
+        } else {
+            sp -= 1;
+            // SAFETY: `sp` only increments after `stack_buf[sp].write(...)`.
+            unsafe { stack_buf[sp].assume_init() }
+        };
         steps += 1;
         if steps > cap {
             break;
         }
         let idx = nid.index();
-        let bits = inner.dirty_bits.get(idx).copied().unwrap_or(0);
-        if (bits & mask) == 0 && (bits & desc_mask) == 0 {
+        let bits = dirty_bits.get(idx).copied().unwrap_or(0);
+        if (bits & check_mask) == 0 {
             continue;
         }
-        if let Some(slot) = inner.dirty_bits.get_mut(idx) {
+        if let Some(slot) = dirty_bits.get_mut(idx) {
             *slot &= !mask;
         }
         // Only descend into children / shadow root when a descendant bit
         // corresponding to `mask` was set (or `DIRTY_STYLE_SUBTREE` was set).
-        let should_descend = (bits & desc_mask) != 0
-            || ((mask & DIRTY_STYLE_MASK) != 0 && (bits & DIRTY_STYLE_SUBTREE) != 0);
+        let should_descend =
+            (bits & desc_mask) != 0 || (clear_style && (bits & DIRTY_STYLE_SUBTREE) != 0);
         if !should_descend {
             continue;
         }
-        if let Some(&sr) = inner.shadow_roots_by_host.get(&nid) {
-            stack.push(sr);
+        if has_shadows && let Some(&sr) = shadow_roots_by_host.get(&nid) {
+            if sp < stack_buf.len() {
+                stack_buf[sp].write(sr);
+                sp += 1;
+            } else {
+                spill.push(sr);
+            }
         }
-        let mut child = inner
-            .nodes
+        let mut child = nodes
             .get(idx)
             .and_then(Option::as_ref)
             .and_then(|n| n.first_child);
@@ -194,13 +249,17 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
             if sib_steps > cap {
                 break;
             }
-            let cbits = inner.dirty_bits.get(cid.index()).copied().unwrap_or(0);
-            if (cbits & (mask | desc_mask)) != 0 {
-                stack.push(cid);
+            let cidx = cid.index();
+            if (dirty_bits.get(cidx).copied().unwrap_or(0) & check_mask) != 0 {
+                if sp < stack_buf.len() {
+                    stack_buf[sp].write(cid);
+                    sp += 1;
+                } else {
+                    spill.push(cid);
+                }
             }
-            child = inner
-                .nodes
-                .get(cid.index())
+            child = nodes
+                .get(cidx)
                 .and_then(Option::as_ref)
                 .and_then(|n| n.next_sibling);
         }

@@ -1117,10 +1117,13 @@ where
                 .as_deref()
                 .filter(|c| c.has_active_floats(0.0))
                 .and_then(|c| inline_flow::layout(self, id, inputs, c, justify))
+                .or_else(|| self.try_compute_word_row(id, inputs))
                 .unwrap_or_else(|| compute_flexbox_layout(self, id, inputs)),
             (Display::Block, true) => compute_block_layout(self, id, inputs, block_ctx),
             (Display::FlowRoot, true) => compute_block_layout(self, id, inputs, None),
-            (Display::Flex, true) => compute_flexbox_layout(self, id, inputs),
+            (Display::Flex, true) => self
+                .try_compute_word_row(id, inputs)
+                .unwrap_or_else(|| compute_flexbox_layout(self, id, inputs)),
             (Display::Grid, _) => compute_grid_layout(self, id, inputs),
             (_, false) => {
                 let View { tree, measure } = self;
