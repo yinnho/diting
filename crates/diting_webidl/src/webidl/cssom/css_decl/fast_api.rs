@@ -390,13 +390,13 @@ pub(super) fn push_style_attr_with_handle(
             crate::webidl::core::v8_util::priv_set_bool(scope, owner, b"diting#clonedCssom", true);
         }
         if w.has_reactions() {
-            let global = scope.get_current_context().global(scope);
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
                 scope, global, owner, &w, true,
             );
         }
         if w.conn {
-            let global = scope.get_current_context().global(scope);
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
                 scope, global,
             ) {
@@ -448,7 +448,7 @@ pub(super) fn css_decl_csstext_set_with_handle(
     if contains_ascii_ci(text, b"transition")
         && let Some(owner) = owner_opt
     {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
             scope, global, owner, false,
         );
@@ -542,10 +542,17 @@ fn resolve_decl_fast<'s>(
     // `Object.create(CSSStyleDeclaration.prototype)`): run standard brand check
     // (`require_css_decl` throws `Illegal invocation` for non-instances and
     // returns a state-less `raw` no-op for `getComputedStyle`).
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let _ = require_css_decl(scope, global, this_obj);
     None
 }
+
+#[cfg(test)]
+pub(crate) static FAST_CSS_SET_PROP_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static FAST_CSS_CSSTEXT_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 fn exec_fast_set_property(
@@ -586,6 +593,8 @@ unsafe extern "C" fn fast_css_set_property_2(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    FAST_CSS_SET_PROP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `prop` and `options` are non-null for the duration of this call.
         let (prop_bytes, opts) = unsafe { ((&*prop).as_bytes(), &*options) };
@@ -602,6 +611,8 @@ unsafe extern "C" fn fast_css_set_property_3(
     prio: *const v8::fast_api::FastApiOneByteString,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    FAST_CSS_SET_PROP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `prop`, `prio`, and `options` are non-null for the duration of this call.
         let (prop_bytes, prio_bytes, opts) =
@@ -621,6 +632,8 @@ unsafe extern "C" fn fast_css_csstext_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    FAST_CSS_CSSTEXT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `options` is non-null and valid for this Fast API call.
         let opts = unsafe { &*options };
@@ -690,7 +703,7 @@ static INFO_CSSTEXT_SET: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFu
     v8::fast_api::Int64Representation::Number,
 ));
 
-static FAST_CSS_CSSTEXT_SET: SyncCFunction = SyncCFunction::new(
+pub(crate) static FAST_CSS_CSSTEXT_SET: SyncCFunction = SyncCFunction::new(
     fast_css_csstext_set as *const std::ffi::c_void,
     &INFO_CSSTEXT_SET,
 );

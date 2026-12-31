@@ -19,13 +19,10 @@ use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
 use crate::webidl::dom::domcore_move_before::finish_single_insert_native;
 use crate::webidl::dom::domcore_node::{ops_obj, sr_slot_arr};
 use crate::webidl::dom::domcore_node_tree::{node_append_child_packed, node_insert_before_direct};
-use crate::webidl::dom::domcore_scan::{
-    has_live_range_entries, needs_pre_remove_for_child_fast, note_cross_doc_move_fast,
-};
+use crate::webidl::dom::domcore_scan::{has_live_range_entries, note_cross_doc_move_fast};
 use crate::webidl::dom::named_access::sync_node_non_main_doc_for_children;
 use crate::webidl::dom::selection_text::has_live_ranges;
 use crate::webidl::fetch::blob_form::v8_str;
-use crate::webidl::finalize::finalize_window::read_patch_slot;
 use crate::webidl::security::trusted_types::{priv_key, tt_sink_flags};
 use crate::webidl::worker::worker_core::call_method;
 use std::mem::MaybeUninit;
@@ -328,12 +325,16 @@ fn is_plain_parent_for_fast_insert(pbrand: i32) -> bool {
 
 /// Detached-tree fast path for appends involving `DOM_BRAND_SVG` elements
 /// (whose packed HTML `tag_id == 0`, so `try_append_child_detached_packed`
-/// skips them). Caller must already have verified `tt_zero_tid_pair_clean`.
+/// skips them). Supports both main-document (`doc_flags == 0`) and same-iframe
+/// (`doc_flags == 1`) detached trees. Caller must verify `tt_zero_tid_pair_clean`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_append_child_detached_svg_packed(
     scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
     pnid: i32,
     pbrand: i32,
+    child: Local<'_, v8::Object>,
     cnid: i32,
     cbrand: i32,
 ) -> bool {
@@ -353,10 +354,35 @@ pub(super) fn try_append_child_detached_svg_packed(
     } else {
         (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) != 0
     };
-    if !child_ok || !matches!(cached_realm_doc_flags(scope), Some((0, _))) {
+    if !child_ok {
         return false;
     }
-    let Some(has_gc) = detached_append_realm_ready(scope) else {
+    let Some((fstate, _)) = cached_realm_doc_flags(scope) else {
+        return false;
+    };
+    let has_gc = if fstate == 0 {
+        let Some(gc) = detached_append_realm_ready(scope) else {
+            return false;
+        };
+        gc
+    } else if fstate == 1 {
+        let Some(gc) = crate::dom_core::mutate::check_detached_iframe_fast(scope, pnid, cnid)
+        else {
+            return false;
+        };
+        let same_od = match (
+            owner_doc_get(scope, this.into()),
+            owner_doc_get(scope, child.into()),
+        ) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.strict_equals(b),
+            _ => false,
+        };
+        if !same_od {
+            return false;
+        }
+        gc
+    } else {
         return false;
     };
     let ok = with_dom_core_tree_host_fast(scope, |c, dom, h| {
@@ -380,6 +406,28 @@ pub(super) fn try_append_child_detached_svg_packed(
         return true;
     }
     false
+}
+
+#[inline]
+pub(crate) fn same_iframe_realm_no_cross_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    pnid: i32,
+    child: Local<'_, v8::Object>,
+    cnid: i32,
+) -> bool {
+    let p_rid = crate::dom_wrapper::node_creation_realm(scope, pnid);
+    if p_rid == 0 || p_rid != crate::dom_wrapper::node_creation_realm(scope, cnid) {
+        return false;
+    }
+    match (
+        owner_doc_get(scope, this.into()),
+        owner_doc_get(scope, child.into()),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.strict_equals(b),
+        _ => false,
+    }
 }
 
 /// Classify a clean parent node `(pnid, pbrand)` for Trusted Types / CSP hooks.
@@ -514,7 +562,7 @@ pub(super) fn try_fast_tt_node_append_child<'s>(
         return false;
     }
     if c_is_link {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         crate::webidl::security::csp_report::record_inserted_subresource_meta(scope, global, arg0);
     } else {
         if try_append_child_detached_packed(scope, this, pnid, pbrand, child_obj, cnid, cbrand) {
@@ -522,7 +570,9 @@ pub(super) fn try_fast_tt_node_append_child<'s>(
             return true;
         }
         if (p_zero_nid.is_some() || c_zero_nid.is_some())
-            && try_append_child_detached_svg_packed(scope, pnid, pbrand, cnid, cbrand)
+            && try_append_child_detached_svg_packed(
+                scope, this, pnid, pbrand, child_obj, cnid, cbrand,
+            )
         {
             rv.set(arg0);
             return true;
@@ -584,7 +634,9 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
             return true;
         }
         if (p_zero_nid.is_some() || c_zero_nid.is_some())
-            && try_append_child_detached_svg_packed(scope, pnid, pbrand, cnid, cbrand)
+            && try_append_child_detached_svg_packed(
+                scope, this, pnid, pbrand, child_obj, cnid, cbrand,
+            )
         {
             rv.set(arg0);
             return true;
@@ -625,14 +677,14 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
         let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
         let known_style =
             (pbrand & DOM_BRAND_ELEMENT) != 0 && dom_brand_tag_id(pbrand) == HTML_TAG_STYLE;
-        // Single `DomTree` borrow: TT zero-tid safety + ref child check + acyclicity + old parent.
+        // Single `DomTree` borrow: TT zero-tid safety + ref child check + acyclicity + old parent + leaf check.
         let probe = with_fast_dom_tree(scope, |h| {
             let view = h.0.read_view();
             let mut parent_not_style = !known_style;
             if let Some(pn) = p_zero_nid {
                 let (tt_ok, plain) = zero_tid_parent_clean_and_not_style(&view, pn);
                 if !tt_ok {
-                    return (0u8, -1i32); // TT slow fallback
+                    return (0u8, -1i32, false);
                 }
                 if !plain {
                     parent_not_style = false;
@@ -641,63 +693,57 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
             if let Some(cn) = c_zero_nid
                 && !zero_tid_child_clean(&view, cn)
             {
-                return (0u8, -1i32); // TT slow fallback
+                return (0u8, -1i32, false);
             }
-            if !parent_not_style {
-                return (1u8, -1i32); // clean for TT, delegate to node_insert_before_direct
+            if !parent_not_style || h.parent_node(rnid) != pnid {
+                return (1u8, -1i32, false);
             }
-            if h.parent_node(rnid) != pnid {
-                return (1u8, -1i32); // NotFoundError handled by node_insert_before_direct
-            }
+            let (is_leaf, plain_leaf) =
+                crate::webidl::dom::domcore_elem_fast_api::probe_plain_leaf_child_in_view(
+                    &view, cnid, cbrand,
+                );
             if c_is_elem
+                && !is_leaf
                 && h.0.is_host_including_inclusive_ancestor(
                     diting_dom::NodeId::new(pnid as u32),
                     diting_dom::NodeId::new(cnid as u32),
                 )
             {
-                return (1u8, -1i32); // HierarchyRequestError handled by node_insert_before_direct
+                return (1u8, -1i32, false);
             }
-            (2u8, h.parent_node(cnid)) // packed fast path ready
+            (2u8, h.parent_node(cnid), plain_leaf)
         });
         match probe {
-            Some((0, _)) => return false,
-            Some((2, old_pid)) => {
-                let global = scope.get_current_context().global(scope);
-                let sr_arr = sr_slot_arr(scope, global);
-                let ranges_clear = if old_pid < 0 {
-                    !has_live_range_entries(scope, sr_arr)
-                } else {
-                    !needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
+            Some((0, _, _)) => return false,
+            Some((2, old_pid, c_plain_leaf)) => {
+                use crate::webidl::dom::domcore_elem_fast_api::{
+                    PackedInsertSpec, exec_packed_single_insert,
                 };
-                if ranges_clear {
-                    if doc_flags != 0 {
-                        note_cross_doc_move_fast(scope, global, this, child_obj);
-                    }
-                    let is_batch = nargs >= 3 && args.get(2).boolean_value(scope);
-                    let Some(Some(payload)) = run_scan_op_native(
-                        scope,
-                        global,
-                        1,
-                        cnid,
-                        rnid,
-                        is_batch,
-                        Some((cnid, child_obj)),
-                    ) else {
+                let spec = PackedInsertSpec {
+                    pnid,
+                    cnid,
+                    c_is_elem,
+                    c_plain_leaf,
+                    old_pid,
+                    doc_flags,
+                    kind: 1,
+                    n0: cnid,
+                    n1: rnid,
+                    is_batch: nargs >= 3 && args.get(2).boolean_value(scope),
+                };
+                match exec_packed_single_insert(scope, this, child_obj, spec) {
+                    None => return true,
+                    Some(true) => {
+                        rv.set(arg0);
                         return true;
-                    };
-                    finish_single_insert_native(
-                        scope, global, sr_arr, this, child_obj, c_is_elem, &payload, 1,
-                    );
-                    if doc_flags != 0 || c_is_elem {
-                        sync_node_non_main_doc_for_children(scope, this, &[child_obj]);
                     }
-                    rv.set(arg0);
-                    return true;
+                    Some(false) => {
+                        node_insert_before_direct(scope, args, rv);
+                        return true;
+                    }
                 }
-                node_insert_before_direct(scope, args, rv);
-                return true;
             }
-            Some((1, _)) => {
+            Some((1, _, _)) => {
                 node_insert_before_direct(scope, args, rv);
                 return true;
             }
@@ -778,7 +824,7 @@ fn try_insert_prim_text_direct(
         }
     }
 
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let sr_arr = sr_slot_arr(scope, global);
     if has_live_range_entries(scope, sr_arr) {
         return false;
@@ -865,7 +911,9 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                     return true;
                 }
                 if (p_zero_nid.is_some() || c_zero_nid.is_some())
-                    && try_append_child_detached_svg_packed(scope, pnid, pbrand, cnid, cbrand)
+                    && try_append_child_detached_svg_packed(
+                        scope, this, pnid, pbrand, child_obj, cnid, cbrand,
+                    )
                 {
                     return true;
                 }
@@ -888,52 +936,45 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                     None
                 } else {
                     with_fast_dom_tree(scope, |h| {
-                        if let Some(pn) = p_zero_nid {
-                            let view = h.0.read_view();
-                            if !zero_tid_parent_clean_and_not_style(&view, pn).1 {
-                                return (false, -1i32);
-                            }
+                        let view = h.0.read_view();
+                        if let Some(pn) = p_zero_nid
+                            && !zero_tid_parent_clean_and_not_style(&view, pn).1
+                        {
+                            return (false, -1i32, false);
                         }
+                        let (is_leaf, plain_leaf) =
+                            crate::webidl::dom::domcore_elem_fast_api::probe_plain_leaf_child_in_view(
+                                &view, cnid, cbrand,
+                            );
                         if c_is_elem
+                            && !is_leaf
                             && h.0.is_host_including_inclusive_ancestor(
                                 diting_dom::NodeId::new(pnid as u32),
                                 diting_dom::NodeId::new(cnid as u32),
                             )
                         {
-                            return (false, -1i32);
+                            return (false, -1i32, false);
                         }
-                        (true, h.parent_node(cnid))
+                        (true, h.parent_node(cnid), plain_leaf)
                     })
                 };
-                if let Some((true, old_pid)) = prepend_probe {
-                    let global = scope.get_current_context().global(scope);
-                    let sr_arr = sr_slot_arr(scope, global);
-                    let ranges_clear = if old_pid < 0 {
-                        !has_live_range_entries(scope, sr_arr)
-                    } else {
-                        !needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
+                if let Some((true, old_pid, c_plain_leaf)) = prepend_probe {
+                    use crate::webidl::dom::domcore_elem_fast_api::{
+                        PackedInsertSpec, exec_packed_single_insert,
                     };
-                    if ranges_clear {
-                        if doc_flags != 0 {
-                            note_cross_doc_move_fast(scope, global, this, child_obj);
-                        }
-                        let Some(Some(payload)) = run_scan_op_native(
-                            scope,
-                            global,
-                            1,
-                            cnid,
-                            fc,
-                            false,
-                            Some((cnid, child_obj)),
-                        ) else {
-                            return true;
-                        };
-                        finish_single_insert_native(
-                            scope, global, sr_arr, this, child_obj, c_is_elem, &payload, 1,
-                        );
-                        if doc_flags != 0 || c_is_elem {
-                            sync_node_non_main_doc_for_children(scope, this, &[child_obj]);
-                        }
+                    let spec = PackedInsertSpec {
+                        pnid,
+                        cnid,
+                        c_is_elem,
+                        c_plain_leaf,
+                        old_pid,
+                        doc_flags,
+                        kind: 1,
+                        n0: cnid,
+                        n1: fc,
+                        is_batch: false,
+                    };
+                    if exec_packed_single_insert(scope, this, child_obj, spec) != Some(false) {
                         return true;
                     }
                 }
@@ -1098,7 +1139,7 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
     match probe {
         Some((0, _, _, _)) | None => return false,
         Some((2, parent_conn, fc, any_reparent)) => {
-            let global = scope.get_current_context().global(scope);
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let sr_arr = sr_slot_arr(scope, global);
             let ranges_clear = if any_reparent {
                 !has_live_ranges(scope, global)
@@ -1125,13 +1166,17 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                                 }
                                 if ((pbrand | cbrand) & DOM_BRAND_SVG) != 0
                                     && try_append_child_detached_svg_packed(
-                                        scope, pnid, pbrand, cnid, cbrand,
+                                        scope, this, pnid, pbrand, child_obj, cnid, cbrand,
                                     )
                                 {
                                     continue;
                                 }
                             }
-                            if doc_flags != 0 {
+                            if doc_flags != 0
+                                && !same_iframe_realm_no_cross_doc(
+                                    scope, this, pnid, child_obj, cnid,
+                                )
+                            {
                                 note_cross_doc_move_fast(scope, global, this, child_obj);
                             }
                             let (n0, n1) = if use_ib { (cnid, fc) } else { (pnid, cnid) };
@@ -1230,9 +1275,15 @@ fn call_orig_append_prepend<'s>(
     this: Local<'s, v8::Object>,
     fwd: &[Local<'s, v8::Value>],
 ) -> bool {
+    if let Some(host_fn) = crate::webidl::core::v8_util::as_fn(args.data()) {
+        let _ = host_fn.call(scope, this.into(), fwd);
+        return true;
+    }
     let packed_slot = args.data().int32_value(scope).unwrap_or(0) & 0xF_FFFF;
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, packed_slot).into();
-    let Some(cfg) = read_patch_slot(scope, slot_v).and_then(as_arr) else {
+    let Some(cfg) = crate::webidl::iframe::iframe_fast_apis::read_top_patch_slot(scope, slot_v)
+        .and_then(as_arr)
+    else {
         return false;
     };
     let Some(orig) = idx_fn(scope, cfg, 0) else {
@@ -1240,6 +1291,86 @@ fn call_orig_append_prepend<'s>(
     };
     let _ = orig.call(scope, this.into(), fwd);
     true
+}
+
+/// Fast single-node append helper invoked by `FAST_EL_APPEND_1` / `FAST_EL_PREPEND_1`.
+pub(crate) fn try_fast_single_append_node(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    child_obj: Local<'_, v8::Object>,
+) -> bool {
+    // fast-path: non-packed / <script> / <head> / <iframe> / <link> falls back to caller's slow path.
+    let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
+        dom_node_nid_and_brand_fast(this),
+        dom_node_nid_and_brand_fast(child_obj),
+    ) else {
+        return false;
+    };
+    let (Some(p_zero), Some(c_zero)) = (
+        classify_tt_clean_parent(pnid, pbrand),
+        classify_tt_clean_child(cnid, cbrand),
+    ) else {
+        return false;
+    };
+    if (p_zero.is_some() || c_zero.is_some()) && !tt_zero_tid_pair_clean(scope, p_zero, c_zero) {
+        return false;
+    }
+    if try_append_child_detached_packed(scope, this, pnid, pbrand, child_obj, cnid, cbrand) {
+        return true;
+    }
+    if (p_zero.is_some() || c_zero.is_some())
+        && try_append_child_detached_svg_packed(scope, this, pnid, pbrand, child_obj, cnid, cbrand)
+    {
+        return true;
+    }
+    if (cbrand & DOM_BRAND_FRAGMENT) != 0 || pnid == cnid {
+        return false;
+    }
+    let Some((doc_flags @ (0 | 1), _)) = cached_realm_doc_flags(scope) else {
+        return false;
+    };
+    if (pbrand & DOM_BRAND_ELEMENT) != 0 && dom_brand_tag_id(pbrand) == HTML_TAG_STYLE {
+        return false;
+    }
+    let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
+    let probe = with_fast_dom_tree(scope, |h| {
+        let view = h.0.read_view();
+        let (is_leaf, plain_leaf) =
+            crate::webidl::dom::domcore_elem_fast_api::probe_plain_leaf_child_in_view(
+                &view, cnid, cbrand,
+            );
+        if c_is_elem
+            && !is_leaf
+            && h.0.is_host_including_inclusive_ancestor(
+                diting_dom::NodeId::new(pnid as u32),
+                diting_dom::NodeId::new(cnid as u32),
+            )
+        {
+            return (false, -1i32, false);
+        }
+        (true, h.parent_node(cnid), plain_leaf)
+    });
+    let Some((true, old_pid, c_plain_leaf)) = probe else {
+        return false;
+    };
+    use crate::webidl::dom::domcore_elem_fast_api::{PackedInsertSpec, exec_packed_single_insert};
+    exec_packed_single_insert(
+        scope,
+        this,
+        child_obj,
+        PackedInsertSpec {
+            pnid,
+            cnid,
+            c_is_elem,
+            c_plain_leaf,
+            old_pid,
+            doc_flags,
+            kind: 0,
+            n0: pnid,
+            n1: cnid,
+            is_batch: false,
+        },
+    ) != Some(false)
 }
 
 pub(in crate::webidl::security) fn scan_head_meta_csp(

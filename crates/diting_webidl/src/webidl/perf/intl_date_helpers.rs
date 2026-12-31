@@ -2,7 +2,6 @@
 //! ECMA-262 `ToPrimitive`, explicit-vs-local date string classification, and
 //! timezone-adjusted `Date.parse` / single-arg `new Date(value)`.
 
-use crate::webidl::core::v8_helpers::rv_opt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,7 +112,7 @@ fn strip_date_comments(s: &str) -> String {
 
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, bump_intl_persona_gen, idx_arr, idx_bool, idx_obj, intl_persona_gen,
-    is_ascii_digits, priv_get, priv_key_bytes, prop_fn, prop_obj, prop_str, prop_str_lossy,
+    is_ascii_digits, istr, priv_get, priv_key_bytes, prop_fn, prop_obj, prop_str, prop_str_lossy,
     set_prop_str, webidl_cb,
 };
 
@@ -149,11 +148,15 @@ const INTL_CACHE_SLOTS: usize = 4;
 
 static NEXT_INTL_CTX_TAG: AtomicU64 = AtomicU64::new(1);
 
+fn drop_evict_iso(owner_thread: ThreadId, iso_addr: usize) {
+    if std::thread::current().id() == owner_thread {
+        evict_iso_from_tls(iso_addr);
+    } else {
+        bump_intl_persona_gen();
+    }
+}
+
 /// Pure-Rust Isolate drop guard (zero `v8::Global` handles, snapshot-safe).
-/// Tracks whether more than one realm installed `intl_date_persona` in this
-/// Isolate and evicts this Isolate's TLS entries on teardown (falling back to
-/// `bump_intl_persona_gen()` if dropped on a different thread) so address reuse
-/// never observes stale cache entries and sibling threads are never thrashed.
 struct IntlIsoGuard {
     multi_realm: Cell<bool>,
     owner_thread: ThreadId,
@@ -162,18 +165,11 @@ struct IntlIsoGuard {
 
 impl Drop for IntlIsoGuard {
     fn drop(&mut self) {
-        if std::thread::current().id() == self.owner_thread {
-            evict_iso_from_tls(self.iso_addr);
-        } else {
-            bump_intl_persona_gen();
-        }
+        drop_evict_iso(self.owner_thread, self.iso_addr);
     }
 }
 
-/// Pure-Rust per-Context tag (installed only on runtime realms where
-/// `realm_from_scope` is active, never during snapshot bake). Guarantees
-/// cross-realm isolation in `SharedIsolate` and iframe trees and evicts cached
-/// entries when a context is cleared/dropped.
+/// Pure-Rust per-Context tag (runtime realms only, never snapshot bake).
 struct IntlCtxTag {
     tag: u64,
     owner_thread: ThreadId,
@@ -182,11 +178,7 @@ struct IntlCtxTag {
 
 impl Drop for IntlCtxTag {
     fn drop(&mut self) {
-        if std::thread::current().id() == self.owner_thread {
-            evict_iso_from_tls(self.iso_addr);
-        } else {
-            bump_intl_persona_gen();
-        }
+        drop_evict_iso(self.owner_thread, self.iso_addr);
     }
 }
 
@@ -197,6 +189,8 @@ pub(crate) struct IntlPersonaEntry {
     ctx_tag: u64,
     epoch: u64,
     pub(crate) host_matches_tz: Option<bool>,
+    pub(crate) tz_id: u32,
+    pub(crate) ui_lang_id: u32,
     pub(crate) tz: String,
     pub(crate) default_locale: String,
     pub(crate) ui_lang: String,
@@ -300,17 +294,17 @@ fn resolve_cache_key(
     (iso_addr, 0, ctx_tag)
 }
 
-/// Zero-alloc fast lookup of cached `(host_matches_tz, tz_if_false)` BEFORE
-/// `get_current_context` / `global` / `get_state_arr` in `cb_proxy_trap`.
+/// Zero-alloc fast lookup of cached `(host_matches_tz, tz_id, ui_lang_id)` BEFORE
+/// `get_current_context` / `global` / `get_state_arr` in `cb_method_direct` / `cb_proxy_trap`.
 #[inline]
 pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
     fast_cached_tz_state(scope, |hm, _| hm)
 }
 
 #[inline]
-pub(crate) fn fast_cached_tz_state<R>(
+pub(crate) fn with_fast_cached_entry<R>(
     scope: &mut v8::PinScope<'_, '_>,
-    f: impl FnOnce(bool, &str) -> R,
+    f: impl FnOnce(&IntlPersonaEntry) -> R,
 ) -> Option<R> {
     let epoch = intl_persona_gen();
     let mut f_opt = Some(f);
@@ -323,9 +317,7 @@ pub(crate) fn fast_cached_tz_state<R>(
                     && e.iso_addr == iso_addr
                     && e.realm_ptr == realm_ptr
                 {
-                    return e
-                        .host_matches_tz
-                        .and_then(|hm| f_opt.take().map(|cb| cb(hm, &e.tz)));
+                    return f_opt.take().map(|cb| cb(e));
                 }
             }
             None
@@ -346,13 +338,49 @@ pub(crate) fn fast_cached_tz_state<R>(
         let c = cell.borrow();
         for e in &c.slots {
             if e.epoch == epoch && e.ctx_tag == ctx_tag && e.iso_addr == iso_addr {
-                return e
-                    .host_matches_tz
-                    .and_then(|hm| f_opt.take().map(|cb| cb(hm, &e.tz)));
+                return f_opt.take().map(|cb| cb(e));
             }
         }
         None
     })
+}
+
+#[inline]
+pub(crate) fn fast_cached_tz_state<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: impl FnOnce(bool, u32) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    with_fast_cached_entry(scope, |e| {
+        e.host_matches_tz
+            .and_then(|hm| f_opt.take().map(|cb| cb(hm, e.tz_id)))
+    })
+    .flatten()
+}
+
+#[inline]
+pub(crate) fn fast_cached_default_locale_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<Local<'s, v8::String>> {
+    let mut buf = [0u8; 64];
+    let mut heap: Option<String> = None;
+    let len = with_fast_cached_entry(scope, |e| {
+        let b = e.default_locale.as_bytes();
+        if b.len() <= buf.len() {
+            buf[..b.len()].copy_from_slice(b);
+            b.len()
+        } else {
+            heap = Some(e.default_locale.clone());
+            usize::MAX
+        }
+    })?;
+    if len == usize::MAX {
+        heap.as_deref().map(|s| v8_str(scope, s))
+    } else {
+        // SAFETY: `default_locale` is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        Some(v8_str(scope, s))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,22 +473,57 @@ pub(crate) fn civil_from_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64)
     (year, m_1_12 - 1, d, weekday, hour, min, sec, milli)
 }
 
-#[derive(Default)]
+const TZ_DAY_SLOTS: usize = 512;
+
+#[derive(Clone, Copy)]
 struct TzDayEntry {
-    tz: String,
+    tz_id: u32,
     day: i64,
     offset_min: f64,
+}
+
+const EMPTY_TZ_DAY: TzDayEntry = TzDayEntry {
+    tz_id: 0,
+    day: i64::MIN,
+    offset_min: 0.0,
+};
+
+#[derive(Default)]
+struct TzNameEntry {
+    tz_id: u32,
+    ui_lang_id: u32,
+    offset_min_i32: i32,
+    name: String,
     valid: bool,
 }
 
 #[derive(Default)]
-struct TzDayCache {
-    slots: [TzDayEntry; 8],
+struct TzNameCache {
+    slots: [TzNameEntry; 8],
     next: usize,
 }
 
 thread_local! {
-    static TZ_DAY_CACHE: RefCell<TzDayCache> = RefCell::new(TzDayCache::default());
+    static TZ_ID_INTERN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static TZ_DAY_CACHE: RefCell<Box<[TzDayEntry; TZ_DAY_SLOTS]>> =
+        RefCell::new(Box::new([EMPTY_TZ_DAY; TZ_DAY_SLOTS]));
+    static TZ_NAME_CACHE: RefCell<TzNameCache> = RefCell::new(TzNameCache::default());
+}
+
+/// Intern a timezone or UI-language string into a non-zero `u32` ID for O(1)
+/// zero-allocation direct-mapped cache keys.
+pub(crate) fn intern_str_id(s: &str) -> u32 {
+    TZ_ID_INTERN.with(|cell| {
+        let mut list = cell.borrow_mut();
+        if let Some(pos) = list.iter().position(|x| x == s) {
+            return (pos + 1) as u32;
+        }
+        if list.len() >= 1024 {
+            list.clear();
+        }
+        list.push(s.to_string());
+        list.len() as u32
+    })
 }
 
 #[inline]
@@ -472,37 +535,158 @@ pub(crate) fn tz_day_bucket(ms: f64) -> Option<i64> {
 }
 
 #[inline]
-pub(crate) fn tz_day_offset_lookup(tz: &str, ms: f64) -> Option<f64> {
+pub(crate) fn tz_day_offset_lookup_id(tz_id: u32, ms: f64) -> Option<f64> {
+    if tz_id == 0 {
+        return None;
+    }
     let day = tz_day_bucket(ms)?;
+    let idx = (day as usize) & (TZ_DAY_SLOTS - 1);
     TZ_DAY_CACHE.with(|c| {
-        let cache = c.borrow();
-        for e in &cache.slots {
-            if e.valid && e.day == day && e.tz == tz {
-                return Some(e.offset_min);
+        let e = c.borrow()[idx];
+        (e.tz_id == tz_id && e.day == day).then_some(e.offset_min)
+    })
+}
+
+#[inline]
+pub(crate) fn tz_day_offset_store_id(tz_id: u32, day: i64, offset_min: f64) {
+    if tz_id == 0 {
+        return;
+    }
+    let idx = (day as usize) & (TZ_DAY_SLOTS - 1);
+    TZ_DAY_CACHE.with(|c| {
+        c.borrow_mut()[idx] = TzDayEntry {
+            tz_id,
+            day,
+            offset_min,
+        };
+    });
+}
+
+#[inline]
+pub(crate) fn tz_name_cache_lookup(tz_id: u32, ui_lang_id: u32, offset_min: f64) -> Option<String> {
+    let off_i = offset_min.round() as i32;
+    TZ_NAME_CACHE.with(|cell| {
+        let c = cell.borrow();
+        for e in &c.slots {
+            if e.valid
+                && e.tz_id == tz_id
+                && e.ui_lang_id == ui_lang_id
+                && e.offset_min_i32 == off_i
+            {
+                return Some(e.name.clone());
             }
         }
         None
     })
 }
 
-pub(crate) fn tz_day_offset_store(tz: &str, day: i64, offset_min: f64) {
-    TZ_DAY_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        for e in &mut cache.slots {
-            if e.valid && e.day == day && e.tz == tz {
-                e.offset_min = offset_min;
+pub(crate) fn tz_name_cache_store(tz_id: u32, ui_lang_id: u32, offset_min: f64, name: &str) {
+    let off_i = offset_min.round() as i32;
+    TZ_NAME_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        for e in &mut c.slots {
+            if e.valid
+                && e.tz_id == tz_id
+                && e.ui_lang_id == ui_lang_id
+                && e.offset_min_i32 == off_i
+            {
+                e.name.clear();
+                e.name.push_str(name);
                 return;
             }
         }
-        let idx = cache.next & 7;
-        cache.next = cache.next.wrapping_add(1);
-        cache.slots[idx] = TzDayEntry {
-            tz: tz.to_string(),
-            day,
-            offset_min,
+        let idx = c.next & 7;
+        c.next = c.next.wrapping_add(1);
+        c.slots[idx] = TzNameEntry {
+            tz_id,
+            ui_lang_id,
+            offset_min_i32: off_i,
+            name: name.to_string(),
             valid: true,
         };
     });
+}
+
+/// Fast ASCII parser for `en-US` `hourCycle: "h23"` formatted datetime
+/// `"MM/DD/YYYY, HH:MM:SS"` (exact 20 bytes), returning `(yr, mo, dy, hr, mi, se)`.
+#[inline]
+pub(crate) fn parse_dtf_us_datetime(s: &str) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[2] != b'/'
+        || b[5] != b'/'
+        || b[10] != b','
+        || b[11] != b' '
+        || b[14] != b':'
+        || b[17] != b':'
+    {
+        return None;
+    }
+    let d2 = |i: usize| -> Option<u32> {
+        let (a, c) = (b[i], b[i + 1]);
+        (a.is_ascii_digit() && c.is_ascii_digit())
+            .then(|| ((a - b'0') as u32) * 10 + (c - b'0') as u32)
+    };
+    let mo = d2(0)? as f64;
+    let dy = d2(3)? as f64;
+    let yr = (d2(6)? * 100 + d2(8)?) as f64;
+    let mut hr = d2(12)? as f64;
+    if hr == 24.0 {
+        hr = 0.0;
+    }
+    let mi = d2(15)? as f64;
+    let se = d2(18)? as f64;
+    Some((yr, mo, dy, hr, mi, se))
+}
+
+/// Pure-Rust `Date.prototype.{toString,toDateString,toTimeString}` formatter
+/// for 4-digit years (`1000..=9999`), avoiding 2× `Intl.DateTimeFormat` +
+/// `formatToParts` allocations on every call.
+pub(crate) fn format_zoned_fast_parts(
+    local_ms: f64,
+    off_min: f64,
+    kind: &str,
+    tz_name: Option<&str>,
+) -> Option<String> {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (yr, mo, dy, wd, hr, mi, se, _) = civil_from_ms(local_ms);
+    if !(1000..=9999).contains(&yr) {
+        return None;
+    }
+    let wday = WDAYS[wd as usize];
+    let mon = MONTHS[mo as usize];
+    if kind == "date" {
+        return Some(format!("{wday} {mon} {dy:02} {yr}"));
+    }
+    let tz_nm = tz_name?;
+    let gmt_min = -(off_min.round() as i64);
+    let mut off_buf = *b"GMT+0000";
+    let off_s: &str = if gmt_min == 0 {
+        "GMT+0000"
+    } else {
+        let (abs, sign) = (
+            gmt_min.unsigned_abs(),
+            if gmt_min > 0 { b'+' } else { b'-' },
+        );
+        let (hh, mm) = ((abs / 60) as u8, (abs % 60) as u8);
+        off_buf[3] = sign;
+        off_buf[4] = b'0' + hh / 10;
+        off_buf[5] = b'0' + hh % 10;
+        off_buf[6] = b'0' + mm / 10;
+        off_buf[7] = b'0' + mm % 10;
+        // SAFETY: All 8 bytes are ASCII.
+        unsafe { std::str::from_utf8_unchecked(&off_buf) }
+    };
+    if kind == "time" {
+        Some(format!("{hr:02}:{mi:02}:{se:02} {off_s} ({tz_nm})"))
+    } else {
+        Some(format!(
+            "{wday} {mon} {dy:02} {yr} {hr:02}:{mi:02}:{se:02} {off_s} ({tz_nm})"
+        ))
+    }
 }
 
 fn first_lang_tag(raw: &str) -> &str {
@@ -527,37 +711,76 @@ fn compute_persona_strings(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> (String, String, String) {
-    let raw_lang = match persona_priv_get(scope, global, b"diting#g:lang") {
-        Some(v) if v.boolean_value(scope) => Some(v.to_rust_string_lossy(scope)),
-        _ => None,
-    };
-    let ui_lang = match raw_lang.as_deref() {
-        Some(r) => first_lang_tag(r).to_string(),
-        None => "zh-CN".to_string(),
-    };
-    let tz = match persona_priv_get(scope, global, b"diting#g:tz") {
-        Some(pin) if pin.is_string() => {
-            let s = pin.to_rust_string_lossy(scope);
-            if !s.is_empty() {
-                s
-            } else {
-                tz_for_lang_tag(&ui_lang).to_string()
-            }
+    let ui_lang = match persona_priv_get(scope, global, b"diting#g:lang") {
+        Some(v) if v.boolean_value(scope) => {
+            first_lang_tag(&v.to_rust_string_lossy(scope)).to_string()
         }
-        _ => tz_for_lang_tag(&ui_lang).to_string(),
+        _ => "zh-CN".to_string(),
     };
-    let default_locale = match persona_priv_get(scope, global, b"diting#g:locale") {
-        Some(pin) if pin.is_string() => {
-            let s = pin.to_rust_string_lossy(scope);
-            if !s.is_empty() {
-                icu_locale_to_bcp47(&s)
-            } else {
-                ui_lang.clone()
-            }
-        }
-        _ => ui_lang.clone(),
+    let priv_nonempty = |sc: &mut v8::PinScope<'_, '_>, key: &[u8]| {
+        persona_priv_get(sc, global, key)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(sc))
+            .filter(|s| !s.is_empty())
     };
+    let tz = priv_nonempty(scope, b"diting#g:tz")
+        .unwrap_or_else(|| tz_for_lang_tag(&ui_lang).to_string());
+    let default_locale = priv_nonempty(scope, b"diting#g:locale")
+        .map(|s| icu_locale_to_bcp47(&s))
+        .unwrap_or_else(|| ui_lang.clone());
     (tz, default_locale, ui_lang)
+}
+
+#[inline]
+fn slot_matches_key(e: &IntlPersonaEntry, epoch: u64, key: (usize, usize, u64)) -> bool {
+    e.epoch == epoch
+        && e.iso_addr == key.0
+        && e.ctx_tag == key.2
+        && (key.2 != 0 || e.realm_ptr == key.1)
+}
+
+fn store_persona_entry(entry: IntlPersonaEntry) {
+    let (iso_addr, realm_ptr, ctx_tag) = (entry.iso_addr, entry.realm_ptr, entry.ctx_tag);
+    INTL_PERSONA_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        let slot_idx = c
+            .slots
+            .iter()
+            .position(|e| {
+                e.iso_addr == iso_addr
+                    && e.ctx_tag == ctx_tag
+                    && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
+            })
+            .unwrap_or_else(|| {
+                let i = c.next_evict;
+                c.next_evict = (i + 1) % INTL_CACHE_SLOTS;
+                i
+            });
+        c.slots[slot_idx] = entry;
+    });
+}
+
+fn make_persona_entry(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    key: (usize, usize, u64),
+    epoch: u64,
+    host_matches_tz: Option<bool>,
+) -> IntlPersonaEntry {
+    let (tz, default_locale, ui_lang) = compute_persona_strings(scope, global);
+    let (tz_id, ui_lang_id) = (intern_str_id(&tz), intern_str_id(&ui_lang));
+    IntlPersonaEntry {
+        iso_addr: key.0,
+        realm_ptr: key.1,
+        ctx_tag: key.2,
+        epoch,
+        host_matches_tz,
+        tz_id,
+        ui_lang_id,
+        tz,
+        default_locale,
+        ui_lang,
+    }
 }
 
 pub(crate) fn with_cached_persona<R>(
@@ -566,54 +789,22 @@ pub(crate) fn with_cached_persona<R>(
     f: impl FnOnce(&IntlPersonaEntry) -> R,
 ) -> R {
     let epoch = intl_persona_gen();
-    let (iso_addr, realm_ptr, ctx_tag) = resolve_cache_key(scope, global);
+    let key = resolve_cache_key(scope, global);
     let mut f_opt = Some(f);
     let hit = INTL_PERSONA_CACHE.with(|cell| {
-        let c = cell.borrow();
-        for e in &c.slots {
-            if e.epoch == epoch
-                && e.iso_addr == iso_addr
-                && e.ctx_tag == ctx_tag
-                && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
-            {
-                return f_opt.take().map(|cb| cb(e));
-            }
-        }
-        None
+        cell.borrow()
+            .slots
+            .iter()
+            .find(|e| slot_matches_key(e, epoch, key))
+            .and_then(|e| f_opt.take().map(|cb| cb(e)))
     });
     if let Some(res) = hit {
         return res;
     }
-    let (tz, default_locale, ui_lang) = compute_persona_strings(scope, global);
-    let entry = IntlPersonaEntry {
-        iso_addr,
-        realm_ptr,
-        ctx_tag,
-        epoch,
-        host_matches_tz: None,
-        tz,
-        default_locale,
-        ui_lang,
-    };
+    let entry = make_persona_entry(scope, global, key, epoch, None);
     let res = f_opt.take().unwrap()(&entry);
     if intl_persona_gen() == epoch {
-        INTL_PERSONA_CACHE.with(|cell| {
-            let mut c = cell.borrow_mut();
-            let slot_idx = c
-                .slots
-                .iter()
-                .position(|e| {
-                    e.iso_addr == iso_addr
-                        && e.ctx_tag == ctx_tag
-                        && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
-                })
-                .unwrap_or_else(|| {
-                    let i = c.next_evict;
-                    c.next_evict = (i + 1) % INTL_CACHE_SLOTS;
-                    i
-                });
-            c.slots[slot_idx] = entry;
-        });
+        store_persona_entry(entry);
     }
     res
 }
@@ -627,52 +818,21 @@ pub(crate) fn cache_store_host_matches_tz(
     if intl_persona_gen() != epoch {
         return;
     }
-    let (iso_addr, realm_ptr, ctx_tag) = resolve_cache_key(scope, global);
+    let key = resolve_cache_key(scope, global);
     let updated = INTL_PERSONA_CACHE.with(|cell| {
         let mut c = cell.borrow_mut();
-        for e in &mut c.slots {
-            if e.epoch == epoch
-                && e.iso_addr == iso_addr
-                && e.ctx_tag == ctx_tag
-                && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
-            {
-                e.host_matches_tz = Some(ok);
-                return true;
-            }
+        if let Some(e) = c.slots.iter_mut().find(|e| slot_matches_key(e, epoch, key)) {
+            e.host_matches_tz = Some(ok);
+            true
+        } else {
+            false
         }
-        false
     });
     if !updated {
-        let (tz, default_locale, ui_lang) = compute_persona_strings(scope, global);
-        if intl_persona_gen() != epoch {
-            return;
+        let entry = make_persona_entry(scope, global, key, epoch, Some(ok));
+        if intl_persona_gen() == epoch {
+            store_persona_entry(entry);
         }
-        INTL_PERSONA_CACHE.with(|cell| {
-            let mut c = cell.borrow_mut();
-            let slot_idx = c
-                .slots
-                .iter()
-                .position(|e| {
-                    e.iso_addr == iso_addr
-                        && e.ctx_tag == ctx_tag
-                        && (ctx_tag != 0 || e.realm_ptr == realm_ptr)
-                })
-                .unwrap_or_else(|| {
-                    let i = c.next_evict;
-                    c.next_evict = (i + 1) % INTL_CACHE_SLOTS;
-                    i
-                });
-            c.slots[slot_idx] = IntlPersonaEntry {
-                iso_addr,
-                realm_ptr,
-                ctx_tag,
-                epoch,
-                host_matches_tz: Some(ok),
-                tz,
-                default_locale,
-                ui_lang,
-            };
-        });
     }
 }
 
@@ -852,31 +1012,23 @@ fn is_canonical_arr_idx(s: &str) -> bool {
 }
 
 webidl_cb!(
-    /// Transparent Proxy around an options object: forwards every `get` to
-    /// `Reflect.get(orig_opts, key, orig_opts)` so property read order and
-    /// `this === options` match native V8 verbatim, while substituting `tz`
-    /// when `timeZone` resolves to `undefined` and recording read options.
-    /// `data` = `[orig_opts, tz_str, explicit_box, recorded_opts]`.
+    /// Transparent Proxy around an options object: forwards every `get` directly
+    /// via `orig_opts.get_with_receiver(scope, key, orig_opts)` (zero `Reflect.get`
+    /// lookups) while substituting `tz` when `timeZone` resolves to `undefined`.
+    /// `data` = `[orig_opts, tz_str, explicit_box, recorded_opts_or_null]`.
     pub(crate) fn cb_tz_opts_get(scope, args, mut rv) {
         let Some(ctx) = as_arr(args.data()) else {
             return;
         };
-        let Some(orig_opts) = ctx.get_index(scope, 0) else {
+        let Some(orig_opts) = idx_obj(scope, ctx, 0) else {
             return;
         };
         let key = args.get(1);
-        let global = scope.get_current_context().global(scope);
-        let Some(refl) = prop_obj(scope, global, "Reflect") else {
+        let Some(val) = orig_opts.get_with_receiver(scope, key, orig_opts) else {
             return;
         };
-        let Some(rget) = prop_fn(scope, refl, "get") else {
-            return;
-        };
-        let Some(val) = rget.call(scope, refl.into(), &[orig_opts, key, orig_opts]) else {
-            return;
-        };
-        let is_tz = key.is_string() && key.to_rust_string_lossy(scope) == "timeZone";
-        let out_val = if is_tz {
+        let tz_k = istr(scope, b"timeZone");
+        let out_val = if key.strict_equals(tz_k.into()) {
             if val.is_undefined() {
                 ctx.get_index(scope, 1).unwrap_or(val)
             } else {
@@ -890,9 +1042,10 @@ webidl_cb!(
             val
         };
         if !key.is_symbol()
-            && let Some(rec) = idx_obj(scope, ctx, 3) {
-                let _ = rec.set(scope, key, out_val);
-            }
+            && let Some(rec) = idx_obj(scope, ctx, 3)
+        {
+            let _ = rec.set(scope, key, out_val);
+        }
         rv.set(out_val);
     }
 );
@@ -906,31 +1059,32 @@ webidl_cb!(
         let Some(ctx) = as_arr(args.data()) else {
             return;
         };
-        let Some(orig) = ctx.get_index(scope, 0) else {
+        let Some(orig) = idx_obj(scope, ctx, 0) else {
             return;
         };
         let key = args.get(1);
-        let global = scope.get_current_context().global(scope);
-        let Some(refl) = prop_obj(scope, global, "Reflect") else {
+        let Some(val) = orig.get_with_receiver(scope, key, orig) else {
             return;
         };
-        let Some(rget) = prop_fn(scope, refl, "get") else {
-            return;
+        let is_idx = if let Ok(ks) = Local::<v8::String>::try_from(key) {
+            let mut buf = [0u8; 16];
+            crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut buf)
+                .is_some_and(is_canonical_arr_idx)
+        } else {
+            false
         };
-        let Some(val) = rget.call(scope, refl.into(), &[orig, key, orig]) else {
-            return;
-        };
-        if key.is_string() && is_canonical_arr_idx(&key.to_rust_string_lossy(scope)) {
+        if is_idx {
             if val.is_string() {
                 if let Some(tags) = idx_arr(scope, ctx, 1) {
                     let n = tags.length();
                     tags.set_index(scope, n, val);
                 }
             } else if !val.is_undefined()
-                && let Some(hb) = idx_arr(scope, ctx, 2) {
-                    let tv = v8::Boolean::new(scope, true);
-                    hb.set_index(scope, 0, tv.into());
-                }
+                && let Some(hb) = idx_arr(scope, ctx, 2)
+            {
+                let tv = v8::Boolean::new(scope, true);
+                hb.set_index(scope, 0, tv.into());
+            }
         }
         rv.set(val);
     }
@@ -938,12 +1092,11 @@ webidl_cb!(
 
 webidl_cb!(pub(crate) fn cb_loc_snoop_has(scope, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let orig = ctx.get_index(scope, 0)?;
+    let orig = idx_obj(scope, ctx, 0)?;
     let key = args.get(1);
-    let global = scope.get_current_context().global(scope);
-    let refl = prop_obj(scope, global, "Reflect")?;
-    let rhas = prop_fn(scope, refl, "has")?;
-    rv_opt(&mut rv, rhas.call(scope, refl.into(), &[orig, key]));
+    if let Some(has) = orig.has(scope, key) {
+        rv.set_bool(has);
+    }
 });
 
 pub(crate) fn wrap_locale_snooper<'s>(
@@ -1000,6 +1153,12 @@ pub(crate) fn locales_fell_back_to_default(
     supported.is_some_and(|arr| arr.length() == 0)
 }
 
+pub(crate) type TzOptionsProxy<'s> = (
+    Local<'s, v8::Object>,
+    Local<'s, v8::Array>,
+    Option<Local<'s, v8::Object>>,
+);
+
 /// Wrap an options object in a transparent Proxy that injects `tz` for
 /// undefined `timeZone`, preserving exact native read order, receiver identity,
 /// and frozen objects. Returns `(wrapped_opts, explicit_box, recorded_opts)`.
@@ -1007,27 +1166,64 @@ pub(crate) fn wrap_tz_options_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     orig_opts: Local<'s, v8::Object>,
     tz: &str,
-) -> Option<(
-    Local<'s, v8::Object>,
-    Local<'s, v8::Array>,
-    Local<'s, v8::Object>,
-)> {
+    need_recorded: bool,
+) -> Option<TzOptionsProxy<'s>> {
     let tz_v = v8_str(scope, tz);
     let explicit_box = v8::Array::new(scope, 1);
     let fv = v8::Boolean::new(scope, false);
     explicit_box.set_index(scope, 0, fv.into());
-    let recorded = v8::Object::new(scope);
+    let recorded = need_recorded.then(|| v8::Object::new(scope));
     let ctx = v8::Array::new(scope, 4);
     ctx.set_index(scope, 0, orig_opts.into());
     ctx.set_index(scope, 1, tz_v.into());
     ctx.set_index(scope, 2, explicit_box.into());
-    ctx.set_index(scope, 3, recorded.into());
+    let rec_v: Local<v8::Value> = recorded
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    ctx.set_index(scope, 3, rec_v);
     let handler = v8::Object::new(scope);
     let gf = make_native_fn(scope, cb_tz_opts_get, "get", 3, Some(ctx.into()))?;
     set_prop(scope, handler, "get", gf.into());
     let dummy = v8::Object::new(scope);
     let px = v8::Proxy::new(scope, dummy, handler)?;
     Some((px.into(), explicit_box, recorded))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_tz_long_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    orig_dtf: Local<v8::Function>,
+    date: Local<v8::Object>,
+    tz: &str,
+    tz_id: u32,
+    ui_lang: &str,
+    ui_lang_id: u32,
+    off_min: f64,
+) -> String {
+    if let Some(hit) = tz_name_cache_lookup(tz_id, ui_lang_id, off_min) {
+        return hit;
+    }
+    let opts2 = v8::Object::new(scope);
+    set_prop_str(scope, opts2, "timeZone", tz);
+    set_prop_str(scope, opts2, "timeZoneName", "long");
+    let ui_v = v8_str(scope, ui_lang);
+    let mut tz_name = tz.to_string();
+    if let Some(dtf2) = orig_dtf.new_instance(scope, &[ui_v.into(), opts2.into()])
+        && let Some(p2v) = call_method(scope, dtf2, "formatToParts", &[date.into()])
+        && let Some(p2) = as_arr(p2v)
+    {
+        for i in 0..p2.length() {
+            if let Some(p) = idx_obj(scope, p2, i)
+                && prop_str_lossy(scope, p, "type").as_deref() == Some("timeZoneName")
+                && let Some(val) = get_prop(scope, p, "value")
+            {
+                tz_name = val.to_rust_string_lossy(scope);
+                break;
+            }
+        }
+    }
+    tz_name_cache_store(tz_id, ui_lang_id, off_min, &tz_name);
+    tz_name
 }
 
 pub(crate) fn format_gmt_offset(raw: &str) -> String {
@@ -1066,86 +1262,66 @@ pub(crate) fn format_zoned_with(
         return Some("Invalid Date".to_string());
     }
     let opts = v8::Object::new(scope);
-    set_prop_str(scope, opts, "timeZone", tz);
-    set_prop_str(scope, opts, "hourCycle", "h23");
-    let short_s = v8_str(scope, "short");
-    set_prop(scope, opts, "weekday", short_s.into());
-    let num_s = v8_str(scope, "numeric");
-    set_prop(scope, opts, "year", num_s.into());
-    set_prop(scope, opts, "month", short_s.into());
-    set_prop(scope, opts, "day", num_s.into());
-    let d2 = v8_str(scope, "2-digit");
-    set_prop(scope, opts, "hour", d2.into());
-    set_prop(scope, opts, "minute", d2.into());
-    set_prop(scope, opts, "second", d2.into());
-    set_prop_str(scope, opts, "timeZoneName", "longOffset");
+    for (k, v) in [
+        ("timeZone", tz),
+        ("hourCycle", "h23"),
+        ("weekday", "short"),
+        ("year", "numeric"),
+        ("month", "short"),
+        ("day", "numeric"),
+        ("hour", "2-digit"),
+        ("minute", "2-digit"),
+        ("second", "2-digit"),
+        ("timeZoneName", "longOffset"),
+    ] {
+        set_prop_str(scope, opts, k, v);
+    }
     let en_us = v8_str(scope, "en-US");
     let dtf = orig_dtf.new_instance(scope, &[en_us.into(), opts.into()])?;
-    let parts_v = call_method(scope, dtf, "formatToParts", &[date.into()])?;
-    let parts = as_arr(parts_v)?;
-
-    let mut weekday = String::new();
-    let mut year = String::new();
-    let mut month = String::new();
-    let mut day = String::new();
-    let mut hour = String::new();
-    let mut minute = String::new();
-    let mut second = String::new();
-    let mut tz_off = String::new();
+    let parts = as_arr(call_method(scope, dtf, "formatToParts", &[date.into()])?)?;
+    let mut f = [const { String::new() }; 8];
     for i in 0..parts.length() {
         let Some(p) = idx_obj(scope, parts, i) else {
             continue;
         };
-        let ty = prop_str_lossy(scope, p, "type").unwrap_or_default();
-        if ty == "literal" {
-            continue;
-        }
-        let val = prop_str_lossy(scope, p, "value").unwrap_or_default();
-        match ty.as_str() {
-            "weekday" => weekday = val,
-            "year" => year = val,
-            "month" => month = val,
-            "day" => day = val,
-            "hour" => hour = val,
-            "minute" => minute = val,
-            "second" => second = val,
-            "timeZoneName" => tz_off = val,
-            _ => {}
-        }
+        let slot = match prop_str_lossy(scope, p, "type").as_deref() {
+            Some("weekday") => 0,
+            Some("year") => 1,
+            Some("month") => 2,
+            Some("day") => 3,
+            Some("hour") => 4,
+            Some("minute") => 5,
+            Some("second") => 6,
+            Some("timeZoneName") => 7,
+            _ => continue,
+        };
+        f[slot] = prop_str_lossy(scope, p, "value").unwrap_or_default();
     }
-
-    let opts2 = v8::Object::new(scope);
-    set_prop_str(scope, opts2, "timeZone", tz);
-    set_prop_str(scope, opts2, "timeZoneName", "long");
-    let ui_v = v8_str(scope, ui_lang);
-    let mut tz_name = tz.to_string();
-    if let Some(dtf2) = orig_dtf.new_instance(scope, &[ui_v.into(), opts2.into()])
-        && let Some(p2v) = call_method(scope, dtf2, "formatToParts", &[date.into()])
-        && let Some(p2) = as_arr(p2v)
-    {
-        for i in 0..p2.length() {
-            if let Some(p) = idx_obj(scope, p2, i)
-                && prop_str_lossy(scope, p, "type") == Some("timeZoneName".to_string())
-                && let Some(val) = get_prop(scope, p, "value")
-            {
-                tz_name = val.to_rust_string_lossy(scope);
-                break;
-            }
-        }
-    }
-
-    let off = format_gmt_offset(if tz_off.is_empty() { "GMT" } else { &tz_off });
-    let day_pad = if day.len() < 2 {
-        format!("{day:0>2}")
+    let day_pad = if f[3].len() < 2 {
+        format!("{:0>2}", f[3])
     } else {
-        day
+        std::mem::take(&mut f[3])
     };
-    let clock = format!("{hour}:{minute}:{second}");
-    let date_part = format!("{weekday} {month} {day_pad} {year}");
-    Some(match kind {
-        "date" => date_part,
-        "time" => format!("{clock} {off} ({tz_name})"),
-        _ => format!("{date_part} {clock} {off} ({tz_name})"),
+    let date_part = format!("{} {} {day_pad} {}", f[0], f[2], f[1]);
+    if kind == "date" {
+        return Some(date_part);
+    }
+    let tz_name = resolve_tz_long_name(
+        scope,
+        orig_dtf,
+        date,
+        tz,
+        intern_str_id(tz),
+        ui_lang,
+        intern_str_id(ui_lang),
+        0.0,
+    );
+    let off = format_gmt_offset(if f[7].is_empty() { "GMT" } else { &f[7] });
+    let clock = format!("{}:{}:{}", f[4], f[5], f[6]);
+    Some(if kind == "time" {
+        format!("{clock} {off} ({tz_name})")
+    } else {
+        format!("{date_part} {clock} {off} ({tz_name})")
     })
 }
 

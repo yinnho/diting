@@ -2,6 +2,8 @@
 //! realm-scoped hot caches (HTML tag strings, C++ `ObjectTemplate` allocators,
 //! `Private` keys, patch slots, and main `document`).
 
+#[path = "table_gc_epochs.rs"]
+pub(super) mod gc_epochs;
 #[path = "iframe_fast.rs"]
 pub(crate) mod iframe_fast;
 
@@ -11,8 +13,9 @@ use std::rc::Rc;
 
 use v8::Local;
 
-use super::table_gc::{FxIntMap, FxIntSet, WatchRootBloom};
+use super::table_gc::{FxIntMap, FxIntSet};
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
+pub(super) use gc_epochs::{PendingGcQueue, UnarmedRootWatch};
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
 /// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
@@ -29,6 +32,19 @@ pub(super) enum WrapperSlot {
     /// Weak handle armed with a guaranteed finalizer pushing its `nid` to
     /// `pending_gc` on collection.
     WeakArmed(v8::Weak<v8::Object>),
+}
+
+impl WrapperSlot {
+    #[inline(always)]
+    pub(super) fn to_local<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> Option<Local<'s, v8::Object>> {
+        match self {
+            Self::Strong(g) => Some(Local::new(scope, g)),
+            Self::Weak(w) | Self::WeakArmed(w) => w.to_local(scope),
+        }
+    }
 }
 
 pub(super) const FP_HAS_IFRAMES: u8 = 1 << 0;
@@ -101,135 +117,6 @@ struct FastPtrsOwner(#[allow(dead_code)] Rc<IsolateFastPtrs>);
 const ISO_FAST_PTRS_SLOT: u32 = 0;
 const MULTI_REALM_SENTINEL: usize = 1;
 
-/// Detached plain-subtree root whose exact live-wrapper NIDs were recorded
-/// during `wrapper_demote_subtrees_inner`, letting `drain_pending_gc_for_state`
-/// check O(wrapped) slots directly without re-walking the DOM subtree.
-pub(super) struct UnarmedRootWatch {
-    pub(super) root: i32,
-    pub(super) start: u32,
-    pub(super) len: u32,
-    pub(super) wrap_epoch: u64,
-    pub(super) attach_epoch: u64,
-}
-
-pub(super) struct PendingGcQueue {
-    pub(super) flag: Cell<bool>,
-    pub(super) auto_drain_ready: Cell<bool>,
-    pub(super) needs_arm: Cell<bool>,
-    pub(super) has_watches: Cell<bool>,
-    pub(super) queue: RefCell<Vec<i32>>,
-    /// Detached `nid`s demoted or inserted as unarmed `WrapperSlot::Weak` since
-    /// the current GC sentinel was armed; moved in bulk to `queue` when the
-    /// single sentinel finalizer fires on V8 GC.
-    pub(super) unarmed_roots: RefCell<Vec<i32>>,
-    pub(super) unarmed_watches: RefCell<Vec<UnarmedRootWatch>>,
-    pub(super) unarmed_watch_nids: RefCell<Vec<i32>>,
-    pub(super) watch_queue: RefCell<Vec<UnarmedRootWatch>>,
-    pub(super) watch_nids_queue: RefCell<Vec<i32>>,
-    pub(super) watch_bloom: WatchRootBloom,
-    pub(super) sentinel_armed: Cell<bool>,
-}
-
-impl PendingGcQueue {
-    fn new() -> Self {
-        Self {
-            flag: Cell::new(false),
-            auto_drain_ready: Cell::new(false),
-            needs_arm: Cell::new(false),
-            has_watches: Cell::new(false),
-            queue: RefCell::new(Vec::new()),
-            unarmed_roots: RefCell::new(Vec::new()),
-            unarmed_watches: RefCell::new(Vec::new()),
-            unarmed_watch_nids: RefCell::new(Vec::new()),
-            watch_queue: RefCell::new(Vec::new()),
-            watch_nids_queue: RefCell::new(Vec::new()),
-            watch_bloom: WatchRootBloom::new(),
-            sentinel_armed: Cell::new(false),
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn push_from_finalizer(&self, nid: i32) {
-        if let Ok(mut q) = self.queue.try_borrow_mut() {
-            q.push(nid);
-            self.flag.set(true);
-            self.needs_arm.set(true);
-            let wlen = self.watch_queue.try_borrow().map_or(0, |w| w.len());
-            if q.len().saturating_add(wlen) >= PENDING_GC_AUTO_BATCH {
-                self.auto_drain_ready.set(true);
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn flush_unarmed_on_gc(&self) {
-        self.sentinel_armed.set(false);
-        let mut flushed = false;
-        let mut total_queued = 0usize;
-        if let (Ok(mut u), Ok(mut q)) = (
-            self.unarmed_roots.try_borrow_mut(),
-            self.queue.try_borrow_mut(),
-        ) {
-            if !u.is_empty() {
-                q.extend(u.drain(..));
-                flushed = true;
-            }
-            total_queued = q.len();
-        }
-        if let (Ok(mut uw), Ok(mut uwn), Ok(mut wq), Ok(mut wnq)) = (
-            self.unarmed_watches.try_borrow_mut(),
-            self.unarmed_watch_nids.try_borrow_mut(),
-            self.watch_queue.try_borrow_mut(),
-            self.watch_nids_queue.try_borrow_mut(),
-        ) {
-            if !uw.is_empty() {
-                let base = wnq.len() as u32;
-                wnq.extend(uwn.drain(..));
-                if uwn.capacity() > 16_384 {
-                    uwn.shrink_to(2048);
-                }
-                for mut w in uw.drain(..) {
-                    w.start = w.start.saturating_add(base);
-                    wq.push(w);
-                }
-                self.watch_bloom.flush_to_queued();
-                flushed = true;
-            }
-            total_queued = total_queued.saturating_add(wq.len());
-        }
-        if flushed {
-            self.flag.set(true);
-            self.needs_arm.set(true);
-            if total_queued >= PENDING_GC_AUTO_BATCH {
-                self.auto_drain_ready.set(true);
-            }
-        }
-    }
-    fn clear(&self) {
-        self.sentinel_armed.set(false);
-        self.has_watches.set(false);
-        self.flag.set(false);
-        self.auto_drain_ready.set(false);
-        self.needs_arm.set(false);
-        self.watch_bloom.clear_all();
-        for q in [
-            &self.unarmed_roots,
-            &self.unarmed_watch_nids,
-            &self.watch_nids_queue,
-            &self.queue,
-        ] {
-            if let Ok(mut v) = q.try_borrow_mut() {
-                v.clear();
-            }
-        }
-        for q in [&self.unarmed_watches, &self.watch_queue] {
-            if let Ok(mut v) = q.try_borrow_mut() {
-                v.clear();
-            }
-        }
-    }
-}
-
 pub(super) type CachedDomTmpl = (
     v8::Global<v8::ObjectTemplate>,
     v8::Global<v8::Function>,
@@ -239,9 +126,9 @@ pub(super) type CachedDomTmpl = (
 pub(crate) struct DomWrapperTable {
     pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
     pub(super) live_bits: Vec<u64>,
+    pub(super) listener_bits: Vec<u64>,
     pub(super) overflow: HashMap<i32, WrapperSlot>,
     pub(super) pending_gc: Rc<PendingGcQueue>,
-    pub(super) gc_sentinel: Option<v8::Weak<v8::Object>>,
     pub(super) deferred_mo_gc: RefCell<Vec<i32>>,
     pub(super) gc_defer_depth: Rc<Cell<u32>>,
     pub(super) detached_child_wrap_gen: u64,
@@ -319,9 +206,9 @@ impl DomWrapperTable {
         Self {
             dense: Vec::new(),
             live_bits: Vec::new(),
+            listener_bits: Vec::new(),
             overflow: HashMap::new(),
             pending_gc,
-            gc_sentinel: None,
             deferred_mo_gc: RefCell::new(Vec::new()),
             gc_defer_depth,
             detached_child_wrap_gen: 0,
@@ -387,6 +274,28 @@ impl DomWrapperTable {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn has_listener_bit(&self, idx: usize) -> bool {
+        let w = idx >> 6;
+        w < self.listener_bits.len() && (self.listener_bits[w] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_listener_bit(&mut self, idx: usize) {
+        let w = idx >> 6;
+        if self.listener_bits.len() <= w {
+            self.listener_bits.resize(w + 1, 0);
+        }
+        self.listener_bits[w] |= 1u64 << (idx & 63);
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_listener_bit(&mut self, idx: usize) {
+        if let Some(word) = self.listener_bits.get_mut(idx >> 6) {
+            *word &= !(1u64 << (idx & 63));
+        }
+    }
+
     #[inline]
     pub(super) fn dense_index(nid: i32) -> Option<usize> {
         if nid < 0 {
@@ -398,25 +307,7 @@ impl DomWrapperTable {
 
     #[inline]
     pub(super) fn ensure_gc_sentinel(&mut self, scope: &mut v8::PinScope<'_, '_>) {
-        if self.pending_gc.sentinel_armed.get() {
-            return;
-        }
-        // Allocate dummy sentinel inside a nested HandleScope so it is never
-        // kept alive by the caller's outer HandleScope.
-        v8::scope!(let inner, scope);
-        let dummy = v8::Object::new(inner);
-        let pg = Rc::clone(&self.pending_gc);
-        self.pending_gc.sentinel_armed.set(true);
-        let weak = v8::Weak::with_guaranteed_finalizer(
-            inner,
-            dummy,
-            Box::new(move || {
-                diting_runtime::op_reg::guard_v8_boundary((), || {
-                    pg.flush_unarmed_on_gc();
-                });
-            }),
-        );
-        self.gc_sentinel = Some(weak);
+        self.pending_gc.ensure_epochs_hooked(scope);
     }
 
     /// Immutable fast-path lookup (`&self`). Returns `Err(())` only if a dead
@@ -603,6 +494,7 @@ impl DomWrapperTable {
             && let Ok(mut u) = self.pending_gc.unarmed_roots.try_borrow_mut()
         {
             u.push(nid);
+            self.pending_gc.note_unarmed_pushed(1);
         }
         self.ensure_gc_sentinel(scope);
     }
@@ -612,6 +504,10 @@ impl DomWrapperTable {
         if let Some(idx) = Self::dense_index(nid) {
             if idx >= self.dense.len() {
                 self.dense.resize_with(idx + 1, || None);
+            }
+            let same_nid = matches!(self.dense[idx], Some((sn, _)) if sn == nid);
+            if !same_nid {
+                self.clear_listener_bit(idx);
             }
             self.dense[idx] = Some((nid, slot));
             self.set_live_bit(idx);
@@ -668,7 +564,7 @@ impl DomWrapperTable {
         if nids.is_empty() || (self.dense.is_empty() && self.overflow.is_empty()) {
             return;
         }
-        let mut demoted_any = false;
+        let mut demoted_count = 0usize;
         let mut u_guard = self.pending_gc.unarmed_roots.try_borrow_mut().ok();
         for &nid in nids {
             if let Some(idx) = Self::dense_index(nid) {
@@ -684,7 +580,7 @@ impl DomWrapperTable {
                 };
                 if let Some(weak) = weak_opt {
                     *slot_opt = Some((nid, WrapperSlot::Weak(weak)));
-                    demoted_any = true;
+                    demoted_count += 1;
                     if let Some(ref mut u) = u_guard {
                         u.push(nid);
                     }
@@ -696,7 +592,7 @@ impl DomWrapperTable {
                 };
                 if let Some(weak) = weak_opt {
                     self.overflow.insert(nid, WrapperSlot::Weak(weak));
-                    demoted_any = true;
+                    demoted_count += 1;
                     if nid >= 0
                         && let Some(ref mut u) = u_guard
                     {
@@ -705,20 +601,21 @@ impl DomWrapperTable {
                 }
             }
         }
-        if demoted_any {
+        if demoted_count > 0 {
             drop(u_guard);
+            self.pending_gc.note_unarmed_pushed(demoted_count);
             self.ensure_gc_sentinel(scope);
         }
     }
 
     #[inline(always)]
     pub(crate) fn has_pending_gc(&self) -> bool {
-        self.pending_gc.flag.get()
+        self.pending_gc.has_pending_work()
     }
 
     #[inline(always)]
     pub(crate) fn has_pending_gc_auto(&self) -> bool {
-        self.pending_gc.auto_drain_ready.get()
+        self.pending_gc.has_auto_drain_work()
     }
 
     #[inline]
@@ -744,12 +641,7 @@ impl DomWrapperTable {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default();
         self.pending_gc.watch_bloom.clear_queued();
-        let still = self
-            .pending_gc
-            .unarmed_watches
-            .try_borrow()
-            .is_ok_and(|u| !u.is_empty());
-        self.pending_gc.has_watches.set(still);
+        self.pending_gc.refresh_has_watches();
         (q, w, wn)
     }
 
@@ -1008,6 +900,89 @@ pub(crate) fn wrapper_get<'s>(
 #[inline]
 pub(crate) fn wrapper_is_live(scope: &v8::PinScope<'_, '_>, nid: i32) -> bool {
     with_wrappers_ref(scope, |tbl| tbl.borrow().is_live_ref(nid)).unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn set_node_listener_bit(scope: &v8::PinScope<'_, '_>, nid: i32, has_listeners: bool) {
+    let Some(idx) = DomWrapperTable::dense_index(nid) else {
+        return;
+    };
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let mut t = tbl.borrow_mut();
+        if has_listeners {
+            t.set_listener_bit(idx);
+        } else {
+            t.clear_listener_bit(idx);
+        }
+    });
+}
+
+/// Single-borrow event-path lookup: fetches existing live JS wrappers for
+/// `nids[1..]` into `out_objs` AND builds the `has_listener` bitmask/overflow
+/// across ALL `nids[0..]` (index `0` is assumed already pushed by the caller).
+#[inline]
+pub(crate) fn lookup_path_wrappers_and_listeners<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nids: &[i32],
+    out_objs: &mut Vec<Option<Local<'s, v8::Object>>>,
+) -> (u64, Vec<bool>) {
+    let mut mask = 0u64;
+    let mut overflow = if nids.len() > 64 {
+        Vec::with_capacity(nids.len() - 64)
+    } else {
+        Vec::new()
+    };
+    let ran = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        for (i, &nid) in nids.iter().enumerate() {
+            let (obj_opt, has_l) = if let Some(idx) = DomWrapperTable::dense_index(nid) {
+                let obj = if i == 0 {
+                    None
+                } else {
+                    match t.dense.get(idx) {
+                        Some(Some((sn, slot))) if *sn == nid => slot.to_local(scope),
+                        _ => None,
+                    }
+                };
+                // Unwrapped nodes (no JS wrapper for `i > 0`) cannot carry JS
+                // listeners; for wrapped nodes (or `i == 0`), consult `listener_bits`.
+                let hl = (i == 0 || obj.is_some()) && t.has_listener_bit(idx);
+                (obj, hl)
+            } else {
+                let obj = if i == 0 {
+                    None
+                } else {
+                    t.overflow.get(&nid).and_then(|s| s.to_local(scope))
+                };
+                (obj, i == 0 || obj.is_some())
+            };
+            if i > 0 {
+                out_objs.push(obj_opt);
+            }
+            if i < 64 {
+                if has_l {
+                    mask |= 1u64 << i;
+                }
+            } else {
+                overflow.push(has_l);
+            }
+        }
+    })
+    .is_some();
+    if !ran {
+        for &nid in &nids[1..] {
+            out_objs.push(wrapper_get_fast(scope, nid));
+        }
+        mask = if nids.len() >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << nids.len()) - 1
+        };
+        if nids.len() > 64 {
+            overflow.resize(nids.len() - 64, true);
+        }
+    }
+    (mask, overflow)
 }
 
 #[allow(dead_code)]
@@ -1545,6 +1520,87 @@ mod fast_ptrs_tests {
     use super::*;
     use diting_dom::DomTree;
     use diting_runtime::vm::{SharedIsolate, Vm};
+
+    impl DomWrapperTable {
+        pub(crate) fn diag_summary(
+            &self,
+        ) -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
+            let mut strong = 0usize;
+            let mut weak_live = 0usize;
+            let mut weak_dead = 0usize;
+            let mut armed_live = 0usize;
+            let mut armed_dead = 0usize;
+            for (_, slot) in self.dense.iter().flatten() {
+                match slot {
+                    WrapperSlot::Strong(_) => strong += 1,
+                    WrapperSlot::Weak(w) if w.is_empty() => weak_dead += 1,
+                    WrapperSlot::Weak(_) => weak_live += 1,
+                    WrapperSlot::WeakArmed(w) if w.is_empty() => armed_dead += 1,
+                    WrapperSlot::WeakArmed(_) => armed_live += 1,
+                }
+            }
+            for slot in self.overflow.values() {
+                match slot {
+                    WrapperSlot::Strong(_) => strong += 1,
+                    WrapperSlot::Weak(w) if w.is_empty() => weak_dead += 1,
+                    WrapperSlot::Weak(_) => weak_live += 1,
+                    WrapperSlot::WeakArmed(w) if w.is_empty() => armed_dead += 1,
+                    WrapperSlot::WeakArmed(_) => armed_live += 1,
+                }
+            }
+            let u_watches = self
+                .pending_gc
+                .unarmed_watches
+                .try_borrow()
+                .map_or(0, |v| v.len())
+                + self
+                    .pending_gc
+                    .old_gen_watches
+                    .try_borrow()
+                    .map_or(0, |v| v.len());
+            let q_len = self.pending_gc.queue.try_borrow().map_or(0, |v| v.len())
+                + self
+                    .pending_gc
+                    .watch_queue
+                    .try_borrow()
+                    .map_or(0, |v| v.len());
+            (
+                self.dense.len(),
+                strong,
+                weak_live,
+                weak_dead,
+                armed_live,
+                armed_dead,
+                u_watches,
+                q_len,
+                self.detached_child_wrap_gen,
+            )
+        }
+
+        pub(crate) fn diag_live_slots(&self, dom: &diting_dom::DomTree) -> Vec<String> {
+            let rv = dom.read_view();
+            let mut info = Vec::new();
+            for (idx, slot_opt) in self.dense.iter().enumerate() {
+                if let Some((nid, slot)) = slot_opt {
+                    let tag = rv
+                        .get(diting_dom::NodeId::new(*nid as u32))
+                        .map(|n| format!("{:?}(p={:?})", n.data, n.parent))
+                        .unwrap_or_else(|| "FREED".to_string());
+                    let kind = match slot {
+                        WrapperSlot::Strong(_) => "S",
+                        WrapperSlot::Weak(w) if w.is_empty() => "Wd",
+                        WrapperSlot::Weak(_) => "Wl",
+                        WrapperSlot::WeakArmed(w) if w.is_empty() => "Ad",
+                        WrapperSlot::WeakArmed(_) => "Al",
+                    };
+                    if info.len() < 16 {
+                        info.push(format!("{idx}:{nid}:{kind}:{tag}"));
+                    }
+                }
+            }
+            info
+        }
+    }
 
     #[test]
     fn isolate_fast_ptrs_teardown_and_shared_isolate_safety() {

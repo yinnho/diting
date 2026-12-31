@@ -10,31 +10,57 @@
 //! null-namespace `style` attribute, replacing full-tree `[style]` scans with
 //! an O(1) read.
 
-use super::{DomTreeInner, Node, NodeId};
+use super::{DomTreeInner, Node, NodeData, NodeId};
 
-#[inline]
-pub(crate) fn is_style_element(node: &Node) -> bool {
-    node.as_element()
-        .is_some_and(|name| name.local.as_str().eq_ignore_ascii_case("style"))
+#[inline(always)]
+fn local_is_style(local: &diting_html5ever::LocalName) -> bool {
+    *local == diting_html5ever::local_name!("style")
+        || (local.len() == 5
+            && (local.as_bytes()[0] | 0x20) == b's'
+            && local.as_str().eq_ignore_ascii_case("style"))
 }
 
-#[inline]
+#[inline(always)]
+fn local_is_stylesheet(local: &diting_html5ever::LocalName) -> bool {
+    if *local == diting_html5ever::local_name!("style")
+        || *local == diting_html5ever::local_name!("link")
+    {
+        return true;
+    }
+    let b = local.as_bytes();
+    (b.len() == 5 && (b[0] | 0x20) == b's' && local.as_str().eq_ignore_ascii_case("style"))
+        || (b.len() == 4 && (b[0] | 0x20) == b'l' && local.as_str().eq_ignore_ascii_case("link"))
+}
+
+#[inline(always)]
+pub(crate) fn is_style_element(node: &Node) -> bool {
+    match &node.data {
+        NodeData::Element { name, .. } => local_is_style(&name.local),
+        _ => false,
+    }
+}
+
+#[inline(always)]
 pub(crate) fn is_stylesheet_element(node: &Node) -> bool {
-    node.as_element().is_some_and(|name| {
-        let local = name.local.as_str();
-        local.eq_ignore_ascii_case("style") || local.eq_ignore_ascii_case("link")
-    })
+    match &node.data {
+        NodeData::Element { name, .. } => local_is_stylesheet(&name.local),
+        _ => false,
+    }
 }
 
 /// True iff `node` is an element with a null-namespace `style` attribute
 /// (matching CSS `[style]` and standard HTML/SVG inline styles).
-#[inline]
+#[inline(always)]
 pub(crate) fn node_has_inline_style(node: &Node) -> bool {
-    node.attrs().is_some_and(|attrs| {
-        attrs
-            .iter()
-            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "style")
-    })
+    match &node.data {
+        NodeData::Element { attrs, .. } => {
+            !attrs.is_empty()
+                && attrs.iter().any(|a| {
+                    a.name.local == diting_html5ever::local_name!("style") && a.name.ns.is_empty()
+                })
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,36 +145,62 @@ pub(crate) fn subtree_style_stats(inner: &DomTreeInner, root: NodeId) -> Subtree
 
     let mut inline_style_count = 0usize;
     let mut stylesheet_elem_count = 0usize;
-    let max_steps = inner.nodes.len().saturating_add(16);
+    let nodes = inner.nodes.as_slice();
+    let max_steps = nodes.len().saturating_add(16);
     let mut steps = 0usize;
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
+    let mut stack_buf = [NodeId::new(0); 64];
+    stack_buf[0] = root;
+    let mut sp = 1usize;
+    let mut spill: Vec<NodeId> = Vec::new();
+    while let Some(id) = spill.pop().or_else(|| {
+        if sp > 0 {
+            sp -= 1;
+            Some(stack_buf[sp])
+        } else {
+            None
+        }
+    }) {
         steps += 1;
         if steps > max_steps {
             break;
         }
-        let Some(node) = inner.nodes.get(id.index()).and_then(|n| n.as_ref()) else {
+        let Some(node) = nodes.get(id.index()).and_then(|n| n.as_ref()) else {
             continue;
         };
-        if node_has_inline_style(node) {
-            inline_style_count += 1;
-        }
-        if is_stylesheet_element(node) {
-            stylesheet_elem_count += 1;
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            if !attrs.is_empty()
+                && attrs.iter().any(|a| {
+                    a.name.local == diting_html5ever::local_name!("style") && a.name.ns.is_empty()
+                })
+            {
+                inline_style_count += 1;
+            }
+            if local_is_stylesheet(&name.local) {
+                stylesheet_elem_count += 1;
+            }
         }
         if has_shadow && let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
-            stack.push(sr);
+            if sp < stack_buf.len() {
+                stack_buf[sp] = sr;
+                sp += 1;
+            } else {
+                spill.push(sr);
+            }
         }
         let mut child = node.first_child;
         let mut kid_steps = 0usize;
         while let Some(cid) = child {
             kid_steps += 1;
-            if kid_steps > inner.nodes.len() {
+            if kid_steps > nodes.len() {
                 break;
             }
-            stack.push(cid);
-            child = inner
-                .nodes
+            if sp < stack_buf.len() {
+                stack_buf[sp] = cid;
+                sp += 1;
+            } else {
+                spill.push(cid);
+            }
+            child = nodes
                 .get(cid.index())
                 .and_then(|n| n.as_ref())
                 .and_then(|n| n.next_sibling);

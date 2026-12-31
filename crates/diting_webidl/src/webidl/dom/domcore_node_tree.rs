@@ -447,21 +447,7 @@ fn detach_iframe_doc_child(
     doc: Local<'_, v8::Object>,
     child: Local<'_, v8::Object>,
 ) -> bool {
-    let c_v: Local<v8::Value> = child.into();
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    if get_prop(scope, doc, "_root").is_some_and(|r| r.strict_equals(c_v)) {
-        crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, false);
-        crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", nl);
-        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", nl);
-        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_head", nl);
-        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_body", nl);
-        return true;
-    }
-    if get_prop(scope, doc, "_doctype").is_some_and(|d| d.strict_equals(c_v)) {
-        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_doctype", nl);
-        return true;
-    }
-    false
+    super::domcore_node::nl_fast::detach_iframe_doc_child(scope, doc, child)
 }
 
 fn attach_iframe_doc_child(
@@ -645,21 +631,31 @@ pub(crate) fn node_append_child_packed<'s>(
         return;
     }
     let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
-    let (is_anc, old_pid) = if pnid == cnid {
-        (true, -1)
+    let (is_anc, old_pid, c_plain_leaf) = if pnid == cnid {
+        (true, -1, false)
     } else {
         with_dom_tree_fast(scope, |h| {
+            let view = h.0.read_view();
+            let (is_leaf, plain_leaf) =
+                super::domcore_elem_fast_api::probe_plain_leaf_child_in_view(&view, cnid, cbrand);
+            let c_id = diting_dom::NodeId::new(cnid as u32);
+            let can_anc = !is_leaf
+                || view.has_template_hosts()
+                || (view.has_shadow_roots() && view.shadow_root(c_id).is_some());
+            drop(view);
             let anc = c_is_elem
+                && can_anc
                 && h.0.is_host_including_inclusive_ancestor(
                     diting_dom::NodeId::new(pnid as u32),
-                    diting_dom::NodeId::new(cnid as u32),
+                    c_id,
                 );
-            (anc, if anc { -1 } else { h.parent_node(cnid) })
+            (anc, if anc { -1 } else { h.parent_node(cnid) }, plain_leaf)
         })
         .unwrap_or_else(|| {
             (
                 c_is_elem && is_host_including_inclusive_ancestor(scope, this, c),
                 -1,
+                false,
             )
         })
     };
@@ -672,7 +668,7 @@ pub(crate) fn node_append_child_packed<'s>(
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let sr_arr = sr_slot_arr(scope, global);
     if old_pid >= 0
         && super::domcore_scan::needs_pre_remove_for_child_fast(scope, global, sr_arr, cnid)
@@ -684,7 +680,11 @@ pub(crate) fn node_append_child_packed<'s>(
     if this_kind == ELEM_KIND_SCRIPT {
         maybe_mark_parser_script_started_before_mutation(scope, global, this);
     }
-    note_cross_doc_move_before_reparent(scope, global, this, c);
+    if !crate::webidl::security::trusted_types_sinks::ext::same_iframe_realm_no_cross_doc(
+        scope, this, pnid, c, cnid,
+    ) {
+        note_cross_doc_move_before_reparent(scope, global, this, c);
+    }
     let is_batch = args.length() >= 2 && args.get(1).boolean_value(scope);
     let Some(Some(payload)) = super::dom_tokens_life::run_scan_op_native(
         scope,
@@ -700,8 +700,17 @@ pub(crate) fn node_append_child_packed<'s>(
     if this_kind == ELEM_KIND_SCRIPT || this_kind == ELEM_KIND_STYLE {
         notify_element_children_changed(scope, global, this);
     }
-    finish_single_insert_native(scope, global, sr_arr, this, c, c_is_elem, &payload, 0);
-    super::named_access::sync_node_non_main_doc_for_children(scope, this, &[c]);
+    super::domcore_elem_fast_api::finish_single_insert_fast_or_slow(
+        scope,
+        global,
+        sr_arr,
+        this,
+        c,
+        c_is_elem,
+        c_plain_leaf,
+        &payload,
+        0,
+    );
     rv.set(c.into());
 }
 
@@ -852,7 +861,8 @@ pub(crate) fn node_append_child_direct<'s>(
     rv.set(c_v);
 }
 
-webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(pub(crate) fn cb_node_remove_child(scope, args, mut rv) -> Option<()> {
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let sr_arr = sr_slot_arr(scope, global);
     let ep = sr_arr
         .and_then(|a| a.get_index(scope, 3))
@@ -948,7 +958,7 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         );
         return None;
     };
-    super::domcore_scan::finish_remove_child_native(
+    super::domcore_elem_fast_api::finish_remove_child_fast_or_slow(
         scope,
         global,
         sr_arr,

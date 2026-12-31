@@ -542,12 +542,13 @@ const EXTRA_DASHED_WEBKIT_PROPS: &[&str] = &[
     "fill-opacity",
 ];
 
-fn get_or_build_style_decl_alloc_fn<'s>(
+fn get_or_build_style_decl_alloc_fn_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    top_global: Local<'_, v8::Object>,
+    cache_owner: Local<'_, v8::Object>,
     proto: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = priv_get(scope, proto, PRIV_DECL_ALLOC_FN)
+    if let Some(f) = priv_get(scope, cache_owner, PRIV_DECL_ALLOC_FN)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         return Some(f);
@@ -625,7 +626,7 @@ fn get_or_build_style_decl_alloc_fn<'s>(
     };
 
     let mut loaded_from_realm = false;
-    if let Some(cn) = priv_get(scope, global, b"diting#g:cssNames").and_then(as_obj) {
+    if let Some(cn) = priv_get(scope, top_global, b"diting#g:cssNames").and_then(as_obj) {
         let lk = istr(scope, b"list");
         if let Some(list) = cn.get(scope, lk.into()).and_then(as_arr) {
             let n = list.length().min(800);
@@ -666,8 +667,17 @@ fn get_or_build_style_decl_alloc_fn<'s>(
     let alloc_fn = tmpl.get_function(scope)?;
     let pk = istr(scope, b"prototype");
     alloc_fn.set(scope, pk.into(), proto.into());
-    priv_set(scope, proto, PRIV_DECL_ALLOC_FN, alloc_fn.into());
+    priv_set(scope, cache_owner, PRIV_DECL_ALLOC_FN, alloc_fn.into());
     Some(alloc_fn)
+}
+
+fn get_or_build_style_decl_alloc_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _global: Local<'_, v8::Object>,
+    proto: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Function>> {
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    get_or_build_style_decl_alloc_fn_cached(scope, top_g, proto, proto)
 }
 
 fn get_or_build_page_decl_alloc_fn<'s>(
@@ -775,41 +785,76 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
     owner: Option<Local<'_, v8::Value>>,
     rule_kind: u8,
 ) -> Option<Local<'s, v8::Object>> {
-    let iframe_proto = if crate::dom_wrapper::has_child_iframes(scope) {
-        owner
-            .and_then(as_obj)
-            .and_then(|o| {
-                crate::webidl::core::v8_util::owner_doc_get(scope, o.into())
-                    .and_then(as_obj)
-                    .or_else(|| get_prop(scope, o, "ownerDocument").and_then(as_obj))
-            })
-            .and_then(|d| {
-                if let Some(cached) = crate::webidl::core::v8_util::priv_get_obj(
-                    scope,
-                    d,
-                    b"diting#iframeCssDeclProto",
-                ) {
-                    return Some(cached);
-                }
-                let ip = get_prop(scope, d, "_win")
-                    .and_then(as_obj)
-                    .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
-                    .and_then(as_obj)
-                    .and_then(|c| get_prop(scope, c, "prototype"))
-                    .and_then(as_obj)?;
-                priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
-                Some(ip)
-            })
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let iframe_info: Option<(Local<'s, v8::Object>, Option<Local<'s, v8::Context>>)> =
+        if crate::dom_wrapper::has_child_iframes(scope) {
+            owner
+                .and_then(as_obj)
+                .and_then(|o| {
+                    crate::webidl::core::v8_util::owner_doc_get(scope, o.into())
+                        .and_then(as_obj)
+                        .or_else(|| get_prop(scope, o, "ownerDocument").and_then(as_obj))
+                })
+                .and_then(|d| {
+                    let win = get_prop(scope, d, "_win").and_then(as_obj);
+                    let child_ctx = win.and_then(|w| {
+                        (!crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, w))
+                            .then(|| {
+                                crate::webidl::iframe::iframe_context::existing_child_context_for_win(
+                                    scope, w,
+                                )
+                            })
+                            .flatten()
+                    });
+                    if let Some(cached) = crate::webidl::core::v8_util::priv_get_obj(
+                        scope,
+                        d,
+                        b"diting#iframeCssDeclProto",
+                    ) {
+                        return Some((cached, child_ctx));
+                    }
+                    let ip = win
+                        .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
+                        .and_then(as_obj)
+                        .and_then(|c| get_prop(scope, c, "prototype"))
+                        .and_then(as_obj)?;
+                    priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
+                    Some((ip, child_ctx))
+                })
+        } else {
+            None
+        };
+    let base_proto = css_decl_proto(scope, top_g).or_else(|| css_decl_proto(scope, global))?;
+    // For same-origin iframes with an active `child_ctx`, allocate the
+    // `CSSStyleDeclaration` inside `child_ctx` and cache its allocator on
+    // `child_ctx.global()` (NEVER on `iframe_proto`, which would retain
+    // `child_ctx` after disposal!). This gives all 46 `HOT_CSS_PROPS` own
+    // setters 100% V8 158 Fast API hits inside iframes with zero leaks.
+    let raw = if rule_kind != RK_PAGE
+        && let Some((ip, Some(child_ctx))) = iframe_info
+    {
+        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+        let child_g = child_ctx.global(cscope);
+        let alloc_fn = get_or_build_style_decl_alloc_fn_cached(cscope, top_g, child_g, ip)?;
+        alloc_fn.new_instance(cscope, &[])?
+    } else if rule_kind != RK_PAGE
+        && let Some((ip, None)) = iframe_info
+    {
+        // Pre-`child_ctx` / cross-origin iframe: allocate in `top_ctx` so we
+        // never pin a `child_ctx` allocator on `ip`.
+        let cur_g = scope.get_current_context().global(scope);
+        if !cur_g.strict_equals(top_g.into())
+            && let Some(top_ctx) = top_g.get_creation_context(scope)
+        {
+            let tscope = &mut v8::ContextScope::new(scope, top_ctx);
+            alloc_style_decl_for_proto(tscope, top_g, ip, false)?
+        } else {
+            alloc_style_decl_for_proto(scope, top_g, ip, false)?
+        }
     } else {
-        None
+        let target_proto = iframe_info.map(|(ip, _)| ip).unwrap_or(base_proto);
+        alloc_style_decl_for_proto(scope, top_g, target_proto, rule_kind == RK_PAGE)?
     };
-    let base_proto = css_decl_proto(scope, global)?;
-    let target_proto = iframe_proto.unwrap_or(base_proto);
-    // Mint directly with `target_proto` (per-prototype cached `FunctionTemplate`
-    // allocator) instead of calling `raw.set_prototype(...)` post-allocation,
-    // which would transition the 900-descriptor object into V8 dictionary mode
-    // and disable all 46 TurboFan V8 158 Fast API setters inside iframes!
-    let raw = alloc_style_decl_for_proto(scope, global, target_proto, rule_kind == RK_PAGE)?;
     let has_owner = owner.is_some_and(|v| !v.is_null_or_undefined());
     let state = CssDeclState {
         last_attr_dom_synced: has_owner,

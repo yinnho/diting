@@ -55,10 +55,12 @@ fn alloc_node_inner(dest: &mut DomTreeInner, data: NodeData, saw_id: &mut bool) 
             if let Some(&existing) = dest.id_index.get(&id_attr.value) {
                 if existing != id {
                     dest.id_index.remove(&id_attr.value);
+                    dest.fast_aux.bump_id_index_gen();
                     dest.dup_ids.insert(id_attr.value.clone());
                 }
             } else if !dest.dup_ids.contains(&id_attr.value) {
                 dest.id_index.insert(id_attr.value.clone(), id);
+                dest.fast_aux.bump_id_index_gen();
             }
         }
     }

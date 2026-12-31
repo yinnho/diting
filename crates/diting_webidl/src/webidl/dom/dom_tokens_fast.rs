@@ -55,7 +55,7 @@ const DTL_HAS_FAST_NID_BIT: usize = 1 << 33;
 const PRIV_DTL_ALLOC_FN: &[u8] = b"diting#g:dtlAllocFn";
 
 #[cfg(test)]
-pub(super) static DTL_FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 3] = [
+pub(crate) static DTL_FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 3] = [
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
@@ -667,6 +667,8 @@ pub(super) fn get_or_build_dtl_alloc_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Function>> {
+    #[cfg(test)]
+    super::super::domcore_elem_fast_api::register_dtl_hit_counts(&DTL_FAST_HIT_COUNTS);
     if let Some(f) = priv_get(scope, global, PRIV_DTL_ALLOC_FN)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
@@ -1036,6 +1038,8 @@ fn push_ptr_ref(refs: &mut Vec<RawCb>, ptr: *const c_void) {
 }
 
 pub(crate) fn push_dtl_fast_refs(refs: &mut Vec<RawCb>) {
+    #[cfg(test)]
+    super::super::domcore_elem_fast_api::register_dtl_hit_counts(&DTL_FAST_HIT_COUNTS);
     push_fast_cfunc_refs(refs, &FAST_DTL_ADD);
     push_fast_cfunc_refs(refs, &FAST_DTL_REMOVE);
     push_fast_cfunc_refs(refs, &FAST_DTL_LENGTH_GET);

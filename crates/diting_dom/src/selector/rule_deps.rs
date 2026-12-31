@@ -104,9 +104,33 @@ pub(super) struct RuleDepTables {
     pub(super) zone_unsafe_rules: Box<[u32]>,
     pub(super) state_rule_infos: Box<[(u32, StateRuleInfo)]>,
     pub(super) live_wild_rule_infos: Box<[(u32, StateRuleInfo)]>,
+    /// Precomputed summary: true iff any rule in `zone_unsafe_rules` also has `wild()`.
+    pub(super) has_zone_unsafe_wild: bool,
+    /// Precomputed bitmask of byte lengths (`1 << len.min(63)`) across
+    /// `dep_attr`, `dep_attr_desc`, and `dep_attr_sib` for O(1) miss rejection.
+    pub(super) all_attr_len_mask: u64,
+    /// Precomputed 64-bit Bloom mask over all lowercased attribute names across
+    /// `dep_attr`, `dep_attr_desc`, and `dep_attr_sib`.
+    pub(super) all_attr_bloom: u64,
 }
 
 impl RuleDepTables {
+    /// 3-cycle 64-bit single-bit Bloom hash over a lowercased ASCII attribute name.
+    #[inline(always)]
+    pub(super) fn attr_bloom_bit(attr_lower: &str) -> u64 {
+        let b = attr_lower.as_bytes();
+        let len = b.len();
+        if len == 0 {
+            return 1;
+        }
+        let h = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ ((b[0] as u64) << 8)
+            ^ ((b[len - 1] as u64) << 16)
+            ^ ((b[len >> 1] as u64) << 24);
+        let mixed = (h ^ (h >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        1u64 << ((mixed >> 58) & 63)
+    }
+
     /// O(log k) lookup of precomputed [`StateRuleInfo`] for a rule index in
     /// `state_rules` or live-dependent `wild_rules`.
     #[inline]
@@ -171,6 +195,7 @@ pub(super) struct RuleDepTablesBuilder {
     zone_unsafe_rules: Vec<u32>,
     state_rule_infos: Vec<(u32, StateRuleInfo)>,
     live_wild_rule_infos: Vec<(u32, StateRuleInfo)>,
+    has_zone_unsafe_wild: bool,
 }
 
 impl RuleDepTablesBuilder {
@@ -204,26 +229,43 @@ impl RuleDepTablesBuilder {
         }
         if f.zone_unsafe() {
             self.zone_unsafe_rules.push(ri_u32);
+            if f.wild() {
+                self.has_zone_unsafe_wild = true;
+            }
         }
     }
 
     pub(super) fn finish(self) -> RuleDepTables {
+        let dep_attr = freeze_dep_map(self.dep_attr);
+        let dep_attr_desc = freeze_dep_map(self.dep_attr_desc);
+        let dep_attr_sib = freeze_dep_map(self.dep_attr_sib);
+        let mut all_attr_len_mask = 0u64;
+        let mut all_attr_bloom = 0u64;
+        for map in [&dep_attr, &dep_attr_desc, &dep_attr_sib] {
+            for k in map.keys() {
+                all_attr_len_mask |= 1u64 << k.len().min(63);
+                all_attr_bloom |= RuleDepTables::attr_bloom_bit(k);
+            }
+        }
         RuleDepTables {
             dep_class: freeze_dep_map(self.dep_class),
             dep_id: freeze_dep_map(self.dep_id),
-            dep_attr: freeze_dep_map(self.dep_attr),
+            dep_attr,
             dep_class_desc: freeze_dep_map(self.dep_class_desc),
             dep_id_desc: freeze_dep_map(self.dep_id_desc),
-            dep_attr_desc: freeze_dep_map(self.dep_attr_desc),
+            dep_attr_desc,
             dep_class_sib: freeze_dep_map(self.dep_class_sib),
             dep_id_sib: freeze_dep_map(self.dep_id_sib),
-            dep_attr_sib: freeze_dep_map(self.dep_attr_sib),
+            dep_attr_sib,
             struct_rules: self.struct_rules.into_boxed_slice(),
             state_rules: self.state_rules.into_boxed_slice(),
             wild_rules: self.wild_rules.into_boxed_slice(),
             zone_unsafe_rules: self.zone_unsafe_rules.into_boxed_slice(),
             state_rule_infos: self.state_rule_infos.into_boxed_slice(),
             live_wild_rule_infos: self.live_wild_rule_infos.into_boxed_slice(),
+            has_zone_unsafe_wild: self.has_zone_unsafe_wild,
+            all_attr_len_mask,
+            all_attr_bloom,
         }
     }
 }

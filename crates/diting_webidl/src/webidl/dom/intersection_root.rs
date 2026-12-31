@@ -124,6 +124,9 @@ pub(crate) enum RootKind<'s> {
     Element(Local<'s, v8::Object>),
 }
 
+use super::intersection_api::observer_cache::FxMap;
+use std::rc::Rc;
+
 pub(crate) struct RootClipContext<'s> {
     pub root_kind: RootKind<'s>,
     pub root_el: Option<Local<'s, v8::Object>>,
@@ -148,7 +151,36 @@ pub(crate) struct RootClipContext<'s> {
     pub scroll_margin: String,
     /// Pre-evaluated pure-Rust batch target geometries (D.2) keyed by target `NodeId`.
     /// Omitted targets (detached/SVG/3D/cross-frame edge cases) fall through to JS.
-    pub batch_results: Option<std::collections::HashMap<i32, TargetGeom>>,
+    pub batch_results: Option<Rc<FxMap<i32, TargetGeom>>>,
+}
+
+/// Canonical batch-coalescing key shared by observers with identical root
+/// space, root bounds/clip, and scroll margin in a single frame.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct IoBatchGroupKey {
+    space_key: IoBatchSpaceKey,
+    root_el_nid: Option<i32>,
+    raw_root_bits: [u64; 4],
+    root_bounds_bits: [u64; 4],
+    root_clip_bits: [u64; 4],
+    scroll_margin: String,
+    force_used_iframe: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum IoBatchSpaceKey {
+    MainDoc,
+    SameIframe(i32, u32, u32, bool),
+    SingleIframeToMain(i32, u32, u32, bool, i32, bool, bool),
+}
+
+pub(crate) struct IoBatchPlan {
+    pub key: IoBatchGroupKey,
+    pub space: crate::layout_host::IoBatchTargetSpace,
+    pub raw_root: [f64; 4],
+    pub root_bounds: [f64; 4],
+    pub root_clip: [f64; 4],
+    pub target_nids: Vec<i32>,
 }
 
 #[derive(Clone, Copy)]
@@ -347,11 +379,10 @@ fn is_doc_active(
     prop_obj(scope, doc, "defaultView").is_some()
 }
 
-pub(crate) fn build_root_clip_context<'s>(
+pub(crate) fn build_root_clip_context_header<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
-    targets: &[Local<'_, v8::Value>],
     cache: &mut super::intersection_api::IoPassCache,
 ) -> RootClipContext<'s> {
     let (vw, vh) = cache.viewport(scope, global);
@@ -455,7 +486,7 @@ pub(crate) fn build_root_clip_context<'s>(
     } else {
         (rb_x0, rb_x1, rb_y0, rb_y1)
     };
-    let mut ctx = RootClipContext {
+    RootClipContext {
         root_kind,
         root_el,
         root_doc,
@@ -474,19 +505,34 @@ pub(crate) fn build_root_clip_context<'s>(
         clip_y1,
         scroll_margin: sm_str,
         batch_results: None,
-    };
-    ctx.batch_results = try_compute_intersection_batch(scope, global, &ctx, targets, cache);
+    }
+}
+
+pub(crate) fn build_root_clip_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    targets: &[Local<'_, v8::Value>],
+    cache: &mut super::intersection_api::IoPassCache,
+) -> RootClipContext<'s> {
+    let mut ctx = build_root_clip_context_header(scope, global, st, cache);
+    if ctx.root_has_box
+        && let Some(plan) = plan_intersection_batch(scope, global, &ctx, targets, cache)
+    {
+        ctx.batch_results = run_intersection_batch_plan(scope, &plan, &plan.target_nids);
+    }
     ctx
 }
 
-fn try_compute_intersection_batch(
+pub(crate) fn plan_intersection_batch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     ctx: &RootClipContext<'_>,
     targets: &[Local<'_, v8::Value>],
     cache: &mut super::intersection_api::IoPassCache,
-) -> Option<std::collections::HashMap<i32, TargetGeom>> {
-    if super::intersection_api::observer_cache::has_live_waapi_animations(scope, global)
+) -> Option<IoBatchPlan> {
+    if !ctx.root_has_box
+        || super::intersection_api::observer_cache::has_live_waapi_animations(scope, global)
         || crate::document::has_active_css_animations(scope)
         || targets.is_empty()
     {
@@ -514,13 +560,14 @@ fn try_compute_intersection_batch(
     // If every target is detached/inactive, skip the batch layout sync so
     // `evaluate_target_intersection` handles them with zero layout cost.
     let t0 = preferred_active_target?;
-    let top_doc = prop_obj(scope, global, "document")?;
+    let top_doc = crate::dom_wrapper::cached_main_doc_fast(scope)
+        .or_else(|| prop_obj(scope, global, "document"))?;
     let t0_doc = doc_of_node(scope, t0)?;
 
     let root_el_nid = ctx
         .root_el
         .and_then(|re| super::domcore_node::nid_i32(scope, re));
-    let space = if t0_doc.strict_equals(top_doc.into()) {
+    let (space, space_key) = if t0_doc.strict_equals(top_doc.into()) {
         if let Some(rd) = ctx.root_doc
             && !rd.strict_equals(top_doc.into())
         {
@@ -531,9 +578,12 @@ fn try_compute_intersection_batch(
         {
             return None;
         }
-        crate::layout_host::IoBatchTargetSpace::SameDoc {
-            iframe_root_and_vp: None,
-        }
+        (
+            crate::layout_host::IoBatchTargetSpace::SameDoc {
+                iframe_root_and_vp: None,
+            },
+            IoBatchSpaceKey::MainDoc,
+        )
     } else {
         if !is_doc_active(scope, global, t0_doc) {
             return None;
@@ -548,9 +598,17 @@ fn try_compute_intersection_batch(
                 doc_of_node(scope, re).is_some_and(|d| d.strict_equals(t0_doc.into()))
             });
         if root_in_same_iframe {
-            crate::layout_host::IoBatchTargetSpace::SameDoc {
-                iframe_root_and_vp: Some((iframe_root_nid, iframe_vp)),
-            }
+            (
+                crate::layout_host::IoBatchTargetSpace::SameDoc {
+                    iframe_root_and_vp: Some((iframe_root_nid, iframe_vp)),
+                },
+                IoBatchSpaceKey::SameIframe(
+                    iframe_root_nid,
+                    iframe_vp.0.to_bits(),
+                    iframe_vp.1.to_bits(),
+                    iframe_vp.2,
+                ),
+            )
         } else if matches!(ctx.root_kind, RootKind::Implicit)
             || ctx.root_el.is_some_and(|re| {
                 doc_of_node(scope, re).is_some_and(|d| d.strict_equals(top_doc.into()))
@@ -571,34 +629,74 @@ fn try_compute_intersection_batch(
             let same_origin_with_top = cache.same_origin_domain(scope, global, t0_doc, top_doc);
             let implicit_cross_origin =
                 matches!(ctx.root_kind, RootKind::Implicit) && !same_origin_with_top;
-            crate::layout_host::IoBatchTargetSpace::SingleIframeToMain {
-                iframe_root_nid,
-                iframe_vp,
-                frame_el_nid,
-                implicit_cross_origin,
-                same_origin_with_top,
-            }
+            (
+                crate::layout_host::IoBatchTargetSpace::SingleIframeToMain {
+                    iframe_root_nid,
+                    iframe_vp,
+                    frame_el_nid,
+                    implicit_cross_origin,
+                    same_origin_with_top,
+                },
+                IoBatchSpaceKey::SingleIframeToMain(
+                    iframe_root_nid,
+                    iframe_vp.0.to_bits(),
+                    iframe_vp.1.to_bits(),
+                    iframe_vp.2,
+                    frame_el_nid,
+                    implicit_cross_origin,
+                    same_origin_with_top,
+                ),
+            )
         } else {
             return None;
         }
     };
 
-    let req = crate::layout_host::IoBatchRequest {
-        space,
+    let raw_root = [ctx.raw_x0, ctx.raw_y0, ctx.raw_x1, ctx.raw_y1];
+    let root_bounds = [ctx.rb_x0, ctx.rb_y0, ctx.rb_x1, ctx.rb_y1];
+    let root_clip = [ctx.clip_x0, ctx.clip_y0, ctx.clip_x1, ctx.clip_y1];
+    let force_used_iframe = ctx.root_doc.is_some();
+    let key = IoBatchGroupKey {
+        space_key,
         root_el_nid,
-        raw_root: [ctx.raw_x0, ctx.raw_y0, ctx.raw_x1, ctx.raw_y1],
-        root_bounds: [ctx.rb_x0, ctx.rb_y0, ctx.rb_x1, ctx.rb_y1],
-        root_clip: [ctx.clip_x0, ctx.clip_y0, ctx.clip_x1, ctx.clip_y1],
-        scroll_margin: &ctx.scroll_margin,
-        target_nids: &target_nids,
+        raw_root_bits: raw_root.map(f64::to_bits),
+        root_bounds_bits: root_bounds.map(f64::to_bits),
+        root_clip_bits: root_clip.map(f64::to_bits),
+        scroll_margin: ctx.scroll_margin.clone(),
+        force_used_iframe,
+    };
+    Some(IoBatchPlan {
+        key,
+        space,
+        raw_root,
+        root_bounds,
+        root_clip,
+        target_nids,
+    })
+}
+
+pub(crate) fn run_intersection_batch_plan(
+    scope: &mut v8::PinScope<'_, '_>,
+    plan: &IoBatchPlan,
+    target_nids: &[i32],
+) -> Option<Rc<FxMap<i32, TargetGeom>>> {
+    let req = crate::layout_host::IoBatchRequest {
+        space: plan.space,
+        root_el_nid: plan.key.root_el_nid,
+        raw_root: plan.raw_root,
+        root_bounds: plan.root_bounds,
+        root_clip: plan.root_clip,
+        scroll_margin: &plan.key.scroll_margin,
+        target_nids,
     };
     let results =
         crate::layout_host::with_layout_host_ref(scope, |h| h.compute_intersection_batch(&req))?;
     if results.is_empty() {
         return None;
     }
-    let force_used_iframe = ctx.root_doc.is_some();
-    let mut map = std::collections::HashMap::with_capacity(results.len());
+    let force_used_iframe = plan.key.force_used_iframe;
+    let mut map: FxMap<i32, TargetGeom> =
+        FxMap::with_capacity_and_hasher(results.len(), Default::default());
     for r in results {
         map.insert(
             r.nid,
@@ -620,7 +718,7 @@ fn try_compute_intersection_batch(
             },
         );
     }
-    Some(map)
+    Some(Rc::new(map))
 }
 
 /// CSS Overflow 3 §4.2: adjust an element's overflow clip box according to

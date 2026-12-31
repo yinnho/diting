@@ -264,20 +264,56 @@ fn classify_child_node(inner: &DomTreeInner, child: NodeId, node: &Node) -> (u8,
             template_contents,
             ..
         } => {
-            let local = name.local.as_str();
-            let is_head = local.eq_ignore_ascii_case("head");
+            use diting_html5ever::local_name;
+            let is_common_plain = matches!(
+                name.local,
+                local_name!("div")
+                    | local_name!("span")
+                    | local_name!("li")
+                    | local_name!("p")
+                    | local_name!("a")
+                    | local_name!("path")
+                    | local_name!("rect")
+                    | local_name!("line")
+                    | local_name!("circle")
+                    | local_name!("g")
+                    | local_name!("text")
+                    | local_name!("tspan")
+                    | local_name!("td")
+                    | local_name!("tr")
+                    | local_name!("label")
+                    | local_name!("input")
+                    | local_name!("button")
+                    | local_name!("svg")
+            );
             let is_leaf = node.first_child.is_none()
                 && template_contents.is_none()
-                && !inner.shadow_roots_by_host.contains_key(&child);
+                && (inner.shadow_roots_by_host.is_empty()
+                    || !inner.shadow_roots_by_host.contains_key(&child));
             if !is_leaf {
+                let is_head = !is_common_plain
+                    && (name.local == local_name!("head")
+                        || (name.local.len() == 4
+                            && name.local.as_str().eq_ignore_ascii_case("head")));
                 return (DomTree::MUTATION_LEAF_COMPLEX, true, is_head, true);
             }
-            let may_bear_name = attrs.iter().any(|a| {
-                a.name.ns == diting_html5ever::ns!()
-                    && matches!(a.name.local.as_str(), "id" | "name")
-                    && !a.value.is_empty()
-            });
-            let is_special = local.contains('-')
+            let may_bear_name = !attrs.is_empty()
+                && attrs.iter().any(|a| {
+                    (a.name.local == local_name!("id") || a.name.local == local_name!("name"))
+                        && a.name.ns.is_empty()
+                        && !a.value.is_empty()
+                });
+            if is_common_plain {
+                return (
+                    DomTree::MUTATION_LEAF_PLAIN_ELEMENT,
+                    may_bear_name,
+                    false,
+                    true,
+                );
+            }
+            let local = name.local.as_str();
+            let is_head = local.len() == 4 && local.eq_ignore_ascii_case("head");
+            let is_special = local.as_bytes().contains(&b'-')
                 || matches!(
                     local,
                     "script"

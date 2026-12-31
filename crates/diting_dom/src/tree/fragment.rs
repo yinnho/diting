@@ -29,10 +29,12 @@ fn register_batch_ids_cold(inner: &mut DomTreeInner, ids: &[NodeId]) {
             if let Some(&existing) = inner.id_index.get(&val) {
                 if existing != id {
                     inner.id_index.remove(&val);
+                    inner.fast_aux.bump_id_index_gen();
                     inner.dup_ids.insert(val);
                 }
             } else if !inner.dup_ids.contains(&val) {
                 inner.id_index.insert(val, id);
+                inner.fast_aux.bump_id_index_gen();
             }
         }
     }
@@ -756,17 +758,19 @@ impl DomTree {
             }
             let gens = d.generations.as_slice();
             let dirty = d.dirty_bits.as_slice();
+            assert!(gens.len() >= d.nodes.len());
             let spare = ids_out.spare_capacity_mut();
             let mut out_idx = 0usize;
             let take = d.free_list.pop_n_with(n, |slot| {
                 let s = slot as usize;
                 debug_assert_eq!(dirty[s], 0);
-                // SAFETY: `pop_n_with(n, ..)` invokes callback at most `n` times and
-                // `spare.len() >= n` after `ids_out.clear(); ids_out.reserve(n);`.
+                // SAFETY: `pop_n_with(n, ..)` pops only slots `< d.nodes.len() <= gens.len()`
+                // and invokes callback at most `n` times (`spare.len() >= n`).
                 unsafe {
+                    let g = *gens.get_unchecked(s);
                     spare
                         .get_unchecked_mut(out_idx)
-                        .write(NodeId::from_slot(slot, gens[s]));
+                        .write(NodeId::from_slot(slot, g));
                 }
                 out_idx += 1;
             });
@@ -839,6 +843,7 @@ impl DomTree {
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
+                assert!(dirty_bits.len() >= arena_nodes.len());
                 for (i, &id) in ids[..take].iter().enumerate() {
                     // SAFETY: `i < take <= n == guard.len`; element `i` has not been moved yet.
                     let spec = unsafe { &*guard.ptr.add(i) };
@@ -858,6 +863,16 @@ impl DomTree {
                             ids.get(spec.last_child as usize).copied(),
                         )
                     };
+                    let prev_sibling = if spec.prev_sibling == BATCH_NONE {
+                        None
+                    } else {
+                        ids.get(spec.prev_sibling as usize).copied()
+                    };
+                    let next_sibling = if spec.next_sibling == BATCH_NONE {
+                        None
+                    } else {
+                        ids.get(spec.next_sibling as usize).copied()
+                    };
                     let slot = &mut arena_nodes[slot_idx];
                     debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
                     guard.consumed = i + 1;
@@ -871,8 +886,8 @@ impl DomTree {
                                 parent,
                                 first_child,
                                 last_child,
-                                prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
-                                next_sibling: ids.get(spec.next_sibling as usize).copied(),
+                                prev_sibling,
+                                next_sibling,
                                 child_count: spec.child_count,
                                 data: std::ptr::read(&spec.data),
                             }),
@@ -901,6 +916,16 @@ impl DomTree {
                             ids.get(spec.last_child as usize).copied(),
                         )
                     };
+                    let prev_sibling = if spec.prev_sibling == BATCH_NONE {
+                        None
+                    } else {
+                        ids.get(spec.prev_sibling as usize).copied()
+                    };
+                    let next_sibling = if spec.next_sibling == BATCH_NONE {
+                        None
+                    } else {
+                        ids.get(spec.next_sibling as usize).copied()
+                    };
                     guard.consumed = i + 1;
                     // SAFETY: `guard.consumed` accounts for moving `spec.data`; `d.nodes`
                     // already reserved `fresh` slots in Pass 1.
@@ -909,8 +934,8 @@ impl DomTree {
                         parent,
                         first_child,
                         last_child,
-                        prev_sibling: ids.get(spec.prev_sibling as usize).copied(),
-                        next_sibling: ids.get(spec.next_sibling as usize).copied(),
+                        prev_sibling,
+                        next_sibling,
                         child_count: spec.child_count,
                         data,
                     }));

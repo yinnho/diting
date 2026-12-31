@@ -495,6 +495,7 @@ impl DomTree {
         for (nid, id_str) in &ids_to_remove {
             if inner.id_index.get(id_str.as_str()) == Some(nid) {
                 inner.id_index.remove(id_str.as_str());
+                inner.fast_aux.bump_id_index_gen();
             }
         }
     }
@@ -660,6 +661,7 @@ impl DomTree {
             for (nid, id_str) in ids_to_remove {
                 if inner.id_index.get(id_str.as_str()) == Some(&nid) {
                     inner.id_index.remove(id_str.as_str());
+                    inner.fast_aux.bump_id_index_gen();
                 }
             }
         }

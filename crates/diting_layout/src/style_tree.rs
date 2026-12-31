@@ -23,12 +23,14 @@ use crate::style_tree_full::{
     is_pure_fixed_cb_toggle_cached, lookup_or_compute_hashes, resolve_inc_pseudo_cached,
 };
 pub use crate::style_tree_hash::style_inherited_hash;
-use crate::style_tree_hash::{
-    CLEAN_PARENT_TAG, inherited_fields_eq, inspect_style_node_flags, sample_inc_animation,
-};
+use crate::style_tree_hash::{CLEAN_PARENT_TAG, inspect_style_node_flags, sample_inc_animation};
 use crate::style_tree_shadow::{
     prepare_shadow_host_for_walk, prune_purged_slots, prune_slot_fallbacks_if_present,
     recover_buckets_diff,
+};
+use crate::style_tree_var::{
+    CustomSwapMemo, CustomSwapReq, classify_inherit_diff, commit_staged_updates,
+    mark_patch_touched_slots, try_independent_custom_prop_update,
 };
 
 /// Persistent map of element `NodeId -> Arc<ComputedStyle>` shared between
@@ -97,18 +99,18 @@ pub struct StyleTree {
     pub(super) tree_has_slots: bool,
     pub(super) has_inline_inherit: bool,
     pub(super) last_dom_tree_id: u64,
-    last_mutate_gen: u64,
-    last_layout_epoch: u64,
-    last_structure_epoch: u64,
-    last_within_epoch: u64,
-    last_within_structure_epoch: u64,
-    last_quirks: bool,
-    last_has_shadows: bool,
+    pub(super) last_mutate_gen: u64,
+    pub(super) last_layout_epoch: u64,
+    pub(super) last_structure_epoch: u64,
+    pub(super) last_within_epoch: u64,
+    pub(super) last_within_structure_epoch: u64,
+    pub(super) last_quirks: bool,
+    pub(super) last_has_shadows: bool,
     pub(super) last_has_animation: bool,
     pub(super) animated_nodes: FxHashSet<NodeId>,
     pub(super) last_had_anim_custom: bool,
     pub(super) last_had_transitions: bool,
-    last_css_time: Option<f64>,
+    pub(super) last_css_time: Option<f64>,
     pub(super) run_gen: u32,
     pub(super) always_check_nodes: Vec<NodeId>,
     pub(super) pseudo_nodes: FxHashSet<NodeId>,
@@ -120,7 +122,7 @@ pub struct StyleTree {
     pub style_revision: u64,
     pub layout_revision: u64,
     pub full_rebuild_last_sync: bool,
-    last_incremental_visited: usize,
+    pub(super) last_incremental_visited: usize,
 }
 
 impl Drop for StyleTree {
@@ -136,57 +138,7 @@ impl StyleTree {
     }
 
     pub fn new(within_root: Option<NodeId>) -> Self {
-        Self {
-            within_root,
-            styles: FxHashMap::default(),
-            meta: FxHashMap::default(),
-            slot_to_node: FxHashMap::default(),
-            buckets: None,
-            rules_len: 0,
-            css_key: None,
-            effective_css_key: 0,
-            compact_map: CompactRuleMap::default(),
-            rule_hashes: Vec::new(),
-            layer_ranks: Vec::new(),
-            registry: diting_css::props::registry_snapshot(),
-            viewport_bits: (0, 0),
-            sheet_has_explicit_inherit: false,
-            sheet_has_custom_inherit: false,
-            sheet_has_relative_url: false,
-            tree_has_inline_url: false,
-            share_cache: None,
-            share_cache_env: None,
-            canon_hashes: Vec::new(),
-            fixed_cb_cache: FxHashMap::default(),
-            tree_has_counters_or_quotes: false,
-            tree_has_slots: false,
-            has_inline_inherit: false,
-            last_dom_tree_id: 0,
-            last_mutate_gen: u64::MAX,
-            last_layout_epoch: u64::MAX,
-            last_structure_epoch: u64::MAX,
-            last_within_epoch: u64::MAX,
-            last_within_structure_epoch: u64::MAX,
-            last_quirks: false,
-            last_has_shadows: false,
-            last_has_animation: false,
-            animated_nodes: FxHashSet::default(),
-            last_had_anim_custom: false,
-            last_had_transitions: false,
-            last_css_time: None,
-            run_gen: 0,
-            always_check_nodes: Vec::new(),
-            pseudo_nodes: FxHashSet::default(),
-            dirty_layout_nodes: Vec::new(),
-            dirty_paint_nodes: Vec::new(),
-            pure_live_check_nodes: Vec::new(),
-            removed_nodes: Vec::new(),
-            structural_change: false,
-            style_revision: 0,
-            layout_revision: 0,
-            full_rebuild_last_sync: false,
-            last_incremental_visited: 0,
-        }
+        crate::style_tree_var::new_style_tree(within_root)
     }
 
     pub fn clear(&mut self) {
@@ -478,47 +430,13 @@ impl StyleTree {
         }
 
         // Mark any live node whose matched rule list was touched by the patch.
-        // Resolve already-styled slots under one `DomReadView` borrow and skip
-        // detached slots just pruned into `self.removed_nodes`.
-        let mut patch_touched_in_scope = false;
-        if !patch_touched_slots.is_empty() {
-            patch_touched_slots.sort_unstable();
-            patch_touched_slots.dedup();
-            let removed_slots: FxHashSet<usize> = if self.removed_nodes.is_empty() {
-                FxHashSet::default()
-            } else {
-                self.removed_nodes.iter().map(|n| n.index()).collect()
-            };
-            let mut to_mark: Vec<NodeId> = Vec::with_capacity(patch_touched_slots.len());
-            let mut fallback_slots: Vec<usize> = Vec::new();
-            {
-                let view = tree.read_view();
-                let slot_count = view.node_slot_count();
-                for &slot in &patch_touched_slots {
-                    if let Some(&known_nid) = self.slot_to_node.get(&(slot as u32))
-                        && view.get(known_nid).is_some()
-                    {
-                        if self.styles.contains_key(&known_nid) {
-                            patch_touched_in_scope = true;
-                        }
-                        to_mark.push(known_nid);
-                    } else if slot < slot_count && !removed_slots.contains(&slot) {
-                        fallback_slots.push(slot);
-                    }
-                }
-            }
-            for nid in to_mark {
-                tree.mark_style_dirty(nid, false);
-            }
-            for slot in fallback_slots {
-                if let Some(nid) = tree.live_node_id_at_slot(slot) {
-                    if self.styles.contains_key(&nid) {
-                        patch_touched_in_scope = true;
-                    }
-                    tree.mark_style_dirty(nid, false);
-                }
-            }
-        }
+        let patch_touched_in_scope = mark_patch_touched_slots(
+            tree,
+            &mut patch_touched_slots,
+            &self.removed_nodes,
+            &self.slot_to_node,
+            &self.styles,
+        );
 
         // Mark uncacheable (`dir="auto"`, `<dialog>`, `[popover]`) nodes so
         // they always re-evaluate when mutations occurred.
@@ -687,6 +605,8 @@ impl StyleTree {
             depth: usize,
             parent_share_id: Option<u64>,
             parent_inherit_face: Option<(u64, bool)>,
+            custom_diff_mask: u64,
+            parent_non_inh_dirty: bool,
         }
 
         let mut stack: Vec<IncFrame> = Vec::with_capacity(32);
@@ -702,6 +622,8 @@ impl StyleTree {
                 depth: 0,
                 parent_share_id: Some(0),
                 parent_inherit_face: None,
+                custom_diff_mask: 0,
+                parent_non_inh_dirty: false,
             });
         }
 
@@ -719,6 +641,7 @@ impl StyleTree {
         let mut staged_inline_url = false;
         let mut staged_saw_slot = false;
         let mut arc_hashes: FxHashMap<usize, (u64, u64, bool)> = FxHashMap::default();
+        let mut custom_swap_memo = CustomSwapMemo::default();
         // Hold ONE shared `DomReadView` across the entire incremental walk
         // (all helpers inside this loop borrow `tree` immutably only):
         // eliminates 3-5 `RefCell::borrow()` calls per visited node AND
@@ -776,6 +699,8 @@ impl StyleTree {
                 child_share_id,
                 mut child_inherit_face,
                 is_html_slot,
+                child_custom_diff_mask,
+                child_non_inh_dirty,
             ) = if !need_self {
                 // This node itself is clean (`is_present` guarantees it is an element);
                 // only a strict descendant is dirty. Reuse canonical `share_id` and
@@ -804,6 +729,58 @@ impl StyleTree {
                     f32::from_bits(meta.zoom_accum_bits),
                     Some(clean_share_id),
                     clean_face,
+                    false,
+                    0u64,
+                    false,
+                )
+            } else if frame.custom_diff_mask != 0
+                && is_present
+                && !frame.force_subtree
+                && !force_here
+                && frame.alt_inherit_slot.is_none()
+                && (bits & (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)) == 0
+                && let Some(node) = view.get(frame.nid)
+                && let Some(el) = node.as_element()
+                && let Some(p_cs) = parent_cs.as_ref()
+                && let Some((swapped_cs, swapped_meta)) = try_independent_custom_prop_update(
+                    CustomSwapReq {
+                        nid: frame.nid,
+                        rules,
+                        buckets: storage_for_pseudo,
+                        old_cs: existing_cs.expect("checked is_present"),
+                        old_meta: existing_meta.expect("checked is_present"),
+                        parent_cs: p_cs,
+                        inline_opt: node.get_attribute("style"),
+                        live_attr_rev: view.attr_rev(frame.nid),
+                        root_fs: frame.root_fs,
+                        zoom_accum: frame.zoom_accum,
+                        changed_var_mask: frame.custom_diff_mask,
+                        parent_non_inh_dirty: frame.parent_non_inh_dirty,
+                        parent_has_var_inh: frame.parent_inherit_face.map_or(
+                            self.sheet_has_custom_inherit
+                                || self.has_inline_inherit
+                                || staged_inline_inherit,
+                            |(_, v)| v,
+                        ),
+                        is_html_slot: &*el.ns == "http://www.w3.org/1999/xhtml"
+                            && el.local.as_str() == "slot",
+                        run_gen: self.run_gen,
+                    },
+                    share_cache,
+                    &mut custom_swap_memo,
+                )
+            {
+                staged_updates.push((frame.nid, Arc::clone(&swapped_cs), swapped_meta, false));
+                (
+                    swapped_cs,
+                    true,
+                    false,
+                    frame.root_fs,
+                    1.0,
+                    Some(share_cache.alloc_unique_id()),
+                    None,
+                    false,
+                    frame.custom_diff_mask,
                     false,
                 )
             } else {
@@ -1063,7 +1040,7 @@ impl StyleTree {
                     }
                 };
 
-                let (inherited_changed, non_inh_changed) = match (&existing_cs, &existing_meta) {
+                let idiff = match (&existing_cs, &existing_meta) {
                     (Some(old_cs), Some(old_meta)) => {
                         let any_diff = if (old_meta.layout_hash != new_layout_hash
                             && !is_pure_fixed_cb_toggle_cached(
@@ -1100,22 +1077,29 @@ impl StyleTree {
                             }
                             false
                         };
-                        let inh = old_meta.inherited_hash != new_inherited_hash
-                            || old_meta.child_root_fs_bits != child_root_fs.to_bits()
-                            || old_meta.zoom_accum_bits != z.to_bits()
-                            || (any_diff && !inherited_fields_eq(old_cs, &cs));
-                        let non_inh = !inh
-                            && any_diff
-                            && (self.sheet_has_explicit_inherit
+                        classify_inherit_diff(
+                            old_cs,
+                            &cs,
+                            old_meta,
+                            new_inherited_hash,
+                            child_root_fs,
+                            z,
+                            any_diff,
+                            self.sheet_has_explicit_inherit
                                 || self.has_inline_inherit
-                                || staged_inline_inherit);
-                        (inh, non_inh)
+                                || staged_inline_inherit,
+                        )
                     }
                     _ => {
                         staged_dirty_layout.push(frame.nid);
                         staged_dirty_paint.push(frame.nid);
                         staged_structural = true;
-                        (true, false)
+                        crate::style_tree_var::InheritDiff {
+                            inherited_changed: true,
+                            non_inh_changed: false,
+                            custom_only_mask: 0,
+                            parent_non_inh_dirty: false,
+                        }
                     }
                 };
 
@@ -1141,13 +1125,15 @@ impl StyleTree {
                 ));
                 (
                     cs,
-                    inherited_changed,
-                    non_inh_changed,
+                    idiff.inherited_changed,
+                    idiff.non_inh_changed,
                     child_root_fs,
                     z,
                     my_share_id,
                     if zoomed { None } else { my_face },
                     is_html_ns && tag_str == "slot",
+                    idiff.custom_only_mask,
+                    idiff.parent_non_inh_dirty,
                 )
             };
 
@@ -1195,7 +1181,7 @@ impl StyleTree {
             let parent_has_var_inh = child_inherit_face.map(|(_, v)| v).unwrap_or_else(|| {
                 self.sheet_has_custom_inherit || self.has_inline_inherit || staged_inline_inherit
             });
-            if child_inherit_face.is_none() {
+            if child_inherit_face.is_none() && child_custom_diff_mask == 0 {
                 child_inherit_face = share_cache.register_inherit_face(&cur_cs, parent_has_var_inh);
             }
 
@@ -1263,6 +1249,8 @@ impl StyleTree {
                                     depth: frame.depth + 1,
                                     parent_share_id: None,
                                     parent_inherit_face: None,
+                                    custom_diff_mask: 0,
+                                    parent_non_inh_dirty: false,
                                 });
                             }
                         }
@@ -1278,6 +1266,8 @@ impl StyleTree {
                                 depth: frame.depth + 1,
                                 parent_share_id: child_share_id,
                                 parent_inherit_face: child_inherit_face,
+                                custom_diff_mask: 0,
+                                parent_non_inh_dirty: false,
                             });
                         }
                         continue;
@@ -1321,6 +1311,8 @@ impl StyleTree {
                         depth: frame.depth + 1,
                         parent_share_id: child_share_id,
                         parent_inherit_face: child_inherit_face,
+                        custom_diff_mask: child_custom_diff_mask,
+                        parent_non_inh_dirty: child_non_inh_dirty,
                     });
                 }
             }
@@ -1347,37 +1339,21 @@ impl StyleTree {
         if staged_structural {
             self.structural_change = true;
         }
-        for rm in staged_removed {
-            if self.styles.remove(&rm).is_some() {
-                self.meta.remove(&rm);
-                self.pseudo_nodes.remove(&rm);
-                self.animated_nodes.remove(&rm);
-                if self.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
-                    self.slot_to_node.remove(&(rm.index() as u32));
-                }
-                self.removed_nodes.push(rm);
-            }
-        }
-        self.dirty_layout_nodes.extend(staged_dirty_layout);
-        self.dirty_paint_nodes.extend(staged_dirty_paint);
-        for (nid, cs, meta, is_uncacheable) in staged_updates {
-            if is_uncacheable && !self.always_check_nodes.contains(&nid) {
-                self.always_check_nodes.push(nid);
-            }
-            if meta.has_pseudo {
-                self.pseudo_nodes.insert(nid);
-            } else {
-                self.pseudo_nodes.remove(&nid);
-            }
-            if cs.animation.is_some() {
-                self.animated_nodes.insert(nid);
-            } else {
-                self.animated_nodes.remove(&nid);
-            }
-            self.styles.insert(nid, cs);
-            self.slot_to_node.insert(nid.index() as u32, nid);
-            self.meta.insert(nid, meta);
-        }
+        commit_staged_updates(
+            &mut self.styles,
+            &mut self.meta,
+            &mut self.slot_to_node,
+            &mut self.pseudo_nodes,
+            &mut self.animated_nodes,
+            &mut self.always_check_nodes,
+            &mut self.removed_nodes,
+            &mut self.dirty_layout_nodes,
+            &mut self.dirty_paint_nodes,
+            staged_removed,
+            staged_dirty_layout,
+            staged_dirty_paint,
+            staged_updates,
+        );
         *saw_animation = !self.animated_nodes.is_empty();
         true
     }

@@ -93,7 +93,7 @@ pub(crate) enum TextLeaf {
         /// used to re-run on every probe. Tokens are a pure function of
         /// text+style, which the leaf owns for its whole lifetime — shape
         /// once via [`run_tokens`], clone the Rc on every later probe.
-        tokens: std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
+        tokens: std::cell::RefCell<Option<std::sync::Arc<text::ShapedRun>>>,
         /// `font-variant-caps: small-caps` synthesis: lowercase runs shape
         /// as uppercase glyphs at 70% size (case-run token segmentation).
         small_caps: bool,
@@ -1224,12 +1224,9 @@ pub(crate) fn build_word_leaves(
         .collect()
 }
 
-/// Shaped-token memo accessor for a run leaf: shape once, then hand every
-/// later probe a cheap Rc clone (obscura#983's measure half). The leaf owns
-/// its text+style for its whole lifetime, so the memo needs no key — unlike
-/// upstream, which keys a 16-entry per-item cache by (width, Wrap).
+/// Pre-indexed [`text::ShapedRun`] memo accessor for a run leaf.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_tokens(
+pub(crate) fn run_shaped(
     text: &str,
     font_size: f32,
     bold: bool,
@@ -1237,13 +1234,13 @@ pub(crate) fn run_tokens(
     mono: bool,
     word_spacing: f32,
     ws: WhiteSpace,
-    memo: &std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
+    memo: &std::cell::RefCell<Option<std::sync::Arc<text::ShapedRun>>>,
     small_caps: bool,
     han: Option<text::HanSlot>,
-) -> std::sync::Arc<[text::Token]> {
+) -> std::sync::Arc<text::ShapedRun> {
     memo.borrow_mut()
         .get_or_insert_with(|| {
-            text::cached_run_tokens(
+            text::cached_shaped_run(
                 text,
                 font_size,
                 bold,
@@ -1256,6 +1253,37 @@ pub(crate) fn run_tokens(
             )
         })
         .clone()
+}
+
+/// Shaped-token memo accessor for a run leaf: shape once, then hand every
+/// later probe a cheap Rc clone (obscura#983's measure half).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_tokens(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    fonts: &FontBook,
+    mono: bool,
+    word_spacing: f32,
+    ws: WhiteSpace,
+    memo: &std::cell::RefCell<Option<std::sync::Arc<text::ShapedRun>>>,
+    small_caps: bool,
+    han: Option<text::HanSlot>,
+) -> std::sync::Arc<[text::Token]> {
+    run_shaped(
+        text,
+        font_size,
+        bold,
+        fonts,
+        mono,
+        word_spacing,
+        ws,
+        memo,
+        small_caps,
+        han,
+    )
+    .tokens_arc()
+    .clone()
 }
 
 /// Preserve-wins merge for a mixed white-space run: white-space inherits, so

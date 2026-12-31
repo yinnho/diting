@@ -5,54 +5,15 @@
 
 #[path = "table_gc_fast.rs"]
 mod fast;
-pub(super) use fast::{
-    FxIntMap, FxIntSet, HotIframeTmplCache, WatchRootBloom, wrapper_insert_fast,
-};
+pub(super) use fast::{FxIntMap, FxIntSet, HotIframeTmplCache, wrapper_insert_fast};
 pub(crate) use fast::{alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
-
-thread_local! {
-    static DEMOTE_FREE_POOL: RefCell<Vec<diting_dom::NodeId>> = const { RefCell::new(Vec::new()) };
-}
-
-struct PooledNodeIds(Vec<diting_dom::NodeId>);
-impl PooledNodeIds {
-    #[inline]
-    fn take(hint: usize) -> Self {
-        let mut v = DEMOTE_FREE_POOL
-            .try_with(|p| {
-                p.try_borrow_mut()
-                    .map(|mut b| std::mem::take(&mut *b))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-        if v.capacity() < hint {
-            v.reserve(hint);
-        }
-        Self(v)
-    }
-}
-impl Drop for PooledNodeIds {
-    fn drop(&mut self) {
-        self.0.clear();
-        if self.0.capacity() > 8192 {
-            self.0.shrink_to(2048);
-        }
-        let buf = std::mem::take(&mut self.0);
-        let _ = DEMOTE_FREE_POOL.try_with(|p| {
-            if let Ok(mut b) = p.try_borrow_mut()
-                && b.capacity() < buf.capacity()
-            {
-                *b = buf;
-            }
-        });
-    }
-}
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use v8::Local;
 
+use super::table::gc_epochs::{PooledNodeIds, arm_weak_finalizer};
 use super::table::iframe_fast::with_fast_realm_mut;
 use super::table::{
     DENSE_SLOT_CAP, DomWrapperTable, PENDING_GC_AUTO_BATCH, PendingGcQueue, WrapperSlot,
@@ -77,18 +38,6 @@ fn push_pending_roots(pg: &PendingGcQueue, nids: &[i32], filter_live: Option<&Do
             }
         }
     }
-}
-
-#[inline]
-fn arm_weak_finalizer(
-    pg: &Rc<PendingGcQueue>,
-    nid: i32,
-    w: &v8::Weak<v8::Object>,
-) -> v8::Weak<v8::Object> {
-    let pg = Rc::clone(pg);
-    w.clone_with_guaranteed_finalizer(Box::new(move || {
-        diting_runtime::op_reg::guard_v8_boundary((), || pg.push_from_finalizer(nid));
-    }))
 }
 
 #[inline]
@@ -735,12 +684,12 @@ fn drain_pending_gc_for_state_with_extra(
             tbl.c2d_weaks.remove(&id);
         }
     }
-    let arm_survivors = {
+    let (arm_survivors, survivors_to_old_gen) = {
         let tbl = state.dom_wrappers.borrow();
         if tbl.gc_defer_depth.get() > 0 || !tbl.has_pending_gc() {
             return false;
         }
-        tbl.pending_gc.needs_arm.replace(false)
+        tbl.pending_gc.sync_epochs_for_drain()
     };
     let (mut pending, watches, watch_nids) = state.dom_wrappers.borrow().take_pending_gc_all();
     if pending.is_empty() && watches.is_empty() {
@@ -769,6 +718,7 @@ fn drain_pending_gc_for_state_with_extra(
                     wnq.extend(watch_nids);
                     wq.extend(watches.into_iter().map(|mut w| {
                         w.start = w.start.saturating_add(base);
+                        pg.watch_bloom.note_old_gen(w.root);
                         w
                     }));
                     pg.has_watches.set(true);
@@ -816,6 +766,8 @@ fn drain_pending_gc_for_state_with_extra(
         let cur_wrap_epoch = tbl.detached_child_wrap_gen;
         let cur_attach_epoch = view.detached_orphan_attach_gen();
         let watch_fast_ok = mo_pinned.is_none() && !has_cr;
+        let effective_arm = arm_survivors || !tbl.pending_gc.is_epochs_hooked();
+        let mut requeue_unarmed: Vec<i32> = Vec::new();
         for w in watches {
             if w.root < 0 || w.root == doc_nid || tbl.is_iframe_root(w.root) {
                 continue;
@@ -850,10 +802,20 @@ fn drain_pending_gc_for_state_with_extra(
             {
                 // `watch_nids[start..end]` holds every wrapper that existed in
                 // `w.root`'s subtree at demote time, and neither wrap nor attach
-                // epochs moved since. Any surviving wrapper still rooted under
-                // `w.root` is armed in place without walking the DOM subtree;
-                // wrappers reparented out of `w.root` do not pin `w.root`.
-                if tbl.is_live_or_arm(w.root, true) {
+                // epochs moved since. On Minor Scavenge (`!effective_arm`), dead
+                // young-gen subtrees free immediately while surviving wrappers
+                // move to `old_gen_watches` without premature `WeakArmed` churn.
+                if tbl.is_live_or_arm(w.root, effective_arm) {
+                    if !effective_arm {
+                        tbl.pending_gc.requeue_surviving_watch(
+                            w.root,
+                            &watch_nids[start..end],
+                            w.wrap_epoch,
+                            w.attach_epoch,
+                            w.scav_age,
+                            survivors_to_old_gen,
+                        );
+                    }
                     continue;
                 }
                 let mut any_live = false;
@@ -864,7 +826,18 @@ fn drain_pending_gc_for_state_with_extra(
                     if tbl.is_live_or_arm(wnid, false)
                         && dom_subtree_root_view(&view, wnid, has_shadow, has_tmpl) == w.root
                     {
-                        let _ = tbl.is_live_or_arm(wnid, true);
+                        if effective_arm {
+                            let _ = tbl.is_live_or_arm(wnid, true);
+                        } else {
+                            tbl.pending_gc.requeue_surviving_watch(
+                                w.root,
+                                &watch_nids[start..end],
+                                w.wrap_epoch,
+                                w.attach_epoch,
+                                w.scav_age,
+                                survivors_to_old_gen,
+                            );
+                        }
                         any_live = true;
                         break;
                     }
@@ -879,7 +852,7 @@ fn drain_pending_gc_for_state_with_extra(
                 continue;
             }
             let before = roots_to_free.len();
-            let _ = check_subtree_and_queue_free(
+            let handled = check_subtree_and_queue_free(
                 &mut tbl,
                 &view,
                 w.root,
@@ -887,7 +860,7 @@ fn drain_pending_gc_for_state_with_extra(
                 has_shadow,
                 has_tmpl,
                 shadow_check,
-                true,
+                effective_arm,
                 has_cr,
                 &mut cr_buf,
                 roots_to_free,
@@ -896,9 +869,10 @@ fn drain_pending_gc_for_state_with_extra(
             if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
                 first_non_leaf_idx = Some(before);
             }
+            if !handled && !effective_arm {
+                requeue_unarmed.push(w.root);
+            }
         }
-        let effective_arm = arm_survivors || !tbl.pending_gc.sentinel_armed.get();
-        let mut requeue_unarmed: Vec<i32> = Vec::new();
         let mut last_parent: i32 = -1;
         let mut last_root: i32 = -1;
         for nid in pending {
@@ -1001,11 +975,11 @@ fn drain_pending_gc_for_state_with_extra(
                 requeue_unarmed.push(root);
             }
         }
-        if !requeue_unarmed.is_empty()
-            && let Ok(mut u) = tbl.pending_gc.unarmed_roots.try_borrow_mut()
-        {
-            u.extend(requeue_unarmed);
+        if !requeue_unarmed.is_empty() {
+            tbl.pending_gc
+                .requeue_surviving_roots(&requeue_unarmed, survivors_to_old_gen);
         }
+        tbl.pending_gc.refresh_has_watches();
         if has_cr && !cr_buf.is_empty() {
             tbl.creation_realms.purge_nids_slice(&cr_buf);
         }
@@ -1043,9 +1017,17 @@ pub(crate) fn demote_disconnected_strong_wrappers(scope: &mut v8::PinScope<'_, '
     let (strong_nids, iframe_roots) = match with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         let mut nids = Vec::new();
-        for slot in t.dense.iter().flatten() {
-            if matches!(slot.1, WrapperSlot::Strong(_)) {
-                nids.push(slot.0);
+        let dense = t.dense.as_slice();
+        for (wi, &word_raw) in t.live_bits.iter().enumerate() {
+            let mut word = word_raw;
+            let base = wi << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let idx = base + tz;
+                if let Some(Some((nid, WrapperSlot::Strong(_)))) = dense.get(idx) {
+                    nids.push(*nid);
+                }
+                word &= word - 1;
             }
         }
         for (&nid, slot) in &t.overflow {

@@ -3,7 +3,7 @@
 
 use super::resize_observer::{PRIV_ROE_VALS, PRIV_ROS_VALS};
 use crate::webidl::core::convert::{boolean, dom_string, double, fail, throw_dom_exception};
-use crate::webidl::core::v8_util::{as_map, priv_set};
+use crate::webidl::core::v8_util::{as_map, istr, priv_set};
 use crate::webidl::core::value_families::{call_method, is_instance_of_global, object_create};
 use crate::webidl::cssom::font_presence::display_none_rust;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
@@ -417,9 +417,7 @@ pub(crate) fn snap_margin_collapse(lo: f64, hi: f64) -> (f64, f64) {
     }
 }
 
-pub(crate) use super::intersection_root::{
-    RootClipContext, RootKind, TargetGeom, build_root_clip_context,
-};
+pub(crate) use super::intersection_root::{RootClipContext, RootKind, TargetGeom};
 
 pub(crate) fn evaluate_target_intersection(
     scope: &mut v8::PinScope<'_, '_>,
@@ -765,7 +763,12 @@ pub(crate) fn css_parse_px(s: &str) -> f64 {
 }
 
 pub(crate) fn cs_str(scope: &mut v8::PinScope<'_, '_>, cs: Local<v8::Object>, k: &str) -> String {
-    get_prop(scope, cs, k)
+    let ks = if k.is_ascii() {
+        istr(scope, k.as_bytes())
+    } else {
+        v8_str(scope, k)
+    };
+    cs.get(scope, ks.into())
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default()
@@ -905,7 +908,9 @@ pub(crate) fn measure_resize_target(
         "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
     );
     let dpr = cache.dpr(scope, global);
-    let zoom = if crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, target) {
+    let zoom = if crate::layout_host::has_layout_host(scope) {
+        super::domcore_elem_box::query_node_css_zoom(scope, global, target)
+    } else if crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, target) {
         accum_css_zoom(scope, global, target)
     } else {
         super::domcore_elem_box::query_node_css_zoom(scope, global, target)
@@ -1130,17 +1135,21 @@ pub(crate) fn build_resize_entry<'s>(
     }
     let entry_proto = Local::<v8::Object>::try_from(ctx.get_index(scope, 0)?).ok()?;
     let size_proto = Local::<v8::Object>::try_from(ctx.get_index(scope, 2)?).ok()?;
-    let cr = get_prop(scope, global, "DOMRectReadOnly")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-        .and_then(|c| {
-            let x = v8::Number::new(scope, m.pad_l);
-            let y = v8::Number::new(scope, m.pad_t);
-            let w = v8::Number::new(scope, m.cw);
-            let h = v8::Number::new(scope, m.ch);
-            c.new_instance(scope, &[x.into(), y.into(), w.into(), h.into()])
-        })
-        .map(Into::into)
-        .unwrap_or_else(|| v8::null(scope).into());
+    let cr = {
+        let dk = istr(scope, b"DOMRectReadOnly");
+        global
+            .get(scope, dk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            .and_then(|c| {
+                let x = v8::Number::new(scope, m.pad_l);
+                let y = v8::Number::new(scope, m.pad_t);
+                let w = v8::Number::new(scope, m.cw);
+                let h = v8::Number::new(scope, m.ch);
+                c.new_instance(scope, &[x.into(), y.into(), w.into(), h.into()])
+            })
+            .map(Into::into)
+            .unwrap_or_else(|| v8::null(scope).into())
+    };
     let cbox = mk_frozen_ro_size(scope, global, size_proto, m.c_inl, m.c_blk);
     let bbox = mk_frozen_ro_size(scope, global, size_proto, m.b_inl, m.b_blk);
     let dbox = mk_frozen_ro_size(scope, global, size_proto, m.dp_inl, m.dp_blk);

@@ -1139,7 +1139,7 @@ pub(crate) fn repair_wrap_host_intrinsics<S: StyleLookup>(
                     mono: bool,
                     word_spacing: f32,
                     ws: WhiteSpace,
-                    tokens: &std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
+                    tokens: &std::cell::RefCell<Option<std::sync::Arc<text::ShapedRun>>>,
                     small_caps: bool,
                     han: Option<text::HanSlot>,
                 ) -> (f32, f32) {

@@ -10,11 +10,11 @@ use super::event_target::{
 use super::event_target_cdp::maybe_pause_event_listener;
 use super::event_target_dispatch_helpers::{
     activate_window_user_activation, apply_on_prop_return, call_hook_noarg, call_on_error_5args,
-    cb_iframe_win_and_ctx, fast_dispatch_realm_info, has_click_in_progress,
-    inline_handler_key_fast, is_error_event_obj, legacy_event_type_alias,
-    lookup_iframe_win_fallback_fast, mql_owner_type_error, push_cb_win_event,
-    push_incumbent_override, report_listener_exc, restore_cb_win_event, restore_incumbent_override,
-    stamp_caught_err_loc,
+    cb_iframe_win_and_ctx, dom_mutation_epoch_fast, fast_dispatch_realm_info,
+    has_click_in_progress, has_stamped_incumbent_now, inline_handler_key_fast, is_error_event_obj,
+    is_legacy_anim_or_trans_event, legacy_event_type_alias, lookup_iframe_win_fallback_fast,
+    mql_owner_type_error, push_cb_win_event, push_incumbent_override, report_listener_exc,
+    restore_cb_win_event, restore_incumbent_override, stamp_caught_err_loc,
 };
 use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
@@ -223,66 +223,32 @@ pub(super) struct DispatchCtx<'a, 's> {
     pub(super) has_membrane: bool,
 }
 
-struct RunState<'a, 'b, 'p> {
-    lazy_path: &'b mut LazyPath<'a, 'p>,
-    host_empty_stack: &'b mut Option<bool>,
-    active_cache: &'b mut ActiveCheckCache<'a>,
-    any_listener_ran: &'b mut bool,
+pub(super) struct RunState<'a, 'b, 'p> {
+    pub(super) lazy_path: &'b mut LazyPath<'a, 'p>,
+    pub(super) host_empty_stack: &'b mut Option<bool>,
+    pub(super) active_cache: &'b mut ActiveCheckCache<'a>,
+    pub(super) any_listener_ran: &'b mut bool,
 }
 
-enum ListLookupCache<'a, 'b> {
+pub(super) enum ListLookupCache<'a, 'b> {
     None,
     Record(&'b mut Option<TypeBucketHandle<'a>>, &'b mut bool),
     Reuse(Option<TypeBucketHandle<'a>>),
 }
 
 #[derive(Clone, Copy)]
-struct InvokeStep<'a> {
-    target: Local<'a, v8::Object>,
-    kind: PathTargetKind<'a>,
-    retargeted: Option<Local<'a, v8::Object>>,
-    scope_root: i32,
-    phase: i32,
-    capture: bool,
-    hide_win_event: bool,
+pub(super) struct InvokeStep<'a> {
+    pub(super) target: Local<'a, v8::Object>,
+    pub(super) kind: PathTargetKind<'a>,
+    pub(super) retargeted: Option<Local<'a, v8::Object>>,
+    pub(super) scope_root: i32,
+    pub(super) phase: i32,
+    pub(super) capture: bool,
+    pub(super) hide_win_event: bool,
+    pub(super) dom_mut_unchanged: bool,
 }
 
-#[allow(clippy::too_many_arguments)] // DOM §2.9 inner invoke carries phase, capture, and shadow window.event visibility flags
-pub(super) fn invoke<'a>(
-    scope: &mut v8::PinScope<'a, '_>,
-    ctx: DispatchCtx<'a, '_>,
-    ev: &EventView<'a>,
-    target: Local<'a, v8::Object>,
-    kind: PathTargetKind<'a>,
-    retargeted: Option<Local<'a, v8::Object>>,
-    scope_root: i32,
-    lazy_path: &mut LazyPath<'a, '_>,
-    phase: i32,
-    capture: bool,
-    hide_win_event: bool,
-    host_empty_stack: &mut Option<bool>,
-    active_cache: &mut ActiveCheckCache<'a>,
-    any_listener_ran: &mut bool,
-) {
-    let step = InvokeStep {
-        target,
-        kind,
-        retargeted,
-        scope_root,
-        phase,
-        capture,
-        hide_win_event,
-    };
-    let mut run = RunState {
-        lazy_path,
-        host_empty_stack,
-        active_cache,
-        any_listener_ran,
-    };
-    invoke_with_cache(scope, ctx, ev, step, &mut run, ListLookupCache::None);
-}
-
-fn invoke_with_cache<'a>(
+pub(super) fn invoke_with_cache<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     ctx: DispatchCtx<'a, '_>,
     ev: &EventView<'a>,
@@ -372,7 +338,7 @@ fn invoke_for_type<'a>(
                 ty_str,
                 on_key,
                 kind,
-                *run.any_listener_ran,
+                *run.any_listener_ran && !step.dom_mut_unchanged,
             )
         }
     } else {
@@ -582,7 +548,10 @@ fn invoke_for_type<'a>(
         let inc_override = entry_inc
             .filter(|v| v.is_object() && !v.is_null())
             .or_else(|| {
-                if !ctx.has_stamped_incumbent && !*run.any_listener_ran && dom_or_main_kind {
+                if dom_or_main_kind
+                    && ((!ctx.has_stamped_incumbent && !*run.any_listener_ran)
+                        || !has_stamped_incumbent_now(scope))
+                {
                     None
                 } else {
                     cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
@@ -836,6 +805,10 @@ pub(super) fn dispatch_direct<'a>(
                 all_targets_fully_active: !p_has_s,
                 iframe_win: None,
                 start_nid: None,
+                has_listener_mask: u64::MAX,
+                has_listener_overflow: Vec::new(),
+                path_listener_epoch: 0,
+                path_dom_mut_epoch: 0,
             }
         });
 
@@ -934,12 +907,36 @@ pub(super) fn dispatch_direct<'a>(
                 fp.path.len()
             };
             let mut stopped = ev.truthy(scope, S_STOPPED);
-            let mut cap_cache_valid = any_capture;
+            let is_legacy_ev = is_legacy_anim_or_trans_event(ty_s);
+            let target_is_proxy = target.is_proxy();
+            let cap_listener_epoch = listeners::listener_mut_epoch();
             let mut cap_empty_mask = 0u64;
             let mut cap_lists: [Option<TypeBucketHandle<'a>>; 32] = [None; 32];
             let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
                 if sc.is_execution_terminating() {
                     return true;
+                }
+                let kind = fp.kinds[idx];
+                let cur_l_ep = listeners::listener_mut_epoch();
+                let dom_unchanged = !any_listener_ran
+                    || on_key.is_none()
+                    || (fp.path_dom_mut_epoch != 0
+                        && dom_mutation_epoch_fast(sc) == fp.path_dom_mut_epoch);
+                if used_fast_path
+                    && native_hooks
+                    && !is_legacy_ev
+                    && (idx > 0 || !target_is_proxy)
+                    && cur_l_ep == fp.path_listener_epoch
+                    && let PathTargetKind::DomNode {
+                        has_inline_attr, ..
+                    } = kind
+                    && !fp.has_listener(idx)
+                    && (cap || (!has_inline_attr && dom_unchanged))
+                {
+                    if cap && idx < 32 {
+                        cap_empty_mask |= 1u64 << idx;
+                    }
+                    return false;
                 }
                 let cur = if used_fast_path {
                     resolve_lazy_target(
@@ -947,7 +944,7 @@ pub(super) fn dispatch_direct<'a>(
                         global,
                         fp.lazy_objs[idx],
                         fp.raw_nids.get(idx).copied(),
-                        any_listener_ran,
+                        any_listener_ran && (cur_l_ep != fp.path_listener_epoch || !dom_unchanged),
                         cap,
                         on_key,
                     )
@@ -958,13 +955,15 @@ pub(super) fn dispatch_direct<'a>(
                 let prev_ran = any_listener_ran;
                 let step = InvokeStep {
                     target: cur,
-                    kind: fp.kinds[idx],
+                    kind,
                     retargeted: None,
                     scope_root: -1,
                     phase,
                     capture: cap,
                     hide_win_event: false,
+                    dom_mut_unchanged: dom_unchanged,
                 };
+                let cap_cache_valid = any_capture && cur_l_ep == cap_listener_epoch;
                 let mut is_empty = false;
                 let mode = if !cap_cache_valid || idx >= 32 {
                     ListLookupCache::None
@@ -987,9 +986,11 @@ pub(super) fn dispatch_direct<'a>(
                 if sc.is_execution_terminating() {
                     return true;
                 }
-                if any_listener_ran {
-                    cap_cache_valid = false;
-                } else if cap && is_empty && idx < 32 {
+                if cap
+                    && is_empty
+                    && idx < 32
+                    && listeners::listener_mut_epoch() == cap_listener_epoch
+                {
                     cap_empty_mask |= 1u64 << idx;
                 }
                 (any_listener_ran || prev_ran) && ev.truthy(sc, S_STOPPED)
@@ -1026,12 +1027,8 @@ pub(super) fn dispatch_direct<'a>(
                 dctx,
                 &ev,
                 target,
-                &fp.path,
-                &fp.kinds,
-                used_fast_path.then_some(fp.meta.as_slice()),
-                &fp.shadow_links,
-                fp.has_closed_shadow,
-                fp.orig_target_in_shadow,
+                &fp,
+                used_fast_path,
                 rel_obj,
                 any_capture,
                 &mut host_empty_stack,
@@ -1259,5 +1256,279 @@ mod tests {
             stale_len, 0,
             "stale S_PATH token must yield empty composedPath() even during another active dispatch"
         );
+    }
+
+    #[test]
+    fn wave17c_event_dispatch_listener_bits_cache_and_shadow_parity() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                std::rc::Rc::new(
+                    // Minimal noop layout host via iframe_cleanup_extra's default helper
+                    NoopEvHost,
+                ),
+            );
+
+        // 1. React-Complex-DOM pattern: 24-deep DOM tree with capture + bubble delegation
+        //    on #app, zero listeners on 22 intermediate nodes, plus dynamic mid-dispatch
+        //    addEventListener / removeEventListener / setAttribute('onclick') invalidation!
+        let js_react = r#"
+        (() => {
+            const app = document.createElement('div');
+            app.id = 'app';
+            document.body.appendChild(app);
+            let cur = app;
+            const chain = [app];
+            for (let i = 0; i < 22; i++) {
+                const d = document.createElement('div');
+                cur.appendChild(d);
+                chain.push(d);
+                cur = d;
+            }
+            const btn = document.createElement('button');
+            cur.appendChild(btn);
+
+            const log = [];
+            app.addEventListener('click', () => log.push('app-cap'), true);
+            app.addEventListener('click', () => log.push('app-bub'), false);
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            if (log.join(',') !== 'app-cap,app-bub') return 'bad-basic:' + log.join(',');
+
+            // Dynamic mid-dispatch addEventListener + setAttribute('onclick') from capture phase
+            // MUST invalidate listener_bits & dom_mut_unchanged and fire during bubble!
+            log.length = 0;
+            const mid1 = chain[10];
+            const mid2 = chain[12];
+            const dynFn = () => log.push('mid1-dyn-bub');
+            const capMut = () => {
+                log.push('cap-mut');
+                mid1.addEventListener('click', dynFn, false);
+                mid2.setAttribute('onclick', 'globalThis.__inlineLog.push("mid2-inline")');
+            };
+            globalThis.__inlineLog = log;
+            app.addEventListener('click', capMut, true);
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            if (log.join(',') !== 'app-cap,cap-mut,mid2-inline,mid1-dyn-bub,app-bub') {
+                return 'bad-dyn-add:' + log.join(',');
+            }
+
+            // Dynamic mid-dispatch removeEventListener + once:true + onclick=null
+            app.removeEventListener('click', capMut, true);
+            mid2.removeAttribute('onclick');
+            mid1.removeEventListener('click', dynFn, false);
+            let onceHits = 0;
+            mid1.addEventListener('click', () => { onceHits++; }, { once: true });
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            if (onceHits !== 1) return 'bad-once:' + onceHits;
+
+            // onclick IDL property set -> clear must toggle listener_bits cleanly
+            let propHits = 0;
+            mid1.onclick = () => { propHits++; };
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            mid1.onclick = null;
+            btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            if (propHits !== 1) return 'bad-onprop:' + propHits;
+
+            // 2. Lit-Complex-DOM pattern: nested open + closed Shadow DOM composed dispatch
+            //    with capture + bubble + dynamic mid-dispatch shadow listener addition!
+            const host1 = document.createElement('div');
+            document.body.appendChild(host1);
+            const sr1 = host1.attachShadow({ mode: 'open' });
+            const wrap = document.createElement('section');
+            const host2 = document.createElement('div');
+            wrap.appendChild(host2);
+            sr1.appendChild(wrap);
+            const sr2 = host2.attachShadow({ mode: 'closed' });
+            const leaf = document.createElement('span');
+            sr2.appendChild(leaf);
+
+            const slog = [];
+            host1.addEventListener('lit-ev', (e) => {
+                slog.push('h1-cap:' + (e.target === host1) + ':' + e.composedPath().includes(leaf));
+                // Dynamically add a bubble listener on wrap during capture!
+                wrap.addEventListener('lit-ev', () => slog.push('wrap-dyn-bub'), { once: true });
+            }, true);
+            host1.addEventListener('lit-ev', (e) => {
+                slog.push('h1-bub:' + (e.target === host1));
+            }, false);
+            leaf.addEventListener('lit-ev', (e) => {
+                slog.push('leaf:' + (e.target === leaf) + ':' + e.composedPath().includes(leaf));
+            });
+            leaf.dispatchEvent(new CustomEvent('lit-ev', { bubbles: true, composed: true }));
+            if (slog.join('|') !== 'h1-cap:true:false|leaf:true:true|wrap-dyn-bub|h1-bub:true') {
+                return 'bad-shadow:' + slog.join('|');
+            }
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js_react).unwrap(), "ok");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wave17c_react_and_lit_dispatch() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                std::rc::Rc::new(NoopEvHost),
+            );
+        let res = vm
+            .eval_string(
+                r#"(() => {
+                    // React-Complex-DOM: 24-deep tree with capture+bubble on root #app
+                    const app = document.createElement('div');
+                    document.body.appendChild(app);
+                    let cur = app;
+                    for (let i = 0; i < 22; i++) {
+                        const d = document.createElement('div');
+                        cur.appendChild(d);
+                        cur = d;
+                    }
+                    const btn = document.createElement('button');
+                    cur.appendChild(btn);
+                    let rCount = 0;
+                    app.addEventListener('click', () => { rCount++; }, true);
+                    app.addEventListener('click', () => { rCount++; }, false);
+                    for (let i = 0; i < 500; i++) btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                    const t0 = performance.now();
+                    for (let i = 0; i < 10000; i++) btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                    const reactMs = performance.now() - t0;
+
+                    // Lit-Complex-DOM: 6-deep nested Shadow DOM composed dispatch
+                    let parent = document.body;
+                    let outerHost = null;
+                    for (let d = 0; d < 6; d++) {
+                        const h = document.createElement('div');
+                        if (!outerHost) outerHost = h;
+                        parent.appendChild(h);
+                        const sr = h.attachShadow({ mode: 'open' });
+                        const inner = document.createElement('div');
+                        sr.appendChild(inner);
+                        parent = inner;
+                    }
+                    const leaf = document.createElement('button');
+                    parent.appendChild(leaf);
+                    let lCount = 0;
+                    outerHost.addEventListener('click', () => { lCount++; }, false);
+                    for (let i = 0; i < 500; i++) leaf.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+                    const t1 = performance.now();
+                    for (let i = 0; i < 10000; i++) leaf.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+                    const litMs = performance.now() - t1;
+                    return 'react=' + (reactMs * 100).toFixed(1) + 'ns/ev (hits=' + rCount + '), lit_shadow=' + (litMs * 100).toFixed(1) + 'ns/ev (hits=' + lCount + ')';
+                })()"#,
+            )
+            .unwrap();
+        eprintln!("BENCH EVENT DISPATCH: {res}");
+    }
+
+    struct NoopEvHost;
+    impl crate::layout_host::LayoutStyleHost for NoopEvHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://speedometer.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<crate::layout_host::WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<crate::layout_host::DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(
+            &self,
+            _: Option<&str>,
+        ) -> crate::layout_host::RegisteredPropReply {
+            crate::layout_host::RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> crate::layout_host::DomFallbackBoxGeom {
+            crate::layout_host::DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            "0".to_string()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<crate::layout_host::DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<crate::layout_host::DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<crate::layout_host::DomFontCssRule> {
+            Vec::new()
+        }
     }
 }

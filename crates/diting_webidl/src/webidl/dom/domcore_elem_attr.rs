@@ -6,8 +6,11 @@
 #[path = "domcore_elem_attr_fast.rs"]
 mod fast;
 
+#[cfg(test)]
+pub(crate) use fast::FAST_EL_SET_ATTR_HITS;
 pub(crate) use fast::{
-    FAST_EL_SET_ATTR, elem_doc_realm_id_fast, set_element_attr_ns_direct, set_element_attr_ns_vals,
+    FAST_EL_SET_ATTR, cached_ns_uri_str, elem_doc_realm_id_fast, record_attr_realm_from_root_info,
+    set_element_attr_ns_direct, set_element_attr_ns_vals, try_fast_plain_attr_write_iso,
 };
 use fast::{write_plain_attr_str_with_realm, write_plain_attr_with_realm};
 
@@ -194,9 +197,12 @@ fn resolve_elem_global<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    this.get_creation_context(scope)
-        .filter(|c| *c != scope.get_current_context())
-        .map(|c| c.global(scope))
+    if let Some(c) = this.get_creation_context(scope) {
+        let g = c.global(scope);
+        return crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, g)
+            .unwrap_or(g);
+    }
+    crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
         .unwrap_or_else(|| Local::new(scope, global))
 }
 
@@ -208,7 +214,7 @@ pub(super) fn resolve_elem_global_opt<'s>(
 ) -> Local<'s, v8::Object> {
     let base = global_opt
         .map(|g| Local::new(scope, g))
-        .unwrap_or_else(|| scope.get_current_context().global(scope));
+        .unwrap_or_else(|| crate::webidl::iframe::iframe_fast_apis::top_global_of(scope));
     resolve_elem_global(scope, base, this)
 }
 
@@ -1222,7 +1228,7 @@ pub(crate) fn remove_element_attr_ns_vals(
         ns_arg.to_string(scope)?.to_rust_string_lossy(scope)
     };
     let n_rust = name_arg.to_string(scope)?.to_rust_string_lossy(scope);
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let ln = n_rust.to_ascii_lowercase();
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
     let is_null_ns = ns_rust.is_empty();

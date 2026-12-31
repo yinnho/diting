@@ -643,6 +643,163 @@ pub(crate) fn finalize<S: StyleLookup>(
     out
 }
 
+/// Update `icb_node` border (and, when `elem_changed`, every newly-forced
+/// `overflow: auto` element's border) in place inside an existing `FlowTree`,
+/// avoiding a full FlowTree rebuild when an element scrollbar activates on a
+/// cold solve (e.g. `Editor-TipTap` `#editor { overflow: auto }`).
+pub(crate) fn apply_in_place_scrollbar_updates<S: StyleLookup>(
+    tree: &DomTree,
+    styles: &S,
+    taffy_tree: &mut crate::flow_tree::FlowTree<crate::text_run::TextLeaf>,
+    icb_node: diting_taffy::tree::NodeId,
+    vp: UsedScrollbar,
+    elem_changed: bool,
+    dom_of: &rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+) -> bool {
+    if taffy_tree
+        .with_style_mut(icb_node, |icb_style| {
+            icb_style.border = diting_taffy::geometry::Rect {
+                left: LengthPercentage::length(vp.left),
+                right: LengthPercentage::length(vp.right),
+                top: LengthPercentage::length(vp.top),
+                bottom: LengthPercentage::length(vp.bottom),
+            };
+        })
+        .is_err()
+    {
+        return false;
+    }
+    if !elem_changed {
+        return true;
+    }
+    let forced_elems: Vec<NodeId> = FORCED.with(|f| f.borrow().elems.keys().copied().collect());
+    for dom_id in forced_elems {
+        let Some(&tnid) = dom_of.get(&dom_id) else {
+            return false;
+        };
+        let Some(raw_style) = styles.get_style(&dom_id) else {
+            return false;
+        };
+        if taffy_tree
+            .with_style_mut(tnid, |s| {
+                apply(tree, styles, dom_id, raw_style, s);
+            })
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Collect unique strict ancestors (excluding `root_id`) of `splice_roots`
+/// that are eligible `overflow: auto` scroll containers whose scrollbar
+/// posture must be verified after an incremental solve.
+pub(crate) fn collect_auto_scrollbar_ancestors<S: StyleLookup>(
+    tree: &DomTree,
+    styles: &S,
+    splice_roots: &[NodeId],
+    root_id: NodeId,
+) -> Vec<NodeId> {
+    if active_bars_suppressed() {
+        return Vec::new();
+    }
+    let mut out: Vec<NodeId> = Vec::new();
+    let cap = tree.node_slot_count().saturating_add(16);
+    for &sr in splice_roots {
+        let mut cur = tree
+            .with_node(sr, |n| n.parent)
+            .flatten()
+            .or_else(|| tree.shadow_host(sr));
+        for _ in 0..cap {
+            let Some(a) = cur else { break };
+            if a == root_id {
+                break;
+            }
+            if !out.contains(&a)
+                && let Some(st) = styles.get_style(&a)
+            {
+                let (ox, oy) = st.resolved_overflow();
+                if (ox == Overflow::Auto || oy == Overflow::Auto) && eligible(tree, styles, a, st) {
+                    out.push(a);
+                }
+            }
+            cur = tree
+                .with_node(a, |n| n.parent)
+                .flatten()
+                .or_else(|| tree.shadow_host(a));
+        }
+    }
+    out
+}
+
+/// Verify that every strict `overflow: auto` ancestor in `auto_ancs` preserved
+/// its exact scrollbar posture after an incremental Taffy solve (including a
+/// conservative shrink-hysteresis margin when a vertical bar was active).
+pub(crate) fn verify_auto_ancestors_unchanged<S: StyleLookup>(
+    solved: &SolvedGeometry,
+    styles: &S,
+    dom_to_taffy: &rustc_hash::FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    auto_ancs: &[NodeId],
+) -> bool {
+    if auto_ancs.is_empty() || active_bars_suppressed() {
+        return true;
+    }
+    const EPS: f32 = 0.01;
+    let none = [None, None];
+    for &anc_dom in auto_ancs {
+        let Some(&t) = dom_to_taffy.get(&anc_dom) else {
+            return false;
+        };
+        let Some(style) = styles.get_style(&anc_dom) else {
+            return false;
+        };
+        let Ok(l) = solved.taffy_tree.layout(t) else {
+            return false;
+        };
+        let (ox, oy) = style.resolved_overflow();
+        let prev_u = solved
+            .used_scrollbars
+            .get(&anc_dom)
+            .copied()
+            .unwrap_or_default();
+        let had_v = oy == Overflow::Auto && prev_u.vertical;
+        let had_h = ox == Overflow::Auto && prev_u.horizontal;
+        let ext = measure(solved, styles, t, &none);
+        let bline = style.border_style.is_some();
+        let bw = |len: &Option<Length>| if bline { side_px(*len) } else { 0.0 };
+        let (br, bb) = (
+            bw(&style.border_width.right),
+            bw(&style.border_width.bottom),
+        );
+        let pad_r = padding_px(&style.padding.right);
+        let pad_b = padding_px(&style.padding.bottom);
+        let limit_b = l.size.height - bb - prev_u.bottom;
+        let limit_r = l.size.width - br - prev_u.right;
+        let need_v = oy == Overflow::Auto && ext.bottom + pad_b > limit_b + EPS;
+        let need_h = ox == Overflow::Auto && ext.right + pad_r > limit_r + EPS;
+        if need_v != had_v || need_h != had_h {
+            return false;
+        }
+        if had_h {
+            return false;
+        }
+        if had_v {
+            let bar_w = prev_u.right + prev_u.left;
+            if bar_w > 0.0 {
+                // Conservative lower bound on unwrapped height without the
+                // vertical bar so borderline shrink hysteresis falls back to cold.
+                let inner_w = (l.size.width - br - bar_w).max(1.0);
+                let min_unscrolled_h = ext.bottom * (inner_w / (inner_w + bar_w));
+                if min_unscrolled_h + pad_b <= limit_b + 64.0 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 impl SolvedGeometry {
     /// Copy each scroll container's settled scrollbar reservation and any
     /// direct `::before`/`::after` pseudo-box overflow onto its computed style,
@@ -790,5 +947,208 @@ impl SolvedGeometry {
                 dedup.insert(key, std::sync::Arc::clone(arc));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wave17d_tests {
+    use std::time::Instant;
+
+    use diting_css::{CssMediaType, parse_stylesheet_full};
+    use diting_dom::tree::NodeData;
+    use diting_dom::tree_sink::parse_html;
+    use diting_html5ever::{LocalName, QualName, ns};
+
+    use crate::compute_styles_timed;
+    use crate::diting_fonts::font_book;
+    use crate::image::PersistentImageCache;
+    use crate::incremental_solve::PersistentLayoutSession;
+    use crate::layout_collect::layout_collect_geometry;
+    use crate::layout_solve::{ImageDecodeMode, layout_solve_rooted};
+
+    #[test]
+    fn overflow_auto_editor_incremental_splice_and_scrollbar_flip_match_cold() {
+        let fonts = font_book();
+        let imgs = PersistentImageCache::new();
+        let vp = (800.0, 500.0);
+        let css = r#"
+            html, body { margin: 0; padding: 0; height: 100%; display: flex; flex-direction: column; }
+            #editor { flex: 1; overflow: auto; padding: 2px 5px; height: 400px; }
+            .ProseMirror p { margin: 8px 0; font-size: 16px; line-height: 1.4; }
+            mark { background: yellow; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+
+        let para = "Longtemps, je me suis couché de bonne heure. Parfois, à peine ma bougie éteinte, mes yeux se fermaient si vite que je n’avais pas le temps de me dire : « Je m’endors. »";
+        let mut body = String::from("<div id=\"editor\"><div id=\"pm\" class=\"ProseMirror\">");
+        for i in 0..80 {
+            body.push_str(&format!("<p id=\"p{i}\">{para}</p>"));
+        }
+        body.push_str("</div></div>");
+        let tree = parse_html(&format!("<html><body>{body}</body></html>"));
+
+        let mut sess = PersistentLayoutSession::new(None);
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(51));
+        sess.sync_layout_incremental(&tree, &fonts, vp, &imgs, ImageDecodeMode::FullRgba);
+        assert!(!sess.last_used_incremental_solve());
+
+        let editor = tree.get_element_by_id("editor").unwrap();
+        assert!(
+            sess.solved_geometry()
+                .unwrap()
+                .used_scrollbars
+                .get(&editor)
+                .is_some_and(|u| u.vertical),
+            "#editor must have vertical scrollbar"
+        );
+
+        let verify_cold = |sess: &PersistentLayoutSession, tree: &diting_dom::tree::DomTree| {
+            let cold_styles = compute_styles_timed(tree, &rules, &kf, None, &[], vp, None);
+            let root = tree
+                .children(tree.document())
+                .into_iter()
+                .find(|&c| tree.with_node(c, |n| n.is_element()).unwrap_or(false));
+            let cold_solved =
+                layout_solve_rooted(tree, &cold_styles, &fonts, vp.0, vp.1, None, None, root);
+            let (cold_rects, _, _, _) =
+                layout_collect_geometry(tree, &cold_styles, &fonts, &cold_solved, vp.0);
+            assert_eq!(sess.output().rects.len(), cold_rects.len());
+            for (nid, exp) in &cold_rects {
+                let got = sess.output().rects.get(nid).copied().unwrap();
+                assert!(
+                    (got.x - exp.x).abs() < 0.01
+                        && (got.y - exp.y).abs() < 0.01
+                        && (got.width - exp.width).abs() < 0.01
+                        && (got.height - exp.height).abs() < 0.01,
+                    "rect mismatch on {nid:?}: got={got:?} exp={exp:?}"
+                );
+            }
+            assert_eq!(
+                sess.solved_geometry().unwrap().used_scrollbars.get(&editor),
+                cold_solved.used_scrollbars.get(&editor)
+            );
+        };
+        verify_cold(&sess, &tree);
+
+        // 1. Highlight / wrap text inside <p id="p10"> inside #editor (scrollbar stays active):
+        // MUST stay incremental!
+        let p10 = tree.get_element_by_id("p10").unwrap();
+        let mark = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("mark")),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let txt = tree.new_node(NodeData::Text {
+            contents: "highlighted".to_string(),
+        });
+        tree.append_child(mark, txt);
+        tree.append_child(p10, mark);
+
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(51));
+        sess.sync_layout_incremental(&tree, &fonts, vp, &imgs, ImageDecodeMode::FullRgba);
+        assert!(
+            sess.last_used_incremental_solve(),
+            "mutation inside scrolling #editor with stable scrollbar must stay incremental!"
+        );
+        verify_cold(&sess, &tree);
+
+        // 2. Shrink content so #editor no longer overflows -> scrollbar MUST disappear
+        // (incremental detects flip and cleanly falls back to cold solve!).
+        for i in 1..80 {
+            if let Some(p) = tree.get_element_by_id(&format!("p{i}")) {
+                tree.remove_child(p);
+            }
+        }
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(51));
+        sess.sync_layout_incremental(&tree, &fonts, vp, &imgs, ImageDecodeMode::FullRgba);
+        assert!(
+            !sess
+                .solved_geometry()
+                .unwrap()
+                .used_scrollbars
+                .contains_key(&editor),
+            "#editor scrollbar must disappear after shrinking"
+        );
+        verify_cold(&sess, &tree);
+    }
+
+    #[test]
+    #[ignore = "Wave 17D Target 3 microbench: Editor-TipTap overflow:auto incremental splice + est_width"]
+    fn bench_wave17d_tiptap_editor_incremental_and_est_width() {
+        let fonts = font_book();
+        let imgs = PersistentImageCache::new();
+        let vp = (800.0, 500.0);
+        let css = r#"
+            html, body { margin: 0; padding: 0; height: 100%; display: flex; flex-direction: column; }
+            #editor { flex: 1; overflow: auto; padding: 2px 5px; height: 400px; }
+            .ProseMirror p { margin: 8px 0; font-size: 16px; line-height: 1.4; }
+            mark { background: yellow; }
+        "#;
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let para = "Longtemps, je me suis couché de bonne heure. Parfois, à peine ma bougie éteinte, mes yeux se fermaient si vite que je n’avais pas le temps de me dire : « Je m’endors. » Et, une demi-heure après, la pensée qu’il était temps de chercher le sommeil m’éveillait ; je voulais poser le volume que je croyais avoir encore dans les mains et souffler ma lumière. ";
+        let mut body = String::from("<div id=\"editor\"><div id=\"pm\" class=\"ProseMirror\">");
+        for i in 0..200 {
+            body.push_str(&format!("<p id=\"p{i}\">{para}{para}</p>"));
+        }
+        body.push_str("</div></div>");
+        let tree = parse_html(&format!("<html><body>{body}</body></html>"));
+        let mut sess = PersistentLayoutSession::new(None);
+        let t_cold0 = Instant::now();
+        sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(52));
+        sess.sync_layout_incremental(&tree, &fonts, vp, &imgs, ImageDecodeMode::FullRgba);
+        let cold_ms = t_cold0.elapsed().as_secs_f64() * 1000.0;
+
+        let p42 = tree.get_element_by_id("p42").unwrap();
+        let iters = 30usize;
+        let t_inc0 = Instant::now();
+        for i in 0..iters {
+            tree.set_attribute_noted(
+                p42,
+                "style",
+                if i % 2 == 0 {
+                    "padding-left: 4px"
+                } else {
+                    "padding-left: 0px"
+                },
+            );
+            sess.sync_styles(&tree, &rules, &kf, None, &[], vp, Some(52));
+            sess.sync_layout_incremental(&tree, &fonts, vp, &imgs, ImageDecodeMode::FullRgba);
+            assert!(sess.last_used_incremental_solve());
+        }
+        let inc_ms = t_inc0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let big = para.repeat(750);
+        let t_e0 = Instant::now();
+        let mut sum = 0.0f32;
+        for _ in 0..200 {
+            sum += crate::paint::est_width(&big, 16.0);
+        }
+        let fast_est_us = t_e0.elapsed().as_micros() as f64 / 200.0;
+        let t_e1 = Instant::now();
+        let mut sum_old = 0.0f32;
+        for _ in 0..200 {
+            sum_old += big
+                .chars()
+                .map(|c| if c > '\u{2E80}' { 1.0f32 } else { 0.6f32 })
+                .sum::<f32>()
+                * 16.0;
+        }
+        let old_est_us = t_e1.elapsed().as_micros() as f64 / 200.0;
+        eprintln!(
+            "[bench_wave17d_tiptap] cold={:.2}ms inc_inside_scroll={:.2}ms ({:.1}x) est_width_272kb: fast={:.1}us old={:.1}us ({:.1}x) diff={:.3}",
+            cold_ms,
+            inc_ms,
+            cold_ms / inc_ms.max(0.001),
+            fast_est_us,
+            old_est_us,
+            old_est_us / fast_est_us.max(0.01),
+            (sum - sum_old).abs()
+        );
     }
 }

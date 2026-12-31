@@ -770,6 +770,24 @@ pub(crate) fn iframe_fast_doc_for_rid<'s>(
     .flatten()
 }
 
+/// Zero-V8-property lookup of the `_IframeDocument` owning an iframe's document
+/// root `NodeId` (`root_nid`) via `iframe_root_realms` + `iframe_fast`.
+#[inline]
+pub(crate) fn iframe_fast_doc_for_root_nid<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root_nid: i32,
+) -> Option<Local<'s, v8::Object>> {
+    if root_nid < 0 {
+        return None;
+    }
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        let rid = t.iframe_root_realms.get(&root_nid).copied()?;
+        t.iframe_fast.doc_for_rid(scope, rid)
+    })
+    .flatten()
+}
+
 /// Fast pure-Rust `Node.prototype.isConnected` check covering main `Document`,
 /// detached native `Document`s, Shadow DOM (`view.shadow_host`), live `_IframeDocument`
 /// roots (`is_iframe_root`), and provably disconnected plain nodes (`!is_doc_root_nid`).

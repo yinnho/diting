@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use super::event::{S_CANCELABLE, S_PASSIVE, S_PREVENTED};
 use super::event_target::{hook_fn, private, s};
 use super::event_target_dispatch::{DispatchCtx, EventView};
+use super::event_target_shadow::{PathNodeMeta, ShadowScopeLink};
 use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool, prop_bool};
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
@@ -476,4 +477,175 @@ pub(super) fn has_click_in_progress(
         && target
             .get(scope, k.into())
             .is_some_and(|v| v.boolean_value(scope))
+}
+
+#[inline]
+pub(super) fn has_stamped_incumbent_now(scope: &v8::PinScope<'_, '_>) -> bool {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            return unsafe { &*rp }.has_stamped_incumbent.get();
+        }
+    }
+    crate::realm_state::with_active_realm_ref(scope, |st| st.has_stamped_incumbent.get())
+        .unwrap_or(true)
+}
+
+#[inline]
+pub(super) fn dom_mutation_epoch_fast(scope: &v8::PinScope<'_, '_>) -> u64 {
+    crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.0.mutation_epoch())
+        .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |d| d.0.mutation_epoch()))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub(super) fn is_legacy_anim_or_trans_event(ty_s: &str) -> bool {
+    matches!(
+        ty_s,
+        "animationstart"
+            | "animationiteration"
+            | "animationend"
+            | "transitionend"
+            | "webkitAnimationStart"
+            | "webkitAnimationIteration"
+            | "webkitAnimationEnd"
+            | "webkitTransitionEnd"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust O(depth) retargeting & closed-shadow composedPath filtering
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub(super) fn find_shadow_link(links: &[ShadowScopeLink], sr_nid: i32) -> Option<ShadowScopeLink> {
+    links.iter().copied().find(|l| l.sr_nid == sr_nid)
+}
+
+#[inline]
+pub(super) fn can_access_sr(
+    links: &[ShadowScopeLink],
+    cur_scope_root: i32,
+    target_sr: i32,
+) -> bool {
+    let mut r = cur_scope_root;
+    for _ in 0..64 {
+        if r < 0 {
+            return false;
+        }
+        if r == target_sr {
+            return true;
+        }
+        match find_shadow_link(links, r) {
+            Some(link) => r = link.host_scope_root_nid,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Retarget `(orig_nid, orig_scope_root)` against `cur_scope_root` in O(shadow_depth)
+/// pure Rust integer arithmetic. Returns `(retargeted_nid, retargeted_is_in_shadow)`.
+#[inline]
+pub(super) fn retarget_nid(
+    links: &[ShadowScopeLink],
+    orig_nid: i32,
+    orig_scope_root: i32,
+    cur_scope_root: i32,
+) -> (i32, bool) {
+    let mut cand = orig_nid;
+    let mut root = orig_scope_root;
+    for _ in 0..64 {
+        let Some(link) = find_shadow_link(links, root) else {
+            return (cand, false);
+        };
+        if can_access_sr(links, cur_scope_root, root) {
+            return (cand, true);
+        }
+        cand = link.host_nid;
+        root = link.host_scope_root_nid;
+    }
+    (cand, false)
+}
+
+/// Build the closed-shadow-filtered `composedPath()` V8 array for `cur_scope_root`
+/// purely from precomputed `meta` + `shadow_links` (zero V8 property lookups!).
+pub(super) fn build_closed_visible_path_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    path: &[Local<'s, v8::Object>],
+    meta: &[PathNodeMeta],
+    links: &[ShadowScopeLink],
+    cur_scope_root: i32,
+) -> Local<'s, v8::Value> {
+    let mut hidden_srs: [i32; 16] = [-1; 16];
+    let mut hidden_len = 0usize;
+    let mut hidden_overflow: Vec<i32> = Vec::new();
+    for m in meta {
+        if m.is_closed_sr && !can_access_sr(links, cur_scope_root, m.nid) {
+            if hidden_len < hidden_srs.len() {
+                if !hidden_srs[..hidden_len].contains(&m.nid) {
+                    hidden_srs[hidden_len] = m.nid;
+                    hidden_len += 1;
+                }
+            } else if !hidden_overflow.contains(&m.nid) {
+                hidden_overflow.push(m.nid);
+            }
+        }
+    }
+    if hidden_len == 0 {
+        let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
+        return v8::Array::new_with_elements(scope, &elems).into();
+    }
+    let is_hidden = |sr: i32| -> bool {
+        hidden_srs[..hidden_len].contains(&sr)
+            || (!hidden_overflow.is_empty() && hidden_overflow.contains(&sr))
+    };
+    let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(path.len());
+    'outer: for (idx, &obj) in path.iter().enumerate() {
+        let mut r = meta[idx].scope_root_nid;
+        for _ in 0..64 {
+            if r < 0 {
+                break;
+            }
+            if is_hidden(r) {
+                continue 'outer;
+            }
+            match find_shadow_link(links, r) {
+                Some(link) => r = link.host_scope_root_nid,
+                None => break,
+            }
+        }
+        elems.push(obj.into());
+    }
+    v8::Array::new_with_elements(scope, &elems).into()
+}
+
+/// Resolve a retargeted `NodeId` to its `Local<v8::Object>`, preferring an O(path)
+/// hit in `path` (all shadow hosts are already in `path` for composed events) or
+/// `wrapper_get_fast` / `wrap_nid_fast`.
+#[inline]
+pub(super) fn resolve_retargeted_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    path: &[Local<'s, v8::Object>],
+    meta: &[PathNodeMeta],
+    target: Local<'s, v8::Object>,
+    rt_nid: i32,
+) -> Local<'s, v8::Object> {
+    if meta.first().is_some_and(|m| m.nid == rt_nid) {
+        return target;
+    }
+    for (idx, m) in meta.iter().enumerate() {
+        if m.nid == rt_nid {
+            return path[idx];
+        }
+    }
+    if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, rt_nid) {
+        return hit;
+    }
+    as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+        scope, global, rt_nid,
+    ))
+    .unwrap_or(target)
 }

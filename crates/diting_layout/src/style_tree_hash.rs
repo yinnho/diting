@@ -139,10 +139,8 @@ fn opt_f32_eq_bits(a: Option<f32>, b: Option<f32>) -> bool {
     a.map(norm) == b.map(norm)
 }
 
-/// Exact equality over every field of `ComputedStyle` read from `parent` by
-/// `diting_css::cascade_element_indexed` when no non-inherited property uses
-/// the explicit `inherit` keyword.
-pub(crate) fn inherited_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+/// Exact equality over every inherited field of `ComputedStyle` EXCEPT `custom`.
+pub(crate) fn inherited_non_custom_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
     let a_blk = if a.display_contents {
         a.parent_blockifies
     } else {
@@ -190,6 +188,13 @@ pub(crate) fn inherited_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool 
         && a.pointer_events_bounding_box == b.pointer_events_bounding_box
         && a.border_spacing == b.border_spacing
         && a.caption_side_bottom == b.caption_side_bottom
+}
+
+/// Exact equality over every field of `ComputedStyle` read from `parent` by
+/// `diting_css::cascade_element_indexed` when no non-inherited property uses
+/// the explicit `inherit` keyword.
+pub(crate) fn inherited_fields_eq(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    inherited_non_custom_fields_eq(a, b)
         && (a.custom.ptr_eq(&b.custom)
             || (a.custom.content_digest() == b.custom.content_digest() && a.custom == b.custom))
 }
@@ -1186,4 +1191,215 @@ pub(crate) fn shareable_element_flags<'a>(
         }
     }
     Some((extra_flags, inline_style))
+}
+
+/// Parent-scoped last-sibling style reuse entry for cold `cascade_walk` passes
+/// (`memo.is_none() && anim_custom.is_none() && gated.is_none()`): avoids
+/// `StyleShareCache` hashing, HashMap lookup, pseudo evaluation, and
+/// `WalkFrame` construction for consecutive identical direct siblings.
+pub(crate) struct LastSiblingStyle {
+    pub(crate) flags: u8,
+    pub(crate) prev_nid: NodeId,
+    pub(crate) has_inline: bool,
+    pub(crate) final_cs: Arc<ComputedStyle>,
+    pub(crate) my_share_id: u64,
+    pub(crate) my_inherit_face: Option<InheritFace>,
+    pub(crate) node_flags: u8,
+}
+
+impl LastSiblingStyle {
+    /// True iff `child_id` has identical tag, namespace, focus-visible flag,
+    /// shareable flags, inline `style`, normal matched rules, and pseudo
+    /// matched rules as `self`, so `self.final_cs` can be reused directly.
+    #[inline]
+    pub(crate) fn matches_sibling(
+        &self,
+        view: &diting_dom::DomReadView<'_>,
+        child_id: NodeId,
+        cnode: &Node,
+        normal_cur: &[(usize, u32)],
+        normal_prev: &[(usize, u32)],
+        pseudo_ok: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(cel) = cnode.as_element() else {
+            return false;
+        };
+        let Some(pnode) = view.get(self.prev_nid) else {
+            return false;
+        };
+        let Some(pel) = pnode.as_element() else {
+            return false;
+        };
+        if cel.local != pel.local {
+            return false;
+        }
+        let is_html_ns = &*cel.ns == "http://www.w3.org/1999/xhtml";
+        let Some((extra_flags, inline_opt)) =
+            shareable_element_flags(cel.local.as_str(), is_html_ns, cnode.attrs())
+        else {
+            return false;
+        };
+        let flags =
+            (is_html_ns as u8) | ((view.is_focus_visible(child_id) as u8) << 1) | extra_flags;
+        if flags != self.flags || inline_opt.is_some() != self.has_inline {
+            return false;
+        }
+        if normal_cur != normal_prev {
+            return false;
+        }
+        if self.has_inline && inline_opt != pnode.get_attribute("style") {
+            return false;
+        }
+        pseudo_ok()
+    }
+
+    /// Construct a `LastSiblingStyle` from a completed `cascade_leave` frame
+    /// when safe for direct sibling reuse on cold walks.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn from_leave(
+        cold_direct: bool,
+        zoomed: bool,
+        pseudo_cacheable: bool,
+        before_shared: bool,
+        after_shared: bool,
+        node_flags: u8,
+        cs: &Arc<ComputedStyle>,
+        share_sig: Option<(u8, bool)>,
+        nid: NodeId,
+        my_share_id: u64,
+        my_inherit_face: Option<InheritFace>,
+    ) -> Option<Self> {
+        if !cold_direct
+            || zoomed
+            || !pseudo_cacheable
+            || !before_shared
+            || !after_shared
+            || (node_flags & 5) != 0
+            || cs.animation.is_some()
+            || !cs.counter_reset.is_empty()
+            || !cs.counter_increment.is_empty()
+            || cs.quotes.is_some()
+        {
+            return None;
+        }
+        let (flags, has_inline) = share_sig?;
+        Some(Self {
+            flags,
+            prev_nid: nid,
+            has_inline,
+            final_cs: Arc::clone(cs),
+            my_share_id,
+            my_inherit_face,
+            node_flags,
+        })
+    }
+}
+
+/// Flat CSR-shaped rule buckets for one cascade pass, sized O(rows.len()) so
+/// orphan/iframe subtrees or sparse pseudo-element hits never allocate dense
+/// tables proportional to `DomTree::node_slot_count()`.
+pub(crate) struct RuleBuckets {
+    index: BucketIndex,
+    pub(crate) entries: Vec<(usize, u32)>,
+}
+
+enum BucketIndex {
+    Empty,
+    Dense { base: usize, offsets: Vec<u32> },
+    Sparse(FxHashMap<u32, (u32, u32)>),
+}
+
+impl RuleBuckets {
+    pub(crate) fn build(rows: &[(usize, usize, u32)]) -> Self {
+        if rows.is_empty() {
+            return Self {
+                index: BucketIndex::Empty,
+                entries: Vec::new(),
+            };
+        }
+        let mut min_slot = usize::MAX;
+        let mut max_slot = 0usize;
+        for &(slot, _, _) in rows {
+            if slot < min_slot {
+                min_slot = slot;
+            }
+            if slot > max_slot {
+                max_slot = slot;
+            }
+        }
+        let span = max_slot - min_slot + 1;
+        if span <= rows.len().saturating_mul(8).max(1024) {
+            let mut offsets = vec![0u32; span + 1];
+            for &(slot, _, _) in rows {
+                offsets[slot - min_slot + 1] += 1;
+            }
+            for i in 0..span {
+                offsets[i + 1] += offsets[i];
+            }
+            let mut entries = vec![(0usize, 0u32); rows.len()];
+            let mut cursor = offsets[..span].to_vec();
+            for &(slot, ri, spec) in rows {
+                let rel = slot - min_slot;
+                let at = cursor[rel] as usize;
+                entries[at] = (ri, spec);
+                cursor[rel] = (at + 1) as u32;
+            }
+            Self {
+                index: BucketIndex::Dense {
+                    base: min_slot,
+                    offsets,
+                },
+                entries,
+            }
+        } else {
+            let mut counts: FxHashMap<u32, u32> =
+                FxHashMap::with_capacity_and_hasher(rows.len().min(4096), Default::default());
+            for &(slot, _, _) in rows {
+                *counts.entry(slot as u32).or_insert(0) += 1;
+            }
+            let mut map: FxHashMap<u32, (u32, u32)> =
+                FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+            let mut cursor: FxHashMap<u32, u32> =
+                FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+            let mut running = 0u32;
+            for (slot, count) in counts {
+                map.insert(slot, (running, running + count));
+                cursor.insert(slot, running);
+                running += count;
+            }
+            let mut entries = vec![(0usize, 0u32); rows.len()];
+            for &(slot, ri, spec) in rows {
+                let cur = cursor.get_mut(&(slot as u32)).expect("slot counted");
+                let at = *cur as usize;
+                entries[at] = (ri, spec);
+                *cur = (at + 1) as u32;
+            }
+            Self {
+                index: BucketIndex::Sparse(map),
+                entries,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, slot: usize) -> &[(usize, u32)] {
+        match &self.index {
+            BucketIndex::Empty => &[],
+            BucketIndex::Dense { base, offsets } => {
+                if slot < *base {
+                    return &[];
+                }
+                let rel = slot - *base;
+                if rel + 1 >= offsets.len() {
+                    return &[];
+                }
+                &self.entries[offsets[rel] as usize..offsets[rel + 1] as usize]
+            }
+            BucketIndex::Sparse(map) => match map.get(&(slot as u32)) {
+                Some(&(s, e)) => &self.entries[s as usize..e as usize],
+                None => &[],
+            },
+        }
+    }
 }

@@ -14,8 +14,10 @@
 //! `CSS.registerProperty` calls ride in through `register_js`, which survive
 //! reparses until the runtime is rebuilt (`clear_js`).
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::CustomProps;
 use crate::props_compute::PropComputeCtx;
@@ -45,10 +47,36 @@ struct Registry {
 
 type BuildCacheMap = HashMap<(String, bool, Option<String>), Option<RegProp>>;
 
+/// Count of threads whose `ACTIVE` `@property` registry is currently non-empty.
+/// When `0` (99.9% of documents without `@property`), hot cascade lookups skip
+/// TLS (`_tlv_get_addr`), `RefCell::borrow`, and SipHash `HashMap::get` completely.
+static ACTIVE_REG_THREADS: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static ACTIVE: RefCell<Registry> = RefCell::new(Registry::default());
+    static ACTIVE_HAS_ENTRIES: Cell<bool> = const { Cell::new(false) };
     static JS: RefCell<HashMap<String, RegProp>> = RefCell::new(HashMap::new());
     static BUILD_CACHE: RefCell<BuildCacheMap> = RefCell::new(HashMap::new());
+}
+
+#[inline(always)]
+fn active_registry_is_empty_fast() -> bool {
+    ACTIVE_REG_THREADS.load(Ordering::Relaxed) == 0
+}
+
+#[inline]
+fn sync_active_flag(now_non_empty: bool) {
+    ACTIVE_HAS_ENTRIES.with(|flag| {
+        let prev = flag.get();
+        if prev != now_non_empty {
+            flag.set(now_non_empty);
+            if now_non_empty {
+                ACTIVE_REG_THREADS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ACTIVE_REG_THREADS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    });
 }
 
 fn rebuild(r: &mut Registry) {
@@ -58,6 +86,7 @@ fn rebuild(r: &mut Registry) {
         .filter(|(_, p)| !p.inherits)
         .map(|(n, _)| n.clone())
         .collect();
+    sync_active_flag(!r.map.is_empty());
 }
 
 /// Split `1.5e3px` into (number, unit). `None` when it does not start with
@@ -153,6 +182,7 @@ fn insert(name: &str, p: RegProp) {
         } else if !r.non_inherit.iter().any(|n| n == name) {
             r.non_inherit.push(name.to_string());
         }
+        sync_active_flag(!r.map.is_empty());
     });
 }
 
@@ -365,28 +395,53 @@ pub(crate) fn value_acceptable(name: &str, value: &str) -> bool {
 }
 
 /// True when `name` is registered with a non-universal (`!= "*"`) syntax.
+#[inline]
 pub(crate) fn is_registered_typed(name: &str) -> bool {
+    if active_registry_is_empty_fast() {
+        return false;
+    }
     ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| p.alts.is_some()))
 }
 
 /// True when `name` is registered with `inherits: false`.
+#[inline]
 pub(crate) fn is_non_inherited(name: &str) -> bool {
+    if active_registry_is_empty_fast() {
+        return false;
+    }
     ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| !p.inherits))
 }
 
+/// True when at least one registered `@property` has `inherits: false`.
+#[inline]
+pub fn has_non_inherited_registered() -> bool {
+    if active_registry_is_empty_fast() {
+        return false;
+    }
+    ACTIVE.with(|r| !r.borrow().non_inherit.is_empty())
+}
+
 /// True when `name` is registered with the universal syntax (`*`).
+#[inline]
 pub(crate) fn is_universal_registered(name: &str) -> bool {
+    if active_registry_is_empty_fast() {
+        return false;
+    }
     ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| p.alts.is_none()))
 }
 
 /// Validate and normalize a substituted custom property value against a
 /// registered non-`*` syntax using full `PropComputeCtx` (line height, color,
 /// color-scheme, and declaring-sheet base URL).
+#[inline]
 pub fn compute_registered_with_ctx(
     name: &str,
     value: &str,
     ctx: &PropComputeCtx<'_>,
 ) -> Option<Option<String>> {
+    if active_registry_is_empty_fast() {
+        return None;
+    }
     ACTIVE.with(|r| {
         let r = r.borrow();
         let alts = r.map.get(name)?.alts.as_ref()?;
@@ -424,6 +479,7 @@ fn resolve_initial(p: &RegProp, fonts: &super::FontCtx) -> Option<String> {
 
 /// The value `var(name)` sees: the element's own/inherited value, else the
 /// registered initial value resolved against `fonts`.
+#[inline]
 pub(crate) fn lookup_with_fonts(
     custom: &CustomProps,
     name: &str,
@@ -431,6 +487,9 @@ pub(crate) fn lookup_with_fonts(
 ) -> Option<String> {
     if let Some(v) = custom.get(name) {
         return (!v.is_empty()).then(|| v.clone());
+    }
+    if active_registry_is_empty_fast() {
+        return None;
     }
     ACTIVE.with(|r| {
         r.borrow()
@@ -440,8 +499,30 @@ pub(crate) fn lookup_with_fonts(
     })
 }
 
+/// Zero-copy borrowed lookup for `var(name)` avoiding intermediate `String`
+/// allocations on every defined custom-property substitution.
+#[inline]
+pub(crate) fn lookup_cow<'a>(custom: &'a CustomProps, name: &str) -> Option<Cow<'a, str>> {
+    if let Some(v) = custom.get(name) {
+        return (!v.is_empty()).then_some(Cow::Borrowed(v.as_str()));
+    }
+    if active_registry_is_empty_fast() {
+        return None;
+    }
+    let fonts = super::FontCtx::default();
+    ACTIVE.with(|r| {
+        r.borrow()
+            .map
+            .get(name)
+            .and_then(|p| resolve_initial(p, &fonts))
+            .map(Cow::Owned)
+    })
+}
+
 /// The value `var(name)` sees: the element's own/inherited value, else the
 /// registered initial value.
+#[allow(dead_code)]
+#[inline]
 pub(crate) fn lookup(custom: &CustomProps, name: &str) -> Option<String> {
     lookup_with_fonts(custom, name, &super::FontCtx::default())
 }
@@ -466,9 +547,10 @@ pub fn registered_prop_names() -> Vec<String> {
 /// registered `inherits: false` names. Pushes a tiny tombstone overlay only
 /// when non-inherited keys are actually present in `parent`, avoiding full
 /// map clones.
+#[inline]
 pub(crate) fn inherit_custom(parent: &CustomProps) -> CustomProps {
-    if parent.is_empty() {
-        return CustomProps::new();
+    if parent.is_empty() || active_registry_is_empty_fast() {
+        return parent.clone();
     }
     ACTIVE.with(|r| {
         let r = r.borrow();

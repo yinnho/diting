@@ -15,9 +15,10 @@ use super::{
     free_taken_node_cold_within_roots,
 };
 
-#[derive(Clone, Copy)]
-pub(super) enum IdIndexFilter {
+#[derive(Clone, Copy, Default)]
+pub(crate) enum IdIndexFilter {
     /// Target table is empty — zero checks needed.
+    #[default]
     Empty,
     /// Exactly 1 entry — single `NodeId` compare.
     Single(NodeId),
@@ -76,6 +77,23 @@ impl IdIndexFilter {
             max_slot,
             bits,
         }
+    }
+
+    pub(super) fn build_id_index_cached(inner: &mut DomTreeInner, roots: &[NodeId]) -> Self {
+        let len = inner.id_index.len();
+        if len == 0 {
+            return Self::Empty;
+        }
+        let gen_id = inner.fast_aux.id_index_gen.wrapping_add(1);
+        if inner.fast_aux.cached_id_filter_gen == gen_id {
+            return inner.fast_aux.cached_id_filter;
+        }
+        let filter = Self::build_id_index(inner, roots);
+        if !matches!(filter, Self::ScanAttrs) {
+            inner.fast_aux.cached_id_filter = filter;
+            inner.fast_aux.cached_id_filter_gen = gen_id;
+        }
+        filter
     }
 
     pub(super) fn build_id_index(inner: &DomTreeInner, roots: &[NodeId]) -> Self {
@@ -934,7 +952,7 @@ pub(super) fn try_free_detached_subtrees_plain_fast(
     }
 
     if !st.id_filter_built {
-        st.id_filter = IdIndexFilter::build_id_index(inner, roots);
+        st.id_filter = IdIndexFilter::build_id_index_cached(inner, roots);
         st.id_filter_built = true;
     }
 

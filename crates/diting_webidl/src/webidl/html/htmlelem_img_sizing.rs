@@ -4,10 +4,215 @@
 //! Split out of `htmlelem_img_win.rs` to keep both modules comfortably below
 //! the 1,500-line production ceiling.
 
-use crate::webidl::core::v8_util::prop_obj;
+use crate::webidl::core::v8_util::{istr, prop_obj};
 use crate::webidl::fetch::blob_form::{call_global, call_method, set_prop, v8_str};
 use crate::webidl::svg::svg_values::{get_num, set_num};
 use v8::Local;
+
+/// Outcome of single-borrow `DomTree` attribute inspection for `<img>` elements.
+pub(super) enum FastImgAttrs {
+    /// Plain `<img>` (not inside `<picture>`, no `srcset` attribute): returns
+    /// `(src_attr, crossorigin_attr)` directly from Rust `DomTree` with zero V8 hops.
+    Plain {
+        src: Option<String>,
+        crossorigin: Option<String>,
+    },
+    /// Element is inside `<picture>`, carries `srcset`, uses surrogate attrs, or
+    /// is not a packed `DomTree` node — fall back to full `pick_img_source_url_dom`.
+    Complex,
+}
+
+/// Single-borrow pure-Rust fast path for plain `<img>` source + `crossorigin`
+/// inspection, replacing 8+ V8 FFI hops (`parentNode`, `tagName`, `srcset`,
+/// `sizes`, `src`, `style.width`, `devicePixelRatio`, `crossorigin`) with one
+/// `DomTree` node lookup.
+#[inline]
+pub(super) fn pick_img_attrs_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    img: Local<'_, v8::Object>,
+) -> FastImgAttrs {
+    if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return FastImgAttrs::Complex;
+    }
+    // fast-path: returns `FastImgAttrs::Complex` on proxies so caller falls back to full DOM read.
+    let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(img) else {
+        return FastImgAttrs::Complex;
+    };
+    if nid < 0 {
+        return FastImgAttrs::Complex;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let dom = h.0;
+        let id = diting_dom::NodeId::new(nid as u32);
+        let Some((parent_opt, src, crossorigin, has_srcset)) = dom.with_node(id, |node| {
+            let mut src: Option<String> = None;
+            let mut crossorigin: Option<String> = None;
+            let mut has_srcset = false;
+            if let diting_dom::NodeData::Element { attrs, .. } = &node.data {
+                for a in attrs {
+                    if !a.name.ns.is_empty() {
+                        continue;
+                    }
+                    let l = a.name.local.as_str();
+                    if l == "src" && src.is_none() {
+                        src = Some(a.value.clone());
+                    } else if l == "srcset" {
+                        has_srcset = true;
+                        break;
+                    } else if l == "crossorigin" && crossorigin.is_none() {
+                        crossorigin = Some(a.value.clone());
+                    }
+                }
+            } else {
+                return (None, None, None, true);
+            }
+            (node.parent, src, crossorigin, has_srcset)
+        }) else {
+            return FastImgAttrs::Complex;
+        };
+        if has_srcset {
+            return FastImgAttrs::Complex;
+        }
+        if let Some(pid) = parent_opt {
+            let is_picture = dom
+                .with_node(pid, |pn| {
+                    pn.as_element()
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("picture"))
+                })
+                .unwrap_or(false);
+            if is_picture {
+                return FastImgAttrs::Complex;
+            }
+        }
+        FastImgAttrs::Plain { src, crossorigin }
+    })
+    .unwrap_or(FastImgAttrs::Complex)
+}
+
+/// Format `"{cors_key}\0{resolved_url}"` into a stack `[u8; 512]` buffer to
+/// create the V8 map key for `PRIV_DOC_AVAIL_IMAGES` without heap `format!`.
+#[inline]
+pub(super) fn avail_img_key_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cors_key: &str,
+    resolved_url: &str,
+) -> Local<'s, v8::String> {
+    let total = cors_key.len() + 1 + resolved_url.len();
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        let ck = cors_key.as_bytes();
+        let ru = resolved_url.as_bytes();
+        buf[..ck.len()].copy_from_slice(ck);
+        buf[ck.len()] = 0;
+        buf[ck.len() + 1..total].copy_from_slice(ru);
+        // SAFETY: Both inputs are valid UTF-8 and `\0` is valid 1-byte UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..total]) };
+        return v8_str(scope, s);
+    }
+    v8_str(scope, &format!("{cors_key}\0{resolved_url}"))
+}
+
+#[inline]
+pub(super) fn is_data_or_blob_url(raw: &str) -> Option<bool> {
+    let t = raw.trim_start();
+    if t.len() >= 5 && t.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
+        return Some(false);
+    }
+    if t.len() >= 5 && t.as_bytes()[..5].eq_ignore_ascii_case(b"blob:") {
+        return Some(true);
+    }
+    None
+}
+
+/// Resolve an image URL in either a main document or an iframe document,
+/// skipping `iframe_doc_base_url` completely when `raw_src` is already an
+/// absolute `http(s):` / `about:` / `data:` / `blob:` URL, and reusing a
+/// batch-cached iframe base URL for consecutive relative images in the same doc.
+#[inline]
+pub(super) fn resolve_img_url_in_doc<'a>(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw_src: &str,
+    iframe_doc: Option<Local<'a, v8::Object>>,
+    cached_iframe_base: &mut Option<(Local<'a, v8::Object>, String)>,
+) -> String {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:")
+    {
+        return trimmed.to_string();
+    }
+    if let Some(od) = iframe_doc {
+        if let Ok(u) = url::Url::parse(trimmed) {
+            return u.to_string();
+        }
+        let base_s: &str = if let Some((prev_od, prev_base)) = cached_iframe_base.as_ref()
+            && prev_od.strict_equals(od.into())
+        {
+            prev_base.as_str()
+        } else {
+            let b = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
+            *cached_iframe_base = Some((od, b));
+            cached_iframe_base.as_ref().unwrap().1.as_str()
+        };
+        return url::Url::parse(base_s)
+            .ok()
+            .and_then(|b| b.join(trimmed).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw_src.to_string());
+    }
+    resolve_main_img_url_fast(scope, global, trimmed, None)
+}
+
+#[inline(always)]
+pub(super) fn set_st_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    key: &[u8],
+    v: bool,
+) {
+    let k = istr(scope, key);
+    let bv = v8::Boolean::new(scope, v);
+    let _ = st.set(scope, k.into(), bv.into());
+}
+
+#[inline(always)]
+pub(super) fn set_st_num(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    key: &[u8],
+    v: f64,
+) {
+    let k = istr(scope, key);
+    let nv = v8::Number::new(scope, v);
+    let _ = st.set(scope, k.into(), nv.into());
+}
+
+#[inline(always)]
+pub(super) fn get_st_num(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<f64> {
+    let k = istr(scope, key);
+    st.get(scope, k.into())
+        .filter(|v| v.is_number())
+        .and_then(|v| v.number_value(scope))
+}
+
+#[inline(always)]
+pub(super) fn set_st_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    key: &[u8],
+    v: &str,
+) {
+    let k = istr(scope, key);
+    let sv = v8_str(scope, v);
+    let _ = st.set(scope, k.into(), sv.into());
+}
 
 type B64DimsSlot = (usize, u64, u64, [u8; 32], [u8; 32], Option<(f64, f64)>);
 
@@ -252,5 +457,110 @@ pub(super) fn set_img_natural_ratio(
             let nl = v8::null(scope);
             set_prop(scope, st, "naturalRatio", nl.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webidl::html::htmlelem_img_win::{
+        PRIV_IMG_STATE, record_doc_avail_image, trigger_img_load,
+    };
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn wave17b_img_cached_batch_microtask_parity_and_bench() {
+        let mut vm = Vm::new();
+        let _realm = crate::attach_realm_state(&mut vm);
+        let url = "https://example.test/assets/article-thumb.webp";
+        let mut html = String::from("<!doctype html><html><body id='b'>");
+        for _ in 0..50 {
+            html.push_str("<img src='");
+            html.push_str(url);
+            html.push_str("'>");
+        }
+        html.push_str("</body></html>");
+        let dom = diting_dom::parse_html(&html);
+        crate::set_dom_tree(&mut vm, Some(dom.clone()));
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let doc = v8::Object::new(scope);
+            let dk = istr(scope, b"document");
+            let _ = global.set(scope, dk.into(), doc.into());
+            // Seed document available-images cache for a warm Nuxt asset URL.
+            record_doc_avail_image(scope, doc, url, "no-cors", Some((320.0, 180.0)));
+
+            // Wrap the 50 parsed `<img>` nodes inside the DomTree.
+            let body = dom.get_element_by_id("b").expect("body");
+            let img_ids = dom.children(body);
+            assert_eq!(img_ids.len(), 50);
+            let mut imgs: Vec<Local<v8::Object>> = Vec::with_capacity(50);
+            let proto = v8::Object::new(scope);
+            let (tmpl, _) = crate::dom_wrapper::build_dom_obj_template(scope, proto).unwrap();
+            let tmpl_ptr = &*tmpl as *const v8::ObjectTemplate;
+            let brand = crate::dom_wrapper::dom_brand_with_tag(
+                crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                6,
+            );
+            for id in img_ids {
+                let obj = unsafe {
+                    crate::dom_wrapper::alloc_dom_node_from_template_ptr(
+                        scope,
+                        tmpl_ptr,
+                        id.raw() as i32,
+                        brand,
+                    )
+                    .unwrap()
+                };
+                crate::webidl::core::v8_util::owner_doc_set(scope, global, obj.into(), doc.into());
+                imgs.push(obj);
+            }
+
+            // Verify single-borrow `pick_img_attrs_fast` sees plain `src` with zero V8 hops.
+            match pick_img_attrs_fast(scope, imgs[0]) {
+                FastImgAttrs::Plain { src, crossorigin } => {
+                    assert_eq!(src.as_deref(), Some(url));
+                    assert_eq!(crossorigin, None);
+                }
+                FastImgAttrs::Complex => panic!("plain <img> must hit FastImgAttrs::Plain"),
+            }
+
+            // Trigger 50 cached image loads in one tick -> flushed by ONE batched microtask.
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                for &img in &imgs {
+                    trigger_img_load(scope, global, img);
+                }
+                diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+            }
+            let elapsed = t0.elapsed();
+
+            // Verify final state parity: complete == true, naturalWidth == 320, naturalHeight == 180, currentSrc == url.
+            let st = crate::webidl::core::v8_util::priv_get(scope, imgs[0], PRIV_IMG_STATE)
+                .and_then(crate::webidl::core::v8_util::as_obj)
+                .expect("img state");
+            assert!(crate::webidl::core::v8_util::prop_bool(
+                scope, st, "complete"
+            ));
+            assert_eq!(get_st_num(scope, st, b"naturalWidth"), Some(320.0));
+            assert_eq!(get_st_num(scope, st, b"naturalHeight"), Some(180.0));
+            assert_eq!(
+                crate::webidl::core::v8_util::prop_to_str(scope, st, "currentSrc").as_deref(),
+                Some(url)
+            );
+            // Verify shared-proto `st.load` is callable without per-img closure allocation.
+            let load_fn =
+                crate::webidl::core::v8_util::prop_fn(scope, st, "load").expect("st.load");
+            let st2 = crate::webidl::core::v8_util::priv_get(scope, imgs[1], PRIV_IMG_STATE)
+                .and_then(crate::webidl::core::v8_util::as_obj)
+                .unwrap();
+            let load_fn2 =
+                crate::webidl::core::v8_util::prop_fn(scope, st2, "load").expect("st2.load");
+            assert!(
+                load_fn.strict_equals(load_fn2.into()),
+                "st.load must be shared"
+            );
+            eprintln!("wave17b_img_cached_1000_loads_batched: elapsed={elapsed:?}");
+        });
     }
 }

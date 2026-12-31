@@ -14,7 +14,9 @@ use crate::counters::{
     CounterState, apply_counter_modifiers, pop_out_of_scope, resolve_content_into,
 };
 use crate::style_memo;
-pub(crate) use crate::style_tree_hash::{ShareKey, StyleShareCache, shareable_element_flags};
+pub(crate) use crate::style_tree_hash::{
+    LastSiblingStyle, RuleBuckets, ShareKey, StyleShareCache, shareable_element_flags,
+};
 use crate::style_tree_hash::{
     build_shadowed_rule_mask, contains_inherit_ascii_ci, content_is_element_independent,
     effective_rule_selectors, inspect_style_node_flags, salt_css_key,
@@ -44,120 +46,6 @@ pub(crate) fn read_styles_trace_counters() -> (u64, u64, u64, usize, usize) {
         P_HITS.with(Cell::get),
         P_MISSES.with(Cell::get),
     )
-}
-
-enum BucketIndex {
-    Empty,
-    Dense { base: usize, offsets: Vec<u32> },
-    Sparse(rustc_hash::FxHashMap<u32, (u32, u32)>),
-}
-
-/// Flat CSR-shaped rule buckets for one cascade pass, sized O(rows.len()) so
-/// orphan/iframe subtrees or sparse pseudo-element hits never allocate dense
-/// tables proportional to `DomTree::node_slot_count()`.
-pub(crate) struct RuleBuckets {
-    index: BucketIndex,
-    pub(crate) entries: Vec<(usize, u32)>,
-}
-
-impl RuleBuckets {
-    /// `rows` are `(node slot, rule index, specificity)`, emitted rule-major
-    /// (ascending rule index). That input order is what makes each node's
-    /// bucket come out in cascade order without a per-node sort.
-    pub(crate) fn build(rows: &[(usize, usize, u32)]) -> Self {
-        if rows.is_empty() {
-            return Self {
-                index: BucketIndex::Empty,
-                entries: Vec::new(),
-            };
-        }
-        let mut min_slot = usize::MAX;
-        let mut max_slot = 0usize;
-        for &(slot, _, _) in rows {
-            if slot < min_slot {
-                min_slot = slot;
-            }
-            if slot > max_slot {
-                max_slot = slot;
-            }
-        }
-        let span = max_slot - min_slot + 1;
-        if span <= rows.len().saturating_mul(8).max(1024) {
-            let mut offsets = vec![0u32; span + 1];
-            for &(slot, _, _) in rows {
-                offsets[slot - min_slot + 1] += 1;
-            }
-            for i in 0..span {
-                offsets[i + 1] += offsets[i];
-            }
-            let mut entries = vec![(0usize, 0u32); rows.len()];
-            let mut cursor = offsets[..span].to_vec();
-            for &(slot, ri, spec) in rows {
-                let rel = slot - min_slot;
-                let at = cursor[rel] as usize;
-                entries[at] = (ri, spec);
-                cursor[rel] = (at + 1) as u32;
-            }
-            Self {
-                index: BucketIndex::Dense {
-                    base: min_slot,
-                    offsets,
-                },
-                entries,
-            }
-        } else {
-            let mut counts: rustc_hash::FxHashMap<u32, u32> =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(
-                    rows.len().min(4096),
-                    Default::default(),
-                );
-            for &(slot, _, _) in rows {
-                *counts.entry(slot as u32).or_insert(0) += 1;
-            }
-            let mut map: rustc_hash::FxHashMap<u32, (u32, u32)> =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
-            let mut cursor: rustc_hash::FxHashMap<u32, u32> =
-                rustc_hash::FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
-            let mut running = 0u32;
-            for (slot, count) in counts {
-                map.insert(slot, (running, running + count));
-                cursor.insert(slot, running);
-                running += count;
-            }
-            let mut entries = vec![(0usize, 0u32); rows.len()];
-            for &(slot, ri, spec) in rows {
-                let cur = cursor.get_mut(&(slot as u32)).expect("slot counted");
-                let at = *cur as usize;
-                entries[at] = (ri, spec);
-                *cur = (at + 1) as u32;
-            }
-            Self {
-                index: BucketIndex::Sparse(map),
-                entries,
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, slot: usize) -> &[(usize, u32)] {
-        match &self.index {
-            BucketIndex::Empty => &[],
-            BucketIndex::Dense { base, offsets } => {
-                if slot < *base {
-                    return &[];
-                }
-                let rel = slot - *base;
-                if rel + 1 >= offsets.len() {
-                    return &[];
-                }
-                &self.entries[offsets[rel] as usize..offsets[rel + 1] as usize]
-            }
-            BucketIndex::Sparse(map) => match map.get(&(slot as u32)) {
-                Some(&(s, e)) => &self.entries[s as usize..e as usize],
-                None => &[],
-            },
-        }
-    }
 }
 
 /// True when a rule's declaration block can set `content`, `counter-reset`, or
@@ -444,6 +332,9 @@ struct WalkFrame {
     child_root_fs: f32,
     depth: usize,
     children: FrameChildren,
+    share_sig: Option<(u8, bool)>,
+    from_alt_inherit: bool,
+    last_sibling: Option<LastSiblingStyle>,
 }
 
 /// Immutable per-pass parameters shared across recursive cascade walk frames.
@@ -540,6 +431,7 @@ fn cascade_enter<S: StyleSink>(
     let my_share_id: u64;
     let mut my_inherit_face: Option<(u64, bool)> = None;
     let mut anim_custom_changed = false;
+    let mut share_sig: Option<(u8, bool)> = None;
 
     // Fused single-lookup memo hit fast path when `anim_custom` is absent and
     // the cached element carries no animation.
@@ -589,6 +481,9 @@ fn cascade_enter<S: StyleSink>(
                             parent_inherit_face,
                         )?;
                         let flags = (is_html_ns as u8) | ((focus_visible as u8) << 1) | extra_flags;
+                        if memo.is_none() && ctx.gated.is_none() {
+                            share_sig = Some((flags, inline_style.is_some()));
+                        }
                         let sk = ShareKey {
                             parent_share_id: parent_key,
                             root_fs_bits: root_fs.to_bits(),
@@ -856,6 +751,9 @@ fn cascade_enter<S: StyleSink>(
         child_root_fs,
         depth,
         children,
+        share_sig,
+        from_alt_inherit: false,
+        last_sibling: None,
     })
 }
 
@@ -1021,7 +919,7 @@ fn cascade_leave<S: StyleSink>(
     counters: &mut CounterState,
     memo: &mut Option<style_memo::MemoRun>,
     share_cache: &mut StyleShareCache,
-) {
+) -> Option<LastSiblingStyle> {
     let (after_pseudo, after_shared) = eval_pseudo_slot(
         ctx,
         frame.nid,
@@ -1089,6 +987,22 @@ fn cascade_leave<S: StyleSink>(
             can_cache_hash,
         );
     }
+    let sib_entry = LastSiblingStyle::from_leave(
+        memo.is_none()
+            && ctx.anim_custom.is_none()
+            && ctx.gated.is_none()
+            && !frame.from_alt_inherit,
+        zoomed,
+        frame.pseudo_cacheable,
+        frame.before_shared,
+        after_shared,
+        frame.node_flags,
+        &frame.cs,
+        frame.share_sig,
+        frame.nid,
+        frame.my_share_id,
+        frame.my_inherit_face,
+    );
     if S::NEEDS_META {
         out.insert_arc_meta(
             frame.nid,
@@ -1102,6 +1016,55 @@ fn cascade_leave<S: StyleSink>(
     } else {
         out.insert_arc(frame.nid, frame.cs);
     }
+    sib_entry
+}
+
+#[inline]
+fn try_emit_leaf_sibling<S: StyleSink>(
+    ctx: &CascadeWalkCtx<'_>,
+    view: &diting_dom::DomReadView<'_>,
+    prev: &LastSiblingStyle,
+    child_id: NodeId,
+    child_shadow: bool,
+    child_root_fs: f32,
+    out: &mut S,
+) -> bool {
+    let Some(cnode) = view.get(child_id) else {
+        return false;
+    };
+    let (ci, pi) = (child_id.index(), prev.prev_nid.index());
+    let ok = prev.matches_sibling(
+        view,
+        child_id,
+        cnode,
+        ctx.buckets.get_normal(ci),
+        ctx.buckets.get_normal(pi),
+        || {
+            !ctx.has_pseudo
+                || (ctx.buckets.get_pseudo(0, ci) == ctx.buckets.get_pseudo(0, pi)
+                    && ctx.buckets.get_pseudo(1, ci) == ctx.buckets.get_pseudo(1, pi))
+        },
+    );
+    if !ok
+        || (ctx.has_shadows && (child_shadow || view.shadow_root(child_id).is_some()))
+        || first_element_child(view, cnode.first_child).is_some()
+    {
+        return false;
+    }
+    if S::NEEDS_META {
+        out.insert_arc_meta(
+            child_id,
+            Arc::clone(&prev.final_cs),
+            prev.my_share_id,
+            prev.my_inherit_face,
+            child_root_fs,
+            view.attr_rev(child_id),
+            prev.node_flags,
+        );
+    } else {
+        out.insert_arc(child_id, Arc::clone(&prev.final_cs));
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1235,6 +1198,23 @@ pub(crate) fn visit_with_share_cache<S: StyleSink>(
             if child_depth > MAX_CASCADE_DEPTH {
                 continue;
             }
+            if memo.is_none()
+                && ctx.anim_custom.is_none()
+                && ctx.gated.is_none()
+                && alt_inherit.is_none()
+                && let Some(prev) = stack.last().and_then(|t| t.last_sibling.as_ref())
+                && try_emit_leaf_sibling(
+                    ctx,
+                    &view,
+                    prev,
+                    child_id,
+                    child_shadow,
+                    child_root_fs,
+                    out,
+                )
+            {
+                continue;
+            }
             let next_frame = {
                 let top = stack.last().expect("non-empty");
                 let p_style = match alt_inherit {
@@ -1258,20 +1238,28 @@ pub(crate) fn visit_with_share_cache<S: StyleSink>(
                     share_cache,
                 )
             };
-            if let Some(frame) = next_frame {
+            if let Some(mut frame) = next_frame {
+                frame.from_alt_inherit = alt_inherit.is_some();
                 let has_children = match &frame.children {
                     FrameChildren::Direct(first) => first.is_some(),
                     FrameChildren::Slotted { pairs, .. } => !pairs.is_empty(),
                 };
                 if has_children {
                     stack.push(frame);
-                } else {
-                    cascade_leave(ctx, frame, out, counters, memo, share_cache);
+                } else if let Some(sib) =
+                    cascade_leave(ctx, frame, out, counters, memo, share_cache)
+                    && let Some(parent_frame) = stack.last_mut()
+                {
+                    parent_frame.last_sibling = Some(sib);
                 }
             }
         } else {
             let done = stack.pop().expect("non-empty");
-            cascade_leave(ctx, done, out, counters, memo, share_cache);
+            if let Some(sib) = cascade_leave(ctx, done, out, counters, memo, share_cache)
+                && let Some(parent_frame) = stack.last_mut()
+            {
+                parent_frame.last_sibling = Some(sib);
+            }
         }
     }
 }

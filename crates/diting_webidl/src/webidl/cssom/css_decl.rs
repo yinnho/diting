@@ -1021,7 +1021,7 @@ pub(super) fn set_property_resolved(
         && k_str.starts_with("transition")
         && let Some(owner) = owner_opt
     {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
             scope, global, owner, false,
         );
@@ -1092,7 +1092,7 @@ pub(super) fn set_property_resolved(
             && fast_api::owner_may_be_iframe(owner)
             && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
         {
-            let global = scope.get_current_context().global(scope);
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
                 scope, global, owner,
             );
@@ -1100,7 +1100,7 @@ pub(super) fn set_property_resolved(
     }
 }
 
-webidl_cb!(pub(super) fn cb_css_decl_set_property(scope, args) -> Option<()> {
+webidl_cb!(pub(crate) fn cb_css_decl_set_property(scope, args) -> Option<()> {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -1110,7 +1110,7 @@ webidl_cb!(pub(super) fn cb_css_decl_set_property(scope, args) -> Option<()> {
     ) {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     let meta = props_fast::read_decl_meta_fast(raw)?;
@@ -1161,7 +1161,7 @@ webidl_cb!(fn cb_css_decl_remove_property(scope, args, mut rv) {
     ) {
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let Some(raw) = require_css_decl(scope, global, args.this()) else {
         return;
     };
@@ -1247,7 +1247,7 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
     ) {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw_decl = require_css_decl(scope, global, this)?;
     let Some(meta) = props_fast::read_decl_meta_fast(raw_decl) else {
@@ -1309,7 +1309,7 @@ webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
     ) {
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let Some(raw) = require_css_decl(scope, global, args.this()) else {
         return;
     };
@@ -1332,7 +1332,8 @@ webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
     rv.set(out.into());
 });
 
-webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, args, mut rv) -> Option<()> {
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw);
@@ -1354,7 +1355,8 @@ webidl_cb!(pub(super) fn cb_css_decl_csstext_get(scope, global, args, mut rv) ->
     rv.set(out.into());
 });
 
-webidl_cb!(pub(super) fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
+webidl_cb!(pub(crate) fn cb_css_decl_csstext_set(scope, args) -> Option<()> {
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     let meta = props_fast::read_decl_meta_fast(raw)?;
@@ -1369,7 +1371,8 @@ webidl_cb!(pub(super) fn cb_css_decl_csstext_set(scope, global, args) -> Option<
     fast_api::css_decl_csstext_set_with_handle(scope, raw, meta.handle, owner_opt, text);
 });
 
-webidl_cb!(fn cb_css_decl_length_get(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_css_decl_length_get(scope, args, mut rv) -> Option<()> {
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw);
@@ -1388,7 +1391,7 @@ webidl_cb!(fn cb_css_decl_item(scope, args, mut rv) -> Option<()> {
     ) {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let raw = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw);

@@ -13,11 +13,45 @@ use super::{FontBook, PaintItem, Rect};
 use diting_css::{MixBlendMode, TextDecorations, TextShadow, WhiteSpace};
 
 /// Rough advance width: CJK/fullwidth ≈ 1em, everything else ≈ 0.6em.
+///
+/// Uses a single branchless SIMD-vectorizable UTF-8 byte pass:
+/// - `is_ascii()` fast path returns in O(1) without counting continuation bytes;
+/// - For non-ASCII UTF-8, `(b as i8) >= -64` counts codepoints, `b >= 0xE3`
+///   counts guaranteed-wide (`>= U+3000`) 3-/4-byte lead bytes, and only rare
+///   `0xE2` lead bytes (`U+2000..=U+2FFF`) are checked against `U+2E80`
+///   (`[0xE2, 0xBA, 0x80]`).
+#[inline]
 pub(crate) fn est_width(text: &str, font_size: f32) -> f32 {
-    text.chars()
-        .map(|c| if c > '\u{2E80}' { 1.0 } else { 0.6 })
-        .sum::<f32>()
-        * font_size
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        return (bytes.len() as f32 * 0.6) * font_size;
+    }
+    let mut chars = 0usize;
+    let mut wide = 0usize;
+    let mut has_e2 = 0usize;
+    for &b in bytes {
+        chars += ((b as i8) >= -64) as usize;
+        wide += (b >= 0xE3) as usize;
+        has_e2 += (b == 0xE2) as usize;
+    }
+    if has_e2 != 0 {
+        let mut i = 0usize;
+        let len = bytes.len();
+        while let Some(rel) = bytes[i..].iter().position(|&b| b == 0xE2) {
+            let pos = i + rel;
+            if pos + 2 < len
+                && (bytes[pos + 1] > 0xBA || (bytes[pos + 1] == 0xBA && bytes[pos + 2] > 0x80))
+            {
+                wide += 1;
+            }
+            i = pos + 3;
+            if i >= len {
+                break;
+            }
+        }
+    }
+    let narrow = chars.saturating_sub(wide);
+    (narrow as f32 * 0.6 + wide as f32) * font_size
 }
 
 /// The page-space extent of the `Text` items alone, from the same wrap model

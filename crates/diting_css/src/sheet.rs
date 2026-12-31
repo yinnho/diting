@@ -71,6 +71,13 @@ impl ParsedRule {
         self.parsed.has_var_ref()
     }
 
+    /// 64-bit Bloom bitmask of custom properties referenced via `var(...)` in
+    /// this rule's declarations (`0` when no `var(` is referenced).
+    #[inline]
+    pub fn var_ref_mask(&self) -> u64 {
+        self.parsed.var_ref_mask()
+    }
+
     /// True when at least one declaration carries `!important`.
     #[inline]
     pub fn has_important(&self) -> bool {

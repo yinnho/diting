@@ -270,7 +270,8 @@ fn stamp_attr_dirty_direct(
     new: Option<&str>,
     is_svg_desc: bool,
 ) {
-    let flags = if is_svg_desc && is_svg_non_style_attr(name) {
+    let svg_non_style = is_svg_desc && is_svg_non_style_attr(name);
+    let flags = if svg_non_style {
         DIRTY_LAYOUT_SELF
     } else {
         attr_dirty_flags(name)
@@ -290,7 +291,10 @@ fn stamp_attr_dirty_direct(
     if (cur_bits & flags) != flags || !parent_ready {
         super::dirty_bits::mark_dirty_inner(inner, id, flags);
     }
-    if name.eq_ignore_ascii_case("slot")
+    if !svg_non_style
+        && name.len() == 4
+        && !inner.shadow_roots_by_host.is_empty()
+        && name.eq_ignore_ascii_case("slot")
         && let Some(p) = parent
         && inner.shadow_roots_by_host.contains_key(&p)
     {
@@ -308,25 +312,33 @@ fn stamp_attr_dirty_direct(
     if !has_main && !has_within {
         return;
     }
-    let is_ascii_lower = !name.bytes().any(|b| b.is_ascii_uppercase());
-    let has_colon = name.as_bytes().contains(&b':');
+    let mut has_upper = false;
+    let mut has_colon = false;
+    for &b in name.as_bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b == b':' {
+            has_colon = true;
+        }
+    }
+    let is_ascii_lower = !has_upper;
     let mut lower_buf = [0u8; 32];
     let plain_lower: Option<&str> = if has_colon {
         None
     } else if is_ascii_lower {
-        (name != "class" && name != "id").then_some(name)
+        (svg_non_style || (name != "class" && name != "id")).then_some(name)
     } else if name.len() <= lower_buf.len() {
         for (dst, &b) in lower_buf.iter_mut().zip(name.as_bytes()) {
             *dst = b.to_ascii_lowercase();
         }
         std::str::from_utf8(&lower_buf[..name.len()])
             .ok()
-            .filter(|&s| s != "class" && s != "id")
+            .filter(|&s| svg_non_style || (s != "class" && s != "id"))
     } else {
         None
     };
     let (stamp_main, stamp_within) = if let Some(lower) = plain_lower {
-        let is_pseudo = is_pseudo_class_attr(lower);
+        let is_pseudo = !svg_non_style && is_pseudo_class_attr(lower);
         let sm = has_main
             && inner
                 .match_cache
@@ -1232,6 +1244,128 @@ mod tests {
                 .flatten()
                 .as_deref(),
             Some("color:blue")
+        );
+    }
+
+    #[test]
+    fn wave17d_dom_hot_loops_parity_pop_n_tracks_plain_attr_and_cached_id_filter() {
+        // 1. FreeSlotBitmap::pop_n_with: full-word (64 consecutive), partial-word, and mixed patterns.
+        let mut bm = crate::tree::free_bitmap::FreeSlotBitmap::default();
+        let mut expected = Vec::new();
+        for s in 0..160u32 {
+            bm.push(s);
+            expected.push(s);
+        }
+        for s in (200..260u32).step_by(3) {
+            bm.push(s);
+            expected.push(s);
+        }
+        let mut got = Vec::new();
+        let n1 = bm.pop_n_with(75, |s| got.push(s));
+        assert_eq!(n1, 75);
+        let n2 = bm.pop_n_with(500, |s| got.push(s));
+        assert_eq!(n1 + n2, expected.len());
+        assert_eq!(got, expected);
+        assert!(bm.is_empty());
+
+        // 2. Cached IdIndexFilter invalidation across id mutations + bulk_free_fast.
+        let mut items = String::new();
+        for i in 0..40 {
+            items.push_str(&format!("<div id=\"keep-{i}\">k</div>"));
+        }
+        let tree = parse_html(&format!(
+            "<html><body><section id=\"s\">{items}</section><ul id=\"list\"></ul></body></html>"
+        ));
+        let list = tree.get_element_by_id("list").unwrap();
+        let mut detached_roots = Vec::new();
+        for i in 0..20 {
+            let li = tree.new_node(crate::tree::NodeData::Element {
+                name: diting_html5ever::QualName::new(
+                    None,
+                    diting_html5ever::ns!(html),
+                    diting_html5ever::LocalName::from("li"),
+                ),
+                attrs: vec![crate::tree::Attribute {
+                    name: diting_html5ever::QualName::new(
+                        None,
+                        diting_html5ever::ns!(),
+                        diting_html5ever::LocalName::from("id"),
+                    ),
+                    value: format!("tmp-{i}"),
+                }],
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            tree.append_child(list, li);
+            assert_eq!(tree.get_element_by_id(&format!("tmp-{i}")), Some(li));
+            tree.detach(li);
+            detached_roots.push(li);
+        }
+        let _ = tree.free_detached_subtrees_bulk_stats(&detached_roots);
+        for i in 0..20 {
+            assert_eq!(tree.get_element_by_id(&format!("tmp-{i}")), None);
+        }
+        for i in 0..40 {
+            assert!(tree.get_element_by_id(&format!("keep-{i}")).is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 17D Target 4 microbench: Plot SVG attr stamping + jQuery pop_n_with / bulk free"]
+    fn bench_wave17d_dom_hot_loops() {
+        use std::time::Instant;
+        // 1. SVG Plot attribute writes with active selector cache
+        let mut svg = String::from("<svg id=\"plot\" viewBox=\"0 0 800 600\">");
+        for i in 0..200 {
+            svg.push_str(&format!("<path id=\"p{i}\" d=\"M0 0L10 10\"></path>"));
+        }
+        svg.push_str("</svg>");
+        let tree = parse_html(&format!("<html><body>{svg}</body></html>"));
+        let rules = [
+            "body",
+            "#plot",
+            "svg path.active",
+            "div[data-tooltip]",
+            "section[aria-expanded=\"true\"] > ul",
+            ".card:hover .title",
+        ];
+        let _ = tree.rule_match_sets_incremental(&rules, 17);
+        let paths: Vec<NodeId> = (0..200)
+            .map(|i| tree.get_element_by_id(&format!("p{i}")).unwrap())
+            .collect();
+        let t0 = Instant::now();
+        for iter in 0..50usize {
+            let dval = if iter % 2 == 0 {
+                "M0 0L20 30"
+            } else {
+                "M1 1L25 35"
+            };
+            for &p in &paths {
+                let _ = tree.set_attribute_fast(p, "d", dval, true, true);
+                let _ = tree.set_attribute_fast(p, "fill", "#336699", true, true);
+                let _ = tree.set_attribute_fast(p, "transform", "translate(1,2)", true, true);
+            }
+        }
+        let attr_ns = t0.elapsed().as_nanos() as f64 / (50.0 * 200.0 * 3.0);
+
+        // 2. FreeSlotBitmap::pop_n_with batch pop throughput
+        let mut bm = crate::tree::free_bitmap::FreeSlotBitmap::default();
+        let iters = 1000usize;
+        let t1 = Instant::now();
+        let mut sink = 0u32;
+        for _ in 0..iters {
+            for s in 0..512u32 {
+                bm.push(s);
+            }
+            bm.pop_n_with(512, |s| sink ^= s);
+        }
+        let pop_ns = t1.elapsed().as_nanos() as f64 / (iters as f64 * 512.0);
+        eprintln!(
+            "[bench_wave17d_dom] svg_set_attr={:.1}ns/call pop_n_with={:.2}ns/slot sink={}",
+            attr_ns, pop_ns, sink
         );
     }
 }

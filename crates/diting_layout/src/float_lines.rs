@@ -349,7 +349,7 @@ pub(crate) fn measure_node(
                 super::text_run::shift_pad(*baseline_shift, descent)
             };
             if tokens.borrow().is_none() {
-                let built = text::cached_run_tokens(
+                let built = text::cached_shaped_run(
                     text,
                     *font_size,
                     *bold,
@@ -367,7 +367,7 @@ pub(crate) fn measure_node(
             if let Some(b) = block.as_deref()
                 && let Some(out) = measure(
                     id,
-                    shaped,
+                    shaped.as_tokens(),
                     *line_height,
                     pad,
                     &inputs,
@@ -380,7 +380,7 @@ pub(crate) fn measure_node(
             {
                 return out;
             }
-            super::text_run::measure_text_leaf(shaped, *line_height, pad, &inputs, *ws, *line_clamp)
+            text::measure_text_leaf_shaped(shaped, *line_height, pad, &inputs, *ws, *line_clamp)
         }
         // Word leaves keep their style-driven sizing.
         _ => diting_taffy::compute_leaf_layout(

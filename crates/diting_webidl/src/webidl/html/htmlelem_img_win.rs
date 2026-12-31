@@ -9,13 +9,17 @@ mod sizing;
 #[cfg(test)]
 use sizing::b64_dims_cache_key;
 pub(crate) use sizing::resolve_main_img_url_fast;
-use sizing::{dims_from_b64, origin_from_url_str, parse_svg_intrinsic_info, set_img_natural_ratio};
+use sizing::{
+    FastImgAttrs, avail_img_key_v8, dims_from_b64, get_st_num, is_data_or_blob_url,
+    origin_from_url_str, parse_svg_intrinsic_info, pick_img_attrs_fast, resolve_img_url_in_doc,
+    set_img_natural_ratio, set_st_bool, set_st_num, set_st_str,
+};
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, priv_call, priv_get, priv_set,
-    prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_to_str, prop_u32,
-    set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, istr, priv_call, priv_get,
+    priv_get_fn, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_set, prop_to_str, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{Local, Name, PropertyDescriptor};
 
@@ -26,7 +30,7 @@ use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn, mark_native};
 use crate::webidl::svg::svg_values::{
-    el_get_attr, el_set_attr, get_num, set_num, svg_dacc, svg_proto, svg_throw_type,
+    el_get_attr, el_set_attr, get_num, svg_dacc, svg_proto, svg_throw_type,
 };
 
 pub(crate) const PRIV_IMG_STATE: &[u8] = b"diting#img_state";
@@ -37,6 +41,10 @@ pub(crate) const PRIV_IMG_ERR_CHAIN: &[u8] = b"diting#img_err_chain";
 pub(crate) const MAX_IMG_ERROR_CHAIN: i32 = 4;
 const PRIV_DOC_AVAIL_IMAGES: &[u8] = b"diting#doc_avail_imgs";
 const PRIV_IMG_BARRIER_CB: &[u8] = b"diting#img_barrier_cb";
+const PRIV_IMG_OWNER: &[u8] = b"diting#img_owner";
+const PRIV_IMG_STATE_PROTO: &[u8] = b"diting#img_st_proto";
+const PRIV_IMG_MICRO_Q: &[u8] = b"diting#img_micro_q";
+const PRIV_IMG_FLUSH_FN: &[u8] = b"diting#img_flush_fn";
 
 fn img_owner_doc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -85,7 +93,7 @@ pub(crate) fn record_doc_avail_image_ex(
         return;
     }
     let map = doc_avail_images_map(scope, doc);
-    let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
+    let key = avail_img_key_v8(scope, cors_key, resolved_url);
     let arr = v8::Array::new(scope, 3);
     if let Some((w, h)) = dims {
         arr.set_index(scope, 0, v8::Number::new(scope, w).into());
@@ -106,7 +114,7 @@ fn lookup_doc_avail_image(
 ) -> Option<(Option<(f64, f64)>, bool)> {
     let map = priv_get(scope, doc, PRIV_DOC_AVAIL_IMAGES)
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
-    let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
+    let key = avail_img_key_v8(scope, cors_key, resolved_url);
     let val = map.get(scope, key.into())?;
     if val.is_undefined() {
         return None;
@@ -263,11 +271,12 @@ fn img_succeed(
     st: Local<'_, v8::Object>,
     dims: Option<(f64, f64)>,
 ) {
-    set_bool(scope, st, "complete", true);
+    set_st_bool(scope, st, b"complete", true);
     if let Some((dw, dh)) = dims {
-        set_num(scope, st, "naturalWidth", dw);
-        set_num(scope, st, "naturalHeight", dh);
-        if get_prop(scope, st, "naturalRatio").is_none_or(|v| v.is_undefined()) {
+        set_st_num(scope, st, b"naturalWidth", dw);
+        set_st_num(scope, st, b"naturalHeight", dh);
+        let nr_k = istr(scope, b"naturalRatio");
+        if st.get(scope, nr_k.into()).is_none_or(|v| v.is_undefined()) {
             let r = (dw > 0.0 && dh > 0.0).then_some(dw / dh);
             set_img_natural_ratio(scope, st, r);
         }
@@ -280,8 +289,8 @@ fn img_succeed(
             .filter(|&v| v != 0.0 && !v.is_nan())
             .or_else(|| get_num(scope, img, "height").filter(|&v| v != 0.0 && !v.is_nan()))
             .unwrap_or(0.0);
-        set_num(scope, st, "naturalWidth", nw);
-        set_num(scope, st, "naturalHeight", nh);
+        set_st_num(scope, st, b"naturalWidth", nw);
+        set_st_num(scope, st, b"naturalHeight", nh);
     }
     dispatch_img_ev_in_realm(scope, global, img, "load");
     notify_img_barrier(scope, global, img);
@@ -404,49 +413,105 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
     img_succeed(scope, global, img, st, dims);
 });
 
-// ctx = [0: img, 1: st, 2: rawSrcOrFullUrl, 3: pageOrigin, 4: start_t, 5: isCors,
-//        6: seq, 7: connectedAtReq, 8: targetPerf, 9: pageHref, 10: ownerDoc, 11: corsKey]
-webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
-    let ctx = as_arr(args.data())?;
-    let img = idx_obj(scope, ctx, 0)?;
-    let st = idx_obj(scope, ctx, 1)?;
-    let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
-    let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
+/// Process one queued image load inside the stable-state microtask: checks
+/// document available-image cache BEFORE allocating `ctx[13]`, `f_ok`/`f_err`,
+/// or calling `owner_rt_context` / `perf_now_for_obj` / `op_fetch_url`.
+#[allow(clippy::too_many_arguments)]
+fn run_one_img_fetch<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    img: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    fallback_src_v: Option<Local<'_, v8::Value>>,
+    req_seq: f64,
+    conn_at_req: bool,
+    legacy_ctx: Option<Local<'_, v8::Array>>,
+    cached_iframe_base: &mut Option<(Local<'s, v8::Object>, String)>,
+) -> Option<Local<'s, v8::Value>> {
+    let cur_seq = get_st_num(scope, st, b"_seq").unwrap_or(0.0);
     if req_seq != 0.0 && cur_seq != req_seq {
-        rv.set(v8_str(scope, "__diting_csp_blocked").into());
-        return None;
+        return legacy_ctx.map(|_| v8_str(scope, "__diting_csp_blocked").into());
     }
-    let global = scope.get_current_context().global(scope);
-    let raw_src = super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
-        .filter(|s| !s.is_empty())
-        .or_else(|| idx_str_lossy(scope, ctx, 2).filter(|s| !s.is_empty()))?;
-    // HTML §4.8.4.3.5: resolve `src` and snapshot the initiating document AFTER
-    // awaiting a stable state (this microtask), so synchronous reparenting
-    // before the microtask adopts the fetch into the destination document while
-    // reparenting after the fetch starts preserves the initiating document.
-    let owner_doc = img_owner_doc(scope, global, img);
-    let full_url_s = if let Some(od) = img_owner_iframe_doc(scope, img) {
-        let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
-        let trimmed = raw_src.trim();
-        url::Url::parse(trimmed)
-            .ok()
-            .or_else(|| {
-                url::Url::parse(&base)
-                    .ok()
-                    .and_then(|b| b.join(trimmed).ok())
-            })
-            .map(|u| u.to_string())
-            .unwrap_or(raw_src)
-    } else {
-        resolve_main_img_url_fast(scope, global, &raw_src, None)
+    let (raw_src, co_attr) = match pick_img_attrs_fast(scope, img) {
+        FastImgAttrs::Plain { src, crossorigin } => {
+            let s = src.filter(|s| !s.is_empty()).or_else(|| {
+                fallback_src_v
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+            })?;
+            (s, crossorigin)
+        }
+        FastImgAttrs::Complex => {
+            let s = super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    fallback_src_v
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .filter(|s| !s.is_empty())
+                })?;
+            (s, el_get_attr(scope, img, "crossorigin"))
+        }
     };
+    let iframe_doc = img_owner_iframe_doc(scope, img);
+    let owner_doc = iframe_doc.or_else(|| img_owner_doc(scope, global, img));
+    let full_url_s =
+        resolve_img_url_in_doc(scope, global, &raw_src, iframe_doc, cached_iframe_base);
+    set_st_str(scope, st, b"currentSrc", &full_url_s);
+
+    let (mode_str, cred_str, cors_key) = match co_attr.as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
+            ("cors", "include", "use-credentials")
+        }
+        Some(_) => ("cors", "same-origin", "anonymous"),
+        None => ("no-cors", "include", "no-cors"),
+    };
+
+    // fast-path: falls back to `prop_bool(img, "isConnected")` for proxies/non-packed nodes.
+    let connected_at_req = conn_at_req
+        || crate::dom_wrapper::dom_node_nid_and_brand_fast(img)
+            .and_then(|(nid, _)| crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid))
+            .unwrap_or_else(|| prop_bool(scope, img, "isConnected"));
+    if !check_img_load_csp(scope, global, img, &full_url_s, connected_at_req) {
+        img_fail(scope, global, img, st);
+        return legacy_ctx.map(|_| v8_str(scope, "__diting_csp_blocked").into());
+    }
+
+    // HTML §4.8.4.3.5 step 8: consult the initiating Document's list of
+    // available images BEFORE allocating fetch closures/context or recording RT!
+    if let Some(od) = owner_doc
+        && let Some((cached_dims, cached_tainted)) =
+            lookup_doc_avail_image(scope, od, &full_url_s, cors_key)
+    {
+        set_st_bool(scope, st, b"tainted", cached_tainted);
+        img_succeed(scope, global, img, st, cached_dims);
+        return legacy_ctx.map(|_| v8_str(scope, "__diting_csp_blocked").into());
+    }
+
+    // Cache miss: build `ctx[13]` (or populate legacy `ctx`) and start async fetch.
+    let ctx = legacy_ctx.unwrap_or_else(|| {
+        let c = v8::Array::new(scope, 13);
+        c.set_index(scope, 0, img.into());
+        c.set_index(scope, 1, st.into());
+        c.set_index(scope, 6, v8::Number::new(scope, req_seq).into());
+        c.set_index(scope, 7, v8::Boolean::new(scope, connected_at_req).into());
+        c
+    });
     let full_url: Local<v8::Value> = v8_str(scope, &full_url_s).into();
     ctx.set_index(scope, 2, full_url);
-
     let (target_perf, mut page_origin_s, page_href_s) =
         crate::webidl::perf::perf_rt::owner_rt_context(scope, global, img);
     if page_origin_s.is_empty() {
-        page_origin_s = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
+        page_origin_s = legacy_ctx
+            .and_then(|c| idx_str_lossy(scope, c, 3))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let raw_doc = crate::document::document_url(scope)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "about:blank".to_string());
+                origin_from_url_str(&raw_doc)
+            });
     }
     let page_origin: Local<v8::Value> = v8_str(scope, &page_origin_s).into();
     ctx.set_index(scope, 3, page_origin);
@@ -456,54 +521,28 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
             .unwrap_or(0.0);
         ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
         ctx.set_index(scope, 8, tp.into());
+    } else if legacy_ctx.is_none() {
+        let start_t = crate::webidl::perf::perf_api::fast_event_timestamp_now(scope).unwrap_or(0.0);
+        ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
     }
+    ctx.set_index(scope, 5, v8::Boolean::new(scope, co_attr.is_some()).into());
     let ph_v = v8_str(scope, &page_href_s);
     ctx.set_index(scope, 9, ph_v.into());
     if let Some(od) = owner_doc {
         ctx.set_index(scope, 10, od.into());
     }
-    set_prop_str(scope, st, "currentSrc", &full_url_s);
-
-    let co_attr = el_get_attr(scope, img, "crossorigin");
-    let (mode_str, cred_str, cors_key) = match co_attr.as_deref() {
-        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
-            ("cors", "include", "use-credentials")
-        }
-        Some(_) => ("cors", "same-origin", "anonymous"),
-        None => ("no-cors", "include", "no-cors"),
-    };
-    ctx.set_index(scope, 5, v8::Boolean::new(scope, co_attr.is_some()).into());
     let ck_v = v8_str(scope, cors_key);
     ctx.set_index(scope, 11, ck_v.into());
 
-    let connected_at_req = idx_bool(scope, ctx, 7) || prop_bool(scope, img, "isConnected");
-    let is_iframe_img = img_owner_iframe_doc(scope, img).is_some();
-    if !check_img_load_csp(scope, global, img, &full_url_s, connected_at_req) {
-        img_fail(scope, global, img, st);
-        rv.set(v8_str(scope, "__diting_csp_blocked").into());
-        return None;
+    let is_iframe_img = iframe_doc.is_some();
+    if let Some(od) = owner_doc
+        && (is_iframe_img || prop_obj(scope, od, "_iframeEl").is_some())
+    {
+        ctx.set_index(scope, 12, v8::Boolean::new(scope, true).into());
+        inc_doc_inflight_img(scope, od);
     }
 
-    // HTML §4.8.4.3.5 step 8: consult the initiating Document's list of
-    // available images before starting a new fetch (reusing an available image
-    // resolves immediately without creating a duplicate Resource Timing entry).
-    if let Some(od) = owner_doc
-        && let Some((cached_dims, cached_tainted)) =
-            lookup_doc_avail_image(scope, od, &full_url_s, cors_key)
-        {
-            set_bool(scope, st, "tainted", cached_tainted);
-            img_succeed(scope, global, img, st, cached_dims);
-            rv.set(v8_str(scope, "__diting_csp_blocked").into());
-            return None;
-        }
-
-    if let Some(od) = owner_doc
-        && prop_obj(scope, od, "_iframeEl").is_some() {
-            ctx.set_index(scope, 12, v8::Boolean::new(scope, true).into());
-            inc_doc_inflight_img(scope, od);
-        }
-
-    if let Some((sw_entry, cid)) =
+    let fetch_val = if let Some((sw_entry, cid)) =
         crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
             scope,
             global,
@@ -521,41 +560,119 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
                 false,
                 false,
                 &cid,
-            )
-        {
-            rv.set(sw_p);
+            ) {
+        Some(sw_p)
+    } else {
+        let ops = prop_obj(scope, global, "_OPS")?;
+        let get_s = istr(scope, b"GET");
+        let hdr_s = v8_str(
+            scope,
+            if is_iframe_img {
+                "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\",\"__diting_skip_doc_csp\":\"1\"}"
+            } else {
+                "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\"}"
+            },
+        );
+        let empty_s = istr(scope, b"");
+        let mode_s = istr(scope, mode_str.as_bytes());
+        let cred_s = istr(scope, cred_str.as_bytes());
+        let ref_s = istr(scope, b"\0about:client");
+        call_method(
+            scope,
+            ops,
+            "op_fetch_url",
+            &[
+                full_url,
+                get_s.into(),
+                hdr_s.into(),
+                empty_s.into(),
+                page_origin,
+                mode_s.into(),
+                cred_s.into(),
+                ref_s.into(),
+            ],
+        )
+    };
+
+    if legacy_ctx.is_some() {
+        return fetch_val;
+    }
+    if let Some(p_val) = fetch_val
+        && let Ok(p) = Local::<v8::Promise>::try_from(p_val)
+        && let (Some(f_ok), Some(f_err)) = (
+            v8::Function::builder_raw(cb_img_fetch_ok)
+                .data(ctx.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope),
+            v8::Function::builder_raw(cb_img_fetch_err)
+                .data(ctx.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope),
+        )
+    {
+        let _ = p.then2(scope, f_ok, f_err);
+    }
+    None
+}
+
+// Batched flush mode (`args.data()` is `Boolean(true)`) drains `PRIV_IMG_MICRO_Q`
+// on `global`; legacy single-ctx mode (`args.data()` is `Array(13)`) runs one item.
+webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
+    let global = scope.get_current_context().global(scope);
+    if args.data().is_boolean() {
+        let q = priv_get(scope, global, PRIV_IMG_MICRO_Q).and_then(as_arr)?;
+        let len = q.length();
+        if len == 0 {
             return None;
         }
-    let ops = prop_obj(scope, global, "_OPS")?;
-    let get_s = v8_str(scope, "GET");
-    let hdr_s = v8_str(
+        // Swap out the queue BEFORE running callbacks so any `onload`/`onerror`
+        // handler setting a new `img.src` enqueues into a fresh next microtask.
+        let fresh_q = v8::Array::new(scope, 0);
+        priv_set(scope, global, PRIV_IMG_MICRO_Q, fresh_q.into());
+        let mut cached_iframe_base: Option<(Local<v8::Object>, String)> = None;
+        let mut i = 0u32;
+        while i + 5 <= len {
+            let img = idx_obj(scope, q, i);
+            let st = idx_obj(scope, q, i + 1);
+            let fallback_src = q.get_index(scope, i + 2);
+            let req_seq = idx_f64(scope, q, i + 3).unwrap_or(0.0);
+            let conn_now = idx_bool(scope, q, i + 4);
+            i += 5;
+            if let (Some(img), Some(st)) = (img, st) {
+                let _ = run_one_img_fetch(
+                    scope,
+                    global,
+                    img,
+                    st,
+                    fallback_src,
+                    req_seq,
+                    conn_now,
+                    None,
+                    &mut cached_iframe_base,
+                );
+            }
+        }
+        return None;
+    }
+    let ctx = as_arr(args.data())?;
+    let img = idx_obj(scope, ctx, 0)?;
+    let st = idx_obj(scope, ctx, 1)?;
+    let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
+    let conn_at_req = idx_bool(scope, ctx, 7);
+    let fallback_src = ctx.get_index(scope, 2);
+    let mut cached_iframe_base: Option<(Local<v8::Object>, String)> = None;
+    if let Some(v) = run_one_img_fetch(
         scope,
-        if is_iframe_img {
-            "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\",\"__diting_skip_doc_csp\":\"1\"}"
-        } else {
-            "{\"__diting_resource_type\":\"Image\",\"Sec-Fetch-Dest\":\"image\"}"
-        },
-    );
-    let empty_s = v8_str(scope, "");
-    let mode_s = v8_str(scope, mode_str);
-    let cred_s = v8_str(scope, cred_str);
-    let ref_s = v8_str(scope, "\0about:client");
-    if let Some(p) = call_method(
-        scope,
-        ops,
-        "op_fetch_url",
-        &[
-            full_url,
-            get_s.into(),
-            hdr_s.into(),
-            empty_s.into(),
-            page_origin,
-            mode_s.into(),
-            cred_s.into(),
-            ref_s.into(),
-        ],
+        global,
+        img,
+        st,
+        fallback_src,
+        req_seq,
+        conn_at_req,
+        Some(ctx),
+        &mut cached_iframe_base,
     ) {
-        rv.set(p);
+        rv.set(v);
     }
 });
 
@@ -677,31 +794,28 @@ fn img_st_load_direct(
     img: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
-    let Some(src) = super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
+    let src = match pick_img_attrs_fast(scope, img) {
+        FastImgAttrs::Plain { src, .. } => match src.filter(|s| !s.is_empty()) {
+            Some(s) => s,
+            None => return,
+        },
+        FastImgAttrs::Complex => {
+            match super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s,
+                None => return,
+            }
+        }
     };
-    set_bool(scope, st, "complete", false);
-    let full_url = if let Some(od) = img_owner_iframe_doc(scope, img) {
-        let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
-        let trimmed = src.trim();
-        url::Url::parse(trimmed)
-            .ok()
-            .or_else(|| {
-                url::Url::parse(&base)
-                    .ok()
-                    .and_then(|b| b.join(trimmed).ok())
-            })
-            .map(|u| u.to_string())
-            .unwrap_or(src)
-    } else {
-        resolve_main_img_url_fast(scope, global, &src, None)
-    };
+    set_st_bool(scope, st, b"complete", false);
 
     // Guard synchronously against `<img onerror="this.setAttribute('src', ...)">`
     // infinite reload loops before scheduling any async fetch microtask/timer.
     if priv_get(scope, img, PRIV_IMG_IN_ERR).is_some_and(|v| v.boolean_value(scope)) {
+        let iframe_doc = img_owner_iframe_doc(scope, img);
+        let mut cached_base = None;
+        let full_url = resolve_img_url_in_doc(scope, global, &src, iframe_doc, &mut cached_base);
         let prev_failed = priv_get(scope, img, PRIV_IMG_LAST_FAILED_URL)
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope));
@@ -721,8 +835,10 @@ fn img_st_load_direct(
         priv_set(scope, img, PRIV_IMG_ERR_CHAIN, zero_v);
     }
 
-    if full_url.starts_with("data:") || full_url.starts_with("blob:") {
-        let is_blob = full_url.starts_with("blob:");
+    if let Some(is_blob) = is_data_or_blob_url(&src) {
+        let iframe_doc = img_owner_iframe_doc(scope, img);
+        let mut cached_base = None;
+        let full_url = resolve_img_url_in_doc(scope, global, &src, iframe_doc, &mut cached_base);
         let ctx = v8::Array::new(scope, 4);
         ctx.set_index(scope, 0, img.into());
         ctx.set_index(scope, 1, st.into());
@@ -741,79 +857,90 @@ fn img_st_load_direct(
         return;
     }
 
-    let raw_doc = crate::document::document_url(scope)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "about:blank".to_string());
-    let page_origin = origin_from_url_str(&raw_doc);
-
-    let next_seq = get_num(scope, st, "_seq").unwrap_or(0.0) + 1.0;
-    set_num(scope, st, "_seq", next_seq);
-    let is_cors = el_get_attr(scope, img, "crossorigin").is_some();
-
-    let ctx = v8::Array::new(scope, 13);
-    ctx.set_index(scope, 0, img.into());
-    ctx.set_index(scope, 1, st.into());
-    let fuv = v8_str(scope, &full_url);
-    let pov = v8_str(scope, &page_origin);
-    ctx.set_index(scope, 2, fuv.into());
-    ctx.set_index(scope, 3, pov.into());
-    let start_t = crate::webidl::perf::perf_api::fast_event_timestamp_now(scope).unwrap_or(0.0);
-    ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
-    ctx.set_index(scope, 5, v8::Boolean::new(scope, is_cors).into());
-    ctx.set_index(scope, 6, v8::Number::new(scope, next_seq).into());
-    // fast-path: non-packed / proxy img wrappers fall back to `isConnected` getter.
+    let next_seq = get_st_num(scope, st, b"_seq").unwrap_or(0.0) + 1.0;
+    set_st_num(scope, st, b"_seq", next_seq);
+    // fast-path: falls back to `prop_bool(img, "isConnected")` for proxies/non-packed nodes.
     let conn_now = crate::dom_wrapper::dom_node_nid_and_brand_fast(img)
         .and_then(|(nid, _)| crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid))
         .unwrap_or_else(|| prop_bool(scope, img, "isConnected"));
-    ctx.set_index(scope, 7, v8::Boolean::new(scope, conn_now).into());
 
-    let Some(res0) = v8::PromiseResolver::new(scope) else {
-        return;
-    };
-    let p0 = res0.get_promise(scope);
-    let u = v8::undefined(scope);
-    let _ = res0.resolve(scope, u.into());
-    let (Some(f_start), Some(f_ok), Some(f_err)) = (
-        v8::Function::builder_raw(cb_img_fetch_start)
-            .data(ctx.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope),
-        v8::Function::builder_raw(cb_img_fetch_ok)
-            .data(ctx.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope),
-        v8::Function::builder_raw(cb_img_fetch_err)
-            .data(ctx.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope),
-    ) else {
-        return;
-    };
-    if let Some(p1) = p0.then(scope, f_start) {
-        let _ = p1.then2(scope, f_ok, f_err);
+    // Enqueue into the per-realm batch array flushed by ONE cached microtask
+    // callback per tick (zero per-image Promise/Function/ctx[13] allocations).
+    let q = priv_get(scope, global, PRIV_IMG_MICRO_Q)
+        .and_then(as_arr)
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            priv_set(scope, global, PRIV_IMG_MICRO_Q, a.into());
+            a
+        });
+    let base = q.length();
+    let src_v: Local<v8::Value> = v8_str(scope, &src).into();
+    q.set_index(scope, base, img.into());
+    q.set_index(scope, base + 1, st.into());
+    q.set_index(scope, base + 2, src_v);
+    q.set_index(scope, base + 3, v8::Number::new(scope, next_seq).into());
+    q.set_index(scope, base + 4, v8::Boolean::new(scope, conn_now).into());
+    if base == 0 {
+        let flush_fn = priv_get_fn(scope, global, PRIV_IMG_FLUSH_FN).or_else(|| {
+            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+            let f = v8::Function::builder_raw(cb_img_fetch_start)
+                .data(tv)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)?;
+            priv_set(scope, global, PRIV_IMG_FLUSH_FN, f.into());
+            Some(f)
+        });
+        if let Some(f) = flush_fn {
+            diting_runtime::vm::enqueue_current_microtask(scope, f);
+        }
     }
 }
 
-// data = [img, st]
+// Shared `st.load()` method (reads `st` from `args.this()` and `img` from
+// `PRIV_IMG_OWNER`, with fallback to legacy `data = [img, st]`).
 webidl_cb!(pub(crate) fn cb_img_st_load(scope, global, args) {
-    let Some(pair) = as_arr(args.data()) else { return; };
-    let (Some(img), Some(st)) = (idx_obj(scope, pair, 0), idx_obj(scope, pair, 1)) else {
-        return;
+    let (img, st) = if let Some(pair) = as_arr(args.data()) {
+        match (idx_obj(scope, pair, 0), idx_obj(scope, pair, 1)) {
+            (Some(i), Some(s)) => (i, s),
+            _ => return,
+        }
+    } else {
+        let st = args.this();
+        let Some(img) = priv_get_obj(scope, st, PRIV_IMG_OWNER) else {
+            return;
+        };
+        (img, st)
     };
     img_st_load_direct(scope, global, img, st);
 });
 
+fn shared_img_state_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(p) = priv_get_obj(scope, global, PRIV_IMG_STATE_PROTO) {
+        return p;
+    }
+    let proto = v8::Object::new(scope);
+    if let Some(load_fn) = v8::Function::builder_raw(cb_img_st_load)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let lk = istr(scope, b"load");
+        let _ = proto.set(scope, lk.into(), load_fn.into());
+    }
+    priv_set(scope, global, PRIV_IMG_STATE_PROTO, proto.into());
+    proto
+}
+
 pub(super) fn attach_img_state_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
     w_arg: Local<'_, v8::Value>,
     h_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let st = v8::Object::new(scope);
-    set_bool(scope, st, "complete", true);
-    set_num(scope, st, "naturalWidth", 0.0);
-    set_num(scope, st, "naturalHeight", 0.0);
+    let proto = shared_img_state_proto(scope, global);
     let w_v: Local<v8::Value> = if w_arg.is_undefined() {
         v8::null(scope).into()
     } else {
@@ -826,18 +953,20 @@ pub(super) fn attach_img_state_impl<'s>(
         let u = h_arg.uint32_value(scope)?;
         v8::Integer::new_from_unsigned(scope, u).into()
     };
-    set_prop(scope, st, "w", w_v);
-    set_prop(scope, st, "h", h_v);
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, img.into());
-    pair.set_index(scope, 1, st.into());
-    if let Some(load_fn) = v8::Function::builder_raw(cb_img_st_load)
-        .data(pair.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-    {
-        set_prop(scope, st, "load", load_fn.into());
-    }
+    let k_complete: Local<Name> = istr(scope, b"complete").into();
+    let k_nw: Local<Name> = istr(scope, b"naturalWidth").into();
+    let k_nh: Local<Name> = istr(scope, b"naturalHeight").into();
+    let k_w: Local<Name> = istr(scope, b"w").into();
+    let k_h: Local<Name> = istr(scope, b"h").into();
+    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    let t_v: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let st = v8::Object::with_prototype_and_properties(
+        scope,
+        proto.into(),
+        &[k_complete, k_nw, k_nh, k_w, k_h],
+        &[t_v, zero, zero, w_v, h_v],
+    );
+    priv_set(scope, st, PRIV_IMG_OWNER, img.into());
     priv_set(scope, img, PRIV_IMG_STATE, st.into());
     Some(st)
 }

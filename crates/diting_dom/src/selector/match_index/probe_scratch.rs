@@ -7,8 +7,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use diting_selectors::matching::MatchingContext;
+use diting_selectors::parser::{Selector, SelectorList};
+
 use super::super::super::bloom::AncestorBloom;
-use super::super::invalidation::FastAncestorBloom;
+use super::super::super::{DitingSelector, DomElement};
+use super::super::invalidation::{AncBlooms, FastAncestorBloom, SelectorBloomFilter};
+use super::sibling_share::SiblingShareCache;
 
 pub(in crate::selector::match_index) fn compact_hit_maps(
     hits: &mut HashMap<usize, Vec<(usize, u32)>>,
@@ -41,6 +46,7 @@ pub(super) struct ProbeScratch {
     pub(super) pseudo_by_rule: Vec<[Vec<(usize, u32)>; 2]>,
     pub(super) pseudo_unsorted: Vec<[bool; 2]>,
     pub(super) touched_pseudo: Vec<usize>,
+    pub(super) sibling_share: SiblingShareCache,
 }
 
 impl ProbeScratch {
@@ -60,6 +66,7 @@ impl ProbeScratch {
             pseudo_by_rule: Vec::new(),
             pseudo_unsorted: Vec::new(),
             touched_pseudo: Vec::with_capacity(16),
+            sibling_share: SiblingShareCache::new(),
         }
     }
 
@@ -120,6 +127,7 @@ impl Drop for ScratchGuard {
             s.gated_hits.clear();
             s.fast_anc_bloom.clear();
             s.anc_bloom.clear();
+            s.sibling_share.shrink_on_drop();
             if s.used_selector_caches {
                 s.caches = diting_selectors::context::SelectorCaches::default();
                 s.used_selector_caches = false;
@@ -203,4 +211,81 @@ pub(super) fn insert_pseudo_vec(
     } else {
         map.insert(ri, v);
     }
+}
+
+pub(super) fn matched_selector_specificity_fast(
+    selectors: &[Selector<DitingSelector>],
+    hashes: &[SelectorBloomFilter],
+    fast_anc: AncBlooms,
+    active_state: u8,
+    element: DomElement<'_>,
+    context: &mut MatchingContext<DitingSelector>,
+    in_shadow_from_outer_doc: bool,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for (selector, bloom) in selectors.iter().zip(hashes.iter()) {
+        if in_shadow_from_outer_doc && !bloom.has_part {
+            continue;
+        }
+        if (bloom.req_state_mask & !active_state) != 0 {
+            continue;
+        }
+        let spec = bloom.specificity;
+        if best.is_some_and(|b| spec <= b) {
+            continue;
+        }
+        if !fast_anc.matches(bloom.fast_mask, bloom.parent_mask, bloom.gp_mask) {
+            continue;
+        }
+        if !bloom.any_anc_hashes.is_empty()
+            && let Some(bf) = context.bloom_filter
+            && !bloom
+                .any_anc_hashes
+                .iter()
+                .any(|&h| bf.might_contain_hash(h))
+        {
+            continue;
+        }
+        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
+        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
+            best = Some(spec);
+        }
+    }
+    best
+}
+
+/// CSS Selectors §16: a comma-separated selector list carries the highest
+/// specificity among the sub-selectors that actually matched `element`, NEVER
+/// the specificity of an unrelated sibling selector in the same list.
+pub(in crate::selector) fn matched_selector_specificity(
+    selector_list: &SelectorList<DitingSelector>,
+    hashes: &[SelectorBloomFilter],
+    element: DomElement<'_>,
+    context: &mut MatchingContext<DitingSelector>,
+    in_shadow_from_outer_doc: bool,
+) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
+        if in_shadow_from_outer_doc && !bloom.has_part {
+            continue;
+        }
+        let spec = bloom.specificity;
+        if best.is_some_and(|b| spec <= b) {
+            continue;
+        }
+        if !bloom.any_anc_hashes.is_empty()
+            && let Some(bf) = context.bloom_filter
+            && !bloom
+                .any_anc_hashes
+                .iter()
+                .any(|&h| bf.might_contain_hash(h))
+        {
+            continue;
+        }
+        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
+        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
+            best = Some(spec);
+        }
+    }
+    best
 }

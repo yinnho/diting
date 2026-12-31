@@ -20,14 +20,13 @@ use crate::webidl::core::value_families::{is_instance_of_global, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 use crate::webidl::media::audio_nodes::def_acc_on;
-use perf_now_fast::{
-    FAST_PERF_NOW, PRIV_PERF_BRAND, build_perf_sub_iface, cb_perf_now, is_packed_perf,
-    sync_perf_clock_coi,
-};
+#[cfg(test)]
+pub(crate) use perf_now_fast::FAST_PERF_NOW_HITS;
 pub(crate) use perf_now_fast::{
-    clock_ms_now, coarsen_elapsed_ms, fast_event_timestamp_now, perf_now_for_obj,
-    push_perf_fast_api_refs, raw_epoch_ms_now, sync_perf_clock_time_origin,
+    FAST_PERF_NOW, cb_perf_now, clock_ms_now, coarsen_elapsed_ms, fast_event_timestamp_now,
+    perf_now_for_obj, push_perf_fast_api_refs, raw_epoch_ms_now, sync_perf_clock_time_origin,
 };
+use perf_now_fast::{PRIV_PERF_BRAND, build_perf_sub_iface, is_packed_perf, sync_perf_clock_coi};
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>

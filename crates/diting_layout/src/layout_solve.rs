@@ -980,21 +980,16 @@ pub(crate) fn layout_solve_rooted_core<S: StyleLookup>(
             break;
         }
         vp = crate::scrollbars::viewport_plan(tree, styles, root_id);
-        if !outcome.elem_changed
-            && let Some(ref post_entries) = fast_vp_entries
-        {
-            if solved
-                .taffy_tree
-                .with_style_mut(icb_node, |icb_style| {
-                    icb_style.border = diting_taffy::geometry::Rect {
-                        left: diting_taffy::style::LengthPercentage::length(vp.left),
-                        right: diting_taffy::style::LengthPercentage::length(vp.right),
-                        top: diting_taffy::style::LengthPercentage::length(vp.top),
-                        bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
-                    };
-                })
-                .is_ok()
-            {
+        if let Some(ref post_entries) = fast_vp_entries {
+            if crate::scrollbars::apply_in_place_scrollbar_updates(
+                tree,
+                styles,
+                &mut solved.taffy_tree,
+                icb_node,
+                vp,
+                outcome.elem_changed,
+                &dom_of,
+            ) {
                 let pre_resolved = pre_resolve_icb_calc_widths(
                     styles,
                     &mut solved.taffy_tree,

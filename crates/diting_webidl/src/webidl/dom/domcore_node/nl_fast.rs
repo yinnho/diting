@@ -56,12 +56,18 @@ fn nl_resolve_and_call_getter(
     data_v: Local<'_, v8::Value>,
     rv: &mut ReturnValue<v8::Value>,
 ) {
+    if let Some(host_fn) = crate::webidl::core::v8_util::as_fn(data_v) {
+        if let Some(res) = host_fn.call(scope, this.into(), &[]) {
+            rv.set(res);
+        }
+        return;
+    }
     let Some(entry) = nl_resolve_entry_val(scope, this, data_v) else {
         return;
     };
     if entry.is_int32() {
         if let Some(tag) = entry.int32_value(scope) {
-            let global = scope.get_current_context().global(scope);
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             exec_node_getter_fast(scope, global, this, tag, rv);
         }
         return;
@@ -344,19 +350,69 @@ webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
+#[inline]
+fn node_text_v8_zero_alloc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nid: i32,
+    is_elem: bool,
+) -> Option<Local<'s, v8::String>> {
+    let realm_ptr = crate::dom_wrapper::fast_ptrs_from_iso(scope)?
+        .realm_state
+        .get();
+    if realm_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate;
+    // `DomTree` borrow is held strictly across `v8_text_str` (which never mutates DOM).
+    let st = unsafe { &*realm_ptr };
+    let dom_g = st.dom_tree.borrow();
+    let dom = dom_g.as_ref()?;
+    let view = dom.read_view();
+    let node = view.get(diting_dom::NodeId::new(nid as u32))?;
+    if !is_elem {
+        return match &node.data {
+            diting_dom::NodeData::Text { contents }
+            | diting_dom::NodeData::Comment { contents } => Some(v8_text_str(scope, contents)),
+            _ => None,
+        };
+    }
+    let Some(fc) = node.first_child else {
+        return Some(v8::String::empty(scope));
+    };
+    if node.last_child == Some(fc)
+        && let Some(child) = view.get(fc)
+        && let diting_dom::NodeData::Text { contents } = &child.data
+    {
+        return Some(v8_text_str(scope, contents));
+    }
+    None
+}
+
 webidl_cb!(pub(crate) fn cb_nl_text_content_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        && (b
+        && nid >= 0
+    {
+        let is_elem = (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0;
+        let is_tc = (b & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+            != 0
+            && (b & crate::dom_wrapper::DOM_BRAND_CDATA) == 0;
+        if (is_elem || is_tc)
+            && let Some(v) = node_text_v8_zero_alloc(scope, nid, is_elem)
+        {
+            rv.set(v.into());
+            return;
+        }
+        if (b
             & (crate::dom_wrapper::DOM_BRAND_ELEMENT
                 | crate::dom_wrapper::DOM_BRAND_TEXT
                 | crate::dom_wrapper::DOM_BRAND_COMMENT))
             != 0
-        && nid >= 0
-        && let Some(s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.text_content(nid))
-    {
-        rv.set(v8_text_str(scope, &s).into());
-        return;
+            && let Some(s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.text_content(nid))
+        {
+            rv.set(v8_text_str(scope, &s).into());
+            return;
+        }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
@@ -391,12 +447,44 @@ pub(crate) unsafe extern "C" fn cb_nl_node_value_get(info: *const v8::FunctionCa
                 != 0
             && (b & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
             && nid >= 0
-            && let Some(s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.text_content(nid))
         {
-            rv.set(v8_text_str(scope, &s).into());
-            return;
+            if let Some(v) = node_text_v8_zero_alloc(scope, nid, false) {
+                rv.set(v.into());
+                return;
+            }
+            if let Some(s) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.text_content(nid))
+            {
+                rv.set(v8_text_str(scope, &s).into());
+                return;
+            }
         }
         nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
     }
     diting_runtime::op_reg::guard_ffi_fn(info, inner);
+}
+
+pub(crate) fn detach_iframe_doc_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) -> bool {
+    let c_v: Local<v8::Value> = child.into();
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    if crate::webidl::fetch::blob_form::get_prop(scope, doc, "_root")
+        .is_some_and(|r| r.strict_equals(c_v))
+    {
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, false);
+        crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_head", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_body", nl);
+        return true;
+    }
+    if crate::webidl::fetch::blob_form::get_prop(scope, doc, "_doctype")
+        .is_some_and(|d| d.strict_equals(c_v))
+    {
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_doctype", nl);
+        return true;
+    }
+    false
 }

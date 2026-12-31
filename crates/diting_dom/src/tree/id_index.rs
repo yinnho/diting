@@ -775,15 +775,18 @@ pub(super) fn update_main_id_index_only(
         && inner.id_index.get(old) == Some(&node_id)
     {
         inner.id_index.remove(old);
+        inner.fast_aux.bump_id_index_gen();
     }
     if let Some(new) = new_id.filter(|s| !s.is_empty())
         && !inner.dup_ids.contains(new)
     {
         if inner.id_index.get(new).is_some_and(|&ex| ex != node_id) {
             inner.id_index.remove(new);
+            inner.fast_aux.bump_id_index_gen();
             inner.dup_ids.insert(new.to_string());
         } else {
             inner.id_index.insert(new.to_string(), node_id);
+            inner.fast_aux.bump_id_index_gen();
         }
     }
 }
@@ -794,6 +797,7 @@ impl DomTree {
         let all = self.descendants(doc);
         let mut inner = self.inner.borrow_mut();
         inner.id_index.clear();
+        inner.fast_aux.bump_id_index_gen();
         inner.dup_ids.clear();
         for node_id in all {
             let id_val = inner
@@ -879,9 +883,12 @@ impl DomTree {
             let mut inner = self.inner.borrow_mut();
             if let Some(node) = found {
                 inner.id_index.insert(id.to_string(), node);
+                inner.fast_aux.bump_id_index_gen();
             } else {
                 // Evict stale detached entry so subsequent lookups hit O(1) miss.
-                inner.id_index.remove(id);
+                if inner.id_index.remove(id).is_some() {
+                    inner.fast_aux.bump_id_index_gen();
+                }
             }
         }
         found

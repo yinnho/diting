@@ -1442,7 +1442,7 @@ pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
     let ran_mc = super::iframe_context::trigger_normal_major_gc(scope);
     let _ = drain(scope);
     let after = dom_tree_len(scope);
-    if before.saturating_sub(after) >= 256 || mem_driven || before_sh > 0 {
+    if before.saturating_sub(after) >= 4_096 || mem_driven || before_sh > 0 {
         let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.release_allocator_memory());
     }
     if let Some(ref reg) = reg_opt {
@@ -1488,7 +1488,7 @@ pub(crate) fn post_replace_dispose_old_win(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::rc::Rc;
 
     use diting_dom::DomTree;
@@ -1614,6 +1614,12 @@ mod tests {
     }
 
     fn boot_iframe_vm() -> (Vm, DomTree, Rc<crate::DomCore>) {
+        boot_iframe_vm_with_host(Rc::new(DummyLayoutHost))
+    }
+
+    pub(crate) fn boot_iframe_vm_with_host(
+        host: Rc<dyn LayoutStyleHost>,
+    ) -> (Vm, DomTree, Rc<crate::DomCore>) {
         let mut vm = Vm::new();
         let dom = DomTree::new();
         let html = dom
@@ -1631,7 +1637,7 @@ mod tests {
         let core = Rc::new(crate::DomCore::new());
         crate::set_dom_tree(&mut vm, Some(dom.clone()));
         crate::set_dom_core(&mut vm, Rc::clone(&core));
-        crate::set_layout_host(&mut vm, Rc::new(DummyLayoutHost));
+        crate::set_layout_host(&mut vm, host);
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
             crate::native::install(scope, g);
@@ -2828,6 +2834,384 @@ mod tests {
         assert_ne!(
             id_after_pressure, id_before,
             "sanity control: MemoryPressureLevel::Moderate should evict CompilationCache"
+        );
+    }
+
+    #[test]
+    #[ignore = "Wave 17C diagnostic benchmark for 15-cycle jQuery + Stockcharts-SVG iframe churn"]
+    fn diag_wave17c_15cycle_jquery_and_svg_cliff_probe() {
+        #[derive(Default)]
+        struct GcCounts {
+            scavenge: usize,
+            mc: usize,
+        }
+        unsafe extern "C" fn on_gc(
+            _: v8::UnsafeRawIsolatePtr,
+            ty: v8::GCType,
+            _: v8::GCCallbackFlags,
+            data: *mut std::ffi::c_void,
+        ) {
+            let c = unsafe { &mut *(data as *mut GcCounts) };
+            if ty == v8::GCType::kGCTypeScavenge {
+                c.scavenge += 1;
+            } else if ty == v8::GCType::kGCTypeMarkSweepCompact {
+                c.mc += 1;
+            }
+        }
+
+        let (mut vm, dom, _core) = boot_iframe_vm();
+        let mut gcs = GcCounts::default();
+        let gc_ptr = (&mut gcs as *mut GcCounts).cast::<std::ffi::c_void>();
+        vm.with_scope(|s| {
+            s.add_gc_epilogue_callback(on_gc, gc_ptr, v8::GCType::kGCTypeAll);
+        });
+
+        eprintln!("=== 15-cycle TodoMVC-jQuery-style iframe churn ===");
+        for iter in 0..15 {
+            let sc0 = gcs.scavenge;
+            let mc0 = gcs.mc;
+            let t0 = std::time::Instant::now();
+            let js = r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fw = f.contentWindow;
+                fw.eval(`
+                    const ul = document.createElement('ul');
+                    ul.id = 'todo-list';
+                    document.body.appendChild(ul);
+                    const scratch = document.createElement('div');
+                    let todos = [];
+                    function render() {
+                        // jQuery cleanData(elem.getElementsByTagName('*')) wraps all existing nodes
+                        const all = ul.getElementsByTagName('*');
+                        let sum = 0;
+                        for (let i = 0; i < all.length; i++) {
+                            sum += all[i].nodeType;
+                        }
+                        let html = '';
+                        for (let i = 0; i < todos.length; i++) {
+                            const t = todos[i];
+                            html += '<li data-id="' + t.id + '"' + (t.done ? ' class="completed"' : '') + '>'
+                                + '<div class="view"><input class="toggle" type="checkbox"' + (t.done ? ' checked' : '') + '>'
+                                + '<label>' + t.title + '</label><button class="destroy"></button></div>'
+                                + '<input class="edit" value="' + t.title + '"></li>';
+                        }
+                        ul.innerHTML = html;
+                        // Detached fragment parse (like jQuery template/selector helper)
+                        scratch.innerHTML = '<span class="cnt"><strong>' + todos.length + '</strong> items left</span>';
+                        const cnt = scratch.firstChild;
+                        if (cnt) sum += cnt.childNodes.length;
+                        return sum;
+                    }
+                    let acc = 0;
+                    for (let i = 0; i < 60; i++) {
+                        todos.push({ id: i, title: 'Something to do ' + i, done: false });
+                        acc += render();
+                    }
+                    for (let i = 0; i < 60; i++) {
+                        todos[i].done = true;
+                        acc += render();
+                    }
+                    for (let i = 0; i < 60; i++) {
+                        todos.pop();
+                        acc += render();
+                    }
+                    globalThis.__acc = acc;
+                `);
+                const acc = fw.__acc;
+                f.remove();
+                return acc;
+            })()
+            "#;
+            let _ = vm.eval_string(js).unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let (diag, hs_mb, det_ctx, act_realms, tracked) = vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                let d = crate::dom_wrapper::with_fast_realm(s, |st| {
+                    st.dom_wrappers.borrow().diag_summary()
+                })
+                .unwrap();
+                let hs = s.get_heap_statistics();
+                let (ar, tr) = crate::dom_wrapper::creation_realm_stats(s);
+                (
+                    d,
+                    hs.used_heap_size() as f64 / (1024.0 * 1024.0),
+                    hs.number_of_detached_contexts(),
+                    ar,
+                    tr,
+                )
+            });
+            eprintln!(
+                "iter={iter:2} time={dt:6.2}ms dom_len={:5} slots={:6} dense={:6} strong={:4} wlive={:5} wdead={:5} alive={:4} adead={:4} uw={:4} q={:4} wrap_gen={:4} heap={hs_mb:5.1}MB det_ctx={det_ctx} realms={act_realms}/{tracked} gc=S{}/M{}",
+                dom.len(),
+                dom.node_slot_count(),
+                diag.0,
+                diag.1,
+                diag.2,
+                diag.3,
+                diag.4,
+                diag.5,
+                diag.6,
+                diag.7,
+                diag.8,
+                gcs.scavenge - sc0,
+                gcs.mc - mc0,
+            );
+        }
+
+        eprintln!("=== 15-cycle React-Stockcharts-SVG-style iframe churn ===");
+        for iter in 0..15 {
+            let sc0 = gcs.scavenge;
+            let mc0 = gcs.mc;
+            let t0 = std::time::Instant::now();
+            let js = r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fw = f.contentWindow;
+                fw.eval(`
+                    const NS = 'http://www.w3.org/2000/svg';
+                    const svg = document.createElementNS(NS, 'svg');
+                    svg.setAttribute('width', '800');
+                    svg.setAttribute('height', '400');
+                    document.body.appendChild(svg);
+                    let acc = 0;
+                    for (let step = 0; step < 12; step++) {
+                        while (svg.firstChild) svg.removeChild(svg.firstChild);
+                        const g = document.createElementNS(NS, 'g');
+                        for (let i = 0; i < 300; i++) {
+                            const r = document.createElementNS(NS, 'rect');
+                            r.setAttribute('x', String(i * 2));
+                            r.setAttribute('y', String((i * 7 + step) % 300));
+                            r.setAttribute('width', '2');
+                            r.setAttribute('height', '40');
+                            r.setAttribute('fill', i & 1 ? '#6BA583' : '#FF0000');
+                            g.appendChild(r);
+                            const l = document.createElementNS(NS, 'line');
+                            l.setAttribute('x1', String(i * 2));
+                            l.setAttribute('y1', '0');
+                            l.setAttribute('x2', String(i * 2));
+                            l.setAttribute('y2', '400');
+                            g.appendChild(l);
+                            acc += r.childNodes.length + l.nodeType;
+                        }
+                        svg.appendChild(g);
+                    }
+                    globalThis.__acc = acc;
+                `);
+                const acc = fw.__acc;
+                f.remove();
+                return acc;
+            })()
+            "#;
+            let _ = vm.eval_string(js).unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            let (diag, hs_mb, det_ctx, act_realms, tracked) = vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                let d = crate::dom_wrapper::with_fast_realm(s, |st| {
+                    st.dom_wrappers.borrow().diag_summary()
+                })
+                .unwrap();
+                let hs = s.get_heap_statistics();
+                let (ar, tr) = crate::dom_wrapper::creation_realm_stats(s);
+                (
+                    d,
+                    hs.used_heap_size() as f64 / (1024.0 * 1024.0),
+                    hs.number_of_detached_contexts(),
+                    ar,
+                    tr,
+                )
+            });
+            eprintln!(
+                "svg iter={iter:2} time={dt:6.2}ms dom_len={:5} slots={:6} dense={:6} strong={:4} wlive={:5} wdead={:5} alive={:4} adead={:4} uw={:4} q={:4} wrap_gen={:4} heap={hs_mb:5.1}MB det_ctx={det_ctx} realms={act_realms}/{tracked} gc=S{}/M{}",
+                dom.len(),
+                dom.node_slot_count(),
+                diag.0,
+                diag.1,
+                diag.2,
+                diag.3,
+                diag.4,
+                diag.5,
+                diag.6,
+                diag.7,
+                diag.8,
+                gcs.scavenge - sc0,
+                gcs.mc - mc0,
+            );
+        }
+
+        vm.with_scope(|s| {
+            s.remove_gc_epilogue_callback(on_gc, gc_ptr);
+        });
+    }
+
+    #[test]
+    fn wave17c_15cycle_jquery_and_svg_no_cliff_or_leak() {
+        let (mut vm, dom, _core) = boot_iframe_vm();
+        let baseline_nodes = dom.len();
+
+        // 15 cycles of jQuery-style innerHTML + getElementsByTagName('*') + detached scratch
+        // parsing inside recreated iframes, followed by 15 cycles of SVG element churn.
+        let mut max_dom_after_gc = 0usize;
+        let mut max_weak_armed = 0usize;
+        for iter in 0..15 {
+            let js = r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fw = f.contentWindow;
+                fw.eval(`
+                    const ul = document.createElement('ul');
+                    document.body.appendChild(ul);
+                    const scratch = document.createElement('div');
+                    let todos = [];
+                    function render() {
+                        const all = ul.getElementsByTagName('*');
+                        let sum = 0;
+                        for (let i = 0; i < all.length; i++) sum += all[i].nodeType;
+                        let html = '';
+                        for (let i = 0; i < todos.length; i++) {
+                            html += '<li data-id="' + i + '"><div class="view"><input type="checkbox"><label>' + todos[i] + '</label></div></li>';
+                        }
+                        ul.innerHTML = html;
+                        scratch.innerHTML = '<span><strong>' + todos.length + '</strong></span>';
+                        if (scratch.firstChild) sum += scratch.firstChild.childNodes.length;
+                        return sum;
+                    }
+                    let acc = 0;
+                    for (let i = 0; i < 20; i++) { todos.push('t' + i); acc += render(); }
+                    for (let i = 0; i < 20; i++) { todos.pop(); acc += render(); }
+                    globalThis.__acc = acc;
+                `);
+                const acc = fw.__acc;
+                f.remove();
+                return acc;
+            })()
+            "#;
+            let _ = vm.eval_string(js).unwrap();
+            let (diag, act_realms, tracked) = vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                super::run_iframe_gc_pressure(s);
+                let d = crate::dom_wrapper::with_fast_realm(s, |st| {
+                    st.dom_wrappers.borrow().diag_summary()
+                })
+                .unwrap();
+                let (ar, tr) = crate::dom_wrapper::creation_realm_stats(s);
+                (d, ar, tr)
+            });
+            // Direct-mapped 16,384-bit watch bitset must never saturate & falsely bump wrap_gen.
+            assert_eq!(
+                diag.8, 0,
+                "iter {iter}: detached_child_wrap_gen must stay 0 (no WatchRootBloom saturation)"
+            );
+            // Minor Scavenge must never prematurely arm Old-Gen wrappers into WeakArmed.
+            max_weak_armed = max_weak_armed.max(diag.4);
+            assert!(
+                diag.4 <= 8,
+                "iter {iter}: WeakArmed count must stay near 0 without Scavenge arming churn, got {}",
+                diag.4
+            );
+            assert!(
+                act_realms <= 16 && tracked <= 200,
+                "iter {iter}: iframe creation realms must stay bounded before major GC: active={act_realms}, tracked={tracked}"
+            );
+            max_dom_after_gc = max_dom_after_gc.max(dom.len());
+        }
+
+        // 15 cycles of Stockcharts-SVG-style createElementNS + removeChild churn
+        for iter in 0..15 {
+            let js = r#"
+            (() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fw = f.contentWindow;
+                fw.eval(`
+                    const NS = 'http://www.w3.org/2000/svg';
+                    const svg = document.createElementNS(NS, 'svg');
+                    document.body.appendChild(svg);
+                    let acc = 0;
+                    for (let step = 0; step < 4; step++) {
+                        while (svg.firstChild) svg.removeChild(svg.firstChild);
+                        const g = document.createElementNS(NS, 'g');
+                        for (let i = 0; i < 80; i++) {
+                            const r = document.createElementNS(NS, 'rect');
+                            r.setAttribute('x', String(i));
+                            g.appendChild(r);
+                            acc += r.nodeType;
+                        }
+                        svg.appendChild(g);
+                    }
+                    globalThis.__acc = acc;
+                `);
+                const acc = fw.__acc;
+                f.remove();
+                return acc;
+            })()
+            "#;
+            let _ = vm.eval_string(js).unwrap();
+            let diag = vm.with_scope(|s| {
+                diting_runtime::vm::perform_current_microtask_checkpoint(s);
+                super::run_iframe_gc_pressure(s);
+                crate::dom_wrapper::with_fast_realm(s, |st| st.dom_wrappers.borrow().diag_summary())
+                    .unwrap()
+            });
+            assert_eq!(
+                diag.8, 0,
+                "svg iter {iter}: detached_child_wrap_gen must stay 0"
+            );
+            max_dom_after_gc = max_dom_after_gc.max(dom.len());
+        }
+
+        // Final normal major GC (NOT low_memory_notification) must reclaim synchronously
+        // via IsolateGcEpochs epilogue with zero leftover dead weak handles and >99% nodes freed.
+        vm.with_scope(|s| {
+            diting_runtime::vm::perform_current_microtask_checkpoint(s);
+            crate::dom_wrapper::drain_pending_gc(s);
+            let _ = super::super::iframe_context::trigger_normal_major_gc(s);
+            crate::dom_wrapper::drain_pending_gc(s);
+        });
+        let diag_after_mc = vm.with_scope(|s| {
+            crate::dom_wrapper::with_fast_realm(s, |st| st.dom_wrappers.borrow().diag_summary())
+                .unwrap()
+        });
+        assert_eq!(
+            diag_after_mc.3, 0,
+            "synchronous GC epilogue drain must leave 0 dead weak handles, got {}",
+            diag_after_mc.3
+        );
+        assert!(
+            dom.len() <= baseline_nodes + 128,
+            "normal major GC must reclaim >99% of 30 iframe cycles synchronously: baseline={baseline_nodes}, after_mc={}",
+            dom.len()
+        );
+        assert!(
+            max_dom_after_gc < 25_000,
+            "peak DOM size across 30 cycles must stay well below NODE_CRIT (25,000), got {max_dom_after_gc}"
+        );
+        // Clearing V8 IC/compilation caches must bring remaining nodes and realms all the way to 0.
+        for _ in 0..2 {
+            vm.with_scope(|s| {
+                s.low_memory_notification();
+                crate::dom_wrapper::drain_pending_gc(s);
+            });
+        }
+        let (act_realms, tracked) = vm.with_scope(|s| crate::dom_wrapper::creation_realm_stats(s));
+        let (diag_end, live_info) = vm.with_scope(|s| {
+            crate::dom_wrapper::with_fast_realm(s, |st| {
+                let t = st.dom_wrappers.borrow();
+                (t.diag_summary(), t.diag_live_slots(&dom))
+            })
+            .unwrap()
+        });
+        assert!(
+            dom.len() <= baseline_nodes + 16,
+            "all 30 iframe cycles must fully reclaim DOM nodes: baseline={baseline_nodes}, final={}, diag={diag_end:?}, slots={live_info:?}",
+            dom.len()
+        );
+        assert_eq!(
+            act_realms, 0,
+            "zero active iframe creation realms after final GC (tracked={tracked}, max_weak_armed={max_weak_armed})"
         );
     }
 }

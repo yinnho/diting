@@ -39,8 +39,48 @@ pub(crate) fn collect_geometry_shared(
         in_order_delta,
         in_pseudo_delta,
         depth,
+        cx.viewport_width,
         None,
     );
+}
+
+#[inline]
+fn fold_text_ink(
+    out_ink: &mut (f32, f32),
+    xf: Xf,
+    abs: (f32, f32),
+    text: &str,
+    fs: f32,
+    lh: f32,
+    wrap: f32,
+) {
+    let mapped = if xf.is_diagonal() {
+        let wrap_at = if wrap.is_finite() {
+            (wrap * xf.a).max(1.0)
+        } else {
+            f32::INFINITY
+        };
+        let est = crate::paint::est_width(text, fs * xf.d);
+        let lines = (est / wrap_at).ceil().max(1.0);
+        Rect {
+            x: abs.0 * xf.a + xf.e,
+            y: abs.1 * xf.d + xf.f,
+            width: est.min(wrap_at),
+            height: lines * (lh * xf.d),
+        }
+    } else {
+        let wrap_at = wrap.max(1.0);
+        let est = crate::paint::est_width(text, fs);
+        let lines = (est / wrap_at).ceil().max(1.0);
+        xf.map_rect(Rect {
+            x: abs.0,
+            y: abs.1,
+            width: est.min(wrap_at),
+            height: lines * lh,
+        })
+    };
+    out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
+    out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -55,6 +95,7 @@ fn collect_geometry_shared_inner<'a>(
     in_order_delta: i32,
     in_pseudo_delta: i32,
     depth: usize,
+    parent_content_w: f32,
     prefetched: Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>,
 ) {
     if depth >= MAX_COLLECT_DEPTH {
@@ -328,35 +369,6 @@ fn collect_geometry_shared_inner<'a>(
     }
 
     if cx.compute_ink && node_ctx.is_some() {
-        let fold_ink = |out_ink: &mut (f32, f32), text: &str, fs: f32, lh: f32, wrap: f32| {
-            let mapped = if xf.is_diagonal() {
-                let wrap_at = if wrap.is_finite() {
-                    (wrap * xf.a).max(1.0)
-                } else {
-                    f32::INFINITY
-                };
-                let est = crate::paint::est_width(text, fs * xf.d);
-                let lines = (est / wrap_at).ceil().max(1.0);
-                Rect {
-                    x: abs.0 * xf.a + xf.e,
-                    y: abs.1 * xf.d + xf.f,
-                    width: est.min(wrap_at),
-                    height: lines * (lh * xf.d),
-                }
-            } else {
-                let wrap_at = wrap.max(1.0);
-                let est = crate::paint::est_width(text, fs);
-                let lines = (est / wrap_at).ceil().max(1.0);
-                xf.map_rect(Rect {
-                    x: abs.0,
-                    y: abs.1,
-                    width: est.min(wrap_at),
-                    height: lines * lh,
-                })
-            };
-            out_ink.0 = out_ink.0.max(mapped.x + mapped.width);
-            out_ink.1 = out_ink.1.max(mapped.y + mapped.height);
-        };
         match node_ctx {
             Some(TextLeaf::Run {
                 text,
@@ -368,14 +380,12 @@ fn collect_geometry_shared_inner<'a>(
                 let wrap = if ws.no_soft_wrap() {
                     f32::INFINITY
                 } else {
-                    cx.taffy_tree
-                        .parent(node)
-                        .and_then(|p| cx.taffy_tree.layout(p).ok())
-                        .map(|l| l.content_box_width())
-                        .unwrap_or(cx.viewport_width)
+                    parent_content_w
                 };
-                fold_ink(
+                fold_text_ink(
                     &mut out.text_ink_extent,
+                    xf,
+                    abs,
                     text,
                     *font_size,
                     *line_height,
@@ -388,8 +398,10 @@ fn collect_geometry_shared_inner<'a>(
                 line_height,
                 ..
             }) => {
-                fold_ink(
+                fold_text_ink(
                     &mut out.text_ink_extent,
+                    xf,
+                    abs,
                     text,
                     *font_size,
                     *line_height,
@@ -401,6 +413,7 @@ fn collect_geometry_shared_inner<'a>(
     }
 
     if !children.is_empty() {
+        let my_content_w = layout.content_box_width();
         let barrier = match dom_style {
             None => true,
             Some(s) => {
@@ -413,11 +426,11 @@ fn collect_geometry_shared_inner<'a>(
 
         // Fast path: scan for non-zero z-index, table-row-group, or out-of-order
         // paint levels (plain=0, floated=1, z=0 positioned=2). Cache the first
-        // 16 scanned children's `(dom, style)` on the stack to eliminate duplicate
+        // 32 scanned children's `(dom, style)` on the stack to eliminate duplicate
         // `node_map` + `styles` FxHashMap lookups on recursion.
         let mut first_special: Option<(usize, u8)> = None;
         let mut prefetch_buf: [Option<(Option<NodeId>, Option<&'a diting_css::ComputedStyle>)>;
-            16] = [None; 16];
+            32] = [None; 32];
         if !(children.len() == 1 && barrier) {
             let mut max_lvl = 0u8;
             for (i, &child) in children.iter().enumerate() {
@@ -482,11 +495,18 @@ fn collect_geometry_shared_inner<'a>(
                     child_order_delta,
                     child_pseudo_delta,
                     depth + 1,
+                    my_content_w,
                     pre,
                 );
             };
         let visit_esc =
             |out: &mut SharedGeomOut<'_>, esc: &mut Vec<SharedZEscape>, e: SharedZEscape| {
+                let esc_parent_w = cx
+                    .taffy_tree
+                    .parent(e.child)
+                    .and_then(|p| cx.taffy_tree.layout(p).ok())
+                    .map(|l| l.content_box_width())
+                    .unwrap_or(cx.viewport_width);
                 collect_geometry_shared_inner(
                     cx,
                     out,
@@ -498,6 +518,7 @@ fn collect_geometry_shared_inner<'a>(
                     e.order_delta,
                     e.pseudo_delta,
                     depth + 1,
+                    esc_parent_w,
                     None,
                 );
             };

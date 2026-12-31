@@ -51,6 +51,37 @@ pub(in crate::native) const F_REMOVED: u16 = 1 << 3;
 pub(in crate::native) const F_HAS_INC: u16 = 1 << 4;
 pub(in crate::native) const F_ON_PROP: u16 = 1 << 5;
 
+thread_local! {
+    static LISTENER_MUT_EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+/// Monotonic thread-local mutation counter bumped whenever any listener or
+/// `on*` property handler is added, updated, or removed. Allows `dispatchEvent`
+/// to keep capture-phase bucket caches and `DomWrapperTable::listener_bits`
+/// skips valid across listener callbacks that do not mutate registrations.
+#[inline(always)]
+pub(in crate::native) fn listener_mut_epoch() -> u64 {
+    LISTENER_MUT_EPOCH.with(Cell::get)
+}
+
+#[inline(always)]
+fn bump_listener_mut_epoch() {
+    LISTENER_MUT_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[inline]
+fn sync_dom_listener_bit(
+    scope: &mut v8::PinScope<'_, '_>,
+    store_root: Local<'_, v8::Object>,
+    has_any: bool,
+) {
+    if !store_root.is_proxy()
+        && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, store_root)
+    {
+        crate::dom_wrapper::set_node_listener_bit(scope, nid, has_any);
+    }
+}
+
 #[inline(always)]
 fn dup_ptr<T: v8::cppgc::GarbageCollected>(p: &v8::cppgc::UnsafePtr<T>) -> v8::cppgc::UnsafePtr<T> {
     // SAFETY: `p` is already a non-null stack-pinned `UnsafePtr<T>`.
@@ -685,6 +716,7 @@ impl<'a> TypeBucketHandle<'a> {
         let st = self.store.as_ref();
         st.total_live.set(st.total_live.get().saturating_sub(1));
         st.needs_compact.set(true);
+        bump_listener_mut_epoch();
         true
     }
 }
@@ -1061,7 +1093,14 @@ pub(in crate::native) fn add_listener<'a>(
     if !incumbent.is_undefined() {
         flags |= F_HAS_INC;
     }
-    append_entry(scope, st, b, cb, incumbent, flags, iso_world)
+    let res = append_entry(scope, st, b, cb, incumbent, flags, iso_world);
+    if res.is_some() {
+        bump_listener_mut_epoch();
+        if st.total_live.get() == 1 {
+            sync_dom_listener_bit(scope, store._root, true);
+        }
+    }
+    res
 }
 
 fn remove_matching<'a>(
@@ -1089,7 +1128,8 @@ fn remove_matching<'a>(
             e.flags.set(f | F_REMOVED);
             let new_live = b.live_count.get().saturating_sub(1);
             b.live_count.set(new_live);
-            st.total_live.set(st.total_live.get().saturating_sub(1));
+            let new_total = st.total_live.get().saturating_sub(1);
+            st.total_live.set(new_total);
             if st.dispatch_depth.get() == 0 {
                 e.cb.clear(scope);
                 if (f & F_HAS_INC) != 0 {
@@ -1101,6 +1141,10 @@ fn remove_matching<'a>(
                 }
             } else {
                 st.needs_compact.set(true);
+            }
+            bump_listener_mut_epoch();
+            if new_total == 0 {
+                sync_dom_listener_bit(scope, store._root, false);
             }
             return true;
         }
@@ -1172,13 +1216,19 @@ pub(in crate::native) fn sync_on_handler<'a>(
                     e.incumbent.clear(scope);
                     e.flags.set(f & !F_HAS_INC);
                 }
+                bump_listener_mut_epoch();
                 return;
             }
             cur = unsafe { e.next.get_ptr() };
         }
 
         let flags = F_ON_PROP | if has_inc { F_HAS_INC } else { 0 };
-        let _ = append_entry(scope, st, b, stored, incumbent, flags, iso_world);
+        if append_entry(scope, st, b, stored, incumbent, flags, iso_world).is_some() {
+            bump_listener_mut_epoch();
+            if st.total_live.get() == 1 {
+                sync_dom_listener_bit(scope, store._root, true);
+            }
+        }
     } else {
         let Some(store) = get_store(scope, target) else {
             return;
@@ -1217,8 +1267,14 @@ pub(in crate::native) fn sync_on_handler<'a>(
             prev = Some(e_ptr);
             cur = next;
         }
-        if removed_any && st.dispatch_depth.get() == 0 && b.live_count.get() == 0 {
-            store.unlink_empty_bucket(scope, bucket.ptr);
+        if removed_any {
+            if st.dispatch_depth.get() == 0 && b.live_count.get() == 0 {
+                store.unlink_empty_bucket(scope, bucket.ptr);
+            }
+            bump_listener_mut_epoch();
+            if st.total_live.get() == 0 {
+                sync_dom_listener_bit(scope, store._root, false);
+            }
         }
     }
 }

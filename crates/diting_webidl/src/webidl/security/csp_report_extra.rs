@@ -722,15 +722,33 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
     // double `cb_img_state_src_set -> cb_img_src_set` V8 `Function::Call` hop.
     if is_iframe_doc
         && let Some(od) = owner_doc
-        && iframe_csp::iframe_doc_has_csp_fast(scope, od) == Some(false)
     {
-        crate::webidl::html::htmlelem_core::img_src_set_direct(
-            scope,
-            global,
-            this,
-            val_v8_s.into(),
-        );
-        return None;
+        let has_csp = match iframe_csp::iframe_doc_has_csp_fast(scope, od) {
+            Some(v) => Some(v),
+            None => {
+                if let Some(ic) = prop_obj(scope, od, "__diting_iframeCsp") {
+                    let has = iframe_csp::has_iframe_csp_policies(scope, ic);
+                    crate::webidl::core::v8_util::priv_set_bool(
+                        scope,
+                        od,
+                        b"diting#iframeHasCsp",
+                        has,
+                    );
+                    Some(has)
+                } else {
+                    None
+                }
+            }
+        };
+        if has_csp == Some(false) {
+            crate::webidl::html::htmlelem_core::img_src_set_direct(
+                scope,
+                global,
+                this,
+                val_v8_s.into(),
+            );
+            return None;
+        }
     }
 
     // Fast-path `data:` URLs without copying/parsing/lowercasing large base64 payloads.

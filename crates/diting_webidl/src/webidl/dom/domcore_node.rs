@@ -4,7 +4,7 @@
 
 pub(crate) use crate::webidl::core::v8_util::istr;
 pub(super) mod hotpath;
-mod nl_fast;
+pub(crate) mod nl_fast;
 
 use crate::webidl::core::v8_util::{priv_get_arr, priv_set, set_prop_bool, webidl_cb};
 pub(crate) use hotpath::{
@@ -1477,7 +1477,7 @@ pub(crate) fn install_node_and_chardata<'s>(
     svg_dmth(scope, np, "replaceChild", 2, cb_node_replace_child, None);
     svg_dmth(scope, np, "insertBefore", 2, cb_node_insert_before, None);
     svg_dmth(scope, np, "contains", 1, cb_node_contains, None);
-    svg_dmth(scope, np, "hasChildNodes", 0, cb_node_has_child_nodes, None);
+    super::domcore_elem_fast_api::install_node_has_child_nodes_fast(scope, np);
     tag_node_method(scope, np, "hasChildNodes", 14);
     svg_dmth(scope, np, "cloneNode", 0, cb_node_clone_node, None);
     svg_dmth(

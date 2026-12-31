@@ -13,8 +13,9 @@ use crate::webidl::core::v8_util::{
 use v8::{Local, Name};
 
 use super::computed_style::{
-    get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
-    refresh_rendered_for_ctx,
+    cs_val_v8_str, get_snapshot_obj, is_empty_computed_style, lookup_prop, lookup_prop_preparsed,
+    normalize_pseudo_elt, prop_to_kebab_cow, refresh_rendered_for_ctx, try_lookup_prop_v8_fast,
+    v8_val_ascii_cow,
 };
 use super::computed_style_norm::{cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint};
 use super::computed_style_tables::COMPUTED_PROPS_KEBAB;
@@ -260,8 +261,9 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
         return;
     }
 
-    let s = prop.to_rust_string_lossy(scope);
-    match s.as_str() {
+    let mut raw_buf = [0u8; 96];
+    let s = v8_val_ascii_cow(scope, prop, &mut raw_buf);
+    match s.as_ref() {
         "constructor" => {
             rv_opt(&mut rv, get_prop(scope, global, "CSSStyleDeclaration"));
             return;
@@ -335,12 +337,14 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
                     .into(),
             );
         }
-        "cssText" => return rv.set(v8_str(scope, "").into()),
+        "cssText" => return rv.set(cs_val_v8_str(scope, "").into()),
         "parentRule" => return rv.set_null(),
         _ => {}
     }
 
-    if let Some(idx) = parse_canonical_uint(&s) {
+    if s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && let Some(idx) = parse_canonical_uint(&s)
+    {
         if is_empty_computed_style(scope, ctx) {
             rv.set_undefined();
             return;
@@ -359,9 +363,16 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
         return;
     }
 
-    let val = lookup_prop(scope, global, ctx, &s);
+    let mut kebab_buf = [0u8; 96];
+    let kebab = prop_to_kebab_cow(&s, &mut kebab_buf);
+    if let Some(hit) = try_lookup_prop_v8_fast(scope, ctx, &kebab) {
+        rv.set(hit.into());
+        return;
+    }
+
+    let val = lookup_prop_preparsed(scope, global, ctx, &s, &kebab);
     if !val.is_empty() || css_names_has(scope, global, prop) {
-        rv.set(v8_str(scope, &val).into());
+        rv.set(cs_val_v8_str(scope, &val).into());
         return;
     }
     let target = ensure_cs_style_target(scope, global, ctx);
@@ -369,7 +380,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
         rv_opt(&mut rv, target.get(scope, prop));
         return;
     }
-    rv.set(v8_str(scope, &val).into());
+    rv.set(cs_val_v8_str(scope, &val).into());
 });
 
 webidl_cb!(pub(crate) fn cb_cs_px_own_keys(scope, global, args, mut rv) {

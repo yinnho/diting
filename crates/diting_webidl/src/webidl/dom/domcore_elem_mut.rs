@@ -204,7 +204,7 @@ webidl_cb!(pub(crate) fn cb_el_append(scope, args, mut rv) {
     if fast::try_el_append_prepend_direct(scope, &args, &mut rv, false) {
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };
@@ -219,7 +219,7 @@ webidl_cb!(pub(crate) fn cb_el_prepend(scope, args, mut rv) {
     if fast::try_el_append_prepend_direct(scope, &args, &mut rv, true) {
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let Some(conv) = convert_nodes(scope, global, &args) else {
         return;
     };

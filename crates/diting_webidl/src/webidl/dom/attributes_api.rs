@@ -815,6 +815,31 @@ webidl_cb!(fn cb_el_remove_attr_node(scope, global, args, mut rv) -> Option<()> 
     rv.set(a_v);
 });
 
+pub(crate) fn detach_cached_attr_by_name(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    name: &str,
+) {
+    if let Some(ctx) = attr_ctx(scope)
+        && let Some(row) = find_row_by_name(scope, el, name)
+    {
+        detach_row(scope, ctx, el, &row);
+    }
+}
+
+pub(crate) fn detach_cached_attr_by_ns(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    ns: Option<&str>,
+    local: &str,
+) {
+    if let Some(ctx) = attr_ctx(scope)
+        && let Some(row) = find_row_by_ns(scope, el, ns, local)
+    {
+        detach_row(scope, ctx, el, &row);
+    }
+}
+
 webidl_cb!(fn cb_el_remove_attr(scope, args) -> Option<()> {
     let ctx = attr_ctx(scope)?;
     let el = el_ok(scope, args.this().into())?;
@@ -1141,15 +1166,34 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         cb_el_remove_attr_node,
         None,
     );
-    define_method_on(scope, ep, "removeAttribute", 1, cb_el_remove_attr, None);
-    define_method_on(
+    if let Some(f) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
         scope,
-        ep,
+        cb_el_remove_attr,
+        super::domcore_elem_fast_api::FAST_EL_RM_ATTR.as_slice(),
+        "removeAttribute",
+        1,
+        None,
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k: Local<Name> = v8::String::new(scope, "removeAttribute").unwrap().into();
+        let _ = ep.define_property(scope, k, &desc);
+    }
+    if let Some(f) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
+        scope,
+        cb_el_remove_attr_ns,
+        super::domcore_elem_fast_api::FAST_EL_RM_ATTR_NS.as_slice(),
         "removeAttributeNS",
         2,
-        cb_el_remove_attr_ns,
         None,
-    );
+    ) {
+        let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k: Local<Name> = v8::String::new(scope, "removeAttributeNS").unwrap().into();
+        let _ = ep.define_property(scope, k, &desc);
+    }
     def_tagged(
         scope,
         global,

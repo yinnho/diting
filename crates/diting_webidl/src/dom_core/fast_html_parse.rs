@@ -16,6 +16,8 @@
 
 #[path = "fast_html_attrs.rs"]
 mod attrs;
+#[path = "fast_html_simd.rs"]
+mod simd;
 
 use std::cell::RefCell;
 
@@ -23,16 +25,15 @@ use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
 use diting_dom::{DomTree, NodeData, NodeId};
 
-use self::attrs::{
-    AttrStep, match_hot_start_tag, parse_one_attr, parse_remaining_attrs, read_u64_le_at,
-};
+use self::attrs::{match_hot_start_tag, read_u64_le_at};
+use self::simd::{HoistedByteScanner, find_special_lemire, parse_tag_attrs_fast};
 use super::fast_html_tables::{
     SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
     TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
     TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, contains_amp_cr_or_nul,
     copy_str_fast, decode_html_text_known_special, find_bogus_comment_end, find_byte_fast,
-    find_comment_end, find_stop_or_nul, find_text_or_attr_special, is_safe_context_tag,
-    lookup_start_tag, lookup_svg_start_tag,
+    find_comment_end, find_stop_or_nul, is_safe_context_tag, lookup_start_tag,
+    lookup_svg_start_tag,
 };
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
@@ -214,7 +215,7 @@ fn parse_quoted_attr_val<const NO_SPECIAL: bool>(
         }
         return Some((copy_str_fast(ascii_bounded_str(html, start, hit)), hit + 1));
     }
-    let hit = find_text_or_attr_special(bytes, start, q);
+    let hit = find_special_lemire(bytes, start, q);
     if hit >= len {
         return None;
     }
@@ -293,14 +294,12 @@ fn grow_nodes_cold(nodes: &mut Vec<BatchNode>) {
 }
 
 #[inline(always)]
-fn push_batch_node(
+fn push_batch_node_slot(
     nodes: &mut Vec<BatchNode>,
-    data: NodeData,
-    cur_parent: u32,
     cur_first_child: &mut u32,
     cur_last_child: &mut u32,
     cur_child_count: &mut u32,
-) -> u32 {
+) -> (u32, u32) {
     let idx_usize = nodes.len();
     if idx_usize == nodes.capacity() {
         grow_nodes_cold(nodes);
@@ -318,7 +317,84 @@ fn push_batch_node(
     }
     *cur_last_child = idx;
     *cur_child_count = cur_child_count.saturating_add(1);
-    // SAFETY: `idx_usize < nodes.capacity()` after the guard above.
+    (idx, prev_sibling)
+}
+
+#[inline(always)]
+fn push_batch_text(
+    nodes: &mut Vec<BatchNode>,
+    contents: String,
+    cur_parent: u32,
+    cur_first_child: &mut u32,
+    cur_last_child: &mut u32,
+    cur_child_count: &mut u32,
+) {
+    let (idx, prev_sibling) =
+        push_batch_node_slot(nodes, cur_first_child, cur_last_child, cur_child_count);
+    let idx_usize = idx as usize;
+    // SAFETY: `idx_usize < nodes.capacity()` after `push_batch_node_slot`.
+    unsafe {
+        let p = nodes.as_mut_ptr().add(idx_usize);
+        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).parent).write(cur_parent);
+        std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).prev_sibling).write(prev_sibling);
+        std::ptr::addr_of_mut!((*p).next_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).child_count).write(0);
+        nodes.set_len(idx_usize + 1);
+    }
+}
+
+#[inline(always)]
+fn push_batch_elem(
+    nodes: &mut Vec<BatchNode>,
+    name: QualName,
+    attrs: Vec<Attribute>,
+    cur_parent: u32,
+    cur_first_child: &mut u32,
+    cur_last_child: &mut u32,
+    cur_child_count: &mut u32,
+) -> u32 {
+    let (idx, prev_sibling) =
+        push_batch_node_slot(nodes, cur_first_child, cur_last_child, cur_child_count);
+    let idx_usize = idx as usize;
+    // SAFETY: `idx_usize < nodes.capacity()` after `push_batch_node_slot`.
+    unsafe {
+        let p = nodes.as_mut_ptr().add(idx_usize);
+        std::ptr::addr_of_mut!((*p).data).write(NodeData::Element {
+            name,
+            attrs,
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        std::ptr::addr_of_mut!((*p).parent).write(cur_parent);
+        std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).prev_sibling).write(prev_sibling);
+        std::ptr::addr_of_mut!((*p).next_sibling).write(NONE_IDX);
+        std::ptr::addr_of_mut!((*p).child_count).write(0);
+        nodes.set_len(idx_usize + 1);
+    }
+    idx
+}
+
+#[inline(always)]
+fn push_batch_node(
+    nodes: &mut Vec<BatchNode>,
+    data: NodeData,
+    cur_parent: u32,
+    cur_first_child: &mut u32,
+    cur_last_child: &mut u32,
+    cur_child_count: &mut u32,
+) -> u32 {
+    let (idx, prev_sibling) =
+        push_batch_node_slot(nodes, cur_first_child, cur_last_child, cur_child_count);
+    let idx_usize = idx as usize;
+    // SAFETY: `idx_usize < nodes.capacity()` after `push_batch_node_slot`.
     unsafe {
         nodes.as_mut_ptr().add(idx_usize).write(BatchNode {
             data,
@@ -404,6 +480,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
     let mut open_dd_dt: u32 = 0;
     let mut open_form: u32 = 0;
     let mut active_conflicts: u8 = 0;
+    let scanner = HoistedByteScanner::new();
     let mut table_ctx: u8 = TABLE_CTX_NONE;
     let mut svg_depth: u32 = 0;
 
@@ -411,14 +488,14 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         if bytes[pos] != b'<' {
             let start = pos;
             let contents = if NO_SPECIAL {
-                pos = find_byte_fast(bytes, pos, b'<');
+                pos = scanner.find_lt(bytes, pos);
                 if table_ctx != TABLE_CTX_NONE && !bytes[start..pos].iter().all(|&b| is_ascii_ws(b))
                 {
                     return None;
                 }
                 copy_str_fast(ascii_bounded_str(html, start, pos))
             } else {
-                let hit = find_text_or_attr_special(bytes, pos, b'<');
+                let hit = find_special_lemire(bytes, pos, b'<');
                 let (end_pos, has_special) = if hit < len {
                     let b = bytes[hit];
                     if b == b'<' {
@@ -447,9 +524,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     copy_str_fast(text_raw)
                 }
             };
-            push_batch_node(
+            push_batch_text(
                 &mut scratch.nodes,
-                NodeData::Text { contents },
+                contents,
                 cur_parent,
                 &mut cur_first_child,
                 &mut cur_last_child,
@@ -811,102 +888,30 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             stats.has_form_tag = true;
         }
 
-        // Parse attributes with a single `parse_one_attr` site and zero-`SmallAttrs`
-        // 0/1/2/3-attribute fast path (covers 100% of TodoMVC `<li>` and `<input>`).
-        let attrs: Vec<Attribute>;
-        let self_closing;
-        if delim == b'>' {
+        let (attrs, self_closing) = if delim == b'>' {
             i += 1;
-            attrs = Vec::new();
-            self_closing = false;
+            (Vec::new(), false)
         } else {
             if delim == b' ' {
                 i += 1;
             }
-            let mut a0: Option<Attribute> = None;
-            let mut a1: Option<Attribute> = None;
-            let mut a2: Option<Attribute> = None;
-            loop {
-                match parse_one_attr::<NO_SPECIAL>(
-                    html,
-                    bytes,
-                    i,
-                    in_svg,
-                    is_input_tag,
-                    &mut stats,
-                    &mut name_buf,
-                    &scratch.atom_data_id,
-                    &scratch.atom_data_priority,
-                    &scratch.atom_focusable,
-                )? {
-                    AttrStep::End(next_i, sc) => {
-                        i = next_i;
-                        self_closing = sc;
-                        attrs = match (a0, a1, a2) {
-                            (None, _, _) => Vec::new(),
-                            (Some(x0), None, _) => vec![x0],
-                            (Some(x0), Some(x1), None) => vec![x0, x1],
-                            (Some(x0), Some(x1), Some(x2)) => vec![x0, x1, x2],
-                        };
-                        break;
-                    }
-                    AttrStep::Attr(attr, next_i) => {
-                        i = next_i;
-                        if a0.is_none() {
-                            a0 = Some(attr);
-                        } else if a1.is_none() {
-                            if attr.name.local == a0.as_ref().unwrap().name.local {
-                                return None;
-                            }
-                            a1 = Some(attr);
-                        } else if a2.is_none() {
-                            if attr.name.local == a0.as_ref().unwrap().name.local
-                                || attr.name.local == a1.as_ref().unwrap().name.local
-                            {
-                                return None;
-                            }
-                            a2 = Some(attr);
-                        } else {
-                            let (v, next_i4, sc) = parse_remaining_attrs::<NO_SPECIAL>(
-                                html,
-                                bytes,
-                                i,
-                                in_svg,
-                                is_input_tag,
-                                &mut stats,
-                                &mut name_buf,
-                                &mut scratch.attrs_buf,
-                                &scratch.atom_data_id,
-                                &scratch.atom_data_priority,
-                                &scratch.atom_focusable,
-                                a0.take().unwrap(),
-                                a1.take().unwrap(),
-                                a2.take().unwrap(),
-                                attr,
-                            )?;
-                            attrs = v;
-                            i = next_i4;
-                            self_closing = sc;
-                            break;
-                        }
-                        if i < len && bytes[i] == b' ' {
-                            i += 1;
-                        }
-                        if i < len && bytes[i] == b'>' {
-                            i += 1;
-                            self_closing = false;
-                            attrs = match (a0, a1, a2) {
-                                (Some(x0), None, _) => vec![x0],
-                                (Some(x0), Some(x1), None) => vec![x0, x1],
-                                (Some(x0), Some(x1), Some(x2)) => vec![x0, x1, x2],
-                                _ => Vec::new(),
-                            };
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+            let (v, next_i, sc) = parse_tag_attrs_fast::<NO_SPECIAL>(
+                html,
+                bytes,
+                i,
+                in_svg,
+                is_input_tag,
+                scanner,
+                &mut stats,
+                &mut name_buf,
+                &mut scratch.attrs_buf,
+                &scratch.atom_data_id,
+                &scratch.atom_data_priority,
+                &scratch.atom_focusable,
+            )?;
+            i = next_i;
+            (v, sc)
+        };
 
         // Non-void HTML elements are NOT self-closing in HTML5 (`<div/>` stays open);
         // foreign SVG elements honor `/>`.
@@ -919,17 +924,10 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         }
 
         let elem_ns = if in_svg { ns!(svg) } else { ns!(html) };
-        let elem_idx = push_batch_node(
+        let elem_idx = push_batch_elem(
             &mut scratch.nodes,
-            NodeData::Element {
-                name: QualName::new(None, elem_ns, local_name),
-                attrs,
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
-            },
+            QualName::new(None, elem_ns, local_name),
+            attrs,
             cur_parent,
             &mut cur_first_child,
             &mut cur_last_child,
@@ -1084,7 +1082,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     }
     let bytes = html.as_bytes();
     // Ultra-fast plain text fast path (no tags, entities, CR, or NUL).
-    if bytes[0] != b'<' && find_text_or_attr_special(bytes, 0, b'<') >= bytes.len() {
+    if bytes[0] != b'<' && find_special_lemire(bytes, 0, b'<') >= bytes.len() {
         let tid = dom.new_node(NodeData::Text {
             contents: copy_str_fast(html),
         });

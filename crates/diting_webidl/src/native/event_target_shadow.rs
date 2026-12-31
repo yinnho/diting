@@ -7,7 +7,14 @@
 //! `parentNode` walks and throwaway `composedPath()` array allocations.
 
 use super::event::{S_BUBBLES, S_PATH, S_STOPPED, S_TARGET};
-use super::event_target_dispatch::{DispatchCtx, EventView, invoke};
+use super::event_target::listeners::{self, TypeBucketHandle};
+use super::event_target_dispatch::{
+    DispatchCtx, EventView, InvokeStep, ListLookupCache, RunState, invoke_with_cache,
+};
+use super::event_target_dispatch_helpers::{
+    build_closed_visible_path_fast, dom_mutation_epoch_fast, is_legacy_anim_or_trans_event,
+    resolve_retargeted_obj, retarget_nid,
+};
 use crate::webidl::core::v8_util::{as_obj, priv_get_val, prop_bool, prop_i32, prop_obj};
 use crate::webidl::dom::event_hooks;
 use crate::webidl::dom::events_handlers::{iframe_doc_is_fully_active, target_is_fully_active};
@@ -418,6 +425,27 @@ pub(super) struct FastEventPath<'s> {
     pub(super) all_targets_fully_active: bool,
     pub(super) iframe_win: Option<Local<'s, v8::Object>>,
     pub(super) start_nid: Option<i32>,
+    pub(super) has_listener_mask: u64,
+    pub(super) has_listener_overflow: Vec<bool>,
+    pub(super) path_listener_epoch: u64,
+    pub(super) path_dom_mut_epoch: u64,
+}
+
+impl FastEventPath<'_> {
+    #[inline(always)]
+    pub(super) fn has_listener(&self, idx: usize) -> bool {
+        if self.path_listener_epoch == 0 {
+            return true;
+        }
+        if idx < 64 {
+            (self.has_listener_mask & (1u64 << idx)) != 0
+        } else {
+            self.has_listener_overflow
+                .get(idx - 64)
+                .copied()
+                .unwrap_or(true)
+        }
+    }
 }
 
 #[inline]
@@ -506,6 +534,7 @@ struct DomWalkPathRaw {
     tail_nid: i32,
     tail_is_doc: bool,
     connected_main: bool,
+    dom_mut_epoch: u64,
 }
 
 impl DomWalkPathRaw {
@@ -528,6 +557,7 @@ fn walk_dom_event_path_raw(
     composed: bool,
     on_key: Option<&str>,
 ) -> DomWalkPathRaw {
+    let dom_mut_epoch = d.0.mutation_epoch();
     let has_any_sr = d.0.has_shadow_roots();
     let start_id = diting_dom::NodeId::new(start_nid as u32);
     let mut nids: Vec<i32> = Vec::with_capacity(16);
@@ -539,40 +569,16 @@ fn walk_dom_event_path_raw(
     let mut broke_early = false;
 
     let mut cur_id = start_id;
+    let mut view_opt = Some(d.0.read_view());
     for idx in 0..4096usize {
         nids.push(cur_id.raw() as i32);
-        let (step, has_inline) = {
-            let view = d.0.read_view();
-            let Some(cur_node) = view.get(cur_id) else {
-                tail_nid = cur_id.raw() as i32;
-                break;
-            };
-            let hi = on_key
-                .is_some_and(|k| cur_node.is_element() && cur_node.get_attribute(k).is_some());
-            let s = if let Some(p) = cur_node.parent {
-                if has_any_sr
-                    && (cur_node.is_element() || cur_node.is_text())
-                    && view.shadow_root(p).is_some()
-                {
-                    (Some(p), true)
-                } else {
-                    (Some(p), false)
-                }
-            } else if has_any_sr && let Some(host_id) = view.shadow_host(cur_id) {
-                path_touched_shadow = true;
-                if composed || light_tree_contains_nid(&view, host_id, start_id) {
-                    (Some(host_id), false)
-                } else {
-                    tail_nid = cur_id.raw() as i32;
-                    (None, false)
-                }
-            } else {
-                tail_nid = cur_id.raw() as i32;
-                tail_is_doc = cur_node.is_document();
-                (None, false)
-            };
-            (s, hi)
+        let view = view_opt.get_or_insert_with(|| d.0.read_view());
+        let Some(cur_node) = view.get(cur_id) else {
+            tail_nid = cur_id.raw() as i32;
+            break;
         };
+        let has_inline =
+            on_key.is_some_and(|k| cur_node.is_element() && cur_node.get_attribute(k).is_some());
         if idx < 64 {
             if has_inline {
                 inline_attr_mask |= 1u64 << idx;
@@ -580,24 +586,36 @@ fn walk_dom_event_path_raw(
         } else {
             inline_attr_overflow.push(has_inline);
         }
-        match step {
-            (Some(p), true) => {
+        if let Some(p) = cur_node.parent {
+            if has_any_sr
+                && (cur_node.is_element() || cur_node.is_text())
+                && view.shadow_root(p).is_some()
+            {
                 path_touched_shadow = true;
-                if let Some(slot_id) = d.0.assigned_slot(cur_id) {
-                    cur_id = slot_id;
-                } else {
-                    cur_id = p;
-                }
+                // Drop `DomReadView` only on the rare shadow-host slotted child
+                // step so `assigned_slot` can take a mutable borrow if needed.
+                view_opt = None;
+                cur_id = d.0.assigned_slot(cur_id).unwrap_or(p);
+            } else {
+                cur_id = p;
             }
-            (Some(next_id), false) => {
-                cur_id = next_id;
-            }
-            (None, _) => {
+        } else if has_any_sr && let Some(host_id) = view.shadow_host(cur_id) {
+            path_touched_shadow = true;
+            if composed || light_tree_contains_nid(view, host_id, start_id) {
+                cur_id = host_id;
+            } else {
+                tail_nid = cur_id.raw() as i32;
                 broke_early = true;
                 break;
             }
+        } else {
+            tail_nid = cur_id.raw() as i32;
+            tail_is_doc = cur_node.is_document();
+            broke_early = true;
+            break;
         }
     }
+    drop(view_opt);
     if has_any_sr && !broke_early {
         path_touched_shadow = true;
     }
@@ -665,6 +683,7 @@ fn walk_dom_event_path_raw(
         tail_nid,
         tail_is_doc,
         connected_main,
+        dom_mut_epoch,
     }
 }
 
@@ -743,6 +762,10 @@ pub(super) fn build_fast_event_path<'s>(
             all_targets_fully_active: true,
             iframe_win: None,
             start_nid: None,
+            has_listener_mask: u64::MAX,
+            has_listener_overflow: Vec::new(),
+            path_listener_epoch: 0,
+            path_dom_mut_epoch: 0,
         });
     }
     let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
@@ -790,6 +813,10 @@ pub(super) fn build_fast_event_path<'s>(
                 all_targets_fully_active: active,
                 iframe_win: iwin,
                 start_nid: None,
+                has_listener_mask: u64::MAX,
+                has_listener_overflow: Vec::new(),
+                path_listener_epoch: 0,
+                path_dom_mut_epoch: 0,
             });
         }
         return Some(FastEventPath {
@@ -807,12 +834,17 @@ pub(super) fn build_fast_event_path<'s>(
             all_targets_fully_active: true,
             iframe_win: None,
             start_nid: None,
+            has_listener_mask: u64::MAX,
+            has_listener_overflow: Vec::new(),
+            path_listener_epoch: 0,
+            path_dom_mut_epoch: 0,
         });
     };
 
     let mut raw = crate::dom_direct::with_dom_tree_ref(scope, |d| {
         walk_dom_event_path_raw(d, start_nid, composed, on_key)
     })?;
+    let path_listener_epoch = listeners::listener_mut_epoch();
     let has_shadow_meta = !raw.meta.is_empty();
     let n_dom = raw.nids.len();
     let mut lazy_objs: Vec<Option<Local<'s, v8::Object>>> = Vec::with_capacity(n_dom + 2);
@@ -823,39 +855,30 @@ pub(super) fn build_fast_event_path<'s>(
         has_inline_attr: raw.has_inline_attr(0),
     });
 
-    if has_shadow_meta {
-        for i in 1..n_dom {
-            let pnid = raw.nids[i];
-            let obj = crate::dom_wrapper::wrapper_get_fast(scope, pnid).or_else(|| {
-                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                    scope, global, pnid,
-                ))
-            })?;
-            lazy_objs.push(Some(obj));
-            kinds.push(event_hooks::PathTargetKind::DomNode {
-                nid: pnid,
-                has_inline_attr: raw.has_inline_attr(i),
-            });
+    // Single `DomWrapperTable` borrow fetches existing wrappers for `raw.nids[1..]`
+    // AND builds the `has_listener` bitmask across ALL `raw.nids[0..]`.
+    let (has_listener_mask, has_listener_overflow) =
+        crate::dom_wrapper::lookup_path_wrappers_and_listeners(scope, &raw.nids, &mut lazy_objs);
+    for i in 1..n_dom {
+        let pnid = raw.nids[i];
+        let has_inline = raw.has_inline_attr(i);
+        if lazy_objs[i].is_none()
+            && (has_shadow_meta
+                || has_inline
+                || (i + 1 == n_dom && (raw.tail_is_doc || !raw.connected_main)))
+        {
+            let wrapped = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                scope, global, pnid,
+            ));
+            if has_shadow_meta && wrapped.is_none() {
+                return None;
+            }
+            lazy_objs[i] = wrapped;
         }
-    } else {
-        for i in 1..n_dom {
-            let pnid = raw.nids[i];
-            let has_inline = raw.has_inline_attr(i);
-            let obj = if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, pnid) {
-                Some(hit)
-            } else if has_inline || (i + 1 == n_dom && (raw.tail_is_doc || !raw.connected_main)) {
-                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                    scope, global, pnid,
-                ))
-            } else {
-                None
-            };
-            lazy_objs.push(obj);
-            kinds.push(event_hooks::PathTargetKind::DomNode {
-                nid: pnid,
-                has_inline_attr: has_inline,
-            });
-        }
+        kinds.push(event_hooks::PathTargetKind::DomNode {
+            nid: pnid,
+            has_inline_attr: has_inline,
+        });
     }
 
     let mut all_targets_fully_active = true;
@@ -871,25 +894,33 @@ pub(super) fn build_fast_event_path<'s>(
 
     if !raw.connected_main && has_iframes {
         if crate::dom_wrapper::is_doc_root_nid(scope, raw.tail_nid) {
-            if let Some(Some(tail_obj)) = lazy_objs.last().copied()
-                && let Some(od) = get_prop(scope, tail_obj, "_ownerDoc")
-                    .filter(|v| v.boolean_value(scope))
-                    .and_then(as_obj)
-            {
+            let od_opt = crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, raw.tail_nid)
+                .or_else(|| {
+                    lazy_objs.last().copied().flatten().and_then(|tail_obj| {
+                        get_prop(scope, tail_obj, "_ownerDoc")
+                            .filter(|v| v.boolean_value(scope))
+                            .and_then(as_obj)
+                    })
+                });
+            if let Some(od) = od_opt {
                 lazy_objs.push(Some(od));
                 kinds.push(event_hooks::PathTargetKind::IframeDoc);
                 tail_objs.push(od);
                 if has_shadow_meta {
                     raw.meta.push(light_meta);
                 }
-                if let Some(el) =
-                    crate::webidl::core::v8_util::priv_get_obj(scope, od, b"diting#iframeEl")
-                {
-                    let active = iframe_doc_is_fully_active(scope, global, od);
+                let el_opt =
+                    crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, od).or_else(|| {
+                        crate::webidl::core::v8_util::priv_get_obj(scope, od, b"diting#iframeEl")
+                    });
+                if let Some(el) = el_opt {
+                    let active = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, od)
+                        .unwrap_or_else(|| iframe_doc_is_fully_active(scope, global, od));
                     all_targets_fully_active = active;
-                    if let Some(w) =
+                    let w_opt = crate::dom_wrapper::iframe_fast_doc_win(scope, od).or_else(|| {
                         crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWin")
-                    {
+                    });
+                    if let Some(w) = w_opt {
                         if active
                             || prop_bool(scope, el, "isConnected")
                             || prop_bool(scope, el, "_isAuxPopup")
@@ -1025,143 +1056,11 @@ pub(super) fn build_fast_event_path<'s>(
         all_targets_fully_active,
         iframe_win,
         start_nid: Some(start_nid),
+        has_listener_mask,
+        has_listener_overflow,
+        path_listener_epoch,
+        path_dom_mut_epoch: raw.dom_mut_epoch,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Rust O(depth) retargeting & closed-shadow composedPath filtering
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn find_shadow_link(links: &[ShadowScopeLink], sr_nid: i32) -> Option<ShadowScopeLink> {
-    links.iter().copied().find(|l| l.sr_nid == sr_nid)
-}
-
-#[inline]
-pub(super) fn can_access_sr(
-    links: &[ShadowScopeLink],
-    cur_scope_root: i32,
-    target_sr: i32,
-) -> bool {
-    let mut r = cur_scope_root;
-    for _ in 0..64 {
-        if r < 0 {
-            return false;
-        }
-        if r == target_sr {
-            return true;
-        }
-        match find_shadow_link(links, r) {
-            Some(link) => r = link.host_scope_root_nid,
-            None => return false,
-        }
-    }
-    false
-}
-
-/// Retarget `(orig_nid, orig_scope_root)` against `cur_scope_root` in O(shadow_depth)
-/// pure Rust integer arithmetic. Returns `(retargeted_nid, retargeted_is_in_shadow)`.
-#[inline]
-fn retarget_nid(
-    links: &[ShadowScopeLink],
-    orig_nid: i32,
-    orig_scope_root: i32,
-    cur_scope_root: i32,
-) -> (i32, bool) {
-    let mut cand = orig_nid;
-    let mut root = orig_scope_root;
-    for _ in 0..64 {
-        let Some(link) = find_shadow_link(links, root) else {
-            return (cand, false);
-        };
-        if can_access_sr(links, cur_scope_root, root) {
-            return (cand, true);
-        }
-        cand = link.host_nid;
-        root = link.host_scope_root_nid;
-    }
-    (cand, false)
-}
-
-/// Build the closed-shadow-filtered `composedPath()` V8 array for `cur_scope_root`
-/// purely from precomputed `meta` + `shadow_links` (zero V8 property lookups!).
-pub(super) fn build_closed_visible_path_fast<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    path: &[Local<'s, v8::Object>],
-    meta: &[PathNodeMeta],
-    links: &[ShadowScopeLink],
-    cur_scope_root: i32,
-) -> Local<'s, v8::Value> {
-    let mut hidden_srs: [i32; 16] = [-1; 16];
-    let mut hidden_len = 0usize;
-    let mut hidden_overflow: Vec<i32> = Vec::new();
-    for m in meta {
-        if m.is_closed_sr && !can_access_sr(links, cur_scope_root, m.nid) {
-            if hidden_len < hidden_srs.len() {
-                if !hidden_srs[..hidden_len].contains(&m.nid) {
-                    hidden_srs[hidden_len] = m.nid;
-                    hidden_len += 1;
-                }
-            } else if !hidden_overflow.contains(&m.nid) {
-                hidden_overflow.push(m.nid);
-            }
-        }
-    }
-    if hidden_len == 0 {
-        let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
-        return v8::Array::new_with_elements(scope, &elems).into();
-    }
-    let is_hidden = |sr: i32| -> bool {
-        hidden_srs[..hidden_len].contains(&sr)
-            || (!hidden_overflow.is_empty() && hidden_overflow.contains(&sr))
-    };
-    let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(path.len());
-    'outer: for (idx, &obj) in path.iter().enumerate() {
-        let mut r = meta[idx].scope_root_nid;
-        for _ in 0..64 {
-            if r < 0 {
-                break;
-            }
-            if is_hidden(r) {
-                continue 'outer;
-            }
-            match find_shadow_link(links, r) {
-                Some(link) => r = link.host_scope_root_nid,
-                None => break,
-            }
-        }
-        elems.push(obj.into());
-    }
-    v8::Array::new_with_elements(scope, &elems).into()
-}
-
-/// Resolve a retargeted `NodeId` to its `Local<v8::Object>`, preferring an O(path)
-/// hit in `path` (all shadow hosts are already in `path` for composed events) or
-/// `wrapper_get_fast` / `wrap_nid_fast`.
-#[inline]
-fn resolve_retargeted_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    path: &[Local<'s, v8::Object>],
-    meta: &[PathNodeMeta],
-    target: Local<'s, v8::Object>,
-    rt_nid: i32,
-) -> Local<'s, v8::Object> {
-    if meta.first().is_some_and(|m| m.nid == rt_nid) {
-        return target;
-    }
-    for (idx, m) in meta.iter().enumerate() {
-        if m.nid == rt_nid {
-            return path[idx];
-        }
-    }
-    if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, rt_nid) {
-        return hit;
-    }
-    as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-        scope, global, rt_nid,
-    ))
-    .unwrap_or(target)
 }
 
 pub(super) struct ShadowDispatchOutcome<'s> {
@@ -1170,12 +1069,12 @@ pub(super) struct ShadowDispatchOutcome<'s> {
 }
 
 /// O(path) Shadow DOM & inactive-iframe event dispatch (DOM Standard §2.9).
-/// - Skips the capture walk when `!any_capture && bubbles` (and visits only
-///   `at_host_target` entries when `!any_capture && !bubbles`).
-/// - Precomputes `retargeted_target[i]` & `in_shadow[i]` in pure Rust when
-///   `fast_meta` is present (zero O(depth²) V8 `parentNode` walks).
-/// - Allocates zero `composedPath()` arrays unless a listener/handler actually
-///   invokes (and at most 1 array total when no closed shadow roots exist).
+/// - Uses stack `[_; 32]` buffers (zero heap Vecs for typical depth <= 32).
+/// - Memoizes `retarget_nid` + `resolve_retargeted_obj` across adjacent nodes
+///   sharing the same `scope_root_nid`, using integer `rt_nid == mi.nid` checks.
+/// - Skips listener-free/inline-free `DomNode` ancestors in O(1) via
+///   `DomWrapperTable::listener_bits` + epoch guards, and caches capture->bubble
+///   buckets when `listener_mut_epoch` is unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_shadow<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -1183,54 +1082,142 @@ pub(super) fn dispatch_shadow<'a>(
     ctx: DispatchCtx<'a, '_>,
     ev: &EventView<'a>,
     target: Local<'a, v8::Object>,
-    path: &[Local<'a, v8::Object>],
-    kinds: &[event_hooks::PathTargetKind<'a>],
-    meta: Option<&[PathNodeMeta]>,
-    shadow_links: &[ShadowScopeLink],
-    has_closed_shadow: bool,
-    orig_target_in_shadow: bool,
+    fp: &FastEventPath<'a>,
+    used_fast_path: bool,
     rel_obj: Option<Local<'a, v8::Object>>,
     any_capture: bool,
     host_empty_stack: &mut Option<bool>,
     active_cache: &mut ActiveCheckCache<'a>,
     any_listener_ran: &mut bool,
 ) -> ShadowDispatchOutcome<'a> {
+    let path = fp.path.as_slice();
+    let kinds = fp.kinds.as_slice();
+    let meta = used_fast_path.then_some(fp.meta.as_slice());
+    let shadow_links = fp.shadow_links.as_slice();
+    let has_closed_shadow = fp.has_closed_shadow;
+    let orig_target_in_shadow = fp.orig_target_in_shadow;
     let all_targets_fully_active = ctx.all_targets_fully_active;
     let bubbles = ev.truthy(scope, S_BUBBLES);
     let len = path.len();
     let fast_meta = meta.filter(|m| m.len() == len && !m.is_empty() && m[0].nid >= 0);
 
-    // Precompute per-entry retargeted target & hide_win_event in O(path).
-    let mut rt_objs: Vec<Local<'a, v8::Object>> = Vec::with_capacity(len);
-    let mut rt_in_shadow: Vec<bool> = Vec::with_capacity(len);
-    let mut path_in_shadow: Vec<bool> = Vec::with_capacity(len);
-    let mut at_host_target: Vec<bool> = Vec::with_capacity(len);
+    // Stack-backed retargeting buffers for typical DOM depth <= 32 (zero heap allocs).
+    let mut rt_inline: [Local<'a, v8::Object>; 32] = [target; 32];
+    let mut rt_heap: Vec<Local<'a, v8::Object>> = if len > 32 {
+        Vec::with_capacity(len)
+    } else {
+        Vec::new()
+    };
+    let mut rt_in_shadow_mask = 0u64;
+    let mut path_in_shadow_mask = 0u64;
+    let mut at_host_target_mask = 0u64;
+    let mut flags_overflow: Vec<u8> = if len > 64 {
+        Vec::with_capacity(len - 64)
+    } else {
+        Vec::new()
+    };
 
     if let Some(m) = fast_meta {
         let orig_nid = m[0].nid;
         let orig_scope = m[0].scope_root_nid;
-        for (mi, &cur_obj) in m.iter().zip(path.iter()) {
-            let (rt_nid, r_in_s) =
-                retarget_nid(shadow_links, orig_nid, orig_scope, mi.scope_root_nid);
-            let rt_o = resolve_retargeted_obj(scope, global, path, m, target, rt_nid);
-            let is_at_target = rt_o.strict_equals(cur_obj.into());
-            rt_objs.push(rt_o);
-            rt_in_shadow.push(r_in_s);
-            path_in_shadow.push(mi.in_shadow);
-            at_host_target.push(is_at_target);
+        let mut prev_scope = i32::MIN;
+        let mut prev_rt_nid = orig_nid;
+        let mut prev_r_in_s = false;
+        let mut prev_rt_o = target;
+        for (i, (mi, &cur_obj)) in m.iter().zip(path.iter()).enumerate() {
+            let (rt_nid, r_in_s, rt_o) = if mi.scope_root_nid == prev_scope {
+                (prev_rt_nid, prev_r_in_s, prev_rt_o)
+            } else {
+                let (rn, ris) = retarget_nid(shadow_links, orig_nid, orig_scope, mi.scope_root_nid);
+                let ro = resolve_retargeted_obj(scope, global, path, m, target, rn);
+                prev_scope = mi.scope_root_nid;
+                prev_rt_nid = rn;
+                prev_r_in_s = ris;
+                prev_rt_o = ro;
+                (rn, ris, ro)
+            };
+            let is_at_target = if mi.nid >= 0 {
+                rt_nid == mi.nid
+            } else {
+                rt_o.strict_equals(cur_obj.into())
+            };
+            if len <= 32 {
+                rt_inline[i] = rt_o;
+            } else {
+                rt_heap.push(rt_o);
+            }
+            if i < 64 {
+                if r_in_s {
+                    rt_in_shadow_mask |= 1u64 << i;
+                }
+                if mi.in_shadow {
+                    path_in_shadow_mask |= 1u64 << i;
+                }
+                if is_at_target {
+                    at_host_target_mask |= 1u64 << i;
+                }
+            } else {
+                flags_overflow.push(
+                    u8::from(r_in_s)
+                        | (u8::from(mi.in_shadow) << 1)
+                        | (u8::from(is_at_target) << 2),
+                );
+            }
         }
     } else {
-        for &cur in path {
+        for (i, &cur) in path.iter().enumerate() {
             let in_s = event_hooks::is_in_shadow_tree(scope, cur);
             let rt_o = event_hooks::retarget_for_current(scope, target, cur);
             let r_in_s = event_hooks::is_in_shadow_tree(scope, rt_o);
             let is_at_target = rt_o.strict_equals(cur.into());
-            rt_objs.push(rt_o);
-            rt_in_shadow.push(r_in_s);
-            path_in_shadow.push(in_s);
-            at_host_target.push(is_at_target);
+            if len <= 32 {
+                rt_inline[i] = rt_o;
+            } else {
+                rt_heap.push(rt_o);
+            }
+            if i < 64 {
+                if r_in_s {
+                    rt_in_shadow_mask |= 1u64 << i;
+                }
+                if in_s {
+                    path_in_shadow_mask |= 1u64 << i;
+                }
+                if is_at_target {
+                    at_host_target_mask |= 1u64 << i;
+                }
+            } else {
+                flags_overflow
+                    .push(u8::from(r_in_s) | (u8::from(in_s) << 1) | (u8::from(is_at_target) << 2));
+            }
         }
     }
+
+    let rt_slice: &[Local<'a, v8::Object>] = if len <= 32 {
+        &rt_inline[..len]
+    } else {
+        rt_heap.as_slice()
+    };
+    let flag_rt_in_shadow = |i: usize| -> bool {
+        if i < 64 {
+            (rt_in_shadow_mask & (1u64 << i)) != 0
+        } else {
+            (flags_overflow[i - 64] & 1) != 0
+        }
+    };
+    let flag_path_in_shadow = |i: usize| -> bool {
+        if i < 64 {
+            (path_in_shadow_mask & (1u64 << i)) != 0
+        } else {
+            (flags_overflow[i - 64] & 2) != 0
+        }
+    };
+    let flag_at_host_target = |i: usize| -> bool {
+        if i < 64 {
+            (at_host_target_mask & (1u64 << i)) != 0
+        } else {
+            (flags_overflow[i - 64] & 4) != 0
+        }
+    };
 
     let final_rel_override = if !orig_target_in_shadow && rel_obj.is_some() {
         event_hooks::pre_dispatch_retarget_related(scope, ev.obj, target)
@@ -1239,7 +1226,7 @@ pub(super) fn dispatch_shadow<'a>(
     };
 
     let clear_targets = if let Some(&last_item) = path.last() {
-        let last_rt_shadow = rt_in_shadow.last().copied().unwrap_or(false);
+        let last_rt_shadow = flag_rt_in_shadow(len - 1);
         let last_rel_shadow = rel_obj.is_some_and(|rel| {
             let rrel = event_hooks::retarget_for_current(scope, rel, last_item);
             event_hooks::is_in_shadow_tree(scope, rrel)
@@ -1266,6 +1253,12 @@ pub(super) fn dispatch_shadow<'a>(
         LazyPath::SlowShadow { path }
     };
 
+    let is_legacy_ev = is_legacy_anim_or_trans_event(ctx.ty_s);
+    let target_is_proxy = target.is_proxy();
+    let cap_listener_epoch = listeners::listener_mut_epoch();
+    let mut cap_empty_mask = 0u64;
+    let mut cap_lists: [Option<TypeBucketHandle<'a>>; 32] = [None; 32];
+
     // Helper check for relatedTarget / inactive-iframe suppression (O(1) no-op
     // when `all_targets_fully_active && rel_obj.is_none()`).
     let check_suppressed = |scope: &mut v8::PinScope<'a, '_>, i: usize| -> bool {
@@ -1278,17 +1271,75 @@ pub(super) fn dispatch_shadow<'a>(
                 return false;
             }
             let rt_r = event_hooks::retarget_for_current(scope, rel, cur);
-            return rt_objs[i].strict_equals(rt_r.into());
+            return rt_slice[i].strict_equals(rt_r.into());
         }
         false
     };
 
+    let mut step_invoke =
+        |sc: &mut v8::PinScope<'a, '_>, i: usize, phase: i32, cap: bool, hide: bool| {
+            let kind = kinds
+                .get(i)
+                .copied()
+                .unwrap_or(event_hooks::PathTargetKind::Generic);
+            let cur_l_ep = listeners::listener_mut_epoch();
+            let dom_unchanged = !*any_listener_ran
+                || ctx.on_key.is_none()
+                || (fp.path_dom_mut_epoch != 0
+                    && dom_mutation_epoch_fast(sc) == fp.path_dom_mut_epoch);
+            if used_fast_path
+                && ctx.native_hooks
+                && !is_legacy_ev
+                && (i > 0 || !target_is_proxy)
+                && cur_l_ep == fp.path_listener_epoch
+                && let event_hooks::PathTargetKind::DomNode {
+                    has_inline_attr, ..
+                } = kind
+                && !fp.has_listener(i)
+                && (cap || (!has_inline_attr && dom_unchanged))
+            {
+                if cap && i < 32 {
+                    cap_empty_mask |= 1u64 << i;
+                }
+                return;
+            }
+            let scope_root = fast_meta.map_or(-1, |m| m[i].scope_root_nid);
+            let step = InvokeStep {
+                target: path[i],
+                kind,
+                retargeted: Some(rt_slice[i]),
+                scope_root,
+                phase,
+                capture: cap,
+                hide_win_event: hide,
+                dom_mut_unchanged: dom_unchanged,
+            };
+            let cap_valid = any_capture && cur_l_ep == cap_listener_epoch;
+            let mut is_empty = false;
+            let mode = if !cap_valid || i >= 32 {
+                ListLookupCache::None
+            } else if cap {
+                ListLookupCache::Record(&mut cap_lists[i], &mut is_empty)
+            } else if (cap_empty_mask & (1u64 << i)) != 0 {
+                ListLookupCache::Reuse(None)
+            } else if cap_lists[i].is_some() {
+                ListLookupCache::Reuse(cap_lists[i])
+            } else {
+                ListLookupCache::None
+            };
+            let mut run = RunState {
+                lazy_path: &mut lazy_path,
+                host_empty_stack,
+                active_cache,
+                any_listener_ran,
+            };
+            invoke_with_cache(sc, ctx, ev, step, &mut run, mode);
+            if cap && is_empty && i < 32 && listeners::listener_mut_epoch() == cap_listener_epoch {
+                cap_empty_mask |= 1u64 << i;
+            }
+        };
+
     // 1. Capture phase: root down to path[1].
-    //    When `!any_capture`:
-    //    - If `bubbles`: skip capture loop completely!
-    //    - If `!bubbles`: visit ONLY shadow-host entries where `at_host_target[i]`
-    //      is true (non-bubbling composed events still fire AT_TARGET bubble
-    //      listeners on shadow hosts per DOM §2.9).
     if any_capture {
         for i in (1..len).rev() {
             if scope.is_execution_terminating() || ev.truthy(scope, S_STOPPED) {
@@ -1297,55 +1348,20 @@ pub(super) fn dispatch_shadow<'a>(
             if check_suppressed(scope, i) {
                 continue;
             }
-            let cur = path[i];
-            let kind = kinds
-                .get(i)
-                .copied()
-                .unwrap_or(event_hooks::PathTargetKind::Generic);
-            let hide = path_in_shadow[i] || rt_in_shadow[i];
-            let phase = if at_host_target[i] { 2 } else { 1 };
-            let scope_root = fast_meta.map_or(-1, |m| m[i].scope_root_nid);
-            invoke(
-                scope,
-                ctx,
-                ev,
-                cur,
-                kind,
-                Some(rt_objs[i]),
-                scope_root,
-                &mut lazy_path,
-                phase,
-                true,
-                hide,
-                host_empty_stack,
-                active_cache,
-                any_listener_ran,
-            );
+            let hide = flag_path_in_shadow(i) || flag_rt_in_shadow(i);
+            let at_host = flag_at_host_target(i);
+            let phase = if at_host { 2 } else { 1 };
+            step_invoke(scope, i, phase, true, hide);
             if scope.is_execution_terminating() {
                 break;
             }
-            if at_host_target[i] && !bubbles && !ev.truthy(scope, S_STOPPED) {
-                invoke(
-                    scope,
-                    ctx,
-                    ev,
-                    cur,
-                    kind,
-                    Some(rt_objs[i]),
-                    scope_root,
-                    &mut lazy_path,
-                    2,
-                    false,
-                    hide,
-                    host_empty_stack,
-                    active_cache,
-                    any_listener_ran,
-                );
+            if at_host && !bubbles && !ev.truthy(scope, S_STOPPED) {
+                step_invoke(scope, i, 2, false, hide);
             }
         }
     } else if !bubbles {
         for i in (1..len).rev() {
-            if !at_host_target[i] {
+            if !flag_at_host_target(i) {
                 continue;
             }
             if scope.is_execution_terminating() || ev.truthy(scope, S_STOPPED) {
@@ -1354,29 +1370,8 @@ pub(super) fn dispatch_shadow<'a>(
             if check_suppressed(scope, i) {
                 continue;
             }
-            let cur = path[i];
-            let kind = kinds
-                .get(i)
-                .copied()
-                .unwrap_or(event_hooks::PathTargetKind::Generic);
-            let hide = path_in_shadow[i] || rt_in_shadow[i];
-            let scope_root = fast_meta.map_or(-1, |m| m[i].scope_root_nid);
-            invoke(
-                scope,
-                ctx,
-                ev,
-                cur,
-                kind,
-                Some(rt_objs[i]),
-                scope_root,
-                &mut lazy_path,
-                2,
-                false,
-                hide,
-                host_empty_stack,
-                active_cache,
-                any_listener_ran,
-            );
+            let hide = flag_path_in_shadow(i) || flag_rt_in_shadow(i);
+            step_invoke(scope, i, 2, false, hide);
         }
     }
 
@@ -1385,46 +1380,12 @@ pub(super) fn dispatch_shadow<'a>(
         && !ev.truthy(scope, S_STOPPED)
         && !check_suppressed(scope, 0)
     {
-        let scope_root = fast_meta.map_or(-1, |m| m[0].scope_root_nid);
-        let kind0 = kinds
-            .first()
-            .copied()
-            .unwrap_or(event_hooks::PathTargetKind::Generic);
+        let hide0 = flag_path_in_shadow(0);
         if any_capture {
-            invoke(
-                scope,
-                ctx,
-                ev,
-                path[0],
-                kind0,
-                Some(target),
-                scope_root,
-                &mut lazy_path,
-                2,
-                true,
-                path_in_shadow[0],
-                host_empty_stack,
-                active_cache,
-                any_listener_ran,
-            );
+            step_invoke(scope, 0, 2, true, hide0);
         }
         if !scope.is_execution_terminating() && !ev.truthy(scope, S_STOPPED) {
-            invoke(
-                scope,
-                ctx,
-                ev,
-                path[0],
-                kind0,
-                Some(target),
-                scope_root,
-                &mut lazy_path,
-                2,
-                false,
-                path_in_shadow[0],
-                host_empty_stack,
-                active_cache,
-                any_listener_ran,
-            );
+            step_invoke(scope, 0, 2, false, hide0);
         }
     }
 
@@ -1437,35 +1398,14 @@ pub(super) fn dispatch_shadow<'a>(
             if check_suppressed(scope, i) {
                 continue;
             }
-            let cur = path[i];
-            let kind = kinds
-                .get(i)
-                .copied()
-                .unwrap_or(event_hooks::PathTargetKind::Generic);
-            let hide = path_in_shadow[i] || rt_in_shadow[i];
-            let phase = if at_host_target[i] { 2 } else { 3 };
-            let scope_root = fast_meta.map_or(-1, |m| m[i].scope_root_nid);
-            invoke(
-                scope,
-                ctx,
-                ev,
-                cur,
-                kind,
-                Some(rt_objs[i]),
-                scope_root,
-                &mut lazy_path,
-                phase,
-                false,
-                hide,
-                host_empty_stack,
-                active_cache,
-                any_listener_ran,
-            );
+            let hide = flag_path_in_shadow(i) || flag_rt_in_shadow(i);
+            let phase = if flag_at_host_target(i) { 2 } else { 3 };
+            step_invoke(scope, i, phase, false, hide);
         }
     }
 
     if !scope.is_execution_terminating()
-        && let Some(&final_rt) = rt_objs.last()
+        && let Some(&final_rt) = rt_slice.last()
     {
         ev.set(scope, S_TARGET, final_rt.into());
     }

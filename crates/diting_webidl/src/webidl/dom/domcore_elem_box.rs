@@ -492,7 +492,7 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     {
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     match mode {
         0 | 1 => {
             rv.set_double(fast::cb_geom_offset_extent(
@@ -681,7 +681,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     let Some(nid_opt) = gbcr_fast::check_elem_brand_nid_fast(scope, this, false) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
 
     // Single-hop fast path for packed connected main-doc & cached-iframe elements:

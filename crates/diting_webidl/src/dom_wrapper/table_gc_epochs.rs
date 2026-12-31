@@ -1,0 +1,593 @@
+//! Synchronous V8 GC epilogue epoch tracking (`IsolateGcEpochs`),
+//! direct-mapped 16,384-bit `WatchRootBloom`, and generational
+//! `PendingGcQueue` (Scavenge vs Major GC split) for [`super::DomWrapperTable`].
+//!
+//! # Why generational GC-epoch tracking instead of a Young-Gen `gc_sentinel`?
+//! 1. V8's `Weak::with_guaranteed_finalizer` runs its Rust closure as a
+//!    **second-pass** foreground task — not synchronously inside GC — leaving
+//!    tens of thousands of dead `v8::Weak` handles and detached `DomTree` nodes
+//!    unreclaimed across multiple iterations after a Major GC and triggering
+//!    false `severe_dom -> low_memory_notification()` JIT wipes.
+//! 2. A Young-Gen sentinel dies on every Minor Scavenge while Old-Gen detached
+//!    wrappers are still alive, prematurely upgrading them to `WeakArmed`
+//!    (`Box::new` + `GlobalHandles::Create/Release` + `CollectPhantomCallbackData`).
+//! 3. `IsolateGcEpochs` receives V8's synchronous `GCEpilogueCallback` right
+//!    inside GC: Minor GC drains Young-Gen dead subtrees immediately while
+//!    moving surviving watches to `old_gen_*` with zero `WeakArmed` upgrades,
+//!    and Major GC drains both `unarmed_*` and `old_gen_*` immediately with
+//!    `arm_survivors = true`.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::Rc;
+
+use super::PENDING_GC_AUTO_BATCH;
+
+thread_local! {
+    static DEMOTE_FREE_POOL: RefCell<Vec<diting_dom::NodeId>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(in super::super) struct PooledNodeIds(pub(in super::super) Vec<diting_dom::NodeId>);
+
+impl PooledNodeIds {
+    #[inline]
+    pub(in super::super) fn take(hint: usize) -> Self {
+        let mut v = DEMOTE_FREE_POOL
+            .try_with(|p| {
+                p.try_borrow_mut()
+                    .map(|mut b| std::mem::take(&mut *b))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if v.capacity() < hint {
+            v.reserve(hint);
+        }
+        Self(v)
+    }
+}
+
+impl Drop for PooledNodeIds {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > 8192 {
+            self.0.shrink_to(2048);
+        }
+        let buf = std::mem::take(&mut self.0);
+        let _ = DEMOTE_FREE_POOL.try_with(|p| {
+            if let Ok(mut b) = p.try_borrow_mut()
+                && b.capacity() < buf.capacity()
+            {
+                *b = buf;
+            }
+        });
+    }
+}
+
+#[inline]
+pub(in super::super) fn arm_weak_finalizer(
+    pg: &Rc<PendingGcQueue>,
+    nid: i32,
+    w: &v8::Weak<v8::Object>,
+) -> v8::Weak<v8::Object> {
+    let pg = Rc::clone(pg);
+    w.clone_with_guaranteed_finalizer(Box::new(move || {
+        diting_runtime::op_reg::guard_v8_boundary((), || pg.push_from_finalizer(nid));
+    }))
+}
+
+/// Direct-mapped 32,768-bit (`4 KiB`) zero-false-negative slot bitset over
+/// active `UnarmedRootWatch` roots (`unarmed`, `old_gen`, `queued`).
+///
+/// Indexed directly by `(root as usize) & WATCH_BLOOM_MASK` (since `NodeId`
+/// low 24 bits are dense sequential arena slots), avoiding saturation even
+/// across >10,000 detached `<li>` watches in `TodoMVC-jQuery`.
+const WATCH_BLOOM_WORDS: usize = 512; // 512 * 64 = 32,768 bits = 4 KiB
+const WATCH_BLOOM_MASK: usize = (WATCH_BLOOM_WORDS * 64) - 1;
+
+pub(in super::super) struct WatchRootBloom {
+    unarmed: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
+    old_gen: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
+    queued: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
+}
+
+fn alloc_zero_words() -> Box<[Cell<u64>; WATCH_BLOOM_WORDS]> {
+    let v: Vec<Cell<u64>> = (0..WATCH_BLOOM_WORDS).map(|_| Cell::new(0)).collect();
+    v.into_boxed_slice().try_into().ok().unwrap()
+}
+
+impl WatchRootBloom {
+    pub(in super::super) fn new() -> Self {
+        Self {
+            unarmed: alloc_zero_words(),
+            old_gen: alloc_zero_words(),
+            queued: alloc_zero_words(),
+        }
+    }
+
+    #[inline(always)]
+    fn word_and_bit(root: i32) -> (usize, u64) {
+        let idx = (root as usize) & WATCH_BLOOM_MASK;
+        (idx >> 6, 1u64 << (idx & 63))
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn note_unarmed(&self, root: i32) {
+        let (w, b) = Self::word_and_bit(root);
+        let c = &self.unarmed[w];
+        c.set(c.get() | b);
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn note_old_gen(&self, root: i32) {
+        let (w, b) = Self::word_and_bit(root);
+        let c = &self.old_gen[w];
+        c.set(c.get() | b);
+    }
+
+    #[inline]
+    pub(in super::super) fn flush_unarmed_to_queued(&self) {
+        for i in 0..WATCH_BLOOM_WORDS {
+            let v = self.unarmed[i].replace(0);
+            if v != 0 {
+                self.queued[i].set(self.queued[i].get() | v);
+            }
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn flush_all_to_queued(&self) {
+        for i in 0..WATCH_BLOOM_WORDS {
+            let v = self.unarmed[i].replace(0) | self.old_gen[i].replace(0);
+            if v != 0 {
+                self.queued[i].set(self.queued[i].get() | v);
+            }
+        }
+    }
+
+    #[inline]
+    pub(in super::super) fn clear_queued(&self) {
+        for i in 0..WATCH_BLOOM_WORDS {
+            if self.queued[i].get() != 0 {
+                self.queued[i].set(0);
+            }
+        }
+    }
+
+    pub(in super::super) fn clear_all(&self) {
+        for i in 0..WATCH_BLOOM_WORDS {
+            self.unarmed[i].set(0);
+            self.old_gen[i].set(0);
+            self.queued[i].set(0);
+        }
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn may_contain(&self, root: i32) -> bool {
+        let (w, b) = Self::word_and_bit(root);
+        ((self.unarmed[w].get() | self.old_gen[w].get() | self.queued[w].get()) & b) != 0
+    }
+}
+
+/// Per-isolate synchronous V8 GC epoch counters updated from V8's GC epilogue.
+#[derive(Default)]
+pub(super) struct IsolateGcEpochs {
+    pub(super) scavenge_gen: Cell<u64>,
+    pub(super) major_gen: Cell<u64>,
+}
+
+struct IsolateGcEpochsSlot {
+    iso: v8::UnsafeRawIsolatePtr,
+    data: *mut std::ffi::c_void,
+    epochs: Rc<IsolateGcEpochs>,
+}
+
+impl Drop for IsolateGcEpochsSlot {
+    fn drop(&mut self) {
+        // SAFETY: `v8::OwnedIsolate::drop` drops annex slots inside
+        // `prepare_annex_for_dispose` BEFORE `self.dispose()` tears down V8,
+        // so `self.iso` is valid for `RemoveGCEpilogueCallback`. We unregister
+        // before `self.epochs` drops at the end of this method.
+        unsafe {
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut self.iso)
+                .remove_gc_epilogue_callback(gc_epochs_epilogue_cb, self.data);
+        }
+    }
+}
+
+unsafe extern "C" fn gc_epochs_epilogue_cb(
+    _: v8::UnsafeRawIsolatePtr,
+    ty: v8::GCType,
+    _: v8::GCCallbackFlags,
+    data: *mut std::ffi::c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` points to `IsolateGcEpochs` kept alive by
+    // `IsolateGcEpochsSlot` until `Drop` unregisters this callback.
+    let ep = unsafe { &*(data as *const IsolateGcEpochs) };
+    if (ty & v8::GCType::kGCTypeMarkSweepCompact).0 != 0 {
+        ep.major_gen.set(ep.major_gen.get().wrapping_add(1));
+    } else if (ty & (v8::GCType::kGCTypeScavenge | v8::GCType::kGCTypeMinorMarkSweep)).0 != 0 {
+        ep.scavenge_gen.set(ep.scavenge_gen.get().wrapping_add(1));
+    }
+}
+
+pub(super) fn get_or_install_isolate_gc_epochs(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Rc<IsolateGcEpochs> {
+    if let Some(slot) = scope.get_slot::<IsolateGcEpochsSlot>() {
+        return Rc::clone(&slot.epochs);
+    }
+    let epochs = Rc::new(IsolateGcEpochs::default());
+    let data = Rc::as_ptr(&epochs) as *mut std::ffi::c_void;
+    // SAFETY: `scope` borrows a live `v8::Isolate`.
+    let iso = unsafe { scope.as_raw_isolate_ptr() };
+    let gc_mask = v8::GCType::kGCTypeScavenge
+        | v8::GCType::kGCTypeMinorMarkSweep
+        | v8::GCType::kGCTypeMarkSweepCompact;
+    scope.add_gc_epilogue_callback(gc_epochs_epilogue_cb, data, gc_mask);
+    scope.set_slot(IsolateGcEpochsSlot {
+        iso,
+        data,
+        epochs: Rc::clone(&epochs),
+    });
+    epochs
+}
+
+/// Detached plain-subtree root whose exact live-wrapper NIDs were recorded
+/// during `wrapper_demote_subtrees_inner`, letting `drain_pending_gc_for_state`
+/// check O(wrapped) slots directly without re-walking the DOM subtree.
+pub(in super::super) struct UnarmedRootWatch {
+    pub(in super::super) root: i32,
+    pub(in super::super) start: u32,
+    pub(in super::super) len: u32,
+    /// Number of Minor Scavenges this watch survived (fits in struct padding):
+    /// V8 promotes Nursery -> To-Space (Scavenge 1) -> Old Space (Scavenge 2),
+    /// so we keep `scav_age == 0` in `unarmed` for one more Scavenge and
+    /// promote to `old_gen` once `scav_age >= 1`.
+    pub(in super::super) scav_age: u8,
+    pub(in super::super) wrap_epoch: u64,
+    pub(in super::super) attach_epoch: u64,
+}
+
+pub(in super::super) struct PendingGcQueue {
+    pub(in super::super) flag: Cell<bool>,
+    pub(in super::super) auto_drain_ready: Cell<bool>,
+    pub(in super::super) needs_arm: Cell<bool>,
+    pub(in super::super) has_watches: Cell<bool>,
+    pub(in super::super) has_unarmed: Cell<bool>,
+    pub(in super::super) has_old_gen: Cell<bool>,
+    pub(in super::super) unarmed_count: Cell<usize>,
+    pub(super) epochs: OnceCell<Rc<IsolateGcEpochs>>,
+    pub(super) last_scavenge_gen: Cell<u64>,
+    pub(super) last_major_gen: Cell<u64>,
+    pub(in super::super) queue: RefCell<Vec<i32>>,
+    /// Detached `nid`s demoted or inserted as unarmed `WrapperSlot::Weak`
+    /// waiting for the next Scavenge or Major GC.
+    pub(in super::super) unarmed_roots: RefCell<Vec<i32>>,
+    /// Detached `nid`s whose wrappers survived a Minor Scavenge (promoted to
+    /// V8 Old Space) — held unarmed until a Major GC runs (zero `WeakArmed`
+    /// churn during Minor GC).
+    pub(in super::super) old_gen_roots: RefCell<Vec<i32>>,
+    pub(in super::super) unarmed_watches: RefCell<Vec<UnarmedRootWatch>>,
+    pub(in super::super) unarmed_watch_nids: RefCell<Vec<i32>>,
+    pub(in super::super) old_gen_watches: RefCell<Vec<UnarmedRootWatch>>,
+    pub(in super::super) old_gen_watch_nids: RefCell<Vec<i32>>,
+    pub(in super::super) watch_queue: RefCell<Vec<UnarmedRootWatch>>,
+    pub(in super::super) watch_nids_queue: RefCell<Vec<i32>>,
+    pub(in super::super) watch_bloom: WatchRootBloom,
+}
+
+impl PendingGcQueue {
+    pub(super) fn new() -> Self {
+        Self {
+            flag: Cell::new(false),
+            auto_drain_ready: Cell::new(false),
+            needs_arm: Cell::new(false),
+            has_watches: Cell::new(false),
+            has_unarmed: Cell::new(false),
+            has_old_gen: Cell::new(false),
+            unarmed_count: Cell::new(0),
+            epochs: OnceCell::new(),
+            last_scavenge_gen: Cell::new(0),
+            last_major_gen: Cell::new(0),
+            queue: RefCell::new(Vec::new()),
+            unarmed_roots: RefCell::new(Vec::new()),
+            old_gen_roots: RefCell::new(Vec::new()),
+            unarmed_watches: RefCell::new(Vec::new()),
+            unarmed_watch_nids: RefCell::new(Vec::new()),
+            old_gen_watches: RefCell::new(Vec::new()),
+            old_gen_watch_nids: RefCell::new(Vec::new()),
+            watch_queue: RefCell::new(Vec::new()),
+            watch_nids_queue: RefCell::new(Vec::new()),
+            watch_bloom: WatchRootBloom::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn ensure_epochs_hooked(&self, scope: &mut v8::PinScope<'_, '_>) {
+        if self.epochs.get().is_some() {
+            return;
+        }
+        let ep = get_or_install_isolate_gc_epochs(scope);
+        self.last_scavenge_gen.set(ep.scavenge_gen.get());
+        self.last_major_gen.set(ep.major_gen.get());
+        let _ = self.epochs.set(ep);
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn is_epochs_hooked(&self) -> bool {
+        self.epochs.get().is_some()
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn note_unarmed_pushed(&self, delta: usize) {
+        if delta > 0 {
+            self.has_unarmed.set(true);
+            self.unarmed_count
+                .set(self.unarmed_count.get().saturating_add(delta));
+        }
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn has_pending_work(&self) -> bool {
+        if self.flag.get() {
+            return true;
+        }
+        let Some(ep) = self.epochs.get() else {
+            return false;
+        };
+        if ep.major_gen.get() != self.last_major_gen.get()
+            && (self.has_unarmed.get() || self.has_old_gen.get())
+        {
+            return true;
+        }
+        ep.scavenge_gen.get() != self.last_scavenge_gen.get() && self.has_unarmed.get()
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn has_auto_drain_work(&self) -> bool {
+        if self.auto_drain_ready.get() {
+            return true;
+        }
+        let Some(ep) = self.epochs.get() else {
+            return false;
+        };
+        if ep.major_gen.get() != self.last_major_gen.get()
+            && (self.has_unarmed.get() || self.has_old_gen.get())
+        {
+            return true;
+        }
+        ep.scavenge_gen.get() != self.last_scavenge_gen.get()
+            && self.unarmed_count.get() >= PENDING_GC_AUTO_BATCH
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn push_from_finalizer(&self, nid: i32) {
+        if let Ok(mut q) = self.queue.try_borrow_mut() {
+            q.push(nid);
+            self.flag.set(true);
+            self.needs_arm.set(true);
+            let wlen = self.watch_queue.try_borrow().map_or(0, |w| w.len());
+            if q.len().saturating_add(wlen) >= PENDING_GC_AUTO_BATCH {
+                self.auto_drain_ready.set(true);
+            }
+        }
+    }
+
+    /// Synchronously flush unarmed (and on Major GC, old-gen) queues when V8's
+    /// GC epilogue counters moved. Returns `(arm_survivors, promote_survivors_to_old_gen)`.
+    pub(in super::super) fn sync_epochs_for_drain(&self) -> (bool, bool) {
+        let mut major_moved = false;
+        let mut scav_moved = false;
+        if let Some(ep) = self.epochs.get() {
+            let cur_major = ep.major_gen.get();
+            let cur_scav = ep.scavenge_gen.get();
+            if cur_major != self.last_major_gen.get() {
+                major_moved = true;
+                self.last_major_gen.set(cur_major);
+                self.last_scavenge_gen.set(cur_scav);
+            } else if cur_scav != self.last_scavenge_gen.get() {
+                scav_moved = true;
+                self.last_scavenge_gen.set(cur_scav);
+            }
+        }
+        if major_moved {
+            self.flush_unarmed_and_old_to_queued(true);
+            let _ = self.needs_arm.replace(false);
+            return (true, false);
+        }
+        if scav_moved {
+            self.flush_unarmed_and_old_to_queued(false);
+            let arm = self.needs_arm.replace(false);
+            return (arm, !arm);
+        }
+        (self.needs_arm.replace(false), false)
+    }
+
+    fn flush_unarmed_and_old_to_queued(&self, include_old: bool) {
+        let mut flushed = false;
+        if let (Ok(mut u), Ok(mut q)) = (
+            self.unarmed_roots.try_borrow_mut(),
+            self.queue.try_borrow_mut(),
+        ) {
+            if !u.is_empty() {
+                q.extend(u.drain(..));
+                flushed = true;
+            }
+            if include_old
+                && let Ok(mut old) = self.old_gen_roots.try_borrow_mut()
+                && !old.is_empty()
+            {
+                q.extend(old.drain(..));
+                flushed = true;
+            }
+        }
+        if let (Ok(mut uw), Ok(mut uwn), Ok(mut wq), Ok(mut wnq)) = (
+            self.unarmed_watches.try_borrow_mut(),
+            self.unarmed_watch_nids.try_borrow_mut(),
+            self.watch_queue.try_borrow_mut(),
+            self.watch_nids_queue.try_borrow_mut(),
+        ) {
+            if !uw.is_empty() {
+                let base = wnq.len() as u32;
+                wnq.extend(uwn.drain(..));
+                if uwn.capacity() > 16_384 {
+                    uwn.shrink_to(2048);
+                }
+                for mut w in uw.drain(..) {
+                    w.start = w.start.saturating_add(base);
+                    wq.push(w);
+                }
+                flushed = true;
+            }
+            if include_old
+                && let (Ok(mut ow), Ok(mut own)) = (
+                    self.old_gen_watches.try_borrow_mut(),
+                    self.old_gen_watch_nids.try_borrow_mut(),
+                )
+                && !ow.is_empty()
+            {
+                let base = wnq.len() as u32;
+                wnq.extend(own.drain(..));
+                if own.capacity() > 16_384 {
+                    own.shrink_to(2048);
+                }
+                for mut w in ow.drain(..) {
+                    w.start = w.start.saturating_add(base);
+                    wq.push(w);
+                }
+                flushed = true;
+            }
+        }
+        if include_old {
+            self.watch_bloom.flush_all_to_queued();
+            self.has_old_gen.set(false);
+        } else {
+            self.watch_bloom.flush_unarmed_to_queued();
+        }
+        self.has_unarmed.set(false);
+        self.unarmed_count.set(0);
+        if flushed {
+            self.flag.set(true);
+        }
+    }
+
+    pub(in super::super) fn requeue_surviving_watch(
+        &self,
+        root: i32,
+        nids: &[i32],
+        wrap_epoch: u64,
+        attach_epoch: u64,
+        prev_scav_age: u8,
+        on_scavenge: bool,
+    ) {
+        let promote_old = on_scavenge && prev_scav_age >= 1;
+        let next_age = if on_scavenge {
+            prev_scav_age.saturating_add(1)
+        } else {
+            prev_scav_age
+        };
+        if promote_old {
+            if let (Ok(mut ow), Ok(mut own)) = (
+                self.old_gen_watches.try_borrow_mut(),
+                self.old_gen_watch_nids.try_borrow_mut(),
+            ) {
+                let start = own.len() as u32;
+                own.extend_from_slice(nids);
+                ow.push(UnarmedRootWatch {
+                    root,
+                    start,
+                    len: nids.len() as u32,
+                    scav_age: next_age,
+                    wrap_epoch,
+                    attach_epoch,
+                });
+                self.watch_bloom.note_old_gen(root);
+                self.has_old_gen.set(true);
+                self.has_watches.set(true);
+            }
+        } else if let (Ok(mut uw), Ok(mut uwn)) = (
+            self.unarmed_watches.try_borrow_mut(),
+            self.unarmed_watch_nids.try_borrow_mut(),
+        ) {
+            let start = uwn.len() as u32;
+            uwn.extend_from_slice(nids);
+            uw.push(UnarmedRootWatch {
+                root,
+                start,
+                len: nids.len() as u32,
+                scav_age: next_age,
+                wrap_epoch,
+                attach_epoch,
+            });
+            self.watch_bloom.note_unarmed(root);
+            self.note_unarmed_pushed(1);
+            self.has_watches.set(true);
+        }
+    }
+
+    pub(in super::super) fn requeue_surviving_roots(&self, roots: &[i32], to_old_gen: bool) {
+        if roots.is_empty() {
+            return;
+        }
+        if to_old_gen {
+            if let Ok(mut old) = self.old_gen_roots.try_borrow_mut() {
+                old.extend_from_slice(roots);
+                self.has_old_gen.set(true);
+            }
+        } else if let Ok(mut u) = self.unarmed_roots.try_borrow_mut() {
+            u.extend_from_slice(roots);
+            self.note_unarmed_pushed(roots.len());
+        }
+    }
+
+    pub(in super::super) fn refresh_has_watches(&self) {
+        let u_nonempty = self
+            .unarmed_watches
+            .try_borrow()
+            .is_ok_and(|u| !u.is_empty());
+        let o_nonempty = self
+            .old_gen_watches
+            .try_borrow()
+            .is_ok_and(|o| !o.is_empty());
+        let q_nonempty = self.watch_queue.try_borrow().is_ok_and(|q| !q.is_empty());
+        self.has_watches.set(u_nonempty || o_nonempty || q_nonempty);
+    }
+
+    pub(super) fn clear(&self) {
+        self.has_watches.set(false);
+        self.has_unarmed.set(false);
+        self.has_old_gen.set(false);
+        self.unarmed_count.set(0);
+        self.flag.set(false);
+        self.auto_drain_ready.set(false);
+        self.needs_arm.set(false);
+        if let Some(ep) = self.epochs.get() {
+            self.last_scavenge_gen.set(ep.scavenge_gen.get());
+            self.last_major_gen.set(ep.major_gen.get());
+        }
+        self.watch_bloom.clear_all();
+        for q in [
+            &self.unarmed_roots,
+            &self.old_gen_roots,
+            &self.unarmed_watch_nids,
+            &self.old_gen_watch_nids,
+            &self.watch_nids_queue,
+            &self.queue,
+        ] {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        }
+        for q in [
+            &self.unarmed_watches,
+            &self.old_gen_watches,
+            &self.watch_queue,
+        ] {
+            if let Ok(mut v) = q.try_borrow_mut() {
+                v.clear();
+            }
+        }
+    }
+}

@@ -32,6 +32,26 @@ use crate::webidl::html::html_controls::{
     normalize_valid_input_type_static, set_input_checked_impl, set_input_value_impl,
 };
 
+#[cfg(test)]
+pub(crate) static EXTRA_FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 8] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+#[inline(always)]
+fn bump_extra_hit(idx: usize) {
+    #[cfg(test)]
+    EXTRA_FAST_HIT_COUNTS[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let _ = idx;
+}
+
 // ---------------------------------------------------------------------------
 // 1. Element.prototype.setAttributeNS(ns, name, value) (`FAST_EL_SET_ATTR_NS`)
 // ---------------------------------------------------------------------------
@@ -173,7 +193,7 @@ fn finish_fast_set_attr_ns_cold(
         crate::dom_wrapper::record_attr_creation_realm(scope, nid, ns_s, local, rid);
     }
     if w.has_reactions() || (is_cls && w.conn) {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         if w.has_reactions() {
             handle_dom_attr_write(scope, global, recv, w, false);
         }
@@ -209,6 +229,7 @@ unsafe extern "C" fn fast_el_set_attr_ns(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(0);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
         if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
@@ -274,6 +295,24 @@ fn fast_el_rm_attr_ns_slow(
     else {
         return;
     };
+    if let Some(host_fn) = crate::webidl::core::v8_util::as_fn(opts.data) {
+        let _ = host_fn.call(scope, recv.into(), &[ns, name_s.into()]);
+        return;
+    }
+    let pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting:el_attr_cache");
+    if recv.has_private(scope, pk) == Some(true)
+        && let Ok(local_s) = std::str::from_utf8(stable)
+    {
+        let ns_opt = (!ns.is_null_or_undefined())
+            .then(|| ns.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty());
+        super::super::attributes_api::detach_cached_attr_by_ns(
+            scope,
+            recv,
+            ns_opt.as_deref(),
+            local_s,
+        );
+    }
     let _ = remove_element_attr_ns_vals(scope, recv, ns, name_s.into());
 }
 
@@ -283,15 +322,17 @@ unsafe extern "C" fn fast_el_rm_attr_ns(
     name: *const v8::fast_api::FastApiOneByteString,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(1);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
         // fast-path: non-packed / proxy receivers fall back to `fast_el_rm_attr_ns_slow` below.
         if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
             && (brand & DOM_BRAND_ELEMENT) != 0
             && nid >= 0
-            && let Ok(n_s) = std::str::from_utf8(bytes)
-            && n_s.is_ascii()
+            && bytes.is_ascii()
         {
+            // SAFETY: checked `bytes.is_ascii()` above.
+            let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
             let isolate = unsafe { opts.isolate_unchecked() };
             let mut ns_buf = [0u8; 64];
             let ns_opt: Option<&str> = if ns.is_null_or_undefined() {
@@ -306,52 +347,78 @@ unsafe extern "C" fn fast_el_rm_attr_ns(
                     && n_s.len() >= 2
                     && n_s.as_bytes()[..2].eq_ignore_ascii_case(b"on"))
                 && let Some(has_cr) = fast_attr_realm_state(isolate, nid)
-                && let Some((had_attr, w)) = with_fast_dom_core_tree(isolate, |c, dom, h| {
-                    let node_id = diting_dom::NodeId::new(nid as u32);
-                    let had = dom
-                        .with_node(node_id, |n| n.get_attribute_ns(ns_str, n_s).is_some())
-                        .unwrap_or(false);
-                    if !had && !c.has_mo.get() && !c.has_ce.get() {
-                        return (false, DomAttrWrite::default());
-                    }
-                    (
-                        had,
-                        c.remove_attribute(dom, Some(h), nid, n_s, true, ns_str),
-                    )
-                })
             {
-                let is_cls_sty = ns_str.is_empty()
-                    && (n_s.eq_ignore_ascii_case("class") || n_s.eq_ignore_ascii_case("style"));
-                if !(has_cr && had_attr) && !w.has_reactions() && !(is_cls_sty && w.conn) {
+                let had_opt = with_fast_dom_core_tree(isolate, |c, dom, _| {
+                    let had = dom
+                        .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                            n.get_attribute_ns(ns_str, n_s).is_some()
+                        })
+                        .unwrap_or(false);
+                    (had, c.has_mo.get() || c.has_ce.get())
+                });
+                if let Some((false, false)) = had_opt {
                     return;
                 }
-                let mut n_stack = [0u8; 256];
-                let mut n_heap = Vec::new();
-                let stable_n = copy_one_byte_off_heap(bytes, &mut n_stack, &mut n_heap);
-                let mut ns_stack = [0u8; 256];
-                let mut ns_heap = Vec::new();
-                let stable_ns =
-                    copy_one_byte_off_heap(ns_str.as_bytes(), &mut ns_stack, &mut ns_heap);
-                v8::callback_scope!(unsafe scope, opts);
-                if has_cr
-                    && had_attr
-                    && let (Ok(ns_c), Ok(n_c)) = (
-                        std::str::from_utf8(stable_ns),
-                        std::str::from_utf8(stable_n),
-                    )
-                {
-                    crate::dom_wrapper::remove_attr_creation_realm(scope, nid, ns_c, n_c);
-                }
-                if w.has_reactions() || (is_cls_sty && w.conn) {
-                    let global = scope.get_current_context().global(scope);
-                    if w.has_reactions() {
-                        handle_dom_attr_write(scope, global, recv, &w, false);
+                if had_opt.is_some() {
+                    let mut n_stack = [0u8; 256];
+                    let mut n_heap = Vec::new();
+                    let stable_n = copy_one_byte_off_heap(bytes, &mut n_stack, &mut n_heap);
+                    let mut ns_stack = [0u8; 256];
+                    let mut ns_heap = Vec::new();
+                    let stable_ns =
+                        copy_one_byte_off_heap(ns_str.as_bytes(), &mut ns_stack, &mut ns_heap);
+                    v8::callback_scope!(unsafe scope, opts);
+                    let pk = crate::webidl::core::v8_util::priv_key_bytes(
+                        scope,
+                        b"diting:el_attr_cache",
+                    );
+                    if recv.has_private(scope, pk) == Some(true) {
+                        if let Some(name_s) = v8::String::new_from_one_byte(
+                            scope,
+                            stable_n,
+                            v8::NewStringType::Normal,
+                        ) {
+                            if let Some(host_fn) = crate::webidl::core::v8_util::as_fn(opts.data) {
+                                let _ = host_fn.call(scope, recv.into(), &[ns, name_s.into()]);
+                            } else {
+                                let n_c = unsafe { std::str::from_utf8_unchecked(stable_n) };
+                                let ns_c = unsafe { std::str::from_utf8_unchecked(stable_ns) };
+                                super::super::attributes_api::detach_cached_attr_by_ns(
+                                    scope,
+                                    recv,
+                                    (!ns_c.is_empty()).then_some(ns_c),
+                                    n_c,
+                                );
+                                let _ = remove_element_attr_ns_vals(scope, recv, ns, name_s.into());
+                            }
+                        }
+                        return;
                     }
-                    if is_cls_sty && w.conn {
-                        schedule_anim_checks(scope, global, recv);
+                    let n_c = unsafe { std::str::from_utf8_unchecked(stable_n) };
+                    let ns_c = unsafe { std::str::from_utf8_unchecked(stable_ns) };
+                    let had_attr = had_opt.is_some_and(|(h, _)| h);
+                    if let Some(w) = with_fast_dom_core_tree(scope, |c, dom, h| {
+                        c.remove_attribute(dom, Some(h), nid, n_c, true, ns_c)
+                    }) {
+                        let is_cls_sty = ns_c.is_empty()
+                            && (n_c.eq_ignore_ascii_case("class")
+                                || n_c.eq_ignore_ascii_case("style"));
+                        if has_cr && had_attr {
+                            crate::dom_wrapper::remove_attr_creation_realm(scope, nid, ns_c, n_c);
+                        }
+                        if w.has_reactions() || (is_cls_sty && w.conn) {
+                            let global =
+                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+                            if w.has_reactions() {
+                                handle_dom_attr_write(scope, global, recv, &w, false);
+                            }
+                            if is_cls_sty && w.conn {
+                                schedule_anim_checks(scope, global, recv);
+                            }
+                        }
                     }
+                    return;
                 }
-                return;
             }
         }
         fast_el_rm_attr_ns_slow(recv, ns, bytes, opts);
@@ -506,7 +573,7 @@ fn remove_packed_child_in_scope(
     if parent_is_special {
         return false;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     if priv_get_arr(scope, global, b"diting#g:activeNodeIters").is_some_and(|a| a.length() > 0)
         || super::super::selection_text::has_live_ranges(scope, global)
     {
@@ -517,49 +584,24 @@ fn remove_packed_child_in_scope(
     else {
         return false;
     };
-    let bits = payload.bits();
     let c_is_elem = (brand & DOM_BRAND_ELEMENT) != 0;
-    if !c_is_elem {
-        if (bits & 0x004) != 0 {
+    if !needs_full_remove_finish(
+        scope,
+        global,
+        None,
+        ELEM_KIND_OTHER,
+        1,
+        nid,
+        brand,
+        c_is_elem,
+        &payload,
+    ) {
+        if (payload.bits() & 0x004) != 0 {
             let _ = call_global(scope, global, "__moArm", &[]);
         }
         return true;
     }
     let sr_arr = sr_slot_arr(scope, global);
-    let c_tag_id = dom_brand_tag_id(brand);
-    let has_frame = !payload.e.is_empty()
-        && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
-        && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
-            scope,
-            Some(nid),
-            Some(&payload.e),
-        );
-    let has_fs_or_dlg = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
-        crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
-            .is_some_and(|v| v.is_object())
-    }) || priv_get_arr(scope, global, b"diting#g:openCloseables")
-        .is_some_and(|a| a.length() > 0)
-        || priv_get_arr(scope, global, b"diting#g:modalDialogs").is_some_and(|a| a.length() > 0);
-    let non_main_doc = !matches!(
-        crate::dom_wrapper::cached_realm_doc_flags(scope),
-        Some((0, _))
-    );
-    let needs_full_finish = (bits & !0x004) != 0
-        || !payload.nd.is_empty()
-        || has_frame
-        || has_fs_or_dlg
-        || c_tag_id == HTML_TAG_STYLE
-        || c_tag_id == HTML_TAG_IFRAME
-        || (c_tag_id == HTML_TAG_INPUT && payload.e.len() <= 1)
-        || super::super::domcore_scan::ce_ever_fast(scope, global)
-        || has_active_anims_fast(scope, sr_arr)
-        || removed_subtree_has_special_elem(scope, nid, &payload.e, non_main_doc);
-    if !needs_full_finish {
-        if (bits & 0x004) != 0 {
-            let _ = call_global(scope, global, "__moArm", &[]);
-        }
-        return true;
-    }
     if let Ok(parent_obj) = Local::<v8::Object>::try_from(
         super::super::dom_wrap_sel::wrap_nid_fast(scope, global, pid),
     ) {
@@ -575,11 +617,120 @@ fn remove_packed_child_in_scope(
             recv,
             nid,
             brand,
-            true,
+            c_is_elem,
             &payload,
         );
     }
     true
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn needs_full_remove_finish(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr_opt: Option<Local<'_, v8::Array>>,
+    this_kind: u8,
+    this_tag_id: u8,
+    c_nid: i32,
+    c_brand: i32,
+    c_is_elem: bool,
+    payload: &crate::layout_host::DomScanPayload,
+) -> bool {
+    let bits = payload.bits();
+    if this_kind != ELEM_KIND_OTHER || this_tag_id == 0 || this_tag_id == 15 {
+        return true;
+    }
+    if !c_is_elem {
+        return (bits & !0x004) != 0 || !payload.nd.is_empty();
+    }
+    if (bits & !0x004) != 0 || !payload.nd.is_empty() {
+        return true;
+    }
+    let c_tag_id = dom_brand_tag_id(c_brand);
+    if c_tag_id == HTML_TAG_STYLE
+        || c_tag_id == HTML_TAG_IFRAME
+        || (c_tag_id == HTML_TAG_INPUT && payload.e.len() <= 1)
+    {
+        return true;
+    }
+    let has_frame = !payload.e.is_empty()
+        && crate::webidl::iframe::iframe_context::has_registered_frames_fast(scope)
+        && crate::webidl::iframe::iframe_registry::any_registered_frame_in_removed_subtree(
+            scope,
+            Some(c_nid),
+            Some(&payload.e),
+        );
+    if has_frame {
+        return true;
+    }
+    let has_fs_or_dlg = crate::dom_wrapper::cached_main_doc_fast(scope).is_none_or(|d| {
+        crate::webidl::core::v8_util::priv_get(scope, d, b"diting#d:fullscreenEl")
+            .is_some_and(|v| v.is_object())
+    }) || priv_get_arr(scope, global, b"diting#g:openCloseables")
+        .is_some_and(|a| a.length() > 0)
+        || priv_get_arr(scope, global, b"diting#g:modalDialogs").is_some_and(|a| a.length() > 0);
+    if has_fs_or_dlg || super::super::domcore_scan::ce_ever_fast(scope, global) {
+        return true;
+    }
+    let sr_arr = sr_arr_opt.or_else(|| sr_slot_arr(scope, global));
+    if has_active_anims_fast(scope, sr_arr) {
+        return true;
+    }
+    let non_main_doc = !matches!(
+        crate::dom_wrapper::cached_realm_doc_flags(scope),
+        Some((0, _))
+    );
+    removed_subtree_has_special_elem(scope, c_nid, &payload.e, non_main_doc)
+}
+
+/// Fast-path post-removal finisher shared by `cb_node_remove_child` (`Editor-TipTap`):
+/// skips `finish_remove_child_native` completely for plain `Text`/`Comment` nodes
+/// and plain leaf elements with zero observers/CE/anims/frames/dialogs/named-docs.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_remove_child_fast_or_slow(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    this_kind: u8,
+    this_tag_id: u8,
+    c: Local<'_, v8::Object>,
+    c_nid: i32,
+    c_brand: i32,
+    c_is_elem: bool,
+    payload: &crate::layout_host::DomScanPayload,
+) {
+    if !needs_full_remove_finish(
+        scope,
+        global,
+        sr_arr,
+        this_kind,
+        this_tag_id,
+        c_nid,
+        c_brand,
+        c_is_elem,
+        payload,
+    ) {
+        if (payload.bits() & 0x004) != 0 {
+            let _ = call_global(scope, global, "__moArm", &[]);
+        }
+        return;
+    }
+    super::super::domcore_scan::finish_remove_child_native(
+        scope,
+        global,
+        sr_arr,
+        this,
+        this_kind,
+        this_tag_id,
+        c,
+        c_nid,
+        c_brand,
+        c_is_elem,
+        payload,
+    );
 }
 
 pub(crate) fn remove_child_node_in_scope(
@@ -611,6 +762,7 @@ unsafe extern "C" fn fast_child_node_remove(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(2);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let opts = unsafe { &*options };
         if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
@@ -660,7 +812,7 @@ fn fast_cd_data_set_slow(
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
     v8::callback_scope!(unsafe scope, opts);
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let _ = super::super::domcore_chardata::cd_data_set_impl(scope, global, recv, val);
 }
 
@@ -669,6 +821,7 @@ unsafe extern "C" fn fast_cd_data_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(3);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let opts = unsafe { &*options };
         if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
@@ -699,7 +852,7 @@ fn fast_input_checked_set_slow(
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
     v8::callback_scope!(unsafe scope, opts);
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     set_input_checked_impl(scope, global, recv, checked);
 }
 
@@ -708,6 +861,7 @@ unsafe extern "C" fn fast_input_checked_set(
     checked: bool,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(4);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let opts = unsafe { &*options };
         if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
@@ -780,7 +934,7 @@ fn fast_input_value_set_slow(
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
     v8::callback_scope!(unsafe scope, opts);
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let _ = set_input_value_impl(scope, global, recv, val);
 }
 
@@ -832,6 +986,7 @@ unsafe extern "C" fn fast_input_value_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    bump_extra_hit(5);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let opts = unsafe { &*options };
         // fast-path: non-packed / proxy / non-text inputs fall back to `fast_input_value_set_slow` below.
@@ -872,7 +1027,7 @@ unsafe extern "C" fn fast_input_value_set(
                 let ue_k = istr(scope, b"diting#user_edited");
                 let pk_ue = v8::Private::for_api(scope, Some(ue_k));
                 if recv.has_private(scope, pk_ue) == Some(true) {
-                    let global = scope.get_current_context().global(scope);
+                    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
                     crate::webidl::html::html_input_sanitize::clear_user_edit(scope, global, recv);
                 }
                 let rl_k = istr(scope, b"diting#rawLiveVal");
@@ -925,21 +1080,82 @@ fn fast_node_type_get_slow(
         return nt;
     }
     // 2. Pure-constant subclass prototype lookup (e.g. `Object.create(Text.prototype)`):
-    //    walks ONLY non-Proxy prototypes into snapshot-baked `data[5]` (`Map<proto, i32>`).
-    if recv.is_proxy() || opts.data.is_undefined() {
+    //    walks ONLY non-Proxy prototypes into snapshot-baked `data[5]` (`Map<proto, i32>`)
+    //    or directly against `top_global`'s canonical DOM node prototypes (ZERO user JS!).
+    if recv.is_proxy() {
         return 0;
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(data) =
-        super::super::dom_patches_api::nodelevel::read_nl_slot(scope, global, opts.data)
-    else {
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let data_opt = (!opts.data.is_undefined() && !opts.data.is_function())
+        .then(|| super::super::dom_patches_api::nodelevel::read_nl_slot(scope, top_g, opts.data))
+        .flatten();
+    if let Some(data) = data_opt
+        && let Some(const_map) = data.get_index(scope, 5).and_then(as_map)
+    {
+        let np = data.get_index(scope, 3);
+        let mut cur = recv.get_prototype(scope);
+        for _ in 0..32 {
+            let Some(p) = cur else {
+                break;
+            };
+            if p.is_null() {
+                break;
+            }
+            if let Some(np_v) = np
+                && crate::webidl::iframe::iframe_proto::proto_matches(scope, p, np_v)
+            {
+                break;
+            }
+            if let Some(v) = const_map.get(scope, p)
+                && let Some(nt) = v.int32_value(scope)
+            {
+                return nt;
+            }
+            let Some(po) = as_obj(p) else {
+                break;
+            };
+            if po.is_proxy() {
+                break;
+            }
+            if let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p)
+                && let Some(v) = const_map.get(scope, hp.into())
+                && let Some(nt) = v.int32_value(scope)
+            {
+                return nt;
+            }
+            cur = po.get_prototype(scope);
+        }
         return 0;
-    };
-    let Some(const_map) = data.get_index(scope, 5).and_then(as_map) else {
-        return 0;
-    };
-    let np = data.get_index(scope, 3);
+    }
+    // Pure-native fallback when invoked from `child_ctx` (`opts.data` is `host_fn`):
+    // walk non-Proxy prototypes and match canonical `top_global` WebIDL prototypes.
     let mut cur = recv.get_prototype(scope);
+    let mut protos: [Option<(Local<v8::Value>, i32)>; 8] = [None; 8];
+    let mut plen = 0usize;
+    let pk = istr(scope, b"prototype");
+    for (cname, nt) in [
+        (b"Element" as &[u8], 1),
+        (b"Attr", 2),
+        (b"Text", 3),
+        (b"CDATASection", 4),
+        (b"ProcessingInstruction", 7),
+        (b"Comment", 8),
+        (b"Document", 9),
+        (b"DocumentType", 10),
+    ] {
+        let ck = istr(scope, cname);
+        if let Some(c) = own_data_prop_pure(scope, top_g, cname).and_then(as_obj)
+            && let Some(pr) = c.get(scope, pk.into()).filter(|v| v.is_object())
+        {
+            protos[plen] = Some((pr, nt));
+            plen += 1;
+            let _ = ck;
+        }
+    }
+    let frag_proto = own_data_prop_pure(scope, top_g, b"DocumentFragment")
+        .and_then(as_obj)
+        .and_then(|c| c.get(scope, pk.into()))
+        .filter(|v| v.is_object());
     for _ in 0..32 {
         let Some(p) = cur else {
             break;
@@ -947,28 +1163,22 @@ fn fast_node_type_get_slow(
         if p.is_null() {
             break;
         }
-        if let Some(np_v) = np
-            && crate::webidl::iframe::iframe_proto::proto_matches(scope, p, np_v)
-        {
-            break;
-        }
-        if let Some(v) = const_map.get(scope, p)
-            && let Some(nt) = v.int32_value(scope)
-        {
-            return nt;
-        }
         let Some(po) = as_obj(p) else {
             break;
         };
         if po.is_proxy() {
-            // Never invoke a user Proxy `getPrototypeOf` trap inside a non-Void Fast API.
             break;
         }
-        if let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p)
-            && let Some(v) = const_map.get(scope, hp.into())
-            && let Some(nt) = v.int32_value(scope)
-        {
-            return nt;
+        let canon = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p)
+            .map(Local::<v8::Value>::from)
+            .unwrap_or(p);
+        for &(pr, nt) in protos[..plen].iter().flatten() {
+            if canon.strict_equals(pr) {
+                return nt;
+            }
+        }
+        if frag_proto.is_some_and(|fp| canon.strict_equals(fp)) {
+            return 11;
         }
         cur = po.get_prototype(scope);
     }
@@ -979,6 +1189,7 @@ unsafe extern "C" fn fast_node_type_get(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) -> i32 {
+    bump_extra_hit(6);
     diting_runtime::op_reg::guard_v8_boundary(0, || {
         if let Some(b) = dom_node_brand_fast(recv) {
             let nt = dom_brand_to_node_type(b);
@@ -1095,6 +1306,7 @@ unsafe extern "C" fn fast_node_is_connected_get(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) -> bool {
+    bump_extra_hit(7);
     diting_runtime::op_reg::guard_v8_boundary(false, || {
         let opts = unsafe { &*options };
         // fast-path: non-packed / proxy / foreign-root nodes fall back to `fast_node_is_connected_get_slow` below.

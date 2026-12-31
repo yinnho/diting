@@ -509,7 +509,7 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
     let cur = scope.get_current_context();
     if target_ctx == cur {
         let g = cur.global(scope);
-        let pk = private(scope, "diting#ev-ctx-itget");
+        let pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#ev-ctx-itget");
         if let Some(gf) = g
             .get_private(scope, pk)
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -528,7 +528,7 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
     }
     let cscope = &mut v8::ContextScope::new(scope, target_ctx);
     let g = target_ctx.global(cscope);
-    let pk = private(cscope, "diting#ev-ctx-itget");
+    let pk = crate::webidl::core::v8_util::priv_key_bytes(cscope, b"diting#ev-ctx-itget");
     if let Some(gf) = g
         .get_private(cscope, pk)
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
@@ -561,9 +561,7 @@ fn install_is_trusted_with_ctx<'a>(
         let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef.into());
         desc.set_enumerable(true);
         desc.set_configurable(false);
-        let name =
-            v8::String::new_from_one_byte(scope, b"isTrusted", v8::NewStringType::Internalized)
-                .unwrap();
+        let [_, _, _, _, name] = cached_ev_init_keys(scope);
         let _ = this.define_property(scope, name.into(), &desc);
         return;
     }

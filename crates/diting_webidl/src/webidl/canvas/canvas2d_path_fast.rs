@@ -1020,6 +1020,38 @@ mod wave16b_tests {
     fn wave16b_iframe_text_content_fast_api_noop_clear_and_spec_parity() {
         let mut vm = boot_full_vm();
 
+        // Warmup inside iframe so concurrent TurboFan finishes tiering up before measurement.
+        let warm = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    globalThis.__w16b_tc_fr = fr;
+                    fr.contentWindow.eval(`
+                        globalThis.__tcSpan = document.createElement('span');
+                        document.body.appendChild(globalThis.__tcSpan);
+                        globalThis.__tcS3 = document.createElement('span');
+                        globalThis.__hotTc = function(el, n) {
+                            for (let i = 0; i < n; i++) {
+                                el.textContent = 'val-' + (i & 7);
+                            }
+                        };
+                        globalThis.__clearNull = function(el, n) {
+                            for (let i = 0; i < n; i++) el.textContent = null;
+                        };
+                        for (let w = 0; w < 4; w++) {
+                            globalThis.__hotTc(globalThis.__tcSpan, 4000);
+                            globalThis.__clearNull(globalThis.__tcS3, 2000);
+                        }
+                    `);
+                    return 'warm';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(warm, "warm");
+
         TT_TC_FAST_HITS.store(0, Ordering::Relaxed);
         TT_TC_FAST_FALLBACKS.store(0, Ordering::Relaxed);
         TT_TC_SLOW_HITS.store(0, Ordering::Relaxed);
@@ -1028,18 +1060,12 @@ mod wave16b_tests {
             .eval_string(
                 r#"
                 (() => {
-                    const fr = document.createElement('iframe');
-                    document.body.appendChild(fr);
+                    const fr = globalThis.__w16b_tc_fr;
                     const out = fr.contentWindow.eval(`
                         (() => {
-                            const span = document.createElement('span');
-                            document.body.appendChild(span);
-                            function hotTc(el, n) {
-                                for (let i = 0; i < n; i++) {
-                                    el.textContent = 'val-' + (i & 7);
-                                }
-                            }
-                            hotTc(span, 15000);
+                            const span = globalThis.__tcSpan;
+                            const s3 = globalThis.__tcS3;
+                            globalThis.__hotTc(span, 15000);
                             if (span.textContent !== 'val-7') throw new Error('hotTc mismatch');
 
                             // Identical unwrapped text no-op must preserve value
@@ -1056,11 +1082,7 @@ mod wave16b_tests {
                             }
 
                             // null/undefined coerces to empty string via Fast API
-                            const s3 = document.createElement('span');
-                            function clearNull(el, n) {
-                                for (let i = 0; i < n; i++) el.textContent = null;
-                            }
-                            clearNull(s3, 5000);
+                            globalThis.__clearNull(s3, 5000);
                             if (s3.textContent !== '' || s3.childNodes.length !== 0) {
                                 throw new Error('null textContent failed');
                             }

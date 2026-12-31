@@ -7,13 +7,13 @@ use crate::webidl::core::async_shims::call_hide_own;
 use crate::webidl::core::convert::{fail, illegal_invocation, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, idx_arr, idx_obj, priv_get, priv_has, priv_key as ro_priv_key,
+    as_arr, as_map, as_obj, idx_arr, idx_obj, istr, priv_get, priv_has, priv_key as ro_priv_key,
     priv_set, prop_bool, prop_fn, prop_obj, prop_set, webidl_cb,
 };
 use crate::webidl::core::value_families::{
     build_iface, is_instance_of_global, parse_optional_dict, seal_iface,
 };
-use crate::webidl::dom::intersection_api::observer_cache::{RoPassCache, is_node_in_other_doc};
+use crate::webidl::dom::intersection_api::observer_cache::RoPassCache;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{
@@ -39,7 +39,7 @@ fn ro_ctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let k = v8_str(scope, "diting#g:ro_ctx");
+    let k = istr(scope, b"diting#g:ro_ctx");
     let sym = v8::Private::for_api(scope, Some(k));
     global.get_private(scope, sym).and_then(as_arr)
 }
@@ -56,18 +56,6 @@ fn ro_set_last_stamp(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>
     let pk = ro_priv_key(scope, "diting.ro.lastStamp");
     let sv = v8_str(scope, stamp);
     let _ = ro.set_private(scope, pk, sv.into());
-}
-
-fn ro_has_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>) -> bool {
-    let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
-    ro.get_private(scope, pk)
-        .is_some_and(|v| v.boolean_value(scope))
-}
-
-fn ro_set_iframe_target(scope: &mut v8::PinScope<'_, '_>, ro: Local<'_, v8::Object>, val: bool) {
-    let pk = ro_priv_key(scope, "diting.ro.hasIframeTarget");
-    let bv = v8::Boolean::new(scope, val);
-    let _ = ro.set_private(scope, pk, bv.into());
 }
 
 fn ro_clear_clean_stamp(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -326,23 +314,16 @@ pub(crate) fn deliver_resize_observations_on_frame(
         return;
     }
     let stamp_start =
-        crate::webidl::dom::intersection_api::observer_cache::current_io_stamp(scope, global);
-    let mut any_iframe_obs = false;
-    if !stamp_start.is_empty() {
-        for i in 0..live.length() {
-            if let Some(ro) = idx_obj(scope, live, i)
-                && ro_has_iframe_target(scope, ro)
-            {
-                any_iframe_obs = true;
-                break;
-            }
-        }
-        if !any_iframe_obs
-            && crate::webidl::core::v8_util::idx_str(scope, ctx, 7).as_deref()
-                == Some(stamp_start.as_str())
-        {
-            return;
-        }
+        crate::webidl::dom::intersection_api::observer_cache::current_ro_stamp(scope, global);
+    // `current_ro_stamp` tracks main-doc layout/scroll/viewport, iframe
+    // `within_epoch`/`within_stylesheet_epoch`, `DomCore` mutations,
+    // `innerWidth`/`innerHeight`, and `devicePixelRatio` (returning empty when
+    // animations are active), and `observe()` clears `ctx[7]` + `lastStamp`.
+    if !stamp_start.is_empty()
+        && crate::webidl::core::v8_util::idx_str(scope, ctx, 7).as_deref()
+            == Some(stamp_start.as_str())
+    {
+        return;
     }
     ctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
 
@@ -355,8 +336,9 @@ pub(crate) fn deliver_resize_observations_on_frame(
             break;
         }
         has_skipped = false;
-        let mut obs_snap = Vec::with_capacity(live.length() as usize);
-        for i in 0..live.length() {
+        let live_len = live.length();
+        let mut obs_snap = Vec::with_capacity(live_len as usize);
+        for i in 0..live_len {
             if let Some(ro) = idx_obj(scope, live, i) {
                 obs_snap.push(ro);
             }
@@ -367,11 +349,7 @@ pub(crate) fn deliver_resize_observations_on_frame(
             if !prop_bool(scope, ro, "_connected") {
                 continue;
             }
-            if iter == 0
-                && !stamp_start.is_empty()
-                && !ro_has_iframe_target(scope, ro)
-                && ro_get_last_stamp(scope, ro) == stamp_start
-            {
+            if iter == 0 && !stamp_start.is_empty() && ro_get_last_stamp(scope, ro) == stamp_start {
                 continue;
             }
             let Some(targets) = prop_set(scope, ro, "_targets") else {
@@ -497,24 +475,15 @@ pub(crate) fn deliver_resize_observations_on_frame(
         crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
     } else if !scope.is_execution_terminating() {
         let stamp_end =
-            crate::webidl::dom::intersection_api::observer_cache::current_io_stamp(scope, global);
+            crate::webidl::dom::intersection_api::observer_cache::current_ro_stamp(scope, global);
         if !stamp_end.is_empty() {
-            let mut end_has_iframe = false;
             for i in 0..live.length() {
                 if let Some(ro) = idx_obj(scope, live, i) {
-                    if ro_has_iframe_target(scope, ro) {
-                        end_has_iframe = true;
-                    } else {
-                        ro_set_last_stamp(scope, ro, &stamp_end);
-                    }
+                    ro_set_last_stamp(scope, ro, &stamp_end);
                 }
             }
-            if !end_has_iframe {
-                let sv = v8_str(scope, &stamp_end);
-                ctx.set_index(scope, 7, sv.into());
-            } else {
-                ctx.set_index(scope, 7, v8::String::empty(scope).into());
-            }
+            let sv = v8_str(scope, &stamp_end);
+            ctx.set_index(scope, 7, sv.into());
         } else {
             ctx.set_index(scope, 7, v8::String::empty(scope).into());
         }
@@ -703,9 +672,6 @@ webidl_cb!(pub(crate) fn cb_ro_observe(scope, args) {
     }
     ro_set_last_stamp(scope, this, "");
     ro_clear_clean_stamp(scope, global);
-    if is_node_in_other_doc(scope, global, el) {
-        ro_set_iframe_target(scope, this, true);
-    }
     ensure_ro_live(scope, global, this);
     ensure_ro_mo_wired(scope, global, Some(el));
     crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
@@ -749,7 +715,6 @@ webidl_cb!(pub(crate) fn cb_ro_unobserve(scope, args) {
         }
     }
     if empty_now {
-        ro_set_iframe_target(scope, this, false);
         remove_ro_live(scope, global, this);
     }
 });
@@ -774,7 +739,6 @@ webidl_cb!(pub(crate) fn cb_ro_disconnect(scope, global, args) {
         this.set(scope, k.into(), m.into());
     }
     ro_set_last_stamp(scope, this, "");
-    ro_set_iframe_target(scope, this, false);
     remove_ro_live(scope, global, this);
 });
 
@@ -862,4 +826,303 @@ pub fn install_resize_observer(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
     let gk = v8_str(scope, "ResizeObserver");
     global.set(scope, gk.into(), ctor.into());
+}
+
+#[cfg(test)]
+mod wave17c_ro_tests {
+    use super::*;
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingRoHost {
+        local_geom_calls: Cell<usize>,
+        stamp_rev: Cell<u64>,
+        width: Cell<f64>,
+        height: Cell<f64>,
+    }
+
+    impl CountingRoHost {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                local_geom_calls: Cell::new(0),
+                stamp_rev: Cell::new(1),
+                width: Cell::new(640.0),
+                height: Cell::new(400.0),
+            })
+        }
+    }
+
+    impl LayoutStyleHost for CountingRoHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            true
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://speedometer.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, prop: &str) -> String {
+            match prop {
+                "display" => "block".to_string(),
+                _ => String::new(),
+            }
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Entries(Vec::new())
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn has_display_none_chain_in(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<bool> {
+            Some(false)
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            Some([0.0, 0.0, self.width.get(), self.height.get()])
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            self.local_geom_calls.set(self.local_geom_calls.get() + 1);
+            let (w, h) = (self.width.get(), self.height.get());
+            Some([0.0, 0.0, w, h, 0.0, 0.0, 0.0, 0.0, w, h])
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            format!("ro-{}", self.stamp_rev.get())
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn wave17c_ro_iframe_clean_frame_skip_and_invalidation() {
+        let host = CountingRoHost::new();
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                Rc::clone(&host) as Rc<dyn LayoutStyleHost>,
+            );
+
+        // Chart.js-style ResizeObserver watching a canvas container inside an iframe.
+        vm.eval_string(
+            r#"(() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fd = f.contentDocument;
+                const box = fd.createElement('div');
+                const canvas = fd.createElement('canvas');
+                box.appendChild(canvas);
+                fd.body.appendChild(box);
+                const log = [];
+                const ro = new ResizeObserver((entries) => {
+                    for (const e of entries) {
+                        log.push(
+                            e.contentRect.width + 'x' + e.contentRect.height
+                            + ':' + e.devicePixelContentBoxSize[0].inlineSize
+                        );
+                    }
+                });
+                ro.observe(box, { box: 'device-pixel-content-box' });
+                globalThis.__roFrame = f;
+                globalThis.__roBox = box;
+                globalThis.__roCanvas = canvas;
+                globalThis.__ro = ro;
+                globalThis.__roLog = log;
+            })()"#,
+        )
+        .unwrap();
+
+        // Frame 1: initial observation must fire.
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        assert_eq!(
+            vm.eval_string("globalThis.__roLog.join(',')").unwrap(),
+            "640x400:640"
+        );
+
+        // Frames 2..101: 100 clean frames (Chart.js scatter redraws with no layout change).
+        // Must hit O(1) clean-frame skip with ZERO `local_geom` queries!
+        let before_clean = host.local_geom_calls.get();
+        for _ in 0..100 {
+            vm.with_scope(|s| {
+                let g = s.get_current_context().global(s);
+                deliver_resize_observations_on_frame(s, g);
+            });
+        }
+        assert_eq!(
+            host.local_geom_calls.get(),
+            before_clean,
+            "100 clean iframe ResizeObserver frames must issue 0 local_geom queries"
+        );
+
+        // Layout resize inside iframe invalidates stamp -> delivers updated size.
+        host.width.set(800.0);
+        host.height.set(500.0);
+        host.stamp_rev.set(2);
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        assert_eq!(
+            vm.eval_string("globalThis.__roLog.join(',')").unwrap(),
+            "640x400:640,800x500:800"
+        );
+
+        // Changing window.devicePixelRatio invalidates current_ro_stamp -> delivers updated DP size!
+        vm.eval_string(
+            "Object.defineProperty(window, 'devicePixelRatio', { value: 2, configurable: true })",
+        )
+        .unwrap();
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        assert_eq!(
+            vm.eval_string("globalThis.__roLog.join(',')").unwrap(),
+            "640x400:640,800x500:800,800x500:1600"
+        );
+
+        // Observing a second target without layout mutation must still deliver its initial entry.
+        vm.eval_string("globalThis.__ro.observe(globalThis.__roCanvas)")
+            .unwrap();
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        assert_eq!(
+            vm.eval_string("String(globalThis.__roLog.length)").unwrap(),
+            "4"
+        );
+
+        // unobserve + disconnect must stop deliveries cleanly.
+        vm.eval_string("globalThis.__ro.disconnect()").unwrap();
+        host.width.set(900.0);
+        host.stamp_rev.set(3);
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        assert_eq!(
+            vm.eval_string("String(globalThis.__roLog.length)").unwrap(),
+            "4"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wave17c_ro_chartjs_clean_frames() {
+        let host = CountingRoHost::new();
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                Rc::clone(&host) as Rc<dyn LayoutStyleHost>,
+            );
+        vm.eval_string(
+            r#"(() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                const fd = f.contentDocument;
+                const box = fd.createElement('div');
+                fd.body.appendChild(box);
+                const ro = new ResizeObserver(() => {});
+                ro.observe(box);
+            })()"#,
+        )
+        .unwrap();
+        vm.with_scope(|s| {
+            let g = s.get_current_context().global(s);
+            deliver_resize_observations_on_frame(s, g);
+        });
+        let g0 = host.local_geom_calls.get();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10_000 {
+            vm.with_scope(|s| {
+                let g = s.get_current_context().global(s);
+                deliver_resize_observations_on_frame(s, g);
+            });
+        }
+        let ns_per_frame = t0.elapsed().as_nanos() as f64 / 10_000.0;
+        let geom_calls = host.local_geom_calls.get() - g0;
+        eprintln!(
+            "BENCH RO (iframe Chart.js clean frames): {ns_per_frame:.1} ns/frame (local_geom_calls={geom_calls}/10000)"
+        );
+    }
 }

@@ -541,7 +541,25 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
                 define_accessor(scope, h, np, k, gf, sf, true, true);
             }
             _ => {
-                define_method_on(scope, np, name, 0, cb_nodelevel_method, Some(slot));
+                if name == "hasChildNodes" && base_tag == Some(14) {
+                    if let Some(mf) = crate::webidl::finalize::finalize_window::make_native_fn_fast(
+                        scope,
+                        cb_nodelevel_method,
+                        crate::webidl::dom::domcore_elem_fast_api::FAST_NODE_HAS_CHILD_NODES
+                            .as_slice(),
+                        name,
+                        0,
+                        Some(slot),
+                    ) {
+                        let mut desc =
+                            v8::PropertyDescriptor::new_from_value_writable(mf.into(), true);
+                        desc.set_enumerable(true);
+                        desc.set_configurable(true);
+                        let _ = np.define_property(scope, k, &desc);
+                    }
+                } else {
+                    define_method_on(scope, np, name, 0, cb_nodelevel_method, Some(slot));
+                }
             }
         }
     }

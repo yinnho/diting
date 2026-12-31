@@ -135,6 +135,7 @@ fn free_taken_node_cold_id(
         && inner.id_index.get(a.value.as_str()) == Some(&id)
     {
         inner.id_index.remove(a.value.as_str());
+        inner.fast_aux.bump_id_index_gen();
         if inner.id_index.is_empty() {
             st.id_filter = IdIndexFilter::Empty;
         } else if inner.id_index.len() == 1 {

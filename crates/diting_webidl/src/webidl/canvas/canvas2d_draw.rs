@@ -210,7 +210,15 @@ pub(super) fn clone_line_dash_arr<'s>(
 }
 
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
-    if let Some(st) = c2d_state(scope, global, args.this()) {
+    let this = args.this();
+    if let Some(id) = c2d_id_of(scope, this) {
+        let _ = with_c2d_native_mut(id, |ns| {
+            ns.buf_exposed = true;
+            ns.dirty_y0 = 0;
+            ns.dirty_y1 = ns.h;
+        });
+    }
+    if let Some(st) = c2d_state(scope, global, this) {
         ensure_cpu_synced(scope, st);
         rv_opt(&mut rv, get_prop(scope, st, "buf"));
     }
@@ -1332,4 +1340,120 @@ pub(crate) fn install_c2d_draw_methods(
             let _ = p.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
     }
+}
+
+/// Native snapshot of the 5 hot style properties mirrored in
+/// [`super::canvas2d_raster::NativeC2dState`], letting `c2d_save_impl` /
+/// `c2d_restore_impl` skip 5 V8 getter/setter FFI calls and CSS color
+/// re-parsing per `save()`/`restore()` pair.
+pub(crate) struct NativeStyleSnap {
+    pub(super) depth: usize,
+    pub(super) fill_str: super::canvas2d_circle::blend::ColorStr,
+    pub(super) fill_rgba: Option<[u8; 4]>,
+    pub(super) last_fill_rgba: [u8; 4],
+    pub(super) fill_is_obj: bool,
+    pub(super) stroke_str: super::canvas2d_circle::blend::ColorStr,
+    pub(super) stroke_rgba: Option<[u8; 4]>,
+    pub(super) last_stroke_rgba: [u8; 4],
+    pub(super) stroke_is_obj: bool,
+    pub(super) global_alpha: f64,
+    pub(super) line_width: f64,
+    pub(super) global_composite_op: &'static str,
+    pub(super) global_composite_default: bool,
+    pub(super) text_align: &'static str,
+    pub(super) text_baseline: &'static str,
+    pub(super) line_cap: &'static str,
+    pub(super) line_join: &'static str,
+}
+
+#[inline]
+pub(super) fn push_native_style_snap(
+    ns: &mut super::canvas2d_raster::NativeC2dState,
+    depth: usize,
+) {
+    use super::canvas2d_circle::blend::ColorStr;
+    let entry = NativeStyleSnap {
+        depth,
+        fill_str: if ns.fill_is_obj {
+            ColorStr::from_str("")
+        } else {
+            ns.last_fill_str.clone()
+        },
+        fill_rgba: ns.fill_rgba,
+        last_fill_rgba: ns.last_fill_rgba,
+        fill_is_obj: ns.fill_is_obj,
+        stroke_str: if ns.stroke_is_obj {
+            ColorStr::from_str("")
+        } else {
+            ns.last_stroke_str.clone()
+        },
+        stroke_rgba: ns.stroke_rgba,
+        last_stroke_rgba: ns.last_stroke_rgba,
+        stroke_is_obj: ns.stroke_is_obj,
+        global_alpha: ns.global_alpha,
+        line_width: ns.line_width,
+        global_composite_op: ns.global_composite_op,
+        global_composite_default: ns.global_composite_default,
+        text_align: ns.text_align,
+        text_baseline: ns.text_baseline,
+        line_cap: ns.line_cap,
+        line_join: ns.line_join,
+    };
+    let v = &mut ns.style_stack;
+    if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
+        v.retain(|e| e.depth < depth);
+    }
+    v.push(entry);
+}
+
+/// Restore the native style snapshot for `expected_depth`.
+/// Returns `Some((fill_was_obj, stroke_was_obj, fill_changed, stroke_changed))`.
+#[inline]
+pub(super) fn pop_restore_native_style_snap(
+    ns: &mut super::canvas2d_raster::NativeC2dState,
+    expected_depth: usize,
+) -> Option<(bool, bool, bool, bool)> {
+    let ss = if ns
+        .style_stack
+        .last()
+        .is_some_and(|e| e.depth == expected_depth)
+    {
+        ns.style_stack.pop()?
+    } else {
+        return None;
+    };
+    ns.global_alpha = ss.global_alpha;
+    ns.line_width = ss.line_width;
+    ns.global_composite_op = ss.global_composite_op;
+    ns.global_composite_default = ss.global_composite_default;
+    ns.text_align = ss.text_align;
+    ns.text_baseline = ss.text_baseline;
+    ns.line_cap = ss.line_cap;
+    ns.line_join = ss.line_join;
+    let fill_changed = if !ss.fill_is_obj {
+        let changed = ns.fill_is_obj || ns.last_fill_str.as_str() != ss.fill_str.as_str();
+        ns.fill_is_obj = false;
+        ns.fill_rgba = ss.fill_rgba;
+        ns.last_fill_rgba = ss.last_fill_rgba;
+        ns.last_fill_str = ss.fill_str;
+        changed
+    } else {
+        true
+    };
+    let stroke_changed = if !ss.stroke_is_obj {
+        let changed = ns.stroke_is_obj || ns.last_stroke_str.as_str() != ss.stroke_str.as_str();
+        ns.stroke_is_obj = false;
+        ns.stroke_rgba = ss.stroke_rgba;
+        ns.last_stroke_rgba = ss.last_stroke_rgba;
+        ns.last_stroke_str = ss.stroke_str;
+        changed
+    } else {
+        true
+    };
+    Some((
+        ss.fill_is_obj,
+        ss.stroke_is_obj,
+        fill_changed,
+        stroke_changed,
+    ))
 }

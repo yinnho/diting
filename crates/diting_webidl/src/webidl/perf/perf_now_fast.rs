@@ -291,13 +291,14 @@ pub(super) fn sync_perf_clock_coi(
 
 #[inline(never)]
 fn init_and_tick_perf_clock(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> f64 {
-    let global = scope.get_current_context().global(scope);
+    let cur_g = scope.get_current_context().global(scope);
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let brand_tag = priv_get(scope, this, PRIV_PERF_BRAND)
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     let is_main =
-        brand_tag == 2 || prop_obj(scope, global, "performance").is_some_and(|p| p == this);
-    let slot_obj = perf_slot(scope, global, this);
+        brand_tag == 2 || prop_obj(scope, top_g, "performance").is_some_and(|p| p == this);
+    let slot_obj = perf_slot(scope, top_g, this);
     let tk = istr(scope, b"_timeOrigin");
     let to = if is_main {
         crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_time_origin.get())
@@ -353,7 +354,14 @@ fn init_and_tick_perf_clock(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     }
 
     if is_packed_perf(this) {
-        let ab = v8::ArrayBuffer::new(scope, PERF_CLOCK_BUF_BYTES);
+        let ab = if !cur_g.strict_equals(top_g.into())
+            && let Some(top_ctx) = top_g.get_creation_context(scope)
+        {
+            let tscope = &mut v8::ContextScope::new(scope, top_ctx);
+            v8::ArrayBuffer::new(tscope, PERF_CLOCK_BUF_BYTES)
+        } else {
+            v8::ArrayBuffer::new(scope, PERF_CLOCK_BUF_BYTES)
+        };
         if let Some(p) = ab.data() {
             let buf = PerfClockBuf {
                 time_origin: to,
@@ -423,7 +431,7 @@ pub(crate) fn perf_now_for_obj(
 }
 
 // Dedicated slow/megamorphic callback for `Performance.prototype.now`.
-webidl_cb!(pub(super) fn cb_perf_now(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_perf_now(scope, args, mut rv) {
     if let Some(ms) = perf_now_for_obj(scope, args.this().into()) {
         rv.set_double(ms);
     }
@@ -456,7 +464,7 @@ static INFO_PERF_NOW: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunct
     v8::fast_api::Int64Representation::Number,
 ));
 
-pub(super) static FAST_PERF_NOW: SyncCFunction =
+pub(crate) static FAST_PERF_NOW: SyncCFunction =
     SyncCFunction::new(fast_perf_now as *const std::ffi::c_void, &INFO_PERF_NOW);
 
 /// Register `FAST_PERF_NOW`'s 3 external-reference pointers for V8 snapshots.

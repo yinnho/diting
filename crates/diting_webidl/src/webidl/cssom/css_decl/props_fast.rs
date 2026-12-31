@@ -392,7 +392,7 @@ unsafe extern "C" fn fast_set_css_float(
     });
 }
 
-pub(super) static FAST_CSS_FLOAT_SET: SyncCFunction = SyncCFunction::new(
+pub(crate) static FAST_CSS_FLOAT_SET: SyncCFunction = SyncCFunction::new(
     fast_set_css_float as *const std::ffi::c_void,
     &INFO_HOT_PROP_SET,
 );
@@ -602,13 +602,15 @@ fn exec_fast_hot_prop_set(
                             );
                         }
                         if let Some(ref w) = attr_write {
-                            let global = scope.get_current_context().global(scope);
+                            let global =
+                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
                             crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
                                 scope, global, owner, w, true,
                             );
                         }
                         if need_anim_check {
-                            let global = scope.get_current_context().global(scope);
+                            let global =
+                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
                             if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
                                 scope, global,
                             ) {
@@ -629,7 +631,8 @@ fn exec_fast_hot_prop_set(
                         if need_iframe_resize
                             && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
                         {
-                            let global = scope.get_current_context().global(scope);
+                            let global =
+                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
                             crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
                                 scope, global, owner,
                             );
@@ -665,7 +668,7 @@ fn hot_prop_set_in_scope(
         illegal_invocation(scope);
         return;
     };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let (raw, meta_opt) = if let Some(m) = read_decl_meta_fast(this_obj) {
         (this_obj, Some(m))
     } else {
@@ -697,7 +700,7 @@ fn hot_prop_get_in_scope(
     let (raw, meta_opt) = if let Some(m) = read_decl_meta_fast(recv) {
         (recv, Some(m))
     } else {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         let Some(r) = require_css_decl(scope, global, recv) else {
             return;
         };
@@ -777,7 +780,7 @@ webidl_cb!(pub(super) fn cb_css_decl_cssfloat_get(scope, args, mut rv) {
     hot_prop_get_in_scope(scope, args.this(), "float", true, &mut rv);
 });
 
-webidl_cb!(pub(super) fn cb_css_decl_cssfloat_set(scope, args) {
+webidl_cb!(pub(crate) fn cb_css_decl_cssfloat_set(scope, args) {
     hot_prop_set_in_scope(scope, args.this().into(), "float", args.get(0));
 });
 

@@ -1258,10 +1258,12 @@ impl DomTree {
                 if let Some(&existing) = inner.id_index.get(&id_attr.value) {
                     if existing != id {
                         inner.id_index.remove(&id_attr.value);
+                        inner.fast_aux.bump_id_index_gen();
                         inner.dup_ids.insert(id_attr.value.clone());
                     }
                 } else if !inner.dup_ids.contains(&id_attr.value) {
                     inner.id_index.insert(id_attr.value.clone(), id);
+                    inner.fast_aux.bump_id_index_gen();
                 }
             }
         }

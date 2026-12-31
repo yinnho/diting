@@ -11,8 +11,13 @@ use rustc_hash::FxHashMap;
 
 use super::FontBook;
 
+#[path = "wrap_fast.rs"]
+mod wrap_fast;
+
+pub(crate) use wrap_fast::{ShapedRun, clear_wrap_metrics_cache, measure_text_leaf_shaped};
+
 type RunTokensBucketKey = (u64, u32, u32, u16);
-type RunTokensCache = FxHashMap<RunTokensBucketKey, FxHashMap<Box<str>, Arc<[Token]>>>;
+type RunTokensCache = FxHashMap<RunTokensBucketKey, FxHashMap<Box<str>, Arc<ShapedRun>>>;
 
 const RUN_TOKENS_BUCKETS_MAX: usize = 128;
 const RUN_TOKENS_BUCKET_MAX: usize = 2048;
@@ -27,6 +32,7 @@ thread_local! {
 }
 
 pub(crate) fn clear_run_tokens_cache() {
+    clear_wrap_metrics_cache();
     RUN_TOKENS_CACHE.with(|c| {
         let mut m = c.borrow_mut();
         m.clear();
@@ -48,7 +54,7 @@ pub(crate) fn trim_run_tokens_cache() {
                 || m.values().map(FxHashMap::len).sum::<usize>() > TRIM_ENTRIES
                 || m.values()
                     .flat_map(FxHashMap::values)
-                    .map(|v| v.len())
+                    .map(|v| v.tokens.len())
                     .sum::<usize>()
                     > TRIM_TOKENS
         };
@@ -148,9 +154,9 @@ fn build_run_tokens(
     }
 }
 
-/// Cross-solve thread-local cached shaped tokens for a `TextLeaf::Run`.
+/// Cross-solve thread-local cached pre-indexed [`ShapedRun`] for a `TextLeaf::Run`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cached_run_tokens(
+pub(crate) fn cached_shaped_run(
     text: &str,
     font_size: f32,
     bold: bool,
@@ -160,9 +166,9 @@ pub(crate) fn cached_run_tokens(
     ws: diting_css::WhiteSpace,
     small_caps: bool,
     han: Option<super::HanSlot>,
-) -> Arc<[Token]> {
+) -> Arc<ShapedRun> {
     if text.len() > RUN_TOKENS_TEXT_LEN_MAX || crate::web_fonts::has_bound_web_fonts() {
-        return build_run_tokens(
+        let toks = build_run_tokens(
             text,
             font_size,
             bold,
@@ -173,6 +179,7 @@ pub(crate) fn cached_run_tokens(
             small_caps,
             han,
         );
+        return Arc::new(ShapedRun::from_tokens(toks, ws));
     }
     let key: RunTokensBucketKey = (
         fonts.fingerprint(),
@@ -188,7 +195,7 @@ pub(crate) fn cached_run_tokens(
     }) {
         return hit;
     }
-    let built = build_run_tokens(
+    let toks = build_run_tokens(
         text,
         font_size,
         bold,
@@ -199,6 +206,7 @@ pub(crate) fn cached_run_tokens(
         small_caps,
         han,
     );
+    let built = Arc::new(ShapedRun::from_tokens(toks, ws));
     RUN_TOKENS_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         if cache.len() >= RUN_TOKENS_BUCKETS_MAX && !cache.contains_key(&key) {
@@ -211,6 +219,35 @@ pub(crate) fn cached_run_tokens(
         bucket.insert(text.into(), Arc::clone(&built));
     });
     built
+}
+
+/// Cross-solve thread-local cached shaped tokens for a `TextLeaf::Run`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cached_run_tokens(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    fonts: &FontBook,
+    mono: bool,
+    word_spacing: f32,
+    ws: diting_css::WhiteSpace,
+    small_caps: bool,
+    han: Option<super::HanSlot>,
+) -> Arc<[Token]> {
+    cached_shaped_run(
+        text,
+        font_size,
+        bold,
+        fonts,
+        mono,
+        word_spacing,
+        ws,
+        small_caps,
+        han,
+    )
+    .tokens_arc()
+    .clone()
 }
 
 /// One wrap token — a word, a single space, or a per-glyph CJK char — with

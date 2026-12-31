@@ -1504,20 +1504,22 @@ impl MatchCacheBox {
     /// True if writing a plain (non-`class`, non-`id`, non-prefixed)
     /// ASCII-lowercase attribute `attr_lower` could flip ANY selector in this
     /// cache's compiled [`RuleIndex`].
-    #[inline]
+    #[inline(always)]
     pub(crate) fn tracks_plain_attr(&self, attr_lower: &str, is_pseudo_attr: bool) -> bool {
         let deps = &self.index.deps;
         if is_pseudo_attr && !deps.wild_rules.is_empty() {
             return true;
         }
-        if !deps.zone_unsafe_rules.is_empty()
-            && !deps.wild_rules.is_empty()
-            && deps
-                .zone_unsafe_rules
-                .iter()
-                .any(|&r| self.index.rules[r as usize].dep_flags.wild())
-        {
+        if deps.has_zone_unsafe_wild {
             return true;
+        }
+        let len_bit = 1u64 << attr_lower.len().min(63);
+        if (deps.all_attr_len_mask & len_bit) == 0 {
+            return false;
+        }
+        if (deps.all_attr_bloom & super::rule_deps::RuleDepTables::attr_bloom_bit(attr_lower)) == 0
+        {
+            return false;
         }
         (!deps.dep_attr.is_empty() && deps.dep_attr.contains_key(attr_lower))
             || (!deps.dep_attr_desc.is_empty() && deps.dep_attr_desc.contains_key(attr_lower))

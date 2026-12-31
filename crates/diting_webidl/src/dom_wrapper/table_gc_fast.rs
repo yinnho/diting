@@ -7,7 +7,7 @@
 //! of parent-re-fetching `step_preorder`, and reject non-shadow elements in
 //! O(1) via `ShadowHostCheck` (slot range + 256-bit Bloom).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use v8::Local;
@@ -46,75 +46,6 @@ impl Hasher for FxIntHasher {
 
 pub(in super::super) type FxIntSet = HashSet<i32, BuildHasherDefault<FxIntHasher>>;
 pub(in super::super) type FxIntMap<V> = HashMap<i32, V, BuildHasherDefault<FxIntHasher>>;
-
-/// Zero-false-negative 256-bit Bloom filter over active `UnarmedRootWatch`
-/// roots (`unarmed_watches` + `watch_queue`). Lets `wrapper_insert_weak` avoid
-/// bumping `detached_child_wrap_gen` when wrapping children of brand-new
-/// unwatched detached trees (e.g. `DOMParser.parseFromString` documents in
-/// `TodoMVC-JavaScript-ES5`), keeping O(wrapped) watch drains 100% warm.
-pub(in super::super) struct WatchRootBloom {
-    unarmed: [Cell<u64>; 4],
-    queued: [Cell<u64>; 4],
-}
-
-impl WatchRootBloom {
-    pub(in super::super) fn new() -> Self {
-        Self {
-            unarmed: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)],
-            queued: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)],
-        }
-    }
-
-    #[inline(always)]
-    fn bits(root: i32) -> [u64; 4] {
-        let h = (root as u32).wrapping_mul(0x9e37_79b1);
-        let h2 = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
-        [
-            1u64 << (h & 63),
-            1u64 << ((h >> 10) & 63),
-            1u64 << (h2 & 63),
-            1u64 << ((h2 >> 10) & 63),
-        ]
-    }
-
-    #[inline(always)]
-    pub(in super::super) fn note_unarmed(&self, root: i32) {
-        for (c, b) in self.unarmed.iter().zip(Self::bits(root)) {
-            c.set(c.get() | b);
-        }
-    }
-
-    #[inline(always)]
-    pub(in super::super) fn flush_to_queued(&self) {
-        for (u, q) in self.unarmed.iter().zip(&self.queued) {
-            let v = u.replace(0);
-            if v != 0 {
-                q.set(q.get() | v);
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(in super::super) fn clear_queued(&self) {
-        for q in &self.queued {
-            q.set(0);
-        }
-    }
-
-    #[inline(always)]
-    pub(in super::super) fn clear_all(&self) {
-        for (u, q) in self.unarmed.iter().zip(&self.queued) {
-            u.set(0);
-            q.set(0);
-        }
-    }
-
-    #[inline(always)]
-    pub(in super::super) fn may_contain(&self, root: i32) -> bool {
-        let b = Self::bits(root);
-        (0..4).all(|i| ((self.unarmed[i].get() | self.queued[i].get()) & b[i]) != 0)
-    }
-}
 
 thread_local! {
     static CHECKED_ROOTS_POOL: RefCell<FxIntSet> = RefCell::new(FxIntSet::default());
@@ -917,13 +848,16 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         root: r,
                         start: watch_start as u32,
                         len: 1,
+                        scav_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                 } else if let Some(u) = u_vec.as_deref_mut() {
                     u.push(r);
+                    pg.note_unarmed_pushed(1);
                 }
             }
             continue;
@@ -1020,14 +954,17 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         root: r,
                         start: watch_start as u32,
                         len: wn_len as u32,
+                        scav_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                     kept_watch = true;
                 } else if let Some(u) = u_vec.as_deref_mut() {
                     u.push(r);
+                    pg.note_unarmed_pushed(1);
                 }
             }
         } else if root_plain_detached {
@@ -1400,13 +1337,16 @@ pub(super) fn wrapper_demote_subtrees_general(
                         root: r,
                         start: watch_start as u32,
                         len: 1,
+                        scav_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                 } else if let Some(u) = u_guard.as_mut() {
                     u.push(r);
+                    pg.note_unarmed_pushed(1);
                 }
             }
             continue;
@@ -1463,14 +1403,17 @@ pub(super) fn wrapper_demote_subtrees_general(
                         root: r,
                         start: watch_start as u32,
                         len: wn_len as u32,
+                        scav_age: 0,
                         wrap_epoch,
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                     kept_watch = true;
                 } else if let Some(u) = u_guard.as_mut() {
                     u.push(r);
+                    pg.note_unarmed_pushed(1);
                 }
             }
         } else if root_plain_detached {

@@ -546,7 +546,8 @@ webidl_cb!(fn cb_ctrl_form(scope, global, args, mut rv) {
 // 6=get valueAsNumber, 7=set valueAsNumber, 8=get valueAsDate, 9=set valueAsDate,
 // 10=get checked, 11=set checked, 12=get indeterminate, 13=set indeterminate,
 // 14=get size, 15=set size, 16=get textarea.value, 17=set textarea.value
-webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 

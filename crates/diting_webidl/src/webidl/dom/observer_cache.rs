@@ -1,9 +1,41 @@
 //! Shared observer pass caches, epoch stamps, and internal signal-only MO
 //! helpers (P0-2: Observer De-amplification for MO / IO / RO / MQL).
 
-use crate::webidl::core::v8_util::{priv_call, priv_key, set_prop_str};
+use crate::webidl::core::v8_util::{istr, priv_call, priv_key, set_prop_str};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use v8::Local;
+
+/// Fast non-cryptographic integer/tuple hasher for per-frame observer caches.
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use crate::webidl::cssom::font_presence::display_none_rust;
 use crate::webidl::dom::domcore_elem_box::{
@@ -169,24 +201,48 @@ pub(crate) fn current_io_stamp(
     if base.is_empty() {
         return String::new();
     }
-    let (we, wse, me) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        (
-            h.0.within_epoch(),
-            h.0.within_stylesheet_epoch(),
-            h.0.mutation_epoch(),
-        )
+    // `base` (`observer_geom_stamp`) already tracks main-doc `layout_epoch`,
+    // `layout_rev`, `scroll_gen`, root scroll, and viewport; `we`/`wse` track
+    // all iframe/non-main DOM/style/attr/text/interaction/stylesheet mutations
+    // without spuriously bumping on GC `bulk_free` or detached `cloneNode`.
+    let (we, wse) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        (h.0.within_epoch(), h.0.within_stylesheet_epoch())
     })
-    .unwrap_or((0, 0, 0));
+    .unwrap_or((0, 0));
     let core_ep = crate::dom_core::with_dom_core_ref(scope, |c| c.mutation_epoch()).unwrap_or(0);
-    let iw = get_prop(scope, global, "innerWidth")
+    let iwk = istr(scope, b"innerWidth");
+    let ihk = istr(scope, b"innerHeight");
+    let iw = global
+        .get(scope, iwk.into())
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
         .to_bits();
-    let ih = get_prop(scope, global, "innerHeight")
+    let ih = global
+        .get(scope, ihk.into())
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0)
         .to_bits();
-    format!("{base}:{we}:{wse}:{me}:{core_ep}:{iw}:{ih}")
+    format!("{base}:{we}:{wse}:{core_ep}:{iw}:{ih}")
+}
+
+/// Geometry + `devicePixelRatio` stamp for `ResizeObserver` clean-frame skip
+/// (covers both main-document and iframe targets including `devicePixelContentBoxSize`).
+pub(crate) fn current_ro_stamp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> String {
+    let base = current_io_stamp(scope, global);
+    if base.is_empty() {
+        return String::new();
+    }
+    let dpr_k = istr(scope, b"devicePixelRatio");
+    let dpr = global
+        .get(scope, dpr_k.into())
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(1.0)
+        .to_bits();
+    format!("{base}:{dpr}")
 }
 
 pub(crate) fn is_node_in_other_doc(
@@ -354,8 +410,8 @@ pub(crate) fn eval_ancestor_clip_uncached(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     anc: Local<'_, v8::Object>,
-    bcr_cache: Option<&mut HashMap<i32, Rect4>>,
-    pos_cache: Option<&mut HashMap<i32, u8>>,
+    bcr_cache: Option<&mut FxMap<i32, Rect4>>,
+    pos_cache: Option<&mut FxMap<i32, u8>>,
 ) -> AncestorClipEval {
     let anc_nid = nid_i32(scope, anc);
     let io_props = if !has_live_waapi_animations(scope, global)
@@ -483,11 +539,30 @@ pub(crate) fn eval_ancestor_clip_uncached(
 }
 
 fn has_display_none_chain_with_map(
-    map: &mut HashMap<i32, bool>,
+    map: &mut FxMap<i32, bool>,
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    let start_nid = nid_i32(scope, el);
+    if let Some(id) = start_nid {
+        if let Some(&cached) = map.get(&id) {
+            return cached;
+        }
+        if !has_live_waapi_animations(scope, global)
+            && !crate::document::has_active_css_animations(scope)
+        {
+            let ivp = super::super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el);
+            if let Some(ans) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.has_display_none_chain_in(id, ivp)
+            })
+            .flatten()
+            {
+                map.insert(id, ans);
+                return ans;
+            }
+        }
+    }
     let mut visited = Vec::new();
     let mut cur = Some(el);
     let mut result = false;
@@ -522,37 +597,21 @@ fn has_display_none_chain_with_map(
 #[derive(Default)]
 pub(crate) struct IoPassCache {
     viewport: Option<(f64, f64)>,
-    display_none_chain: HashMap<i32, bool>,
-    bcr_cache: HashMap<i32, Rect4>,
-    target_styles: HashMap<i32, TargetStyleEval>,
-    elem_pos_kind: HashMap<i32, u8>,
-    body_propagates: HashMap<i32, bool>,
-    iframe_vps: HashMap<i32, (f64, f64)>,
-    frame_boxes: HashMap<i32, Rect4>,
-    frame_cs: HashMap<i32, FrameCsCache>,
-    same_origin_docs: HashMap<(i32, i32), bool>,
-    ancestors: HashMap<i32, AncestorClipEval>,
+    display_none_chain: FxMap<i32, bool>,
+    bcr_cache: FxMap<i32, Rect4>,
+    target_styles: FxMap<i32, TargetStyleEval>,
+    elem_pos_kind: FxMap<i32, u8>,
+    body_propagates: FxMap<i32, bool>,
+    iframe_vps: FxMap<i32, (f64, f64)>,
+    frame_boxes: FxMap<i32, Rect4>,
+    frame_cs: FxMap<i32, FrameCsCache>,
+    same_origin_docs: FxMap<(i32, i32), bool>,
+    ancestors: FxMap<i32, AncestorClipEval>,
     scroll_margins: Vec<String>,
-    chain_clips: HashMap<(i32, u32, i32), Option<Rect4>>,
+    chain_clips: FxMap<(i32, u32, i32), Option<Rect4>>,
 }
 
 impl IoPassCache {
-    pub(crate) fn clear(&mut self) {
-        self.viewport = None;
-        self.display_none_chain.clear();
-        self.bcr_cache.clear();
-        self.target_styles.clear();
-        self.elem_pos_kind.clear();
-        self.body_propagates.clear();
-        self.iframe_vps.clear();
-        self.frame_boxes.clear();
-        self.frame_cs.clear();
-        self.same_origin_docs.clear();
-        self.ancestors.clear();
-        self.scroll_margins.clear();
-        self.chain_clips.clear();
-    }
-
     pub(crate) fn viewport(
         &mut self,
         scope: &mut v8::PinScope<'_, '_>,
@@ -963,8 +1022,8 @@ pub(crate) struct RoMetrics {
 #[derive(Default)]
 pub(crate) struct RoPassCache {
     dpr: Option<f64>,
-    display_none_chain: HashMap<i32, bool>,
-    pub(crate) metrics: HashMap<i32, RoMetrics>,
+    display_none_chain: FxMap<i32, bool>,
+    pub(crate) metrics: FxMap<i32, RoMetrics>,
 }
 
 impl RoPassCache {
@@ -982,7 +1041,9 @@ impl RoPassCache {
         if let Some(v) = self.dpr {
             return v;
         }
-        let v = get_prop(scope, global, "devicePixelRatio")
+        let dpr_k = istr(scope, b"devicePixelRatio");
+        let v = global
+            .get(scope, dpr_k.into())
             .and_then(|n| n.number_value(scope))
             .filter(|n| n.is_finite() && *n > 0.0)
             .unwrap_or(1.0);

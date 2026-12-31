@@ -118,9 +118,9 @@ webidl_cb!(fn cb_el_id_get(scope, args, mut rv) {
     rv.set(v);
 });
 
-webidl_cb!(fn cb_el_id_set(scope, args) {
+webidl_cb!(pub(crate) fn cb_el_id_set(scope, args) {
     let ak = istr(scope, b"id");
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     super::domcore_elem_attr::set_element_attr_native(
         scope,
         global,
@@ -241,25 +241,17 @@ pub(crate) fn el_class_name_set_impl(
     super::domcore_elem_attr::set_element_attr_native(scope, global, this, ak.into(), val_arg);
 }
 
-webidl_cb!(fn cb_el_class_name_set(scope, args) {
+webidl_cb!(pub(crate) fn cb_el_class_name_set(scope, args) {
     el_class_name_set_impl(scope, args.this(), args.get(0));
 });
 
 webidl_cb!(fn cb_el_ns_uri_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
-            rv.set(istr(scope, b"http://www.w3.org/1999/xhtml").into());
-            return;
-        }
-        if (b & crate::dom_wrapper::DOM_BRAND_SVG) != 0 {
-            rv.set(istr(scope, b"http://www.w3.org/2000/svg").into());
-            return;
-        }
-        if (b & crate::dom_wrapper::DOM_BRAND_MATHML) != 0 {
-            rv.set(istr(scope, b"http://www.w3.org/1998/Math/MathML").into());
-            return;
-        }
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this)
+        && let Some(ns_v) = super::domcore_elem_attr::cached_ns_uri_str(scope, b)
+    {
+        rv.set(ns_v);
+        return;
     }
     let ns_k = istr(scope, b"_ns");
     if let Some(ns_own) = this.get(scope, ns_k.into()).filter(|v| !v.is_undefined()) {
@@ -1358,7 +1350,7 @@ webidl_cb!(fn cb_el_class_list_get(scope, args, mut rv) {
         rv.set(cl);
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     if let Some(inst) = super::dom_tokens_life::make_class_list_native(scope, global, this) {
         priv_set(scope, this, b"diting#classList", inst.into());
         rv.set(inst.into());
@@ -1462,10 +1454,10 @@ pub(crate) fn install_element<'s>(
             Some(cb_el_inner_text_set as RawCb),
         ),
         ("children", cb_el_children_get, None),
-        ("childElementCount", cb_el_child_elem_count_get, None),
     ] {
         svg_dacc(scope, ep, name, g, s, None);
     }
+    super::domcore_elem_fast_api::install_el_child_elem_count_fast(scope, ep);
     let i0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let i1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     for (name, g, d) in [

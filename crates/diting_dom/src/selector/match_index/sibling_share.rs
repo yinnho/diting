@@ -1,0 +1,1127 @@
+//! Pre-matching sibling & cousin selector-result sharing (Stylo / WebKit style)
+//! for [`super`] (`probe.rs`).
+//!
+//! During a `probe_elements_into_view_recording` pass, elements sharing an
+//! equivalent ancestor chain (direct siblings under the same `raw_parent`, or
+//! cousins whose parents received the same structural `equiv_id`), identical
+//! `(tag, ns, is_root, in_shadow_from_outer_doc, attrs)` (ignoring `style` when
+//! no rule in the stylesheet reads `[style]`), and matching positional/empty
+//! flags (only checked when an element's candidate rules contain `:first-child`,
+//! `:last-child`, `:only-child`, or `:empty`) bypass `probe_element_with_attrs`,
+//! `FastAncestorBloom`, `FastListPlan`, and Servo selector matching completely,
+//! emitting the exemplar's matched `(rule_idx, specificity)` slices directly.
+//!
+//! Soundness invariant: an exemplar `A` is cached ONLY AFTER `A` produces its
+//! exact `candidates` list and we OR `rule_hazards[ri]` across `A.candidates`.
+//! Because any matching `B` produces the exact same `candidates` list, only
+//! hazards present inside `A.candidates` can distinguish `B` from `A`.
+
+use std::hash::Hasher as _;
+
+use diting_html5ever::{LocalName, Namespace, QualName, local_name};
+use diting_selectors::parser::{AnPlusB, Combinator, Component, NthType, Selector, SelectorList};
+use precomputed_hash::PrecomputedHash;
+use rustc_hash::FxHasher;
+
+use super::super::super::rule_compile::CompiledRule;
+use super::super::super::{DitingSelector, PseudoClass};
+use super::probe_scratch::{record_dense_hit, record_dense_pseudo_hit};
+use crate::tree::{Attribute, DomTreeInner, Node, NodeData, NodeId};
+
+#[inline(always)]
+pub(super) fn is_enabled() -> bool {
+    #[cfg(test)]
+    {
+        !tests::TEST_DISABLED.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+pub(super) const HAZ_FIRST_CHILD: u8 = 1 << 0;
+pub(super) const HAZ_LAST_CHILD: u8 = 1 << 1;
+pub(super) const HAZ_EMPTY: u8 = 1 << 2;
+pub(super) const HAZ_POS_SIBLING: u8 = 1 << 3;
+pub(super) const HAZ_INTERACTION: u8 = 1 << 4;
+pub(super) const HAZ_DYNAMIC_NODE: u8 = 1 << 5;
+pub(super) const HAZ_ANC_NON_EQUIV: u8 = 1 << 6;
+
+const FLAG_IS_ROOT: u8 = 1 << 0;
+const FLAG_IN_SHADOW_OUTER: u8 = 1 << 1;
+const FLAG_FIRST_ELEM: u8 = 1 << 2;
+const FLAG_LAST_ELEM: u8 = 1 << 3;
+const FLAG_IS_EMPTY: u8 = 1 << 4;
+
+const COUSIN_SCOPE_TAG: u64 = 1u64 << 63;
+const TABLE_SIZE: usize = 1024;
+const TABLE_MASK: usize = TABLE_SIZE - 1;
+const EQUIV_TABLE_SIZE: usize = 2048;
+const EQUIV_TABLE_MASK: usize = EQUIV_TABLE_SIZE - 1;
+const PROBE_WINDOW: usize = 4;
+const MAX_SHAREABLE_ATTRS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct EquivSlot {
+    epoch: u32,
+    node_idx: u32,
+    equiv_id: u32,
+}
+
+/// Precompute per-rule sibling-sharing hazard bits and whether ANY rule in the
+/// stylesheet inspects the `style` attribute.
+pub(super) fn analyze_rule_hazards(rules: &[CompiledRule]) -> (Box<[u8]>, bool) {
+    let mut hazards = Vec::with_capacity(rules.len());
+    let mut reads_style = false;
+    for r in rules {
+        let mut h = 0u8;
+        r.for_each_selector_list(|list| {
+            inspect_selector_list(list, true, &mut h, &mut reads_style);
+        });
+        hazards.push(h);
+    }
+    (hazards.into_boxed_slice(), reads_style)
+}
+
+fn inspect_selector_list(
+    list: &SelectorList<DitingSelector>,
+    in_subject: bool,
+    haz: &mut u8,
+    reads_style: &mut bool,
+) {
+    for sel in list.slice() {
+        inspect_selector(sel, in_subject, haz, reads_style);
+    }
+}
+
+fn inspect_selector(
+    sel: &Selector<DitingSelector>,
+    initial_in_subject: bool,
+    haz: &mut u8,
+    reads_style: &mut bool,
+) {
+    let mut in_subject = initial_in_subject;
+    for comp in sel.iter_raw_match_order() {
+        match comp {
+            Component::Combinator(comb) => {
+                match comb {
+                    Combinator::NextSibling | Combinator::LaterSibling => {
+                        if in_subject {
+                            *haz |= HAZ_POS_SIBLING;
+                        } else {
+                            *haz |= HAZ_ANC_NON_EQUIV;
+                        }
+                    }
+                    Combinator::SlotAssignment | Combinator::Part => {
+                        *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+                    }
+                    Combinator::Child | Combinator::Descendant | Combinator::PseudoElement => {}
+                }
+                in_subject = false;
+            }
+            other => inspect_component(other, in_subject, haz, reads_style),
+        }
+    }
+}
+
+fn inspect_component(
+    comp: &Component<DitingSelector>,
+    in_subject: bool,
+    haz: &mut u8,
+    reads_style: &mut bool,
+) {
+    match comp {
+        Component::LocalName(_)
+        | Component::ExplicitUniversalType
+        | Component::ExplicitAnyNamespace
+        | Component::ExplicitNoNamespace
+        | Component::DefaultNamespace(_)
+        | Component::Namespace(..)
+        | Component::ID(_)
+        | Component::Class(_)
+        | Component::Root
+        | Component::PseudoElement(_)
+        | Component::RelativeSelectorAnchor => {}
+        Component::AttributeInNoNamespaceExists {
+            local_name_lower, ..
+        } => {
+            if local_name_lower.0.as_str().eq_ignore_ascii_case("style") {
+                *reads_style = true;
+            }
+        }
+        Component::AttributeInNoNamespace { local_name, .. } => {
+            if local_name.0.as_str().eq_ignore_ascii_case("style") {
+                *reads_style = true;
+            }
+        }
+        Component::AttributeOther(a) => {
+            if a.local_name.0.as_str().eq_ignore_ascii_case("style")
+                || a.local_name_lower.0.as_str().eq_ignore_ascii_case("style")
+            {
+                *reads_style = true;
+            }
+        }
+        Component::Empty => {
+            *haz |= if in_subject {
+                HAZ_EMPTY
+            } else {
+                HAZ_ANC_NON_EQUIV
+            };
+        }
+        Component::Nth(nth_data) => {
+            if !in_subject {
+                *haz |= HAZ_ANC_NON_EQUIV;
+            } else if !nth_data.ty.is_of_type() {
+                match (nth_data.ty, nth_data.an_plus_b) {
+                    (NthType::Child, AnPlusB(0, 1)) => *haz |= HAZ_FIRST_CHILD,
+                    (NthType::LastChild, AnPlusB(0, 1)) => *haz |= HAZ_LAST_CHILD,
+                    (NthType::OnlyChild, _) => *haz |= HAZ_FIRST_CHILD | HAZ_LAST_CHILD,
+                    _ => *haz |= HAZ_POS_SIBLING,
+                }
+            } else {
+                *haz |= HAZ_POS_SIBLING;
+            }
+        }
+        Component::NthOf(nth) => {
+            *haz |= if in_subject {
+                HAZ_POS_SIBLING
+            } else {
+                HAZ_ANC_NON_EQUIV
+            };
+            for sel in nth.selectors() {
+                inspect_selector(sel, false, haz, reads_style);
+            }
+        }
+        Component::Negation(list) | Component::Is(list) | Component::Where(list) => {
+            inspect_selector_list(list, in_subject, haz, reads_style);
+        }
+        Component::Has(rel) => {
+            *haz |= if in_subject {
+                HAZ_DYNAMIC_NODE
+            } else {
+                HAZ_ANC_NON_EQUIV
+            };
+            for r in rel.iter() {
+                inspect_selector(&r.selector, false, haz, reads_style);
+            }
+        }
+        Component::NonTSPseudoClass(pc) => match pc {
+            PseudoClass::Root | PseudoClass::Link | PseudoClass::Visited | PseudoClass::Lang(_) => {
+            }
+            PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Focus
+            | PseudoClass::FocusVisible
+            | PseudoClass::FocusWithin => {
+                *haz |= HAZ_INTERACTION;
+            }
+            PseudoClass::HostContext(list) => {
+                *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+                inspect_selector_list(list, false, haz, reads_style);
+            }
+            PseudoClass::HostHas(_) => {
+                *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+                *reads_style = true;
+            }
+            _ => {
+                *haz |= if in_subject {
+                    HAZ_DYNAMIC_NODE
+                } else {
+                    HAZ_ANC_NON_EQUIV
+                };
+            }
+        },
+        Component::Part(_) => {
+            *haz |= HAZ_ANC_NON_EQUIV;
+        }
+        Component::Host(opt_sel) => {
+            *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+            if let Some(sel) = opt_sel {
+                inspect_selector(sel, false, haz, reads_style);
+            }
+        }
+        Component::Slotted(sel) => {
+            *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+            inspect_selector(sel, false, haz, reads_style);
+        }
+        Component::Combinator(_)
+        | Component::Scope
+        | Component::ImplicitScope
+        | Component::ParentSelector
+        | Component::Invalid(_) => {
+            *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ShareSlot {
+    epoch: u32,
+    hash: u64,
+    scope_key: u64,
+    sample_idx: u32,
+    flags: u8,
+    check_mask: u8,
+    own_equiv_id: u32,
+    plain_start: u32,
+    plain_len: u16,
+    before_start: u32,
+    before_len: u16,
+    after_start: u32,
+    after_len: u16,
+}
+
+pub(super) struct ShareHit {
+    pub(super) own_equiv_id: u32,
+    pub(super) plain_range: (usize, usize),
+    pub(super) before_range: (usize, usize),
+    pub(super) after_range: (usize, usize),
+}
+
+/// Thread-local reusable pre-matching sibling & cousin sharing table with O(1)
+/// epoch reset per `probe_elements_into_view_recording` invocation.
+pub(super) struct SiblingShareCache {
+    table: Box<[ShareSlot; TABLE_SIZE]>,
+    epoch: u32,
+    next_equiv_id: u32,
+    /// Fixed-size L1-resident direct-mapped `(epoch, node_idx, equiv_id)` table
+    /// assigned during the current probe pass (zero per-pass allocation/resize
+    /// even when `DomTree::nodes.len()` grows large across long-lived sessions).
+    node_equiv: Box<[EquivSlot; EQUIV_TABLE_SIZE]>,
+    pub(super) plain_arena: Vec<(u32, u32)>,
+    pub(super) before_arena: Vec<(u32, u32)>,
+    pub(super) after_arena: Vec<(u32, u32)>,
+    /// Temp buffers for recording an exemplar's hits during candidate evaluation.
+    pub(super) cur_plain: Vec<(u32, u32)>,
+    pub(super) cur_before: Vec<(u32, u32)>,
+    pub(super) cur_after: Vec<(u32, u32)>,
+}
+
+impl SiblingShareCache {
+    pub(super) fn new() -> Self {
+        Self {
+            table: Box::new([ShareSlot::default(); TABLE_SIZE]),
+            epoch: 0,
+            next_equiv_id: 1,
+            node_equiv: Box::new([EquivSlot::default(); EQUIV_TABLE_SIZE]),
+            plain_arena: Vec::with_capacity(256),
+            before_arena: Vec::with_capacity(64),
+            after_arena: Vec::with_capacity(64),
+            cur_plain: Vec::with_capacity(16),
+            cur_before: Vec::with_capacity(4),
+            cur_after: Vec::with_capacity(4),
+        }
+    }
+
+    /// O(1) epoch reset at the start of one `probe_elements_into_view_recording` call.
+    #[inline]
+    pub(super) fn begin_pass(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for s in self.table.iter_mut() {
+                s.epoch = 0;
+            }
+            for s in self.node_equiv.iter_mut() {
+                s.epoch = 0;
+            }
+            self.epoch = 1;
+        }
+        self.next_equiv_id = 1;
+        self.plain_arena.clear();
+        self.before_arena.clear();
+        self.after_arena.clear();
+    }
+
+    pub(super) fn shrink_on_drop(&mut self) {
+        if self.plain_arena.capacity() > 8192 {
+            self.plain_arena = Vec::with_capacity(256);
+        }
+        if self.before_arena.capacity() > 2048 {
+            self.before_arena = Vec::with_capacity(64);
+        }
+        if self.after_arena.capacity() > 2048 {
+            self.after_arena = Vec::with_capacity(64);
+        }
+        self.cur_plain.clear();
+        self.cur_before.clear();
+        self.cur_after.clear();
+    }
+
+    #[inline]
+    pub(super) fn parent_equiv_id(&self, parent_elem: Option<NodeId>) -> u32 {
+        let Some(pe) = parent_elem else {
+            return 0;
+        };
+        let idx = pe.index() as u32;
+        let slot = self.node_equiv[(idx as usize) & EQUIV_TABLE_MASK];
+        if slot.epoch == self.epoch && slot.node_idx == idx {
+            slot.equiv_id
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_node_equiv(&mut self, node_idx: usize, equiv_id: u32) {
+        if equiv_id != 0 {
+            self.node_equiv[node_idx & EQUIV_TABLE_MASK] = EquivSlot {
+                epoch: self.epoch,
+                node_idx: node_idx as u32,
+                equiv_id,
+            };
+        }
+    }
+
+    #[inline]
+    pub(super) fn alloc_equiv_id(&mut self) -> u32 {
+        let id = self.next_equiv_id;
+        self.next_equiv_id = self.next_equiv_id.wrapping_add(1);
+        if self.next_equiv_id == 0 {
+            self.next_equiv_id = 1;
+        }
+        id
+    }
+
+    /// Look up a cached sibling/cousin exemplar for `(name, attrs, base_flags)`
+    /// BEFORE `probe_element_with_attrs`. Tries `cousin_scope` (when available)
+    /// then `sib_scope`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lookup(
+        &self,
+        inner: &DomTreeInner,
+        node: &Node,
+        name: &QualName,
+        attrs: &[Attribute],
+        base_flags: u8,
+        ignore_style: bool,
+        sib_scope: u64,
+        cousin_scope: Option<u64>,
+        elem_hash: u64,
+    ) -> Option<ShareHit> {
+        if let Some(cs) = cousin_scope
+            && let Some(hit) = self.probe_scope(
+                inner,
+                node,
+                name,
+                attrs,
+                base_flags,
+                ignore_style,
+                cs,
+                mix_scope_hash(cs, elem_hash),
+            )
+        {
+            return Some(hit);
+        }
+        self.probe_scope(
+            inner,
+            node,
+            name,
+            attrs,
+            base_flags,
+            ignore_style,
+            sib_scope,
+            mix_scope_hash(sib_scope, elem_hash),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_scope(
+        &self,
+        inner: &DomTreeInner,
+        node: &Node,
+        name: &QualName,
+        attrs: &[Attribute],
+        base_flags: u8,
+        ignore_style: bool,
+        scope_key: u64,
+        full_hash: u64,
+    ) -> Option<ShareHit> {
+        let ep = self.epoch;
+        let base_idx = (full_hash as usize) & TABLE_MASK;
+        // Lazily computed only if a matching entry actually requires pos/empty checks.
+        let mut computed_mask = 0u8;
+        let mut computed_bits = 0u8;
+        for step in 0..PROBE_WINDOW {
+            let slot = &self.table[(base_idx + step) & TABLE_MASK];
+            if slot.epoch != ep {
+                return None;
+            }
+            if slot.hash != full_hash || slot.scope_key != scope_key {
+                continue;
+            }
+            if (slot.flags & (FLAG_IS_ROOT | FLAG_IN_SHADOW_OUTER)) != base_flags {
+                continue;
+            }
+            let Some(Some(sample_node)) = inner.nodes.get(slot.sample_idx as usize) else {
+                continue;
+            };
+            let NodeData::Element {
+                name: s_name,
+                attrs: s_attrs,
+                ..
+            } = &sample_node.data
+            else {
+                continue;
+            };
+            if s_name.local != name.local || s_name.ns != name.ns {
+                continue;
+            }
+            if !attrs_equal(attrs, s_attrs, ignore_style) {
+                continue;
+            }
+            let need = slot.check_mask;
+            if need != 0 {
+                let missing = need & !computed_mask;
+                if missing != 0 {
+                    if (missing & FLAG_FIRST_ELEM) != 0 && is_first_elem_child(inner, node) {
+                        computed_bits |= FLAG_FIRST_ELEM;
+                    }
+                    if (missing & FLAG_LAST_ELEM) != 0 && is_last_elem_child(inner, node) {
+                        computed_bits |= FLAG_LAST_ELEM;
+                    }
+                    if (missing & FLAG_IS_EMPTY) != 0 && is_css_empty(inner, node) {
+                        computed_bits |= FLAG_IS_EMPTY;
+                    }
+                    computed_mask |= missing;
+                }
+                if (computed_bits & need) != (slot.flags & need) {
+                    continue;
+                }
+            }
+            return Some(ShareHit {
+                own_equiv_id: slot.own_equiv_id,
+                plain_range: (
+                    slot.plain_start as usize,
+                    slot.plain_start as usize + slot.plain_len as usize,
+                ),
+                before_range: (
+                    slot.before_start as usize,
+                    slot.before_start as usize + slot.before_len as usize,
+                ),
+                after_range: (
+                    slot.after_start as usize,
+                    slot.after_start as usize + slot.after_len as usize,
+                ),
+            });
+        }
+        None
+    }
+
+    /// Insert a newly evaluated exemplar into `scope_key` (cousin scope when
+    /// `HAZ_ANC_NON_EQUIV == 0`, else direct sibling scope).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert(
+        &mut self,
+        inner: &DomTreeInner,
+        node: &Node,
+        node_idx: usize,
+        base_flags: u8,
+        entry_haz: u8,
+        scope_key: u64,
+        elem_hash: u64,
+        own_equiv_id: u32,
+    ) {
+        if self.cur_plain.len() > u16::MAX as usize
+            || self.cur_before.len() > u16::MAX as usize
+            || self.cur_after.len() > u16::MAX as usize
+            || self.plain_arena.len() > 65_536
+        {
+            return;
+        }
+        let mut check_mask = 0u8;
+        let mut flags = base_flags;
+        if (entry_haz & HAZ_FIRST_CHILD) != 0 {
+            check_mask |= FLAG_FIRST_ELEM;
+            if is_first_elem_child(inner, node) {
+                flags |= FLAG_FIRST_ELEM;
+            }
+        }
+        if (entry_haz & HAZ_LAST_CHILD) != 0 {
+            check_mask |= FLAG_LAST_ELEM;
+            if is_last_elem_child(inner, node) {
+                flags |= FLAG_LAST_ELEM;
+            }
+        }
+        if (entry_haz & HAZ_EMPTY) != 0 {
+            check_mask |= FLAG_IS_EMPTY;
+            if is_css_empty(inner, node) {
+                flags |= FLAG_IS_EMPTY;
+            }
+        }
+
+        let full_hash = mix_scope_hash(scope_key, elem_hash);
+        let base_idx = (full_hash as usize) & TABLE_MASK;
+        let ep = self.epoch;
+        let mut target_pos = (base_idx + PROBE_WINDOW - 1) & TABLE_MASK;
+        for step in 0..PROBE_WINDOW {
+            let pos = (base_idx + step) & TABLE_MASK;
+            let slot = &self.table[pos];
+            if slot.epoch != ep {
+                target_pos = pos;
+                break;
+            }
+        }
+
+        let plain_start = self.plain_arena.len() as u32;
+        let plain_len = self.cur_plain.len() as u16;
+        self.plain_arena.extend_from_slice(&self.cur_plain);
+
+        let before_start = self.before_arena.len() as u32;
+        let before_len = self.cur_before.len() as u16;
+        self.before_arena.extend_from_slice(&self.cur_before);
+
+        let after_start = self.after_arena.len() as u32;
+        let after_len = self.cur_after.len() as u16;
+        self.after_arena.extend_from_slice(&self.cur_after);
+
+        self.table[target_pos] = ShareSlot {
+            epoch: ep,
+            hash: full_hash,
+            scope_key,
+            sample_idx: node_idx as u32,
+            flags,
+            check_mask,
+            own_equiv_id,
+            plain_start,
+            plain_len,
+            before_start,
+            before_len,
+            after_start,
+            after_len,
+        };
+    }
+}
+
+#[inline(always)]
+pub(super) fn sibling_scope_key(raw_parent: Option<NodeId>) -> u64 {
+    match raw_parent {
+        Some(p) => (p.index() as u64) + 1,
+        None => 0,
+    }
+}
+
+#[inline(always)]
+pub(super) fn cousin_scope_key(parent_equiv_id: u32) -> Option<u64> {
+    (parent_equiv_id != 0).then_some(COUSIN_SCOPE_TAG | (parent_equiv_id as u64))
+}
+
+#[inline(always)]
+pub(super) fn base_share_flags(is_root: bool, in_shadow_from_outer_doc: bool) -> u8 {
+    (is_root as u8) | ((in_shadow_from_outer_doc as u8) << 1)
+}
+
+#[inline(always)]
+fn mix_scope_hash(scope_key: u64, elem_hash: u64) -> u64 {
+    let mut x = elem_hash ^ scope_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^ (x >> 33)
+}
+
+/// Fast hash of an element's `(tag, ns, attrs)` ignoring `style` when
+/// `ignore_style` is true. Returns `None` when the element carries more than
+/// [`MAX_SHAREABLE_ATTRS`] attributes (skipping sharing for giant attr lists).
+#[inline]
+pub(super) fn hash_element_signature(
+    name: &QualName,
+    attrs: &[Attribute],
+    base_flags: u8,
+    ignore_style: bool,
+) -> Option<u64> {
+    if attrs.len() > MAX_SHAREABLE_ATTRS {
+        return None;
+    }
+    let mut h = FxHasher::default();
+    h.write_u32(name.local.precomputed_hash());
+    h.write_u32(name.ns.precomputed_hash());
+    h.write_u8(base_flags);
+    let mut kept = 0u32;
+    for a in attrs {
+        if ignore_style && a.name.ns.is_empty() && a.name.local == local_name!("style") {
+            continue;
+        }
+        kept += 1;
+        h.write_u32(a.name.local.precomputed_hash());
+        h.write_u32(a.name.ns.precomputed_hash());
+        h.write_usize(a.value.len());
+        h.write(a.value.as_bytes());
+    }
+    h.write_u32(kept);
+    Some(h.finish())
+}
+
+#[inline]
+fn is_ignored_style_attr(a: &Attribute) -> bool {
+    a.name.ns.is_empty() && a.name.local == local_name!("style")
+}
+
+#[inline]
+fn attrs_equal(a: &[Attribute], b: &[Attribute], ignore_style: bool) -> bool {
+    if !ignore_style {
+        if a.len() != b.len() {
+            return false;
+        }
+        return a.iter().zip(b.iter()).all(|(x, y)| {
+            x.name.local == y.name.local && x.name.ns == y.name.ns && x.value == y.value
+        });
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        while ia < a.len() && is_ignored_style_attr(&a[ia]) {
+            ia += 1;
+        }
+        while ib < b.len() && is_ignored_style_attr(&b[ib]) {
+            ib += 1;
+        }
+        if ia == a.len() || ib == b.len() {
+            return ia == a.len() && ib == b.len();
+        }
+        let x = &a[ia];
+        let y = &b[ib];
+        if x.name.local != y.name.local || x.name.ns != y.name.ns || x.value != y.value {
+            return false;
+        }
+        ia += 1;
+        ib += 1;
+    }
+}
+
+#[inline]
+fn is_first_elem_child(inner: &DomTreeInner, node: &Node) -> bool {
+    let mut cur = node.prev_sibling;
+    while let Some(pid) = cur {
+        let Some(Some(pn)) = inner.nodes.get(pid.index()) else {
+            break;
+        };
+        if pn.is_element() {
+            return false;
+        }
+        cur = pn.prev_sibling;
+    }
+    true
+}
+
+#[inline]
+fn is_last_elem_child(inner: &DomTreeInner, node: &Node) -> bool {
+    let mut cur = node.next_sibling;
+    while let Some(nid) = cur {
+        let Some(Some(nn)) = inner.nodes.get(nid.index()) else {
+            break;
+        };
+        if nn.is_element() {
+            return false;
+        }
+        cur = nn.next_sibling;
+    }
+    true
+}
+
+#[inline]
+fn is_css_empty(inner: &DomTreeInner, node: &Node) -> bool {
+    let mut cur = node.first_child;
+    while let Some(cid) = cur {
+        let Some(Some(cn)) = inner.nodes.get(cid.index()) else {
+            break;
+        };
+        match &cn.data {
+            NodeData::Element { .. } => return false,
+            NodeData::Text { contents } if !contents.is_empty() => return false,
+            _ => {}
+        }
+        cur = cn.next_sibling;
+    }
+    true
+}
+
+/// True iff this element has no live per-node override state outside `attrs`
+/// and is not a shadow host.
+#[inline]
+pub(super) fn elem_eligible_for_share(
+    inner: &DomTreeInner,
+    desc_id: NodeId,
+    node: &Node,
+    focused_node: Option<NodeId>,
+    hovered_node: Option<NodeId>,
+    active_node: Option<NodeId>,
+    active_control: Option<NodeId>,
+) -> bool {
+    if focused_node == Some(desc_id)
+        || hovered_node == Some(desc_id)
+        || active_node == Some(desc_id)
+        || active_control == Some(desc_id)
+    {
+        return false;
+    }
+    if !inner.shadow_roots_by_host.is_empty() && inner.shadow_roots_by_host.contains_key(&desc_id) {
+        return false;
+    }
+    if let NodeData::Element {
+        live_value,
+        live_checked,
+        live_indeterminate,
+        ..
+    } = &node.data
+        && (live_value.is_some() || live_checked.is_some() || *live_indeterminate)
+    {
+        return false;
+    }
+    true
+}
+
+#[allow(dead_code)]
+fn _keep_ns_type_used(_: (&LocalName, &Namespace)) {}
+
+/// Pending exemplar metadata carried from lookup miss to post-eval insert.
+#[derive(Clone, Copy)]
+pub(super) struct PendingShare {
+    pub(super) sib_scope: u64,
+    pub(super) cousin_scope: Option<u64>,
+    pub(super) elem_hash: u64,
+    pub(super) base_flags: u8,
+}
+
+/// Live interaction pointers snapshotted once per probe pass.
+#[derive(Clone, Copy)]
+pub(super) struct LivePointers {
+    pub(super) focused: Option<NodeId>,
+    pub(super) hovered: Option<NodeId>,
+    pub(super) active: Option<NodeId>,
+    pub(super) active_control: Option<NodeId>,
+}
+
+/// Result of attempting pre-matching sibling/cousin sharing for one element.
+pub(super) enum PreMatchShareOutcome {
+    /// Hit: all plain/before/after rule matches were already emitted.
+    Hit,
+    /// Miss on an eligible element: evaluate normally and then call `record_exemplar`.
+    MissEligible(PendingShare),
+    /// Element is not eligible for sharing.
+    Ineligible,
+}
+
+impl SiblingShareCache {
+    /// Attempt pre-matching sibling/cousin lookup BEFORE `probe_element_with_attrs`.
+    /// On hit, emits all cached matches directly into the dense hit arrays.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_emit_hit(
+        &mut self,
+        inner: &DomTreeInner,
+        desc_id: NodeId,
+        node: &Node,
+        name: &QualName,
+        attrs: &[Attribute],
+        is_root: bool,
+        in_shadow_from_outer_doc: bool,
+        parent_elem: Option<NodeId>,
+        ignore_style: bool,
+        cousin_allowed: bool,
+        live: LivePointers,
+        hits_by_rule: &mut [Vec<(usize, u32)>],
+        hits_unsorted: &mut [bool],
+        touched_hits: &mut Vec<usize>,
+        pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
+        pseudo_unsorted: &mut [[bool; 2]],
+        touched_pseudo: &mut Vec<usize>,
+    ) -> PreMatchShareOutcome {
+        if !elem_eligible_for_share(
+            inner,
+            desc_id,
+            node,
+            live.focused,
+            live.hovered,
+            live.active,
+            live.active_control,
+        ) {
+            return PreMatchShareOutcome::Ineligible;
+        }
+        let base_flags = base_share_flags(is_root, in_shadow_from_outer_doc);
+        let Some(elem_hash) = hash_element_signature(name, attrs, base_flags, ignore_style) else {
+            return PreMatchShareOutcome::Ineligible;
+        };
+        let sib_scope = sibling_scope_key(node.parent);
+        let cousin_scope = if cousin_allowed && !in_shadow_from_outer_doc {
+            cousin_scope_key(self.parent_equiv_id(parent_elem))
+        } else {
+            None
+        };
+        if let Some(hit) = self.lookup(
+            inner,
+            node,
+            name,
+            attrs,
+            base_flags,
+            ignore_style,
+            sib_scope,
+            cousin_scope,
+            elem_hash,
+        ) {
+            let idx = desc_id.index();
+            self.set_node_equiv(idx, hit.own_equiv_id);
+            for &(ri, spec) in &self.plain_arena[hit.plain_range.0..hit.plain_range.1] {
+                record_dense_hit(
+                    hits_by_rule,
+                    hits_unsorted,
+                    touched_hits,
+                    ri as usize,
+                    idx,
+                    spec,
+                );
+            }
+            for &(ri, spec) in &self.before_arena[hit.before_range.0..hit.before_range.1] {
+                record_dense_pseudo_hit(
+                    pseudo_by_rule,
+                    pseudo_unsorted,
+                    touched_pseudo,
+                    ri as usize,
+                    0,
+                    idx,
+                    spec,
+                );
+            }
+            for &(ri, spec) in &self.after_arena[hit.after_range.0..hit.after_range.1] {
+                record_dense_pseudo_hit(
+                    pseudo_by_rule,
+                    pseudo_unsorted,
+                    touched_pseudo,
+                    ri as usize,
+                    1,
+                    idx,
+                    spec,
+                );
+            }
+            return PreMatchShareOutcome::Hit;
+        }
+        PreMatchShareOutcome::MissEligible(PendingShare {
+            sib_scope,
+            cousin_scope,
+            elem_hash,
+            base_flags,
+        })
+    }
+
+    /// Record a freshly evaluated exemplar into the sibling/cousin table.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_exemplar(
+        &mut self,
+        inner: &DomTreeInner,
+        node: &Node,
+        node_idx: usize,
+        pending: PendingShare,
+        entry_haz: u8,
+        cousin_allowed: bool,
+        in_shadow_from_outer_doc: bool,
+    ) {
+        let own_equiv = if cousin_allowed && !in_shadow_from_outer_doc {
+            let id = self.alloc_equiv_id();
+            self.set_node_equiv(node_idx, id);
+            id
+        } else {
+            0
+        };
+        let store_scope = if (entry_haz & HAZ_ANC_NON_EQUIV) == 0 {
+            pending.cousin_scope.unwrap_or(pending.sib_scope)
+        } else {
+            pending.sib_scope
+        };
+        self.insert(
+            inner,
+            node,
+            node_idx,
+            pending.base_flags,
+            entry_haz,
+            store_scope,
+            pending.elem_hash,
+            own_equiv,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    use diting_html5ever::{LocalName, QualName, ns};
+
+    use crate::tree::{NodeData, ShadowRootMode};
+    use crate::tree_sink::parse_html;
+
+    thread_local! {
+        pub(super) static TEST_DISABLED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn with_disabled<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                TEST_DISABLED.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_DISABLED.with(|c| c.replace(true));
+        let _g = Guard(prev);
+        f()
+    }
+
+    fn assert_match_sets_parity(tree: &crate::tree::DomTree, selectors: &[&str]) {
+        let shared = tree.rule_match_sets(selectors);
+        let oracle = with_disabled(|| tree.rule_match_sets(selectors));
+        assert_eq!(
+            shared, oracle,
+            "sibling/cousin share diverged from uncached oracle"
+        );
+    }
+
+    #[test]
+    fn sibling_and_cousin_sharing_matches_oracle_across_hazards_and_shadows() {
+        let mut items = String::new();
+        for i in 0..24 {
+            let empty_div = if i % 4 == 0 {
+                "<em class=\"tag\"></em>"
+            } else {
+                "<em class=\"tag\">x</em>"
+            };
+            let sty = if i % 2 == 0 {
+                " style=\"color:red\""
+            } else {
+                " style=\"color:blue\""
+            };
+            let id_attr = if i == 7 { " id=\"special\"" } else { "" };
+            items.push_str(&format!(
+                "<li class=\"row\"{id_attr}{sty}><span class=\"lbl\">item {i}</span><a class=\"lnk\" href=\"#a\">go</a>{empty_div}</li>"
+            ));
+        }
+        let html = format!(
+            "<html><body><section class=\"wrap\"><ul class=\"list\">{items}</ul>\
+             <div class=\"cards\"><article class=\"card\"><p class=\"txt\">a</p><p class=\"txt\">b</p></article>\
+             <article class=\"card\"><p class=\"txt\">c</p><p class=\"txt\">d</p></article></div>\
+             <input id=\"cb1\" type=\"checkbox\" checked><input id=\"cb2\" type=\"checkbox\">\
+             <div id=\"host1\"></div><div id=\"host2\"></div></section></body></html>"
+        );
+        let tree = parse_html(&html);
+        // Attach shadow roots with repeated shadow siblings.
+        for (hid, cls) in [("host1", "sh-a"), ("host2", "sh-b")] {
+            let host = tree.get_element_by_id(hid).unwrap();
+            let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+            for _ in 0..6 {
+                let d = tree.new_node(NodeData::Element {
+                    name: QualName::new(None, ns!(html), LocalName::from("div")),
+                    attrs: Vec::new(),
+                    template_contents: None,
+                    mathml_annotation_xml_integration_point: false,
+                    live_value: None,
+                    live_checked: None,
+                    live_indeterminate: false,
+                });
+                tree.set_attribute_noted(d, "class", cls);
+                tree.append_child(sr, d);
+            }
+        }
+
+        // Case 1: Mix of pure, :first-child, :last-child, :only-child, :empty,
+        // :nth-child, +, ~, :has, #id, :checked, ::before/::after, :link, ancestor :first-child.
+        let selectors = &[
+            ".list > li.row",
+            ".list > li.row:first-child",
+            ".list > li.row:last-child",
+            ".list > li.row:nth-child(odd)",
+            ".list > li.row:first-child .lbl",
+            ".list > li.row .lbl",
+            ".list > li.row .lbl::before",
+            ".list > li.row .lnk:link",
+            ".tag:empty",
+            ".tag:not(:empty)",
+            "#special",
+            ".card > p.txt + p.txt",
+            ".card:has(.txt) .txt",
+            "input:checked",
+            ".sh-a",
+            ".sh-a:first-child",
+            ".sh-b",
+        ];
+        assert_match_sets_parity(&tree, selectors);
+
+        // Case 2: Stylesheet reading `[style]` disables ignoring `style` attr.
+        let with_style_attr = &[
+            ".list > li.row",
+            "li[style*=\"blue\"]",
+            "li[style*=\"red\"] .lbl",
+        ];
+        assert_match_sets_parity(&tree, with_style_attr);
+
+        // Case 3: Active live interaction states (:hover / :focus / :active).
+        let cb2 = tree.get_element_by_id("cb2").unwrap();
+        tree.set_focused_node(Some(cb2));
+        let special = tree.get_element_by_id("special").unwrap();
+        tree.set_hovered_node(Some(special));
+        let with_states = &[
+            ".list > li.row",
+            ".list > li.row:hover",
+            ".list > li.row:hover .lbl",
+            "input:focus",
+            "input:not(:focus)",
+        ];
+        assert_match_sets_parity(&tree, with_states);
+    }
+
+    #[test]
+    #[ignore = "Wave 17D Target 1 microbench: Pre-matching sibling/cousin sharing vs uncached oracle"]
+    fn bench_wave17d_pre_matching_sibling_share() {
+        let mut body = String::from("<main class=\"app\">");
+        for g in 0..40 {
+            body.push_str("<section class=\"group\"><ul class=\"todo-list\">");
+            for i in 0..20 {
+                body.push_str(&format!(
+                    "<li class=\"todo-item\"><div class=\"view\"><span class=\"icon\"><svg viewBox=\"0 0 16 16\"><path d=\"M0 0h16v16H0z\"></path></svg></span><label class=\"lbl\">row {g}-{i}</label><button class=\"destroy\">x</button></div></li>"
+                ));
+            }
+            body.push_str("</ul></section>");
+        }
+        body.push_str("</main>");
+        let tree = parse_html(&format!("<html><body>{body}</body></html>"));
+        let selectors: Vec<&str> = vec![
+            "main.app",
+            ".group",
+            ".todo-list",
+            ".todo-list li.todo-item",
+            ".todo-list li.todo-item:first-child",
+            ".todo-list li.todo-item:last-child",
+            ".todo-item .view",
+            ".todo-item .view > .icon",
+            ".todo-item .view > .icon svg",
+            ".todo-item .view > .icon svg path",
+            ".todo-item .view > label.lbl",
+            ".todo-item .view > button.destroy",
+            ".todo-item .view > button.destroy::after",
+            ".todo-item.completed .lbl",
+            ".todo-item:hover .destroy",
+            ".header h1",
+            ".footer .filters li a",
+            ".toggle-all + label",
+            ".main .toggle-all:checked + label::before",
+        ];
+
+        assert_match_sets_parity(&tree, &selectors);
+
+        let iters = 30usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = tree.rule_match_sets(&selectors);
+        }
+        let shared_us = t0.elapsed().as_micros() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let _ = with_disabled(|| tree.rule_match_sets(&selectors));
+        }
+        let oracle_us = t1.elapsed().as_micros() as f64 / iters as f64;
+
+        eprintln!(
+            "[bench_wave17d_sibling_share] shared={:.1}us oracle={:.1}us speedup={:.2}x",
+            shared_us,
+            oracle_us,
+            oracle_us / shared_us.max(0.1)
+        );
+    }
+}

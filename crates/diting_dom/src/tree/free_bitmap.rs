@@ -122,14 +122,31 @@ impl FreeSlotBitmap {
             let mut word = words[w];
             if word != 0 {
                 let base = (w << 6) as u32;
-                while word != 0 && remaining > 0 {
-                    let tz = word.trailing_zeros();
-                    word &= word - 1;
-                    f(base | tz);
-                    remaining -= 1;
+                if word == u64::MAX && remaining >= 64 {
+                    words[w] = 0;
+                    for bit in 0..64u32 {
+                        f(base | bit);
+                    }
+                    remaining -= 64;
+                    w += 1;
+                    continue;
                 }
-                words[w] = word;
-                if word != 0 {
+                let cnt = word.count_ones() as usize;
+                if cnt <= remaining {
+                    words[w] = 0;
+                    while word != 0 {
+                        let tz = word.trailing_zeros();
+                        word &= word - 1;
+                        f(base | tz);
+                    }
+                    remaining -= cnt;
+                } else {
+                    for _ in 0..remaining {
+                        let tz = word.trailing_zeros();
+                        word &= word - 1;
+                        f(base | tz);
+                    }
+                    words[w] = word;
                     self.min_word = w;
                     self.len -= take;
                     return take;

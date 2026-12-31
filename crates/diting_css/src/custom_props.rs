@@ -8,10 +8,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::Hasher as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 /// Maximum parent-chain depth before flattening into a fresh root scope.
 /// Bounds worst-case `get()` lookup to O(MAX_CHAIN_DEPTH) on deep trees.
@@ -58,9 +59,39 @@ pub fn with_custom_props_eq_memo<R>(f: impl FnOnce() -> R) -> R {
 
 #[inline]
 fn value_has_revert_ci(s: &str) -> bool {
-    s.as_bytes()
-        .windows(6)
-        .any(|w| w.eq_ignore_ascii_case(b"revert"))
+    let bytes = s.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    let last = bytes.len() - 6;
+    let mut i = 0usize;
+    while i <= last {
+        if (bytes[i] | 0x20) == b'r'
+            && (bytes[i + 1] | 0x20) == b'e'
+            && (bytes[i + 2] | 0x20) == b'v'
+            && (bytes[i + 3] | 0x20) == b'e'
+            && (bytes[i + 4] | 0x20) == b'r'
+            && (bytes[i + 5] | 0x20) == b't'
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast 64-bit single-bit Bloom hash for a CSS custom property name (`--*`).
+/// Used both for O(1) miss rejection in [`CustomProps::get`] and for
+/// Blink-CL-9025431 independent inherited custom-property tracking.
+#[inline(always)]
+pub fn custom_prop_bloom_bit(name: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(name.as_bytes());
+    let mut x = h.finish();
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    1u64 << (x & 63)
 }
 
 /// Deterministic order-independent SplitMix64-mixed hash for one `(name, value)`
@@ -68,17 +99,13 @@ fn value_has_revert_ci(s: &str) -> bool {
 /// content digests across overlay chains without iterating inherited maps.
 #[inline]
 fn entry_digest_hash(key: &str, val: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in key.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    for &b in val.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let mut fh = FxHasher::default();
+    fh.write_usize(key.len());
+    fh.write(key.as_bytes());
+    fh.write_u8(0xff);
+    fh.write_usize(val.len());
+    fh.write(val.as_bytes());
+    let mut h = fh.finish();
     h ^= h >> 30;
     h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     h ^= h >> 27;
@@ -125,6 +152,10 @@ struct CustomScope {
     hash_sum: u64,
     /// Rotated-XOR component of the order-independent 128-bit content digest.
     hash_xor: u64,
+    /// 64-bit Bloom bitmask of keys stored in `self.local`.
+    local_key_mask: u64,
+    /// 64-bit Bloom bitmask of keys stored anywhere in `self` or its ancestors.
+    chain_key_mask: u64,
     /// Chain depth (root scope = 1).
     depth: u16,
     /// Conservative over-approximation: true if any value written in this
@@ -174,16 +205,196 @@ impl CustomProps {
     }
 
     /// Look up the effective value of `key`, walking up the parent chain.
-    /// Returns `None` immediately on a tombstone masking an ancestor binding.
+    /// Returns `None` immediately on a Bloom miss or on a tombstone masking
+    /// an ancestor binding.
+    #[inline]
     pub fn get(&self, key: &str) -> Option<&String> {
-        let mut cur = self.0.as_deref();
+        let top = self.0.as_deref()?;
+        let bit = custom_prop_bloom_bit(key);
+        if (top.chain_key_mask & bit) == 0 {
+            return None;
+        }
+        let mut cur = Some(top);
         while let Some(scope) = cur {
-            if let Some(entry) = scope.local.get(key) {
+            if (scope.local_key_mask & bit) != 0
+                && let Some(entry) = scope.local.get(key)
+            {
                 return entry.as_ref();
             }
-            cur = scope.parent.as_deref();
+            let parent = scope.parent.as_deref()?;
+            if (parent.chain_key_mask & bit) == 0 {
+                return None;
+            }
+            cur = Some(parent);
         }
         None
+    }
+
+    /// 64-bit Bloom mask covering every custom property key written in this chain.
+    #[inline]
+    pub fn chain_key_mask(&self) -> u64 {
+        self.0.as_deref().map_or(0, |s| s.chain_key_mask)
+    }
+
+    /// Stable pointer identity of the top `Arc<CustomScope>` (`0` when empty).
+    #[inline]
+    pub fn scope_ptr_id(&self) -> usize {
+        self.0.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize)
+    }
+
+    /// Compute the 64-bit Bloom mask of custom-property keys whose effective
+    /// values differ between `self` and `other` (`0` iff equal).
+    ///
+    /// Used by incremental style recalculation (Blink CL 9025431) so
+    /// descendants whose `used_var_mask & diff_key_mask == 0` propagate the
+    /// updated `CustomProps` chain directly without re-cascading.
+    pub fn diff_key_mask(&self, other: &Self) -> u64 {
+        match (&self.0, &other.0) {
+            (None, None) => 0,
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => 0,
+            (None, Some(b)) => {
+                if b.effective_len == 0 {
+                    0
+                } else {
+                    b.chain_key_mask
+                }
+            }
+            (Some(a), None) => {
+                if a.effective_len == 0 {
+                    0
+                } else {
+                    a.chain_key_mask
+                }
+            }
+            (Some(a), Some(b)) => {
+                if a.effective_len == b.effective_len
+                    && a.hash_sum == b.hash_sum
+                    && a.hash_xor == b.hash_xor
+                    && self == other
+                {
+                    return 0;
+                }
+                // Fast path: both are flat root scopes (zero heap allocations).
+                if a.parent.is_none() && b.parent.is_none() {
+                    let mut mask = 0u64;
+                    for (k, va) in &a.local {
+                        if b.local.get(k) != Some(va) {
+                            mask |= custom_prop_bloom_bit(k);
+                            if mask == u64::MAX {
+                                return u64::MAX;
+                            }
+                        }
+                    }
+                    for (k, vb) in &b.local {
+                        if vb.is_some() && !a.local.contains_key(k) {
+                            mask |= custom_prop_bloom_bit(k);
+                            if mask == u64::MAX {
+                                return u64::MAX;
+                            }
+                        }
+                    }
+                    return mask;
+                }
+                // Shared-ancestor fast path (zero heap allocations): walk both
+                // chains on the stack and diff only local overlays above the
+                // shared `Arc` ancestor.
+                const STACK_CAP: usize = (MAX_CHAIN_DEPTH as usize) + 2;
+                let mut a_chain: [Option<&CustomScope>; STACK_CAP] = [None; STACK_CAP];
+                let mut a_len = 0usize;
+                let mut cur_a = Some(a.as_ref());
+                while let Some(s) = cur_a {
+                    if a_len < STACK_CAP {
+                        a_chain[a_len] = Some(s);
+                        a_len += 1;
+                    }
+                    cur_a = s.parent.as_deref();
+                }
+                let mut b_chain: [Option<&CustomScope>; STACK_CAP] = [None; STACK_CAP];
+                let mut b_len = 0usize;
+                let mut cur_b = Some(b.as_ref());
+                while let Some(s) = cur_b {
+                    if b_len < STACK_CAP {
+                        b_chain[b_len] = Some(s);
+                        b_len += 1;
+                    }
+                    cur_b = s.parent.as_deref();
+                }
+                let mut stop_pair: Option<(usize, usize)> = None;
+                'ptr_scan: for (bi, sb_opt) in b_chain[..b_len].iter().enumerate() {
+                    let sb = sb_opt.unwrap();
+                    for (ai, sa_opt) in a_chain[..a_len].iter().enumerate() {
+                        if std::ptr::eq(sa_opt.unwrap(), sb) {
+                            stop_pair = Some((ai, bi));
+                            break 'ptr_scan;
+                        }
+                    }
+                }
+                if let Some((stop_a, stop_b)) = stop_pair {
+                    let mut mask = 0u64;
+                    for sa_opt in &a_chain[..stop_a] {
+                        for k in sa_opt.unwrap().local.keys() {
+                            let bit = custom_prop_bloom_bit(k);
+                            if (mask & bit) == 0
+                                && Self::scope_get_with_bit(a, k, bit)
+                                    != Self::scope_get_with_bit(b, k, bit)
+                            {
+                                mask |= bit;
+                                if mask == u64::MAX {
+                                    return u64::MAX;
+                                }
+                            }
+                        }
+                    }
+                    for sb_opt in &b_chain[..stop_b] {
+                        for k in sb_opt.unwrap().local.keys() {
+                            let bit = custom_prop_bloom_bit(k);
+                            if (mask & bit) == 0
+                                && Self::scope_get_with_bit(a, k, bit)
+                                    != Self::scope_get_with_bit(b, k, bit)
+                            {
+                                mask |= bit;
+                                if mask == u64::MAX {
+                                    return u64::MAX;
+                                }
+                            }
+                        }
+                    }
+                    return mask;
+                }
+                // General disjoint multi-level chains: check every key written
+                // in either chain against both chains' effective values.
+                let mut mask = 0u64;
+                for sa_opt in &a_chain[..a_len] {
+                    for k in sa_opt.unwrap().local.keys() {
+                        let bit = custom_prop_bloom_bit(k);
+                        if (mask & bit) == 0
+                            && Self::scope_get_with_bit(a, k, bit)
+                                != Self::scope_get_with_bit(b, k, bit)
+                        {
+                            mask |= bit;
+                            if mask == u64::MAX {
+                                return u64::MAX;
+                            }
+                        }
+                    }
+                }
+                for sb_opt in &b_chain[..b_len] {
+                    for k in sb_opt.unwrap().local.keys() {
+                        let bit = custom_prop_bloom_bit(k);
+                        if (mask & bit) == 0
+                            && Self::scope_get_with_bit(a, k, bit)
+                                != Self::scope_get_with_bit(b, k, bit)
+                        {
+                            mask |= bit;
+                            if mask == u64::MAX {
+                                return u64::MAX;
+                            }
+                        }
+                    }
+                }
+                mask
+            }
+        }
     }
 
     /// True if `key` has an effective (non-tombstoned) binding.
@@ -259,7 +470,8 @@ impl CustomProps {
         self.with_overlay_fx(fx)
     }
 
-    /// Fast internal variant taking an `FxHashMap` directly (zero SipHash).
+    /// Fast internal variant taking an `FxHashMap` directly (zero SipHash),
+    /// fusing no-op filtering and digest/Bloom updates into a single pass.
     pub(crate) fn with_overlay_fx(&self, mut local: FxHashMap<String, Option<String>>) -> Self {
         if local.is_empty() {
             return self.clone();
@@ -267,26 +479,29 @@ impl CustomProps {
         match self.0.as_ref() {
             None => {
                 // Root scope invariant: never store tombstones.
-                local.retain(|_, v| v.is_some());
-                if local.is_empty() {
-                    return Self(None);
-                }
                 let mut effective_len = 0usize;
                 let mut hash_sum = 0u64;
                 let mut hash_xor = 0u64;
+                let mut local_key_mask = 0u64;
                 let mut may_contain_revert = false;
-                for (k, v) in &local {
-                    if let Some(val) = v.as_deref() {
-                        may_contain_revert |= value_has_revert_ci(val);
-                        apply_digest_delta(
-                            &mut effective_len,
-                            &mut hash_sum,
-                            &mut hash_xor,
-                            k,
-                            None,
-                            Some(val),
-                        );
-                    }
+                local.retain(|k, v| {
+                    let Some(val) = v.as_deref() else {
+                        return false;
+                    };
+                    may_contain_revert |= value_has_revert_ci(val);
+                    local_key_mask |= custom_prop_bloom_bit(k);
+                    apply_digest_delta(
+                        &mut effective_len,
+                        &mut hash_sum,
+                        &mut hash_xor,
+                        k,
+                        None,
+                        Some(val),
+                    );
+                    true
+                });
+                if local.is_empty() {
+                    return Self(None);
                 }
                 Self(Some(Arc::new(CustomScope {
                     parent: None,
@@ -294,28 +509,36 @@ impl CustomProps {
                     effective_len,
                     hash_sum,
                     hash_xor,
+                    local_key_mask,
+                    chain_key_mask: local_key_mask,
                     depth: 1,
                     may_contain_revert,
                 })))
             }
             Some(parent_arc) => {
-                // Drop no-op entries that already match the inherited value so
-                // redundant overrides reuse `parent_arc` with O(1) refcount
-                // sharing and zero chain growth.
-                local.retain(|k, v| Self::scope_get(parent_arc, k) != v.as_deref());
-                if local.is_empty() {
-                    return self.clone();
-                }
                 if parent_arc.depth >= MAX_CHAIN_DEPTH {
+                    local.retain(|k, v| Self::scope_get(parent_arc, k) != v.as_deref());
+                    if local.is_empty() {
+                        return self.clone();
+                    }
                     return self.flatten_with(local);
                 }
+                // Single fused pass: drop no-op entries matching inherited values
+                // while computing digest delta & Bloom mask with ONE chain walk per key.
                 let mut effective_len = parent_arc.effective_len;
                 let mut hash_sum = parent_arc.hash_sum;
                 let mut hash_xor = parent_arc.hash_xor;
+                let mut local_key_mask = 0u64;
                 let mut may_contain_revert = parent_arc.may_contain_revert;
-                for (k, v) in &local {
-                    let old_val = Self::scope_get(parent_arc, k);
-                    if let Some(nv) = v.as_deref() {
+                local.retain(|k, v| {
+                    let bit = custom_prop_bloom_bit(k);
+                    let old_val = Self::scope_get_with_bit(parent_arc, k, bit);
+                    let new_val = v.as_deref();
+                    if old_val == new_val {
+                        return false;
+                    }
+                    local_key_mask |= bit;
+                    if let Some(nv) = new_val {
                         may_contain_revert |= value_has_revert_ci(nv);
                     }
                     apply_digest_delta(
@@ -324,8 +547,12 @@ impl CustomProps {
                         &mut hash_xor,
                         k,
                         old_val,
-                        v.as_deref(),
+                        new_val,
                     );
+                    true
+                });
+                if local.is_empty() {
+                    return self.clone();
                 }
                 Self(Some(Arc::new(CustomScope {
                     parent: Some(Arc::clone(parent_arc)),
@@ -333,6 +560,113 @@ impl CustomProps {
                     effective_len,
                     hash_sum,
                     hash_xor,
+                    local_key_mask,
+                    chain_key_mask: parent_arc.chain_key_mask | local_key_mask,
+                    depth: parent_arc.depth + 1,
+                    may_contain_revert,
+                })))
+            }
+        }
+    }
+
+    /// Build a child scope from `(key, new_value)` pairs produced by
+    /// `resolve_custom_properties_layered`, performing at most ONE parent
+    /// chain lookup per key (zero redundant `get` + `retain` passes).
+    pub(crate) fn with_resolved_entries(
+        &self,
+        cap_hint: usize,
+        entries: impl Iterator<Item = (String, Option<String>)>,
+    ) -> Self {
+        match self.0.as_ref() {
+            None => {
+                let mut local: FxHashMap<String, Option<String>> = FxHashMap::default();
+                let mut effective_len = 0usize;
+                let mut hash_sum = 0u64;
+                let mut hash_xor = 0u64;
+                let mut local_key_mask = 0u64;
+                let mut may_contain_revert = false;
+                for (k, v) in entries {
+                    let Some(val) = v else {
+                        continue;
+                    };
+                    if local.is_empty() {
+                        local.reserve(cap_hint);
+                    }
+                    may_contain_revert |= value_has_revert_ci(&val);
+                    local_key_mask |= custom_prop_bloom_bit(&k);
+                    apply_digest_delta(
+                        &mut effective_len,
+                        &mut hash_sum,
+                        &mut hash_xor,
+                        &k,
+                        None,
+                        Some(&val),
+                    );
+                    local.insert(k, Some(val));
+                }
+                if local.is_empty() {
+                    return Self(None);
+                }
+                Self(Some(Arc::new(CustomScope {
+                    parent: None,
+                    local,
+                    effective_len,
+                    hash_sum,
+                    hash_xor,
+                    local_key_mask,
+                    chain_key_mask: local_key_mask,
+                    depth: 1,
+                    may_contain_revert,
+                })))
+            }
+            Some(parent_arc) => {
+                let will_flatten = parent_arc.depth >= MAX_CHAIN_DEPTH;
+                let mut local: FxHashMap<String, Option<String>> = FxHashMap::default();
+                let mut effective_len = parent_arc.effective_len;
+                let mut hash_sum = parent_arc.hash_sum;
+                let mut hash_xor = parent_arc.hash_xor;
+                let mut local_key_mask = 0u64;
+                let mut may_contain_revert = parent_arc.may_contain_revert;
+                for (k, v) in entries {
+                    let bit = custom_prop_bloom_bit(&k);
+                    let old_val = Self::scope_get_with_bit(parent_arc, &k, bit);
+                    let new_val = v.as_deref();
+                    if old_val == new_val {
+                        continue;
+                    }
+                    if local.is_empty() {
+                        local.reserve(cap_hint.min(16));
+                    }
+                    if !will_flatten {
+                        local_key_mask |= bit;
+                        if let Some(nv) = new_val {
+                            may_contain_revert |= value_has_revert_ci(nv);
+                        }
+                        apply_digest_delta(
+                            &mut effective_len,
+                            &mut hash_sum,
+                            &mut hash_xor,
+                            &k,
+                            old_val,
+                            new_val,
+                        );
+                    }
+                    local.insert(k, v);
+                }
+                if local.is_empty() {
+                    return self.clone();
+                }
+                if will_flatten {
+                    return self.flatten_with(local);
+                }
+                Self(Some(Arc::new(CustomScope {
+                    parent: Some(Arc::clone(parent_arc)),
+                    local,
+                    effective_len,
+                    hash_sum,
+                    hash_xor,
+                    local_key_mask,
+                    chain_key_mask: parent_arc.chain_key_mask | local_key_mask,
                     depth: parent_arc.depth + 1,
                     may_contain_revert,
                 })))
@@ -346,14 +680,17 @@ impl CustomProps {
     pub fn insert(&mut self, key: String, value: String) {
         let has_rev = value_has_revert_ci(&value);
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            let bit = custom_prop_bloom_bit(&key);
             let mut len = scope.effective_len;
             let mut sum = scope.hash_sum;
             let mut xor = scope.hash_xor;
-            let old_val = Self::scope_get(scope, &key);
+            let old_val = Self::scope_get_with_bit(scope, &key, bit);
             apply_digest_delta(&mut len, &mut sum, &mut xor, &key, old_val, Some(&value));
             scope.effective_len = len;
             scope.hash_sum = sum;
             scope.hash_xor = xor;
+            scope.local_key_mask |= bit;
+            scope.chain_key_mask |= bit;
             scope.local.insert(key, Some(value));
             scope.may_contain_revert |= has_rev;
             return;
@@ -372,10 +709,11 @@ impl CustomProps {
         let mut mutated = false;
         let mut became_empty = false;
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
+            let bit = custom_prop_bloom_bit(key);
             let mut len = scope.effective_len;
             let mut sum = scope.hash_sum;
             let mut xor = scope.hash_xor;
-            let old_val = Self::scope_get(scope, key);
+            let old_val = Self::scope_get_with_bit(scope, key, bit);
             apply_digest_delta(&mut len, &mut sum, &mut xor, key, old_val, None);
             scope.effective_len = len;
             scope.hash_sum = sum;
@@ -387,6 +725,8 @@ impl CustomProps {
                 }
                 Some(parent) => {
                     if Self::scope_contains(parent, key) {
+                        scope.local_key_mask |= bit;
+                        scope.chain_key_mask |= bit;
                         scope.local.insert(key.to_string(), None);
                     } else {
                         scope.local.remove(key);
@@ -406,15 +746,30 @@ impl CustomProps {
         *self = self.with_overlay_fx(local);
     }
 
-    fn scope_get<'a>(scope: &'a CustomScope, key: &str) -> Option<&'a str> {
+    #[inline]
+    fn scope_get_with_bit<'a>(scope: &'a CustomScope, key: &str, bit: u64) -> Option<&'a str> {
+        if (scope.chain_key_mask & bit) == 0 {
+            return None;
+        }
         let mut cur = Some(scope);
         while let Some(s) = cur {
-            if let Some(entry) = s.local.get(key) {
+            if (s.local_key_mask & bit) != 0
+                && let Some(entry) = s.local.get(key)
+            {
                 return entry.as_deref();
             }
-            cur = s.parent.as_deref();
+            let parent = s.parent.as_deref()?;
+            if (parent.chain_key_mask & bit) == 0 {
+                return None;
+            }
+            cur = Some(parent);
         }
         None
+    }
+
+    #[inline]
+    fn scope_get<'a>(scope: &'a CustomScope, key: &str) -> Option<&'a str> {
+        Self::scope_get_with_bit(scope, key, custom_prop_bloom_bit(key))
     }
 
     fn scope_contains(scope: &CustomScope, key: &str) -> bool {
@@ -727,10 +1082,12 @@ impl CustomProps {
         let mut effective_len = 0usize;
         let mut hash_sum = 0u64;
         let mut hash_xor = 0u64;
+        let mut local_key_mask = 0u64;
         let mut may_contain_revert = false;
         for (k, v) in &flat {
             if let Some(val) = v.as_deref() {
                 may_contain_revert |= value_has_revert_ci(val);
+                local_key_mask |= custom_prop_bloom_bit(k);
                 apply_digest_delta(
                     &mut effective_len,
                     &mut hash_sum,
@@ -747,6 +1104,8 @@ impl CustomProps {
             effective_len,
             hash_sum,
             hash_xor,
+            local_key_mask,
+            chain_key_mask: local_key_mask,
             depth: 1,
             may_contain_revert,
         })))
@@ -759,14 +1118,17 @@ impl Extend<(String, String)> for CustomProps {
         if let Some(scope) = self.0.as_mut().and_then(Arc::get_mut) {
             for (k, v) in iter {
                 scope.may_contain_revert |= value_has_revert_ci(&v);
+                let bit = custom_prop_bloom_bit(&k);
                 let mut len = scope.effective_len;
                 let mut sum = scope.hash_sum;
                 let mut xor = scope.hash_xor;
-                let old_val = Self::scope_get(scope, &k);
+                let old_val = Self::scope_get_with_bit(scope, &k, bit);
                 apply_digest_delta(&mut len, &mut sum, &mut xor, &k, old_val, Some(&v));
                 scope.effective_len = len;
                 scope.hash_sum = sum;
                 scope.hash_xor = xor;
+                scope.local_key_mask |= bit;
+                scope.chain_key_mask |= bit;
                 scope.local.insert(k, Some(v));
             }
             return;

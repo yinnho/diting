@@ -32,7 +32,7 @@ use crate::webidl::finalize::finalize_window::{
 };
 
 #[cfg(test)]
-static FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 10] = [
+pub(crate) static FAST_HIT_COUNTS: [std::sync::atomic::AtomicUsize; 10] = [
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
     std::sync::atomic::AtomicUsize::new(0),
@@ -66,7 +66,7 @@ fn bump_fast_hit(idx: usize) {
 const PRIV_DOM_EXC_ALLOC: &[u8] = b"diting#g:domExcAlloc";
 
 #[inline]
-fn throw_type_pure(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
+pub(super) fn throw_type_pure(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = v8_str(scope, msg);
     let err = v8::Exception::type_error(scope, m);
     scope.throw_exception(err);
@@ -124,8 +124,12 @@ pub(crate) fn try_throw_dom_exc_pure(
     msg: &str,
     name: &str,
 ) -> bool {
-    let global = scope.get_current_context().global(scope);
-    if let Some(alloc_fn) = priv_get_fn(scope, global, PRIV_DOM_EXC_ALLOC)
+    let cur_g = scope.get_current_context().global(scope);
+    let alloc_fn = priv_get_fn(scope, cur_g, PRIV_DOM_EXC_ALLOC).or_else(|| {
+        let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        priv_get_fn(scope, top_g, PRIV_DOM_EXC_ALLOC)
+    });
+    if let Some(alloc_fn) = alloc_fn
         && let Some(obj) = alloc_fn.new_instance(scope, &[])
     {
         let brand = v8::Integer::new(scope, i32::from(BRAND_DOM_EXCEPTION));
@@ -359,7 +363,10 @@ fn dom_tree_contains_nid(dom: &diting_dom::DomTree, anc_nid: i32, desc_nid: i32)
 }
 
 #[inline]
-fn is_pure_iframe_doc(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_pure_iframe_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
     // fast-path: user Proxy objects are never platform iframe documents.
     !obj.is_proxy()
         && dom_node_nid(scope, obj).is_none_or(|n| n < 0)
@@ -446,7 +453,7 @@ fn fast_node_contains_slow(
     node_contains_slow_in_scope(scope, recv, other)
 }
 
-webidl_cb!(fn cb_node_contains_native(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_node_contains_native(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_pure(
             scope,
@@ -596,7 +603,7 @@ define_fast_cfunc!(
         fast_el_has_attr(V8Value, SeqOneByteString, CallbackOptions) -> Bool;
 );
 
-webidl_cb!(fn cb_el_has_attr_native(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_el_has_attr_native(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_pure(
             scope,
@@ -632,7 +639,7 @@ webidl_cb!(fn cb_el_has_attr_native(scope, args, mut rv) {
     rv.set_bool(has);
 });
 
-webidl_cb!(fn cb_el_has_attrs_native(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_el_has_attrs_native(scope, args, mut rv) {
     let this = args.this();
     let Some((nid, brand)) =
         dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this))
@@ -828,7 +835,7 @@ define_fast_cfunc!(
         fast_dtl_contains(V8Value, SeqOneByteString, CallbackOptions) -> Bool;
 );
 
-webidl_cb!(fn cb_dtl_contains_native(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_dtl_contains_native(scope, args, mut rv) {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -1024,7 +1031,7 @@ macro_rules! def_fast_domrect_get {
             ) -> f64 {
                 fast_domrect_get_common(recv, options, $min_b, $max_b, $mode)
             }
-            static $stat_name: SyncCFunction =
+            pub(crate) static $stat_name: SyncCFunction =
                 SyncCFunction::new($fn_name as *const std::ffi::c_void, &INFO_DOMRECT_F64_GET);
         )*
     };
@@ -1045,7 +1052,7 @@ def_fast_domrect_get!(
     fast_domrect_h_get => FAST_DOMRECT_H_GET (BRAND_RECT, BRAND_RECT, 3),
 );
 
-webidl_cb!(fn cb_domrect_get(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_domrect_get(scope, args, mut rv) {
     let code = args.data().int32_value(scope).unwrap_or(0);
     let (min_b, max_b, mode) = if code >= 8 {
         (BRAND_RECT, BRAND_RECT, (code - 8) as u8)

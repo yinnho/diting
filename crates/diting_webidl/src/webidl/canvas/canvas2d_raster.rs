@@ -12,8 +12,7 @@ pub(crate) use super::canvas2d_blit::{
     c2d_blit_rgba_tile, c2d_blit_rgba_u8_tile, c2d_draw_image_blit, c2d_put_image_data,
 };
 pub(crate) use super::canvas2d_circle::blend::{
-    BlendLut, BlendStyle, BlendStyleRef, CachedBlendLut, resolve_cached_blend,
-    resolve_cached_blend_entry,
+    BlendStyle, BlendStyleRef, CachedBlendLut, resolve_cached_blend, resolve_cached_blend_entry,
 };
 use super::canvas2d_circle::blend::{ColorParseCache, ColorStr, fill_opaque_slice};
 use super::canvas2d_circle::{FastCircle, NativeStyleSnap, is_full_circle_arc};
@@ -78,6 +77,12 @@ pub(crate) struct NativeC2dState {
     pub(crate) p2d_deferred: bool,
     pub(crate) dirty_gen: u64,
     pub(crate) flushed_gen: u64,
+    /// Conservative vertical dirty row band `[dirty_y0..dirty_y1)` inside the
+    /// CPU backing store (`dirty_y0 >= dirty_y1` means every pixel is `[0,0,0,0]`).
+    pub(crate) dirty_y0: i32,
+    pub(crate) dirty_y1: i32,
+    /// Set once JS accesses internal `_buf`, disabling in-place backing reuse.
+    pub(crate) buf_exposed: bool,
     pub(crate) last_fill_str: ColorStr,
     pub(crate) last_fill_rgba: [u8; 4],
     pub(crate) fill_rgba: Option<[u8; 4]>,
@@ -130,6 +135,9 @@ impl NativeC2dState {
             p2d_deferred: false,
             dirty_gen: 1,
             flushed_gen: 0,
+            dirty_y0: h,
+            dirty_y1: 0,
+            buf_exposed: false,
             last_fill_str: ColorStr::from_str("#000000"),
             last_fill_rgba: [0, 0, 0, 255],
             fill_rgba: Some([0, 0, 0, 255]),
@@ -164,6 +172,24 @@ impl NativeC2dState {
 
     #[inline]
     pub(crate) fn bump_dirty(&mut self) {
+        self.dirty_y0 = 0;
+        self.dirty_y1 = self.h;
+        let next = self.dirty_gen.wrapping_add(1);
+        self.dirty_gen = if next == 0 { 1 } else { next };
+    }
+
+    #[inline]
+    pub(crate) fn bump_dirty_rows(&mut self, y0: i32, y1: i32) {
+        let c0 = y0.clamp(0, self.h);
+        let c1 = y1.clamp(0, self.h);
+        if c0 < c1 {
+            if c0 < self.dirty_y0 {
+                self.dirty_y0 = c0;
+            }
+            if c1 > self.dirty_y1 {
+                self.dirty_y1 = c1;
+            }
+        }
         let next = self.dirty_gen.wrapping_add(1);
         self.dirty_gen = if next == 0 { 1 } else { next };
     }
@@ -710,13 +736,22 @@ pub(crate) fn init_c2d_state(
     crate::dom_wrapper::drain_dead_c2d_native_for_scope(scope);
     let prev_st = c2d_state(scope, _global, ctx);
     let old_id = c2d_id_of(scope, ctx);
-    let (old_had_gpu, old_canvas_nid) = old_id
-        .and_then(|id| {
-            with_c2d_native(id, |ns| {
-                (ns.gpu_id.is_some_and(|gid| gid != 0), ns.canvas_nid)
+    let (old_had_gpu, old_canvas_nid, old_w, old_h, old_buf_exposed, old_dirty_y0, old_dirty_y1) =
+        old_id
+            .and_then(|id| {
+                with_c2d_native(id, |ns| {
+                    (
+                        ns.gpu_id.is_some_and(|gid| gid != 0),
+                        ns.canvas_nid,
+                        ns.w,
+                        ns.h,
+                        ns.buf_exposed,
+                        ns.dirty_y0,
+                        ns.dirty_y1,
+                    )
+                })
             })
-        })
-        .unwrap_or((false, -1));
+            .unwrap_or((false, -1, -1, -1, true, 0, 0));
     let canvas_nid = if old_canvas_nid >= 0 {
         old_canvas_nid
     } else {
@@ -735,6 +770,59 @@ pub(crate) fn init_c2d_state(
     if byte_len > MAX_C2D_BYTES {
         return;
     }
+    let is_packed = ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT;
+    // Same-dimension resize fast path (e.g. Chart.js `canvas.width = w; canvas.height = h`
+    // or `canvas.width = canvas.width` reset): reuse existing ArrayBuffer/BackingStore
+    // without allocating a fresh multi-MB buffer and zero ONLY the dirty row band
+    // (0 bytes `__bzero` when the canvas is already clean!).
+    if is_packed
+        && !old_had_gpu
+        && !old_buf_exposed
+        && old_w == w
+        && old_h == h
+        && let (Some(id), Some(st)) = (old_id, prev_st)
+        && let Some(old_ab) = c2d_ab_of(scope, ctx, st)
+        && old_ab.byte_length() == byte_len
+        && !old_ab.was_detached()
+    {
+        let reused = with_c2d_native_mut(id, |ns| {
+            let Some(store) = ns.backing_store.as_deref() else {
+                return false;
+            };
+            if store.len() != byte_len {
+                return false;
+            }
+            if old_dirty_y0 < old_dirty_y1 && w > 0 && h > 0 {
+                let cy0 = old_dirty_y0.clamp(0, h);
+                let cy1 = old_dirty_y1.clamp(0, h);
+                if cy0 < cy1 {
+                    let _ = c2d_clear_rect_unclipped(store, w, h, 0, cy0, w, cy1);
+                }
+            }
+            ns.dirty_y0 = h;
+            ns.dirty_y1 = 0;
+            ns.dirty_gen = 1;
+            ns.flushed_gen = 0;
+            true
+        })
+        .unwrap_or(false);
+        if reused {
+            reset_c2d_native(id);
+            let stack = v8::Array::new(scope, 0);
+            set_prop(scope, st, "stack", stack.into());
+            let tk = istr(scope, b"tainted");
+            if st.has_own_property(scope, tk.into()) == Some(true) {
+                let fv = v8::Boolean::new(scope, false);
+                let _ = st.set(scope, tk.into(), fv.into());
+            }
+            let undef = v8::undefined(scope);
+            ctx.set_internal_field(3, undef.into());
+            ctx.set_internal_field(4, undef.into());
+            ctx.set_internal_field(5, stack.into());
+            let _ = reset_comp;
+            return;
+        }
+    }
     let ab = v8::ArrayBuffer::new(scope, byte_len);
     let Some(buf) = v8::Uint8ClampedArray::new(scope, ab, 0, byte_len) else {
         return;
@@ -747,7 +835,6 @@ pub(crate) fn init_c2d_state(
     set_prop(scope, st, "ab", ab.into());
     set_prop(scope, st, "buf", buf.into());
 
-    let is_packed = ctx.internal_field_count() == C2D_PACKED_FIELD_COUNT;
     let backing = Some(ab.get_backing_store());
     let c2d_id = if let Some(id) = old_id {
         C2D_NATIVE.with(|map| {
@@ -862,8 +949,7 @@ pub(crate) fn inv_pt(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
 #[inline]
 pub(crate) fn mark_c2d_dirty_native(id: u64) {
     let _ = with_c2d_native_mut(id, |ns| {
-        let next = ns.dirty_gen.wrapping_add(1);
-        ns.dirty_gen = if next == 0 { 1 } else { next };
+        ns.bump_dirty();
     });
 }
 

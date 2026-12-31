@@ -1,6 +1,8 @@
 //! Direct `LayoutStyleHost` single-property fast path and full-snapshot refresh helpers
 //! for `computed_style_d1q.rs`.
 
+use std::fmt::Write as _;
+
 use crate::webidl::core::v8_util::set_prop_bool;
 use v8::Local;
 
@@ -8,7 +10,7 @@ use super::{
     cs_elem_snapshot_definitely_empty, mark_cs_elem_snapshot_populated, rendered_own_prop,
 };
 use crate::webidl::core::bootstrap::current_mutation_epoch;
-use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
 pub(super) enum FastPropOutcome {
     Hit(String),
@@ -31,12 +33,117 @@ fn build_prop_arg2(prop: &str, arg2_base: &str, style_only: bool) -> String {
     out
 }
 
-pub(super) fn el_nid_and_arg2(
+/// Format `<prop>[|<pseudo>][|vp=<w>,<h>[,noscroll]][|style_only]` directly into
+/// a stack `[u8; 128]` buffer when it fits (zero heap allocation on hot paths).
+struct StackArg2 {
+    buf: [u8; 128],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl StackArg2 {
+    #[inline]
+    fn new(
+        prop: &str,
+        pseudo: Option<&str>,
+        vp: Option<(f32, f32, bool)>,
+        style_only: bool,
+    ) -> Self {
+        let mut s = Self {
+            buf: [0u8; 128],
+            len: 0,
+            overflow: None,
+        };
+        let ok = s.push(prop)
+            && match pseudo {
+                Some(p) => s.push("|") && s.push(p),
+                None => true,
+            }
+            && match vp {
+                Some((w, h, no_scroll)) => s.push_vp(w, h, no_scroll),
+                None => true,
+            }
+            && (!style_only || s.push("|style_only"));
+        if !ok {
+            let mut arg2_base = String::new();
+            if let Some(p) = pseudo {
+                arg2_base.push_str(p);
+            }
+            if let Some((w, h, no_scroll)) = vp {
+                arg2_base.push_str("|vp=");
+                arg2_base.push_str(&crate::webidl::dom::domcore_elem_box::format_iframe_vp_arg(
+                    w, h, no_scroll,
+                ));
+            }
+            s.overflow = Some(build_prop_arg2(prop, &arg2_base, style_only));
+        }
+        s
+    }
+
+    #[inline(always)]
+    fn push(&mut self, part: &str) -> bool {
+        let b = part.as_bytes();
+        if self.len + b.len() > self.buf.len() {
+            return false;
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        true
+    }
+
+    #[inline]
+    fn push_vp(&mut self, w: f32, h: f32, no_scroll: bool) -> bool {
+        struct SliceWriter<'a> {
+            buf: &'a mut [u8],
+            pos: usize,
+        }
+        impl std::fmt::Write for SliceWriter<'_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let b = s.as_bytes();
+                if self.pos + b.len() > self.buf.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+                self.pos += b.len();
+                Ok(())
+            }
+        }
+        let mut wr = SliceWriter {
+            buf: &mut self.buf,
+            pos: self.len,
+        };
+        let res = if no_scroll {
+            write!(wr, "|vp={w},{h},noscroll")
+        } else {
+            write!(wr, "|vp={w},{h}")
+        };
+        if res.is_ok() {
+            self.len = wr.pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        match &self.overflow {
+            Some(s) => s.as_str(),
+            None => unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) },
+        }
+    }
+}
+
+type ElemNidAndVp = (u32, Option<(f32, f32, bool)>);
+
+/// Fast pure-Rust `(nid, iframe_vp)` lookup using the host's epoch-validated
+/// `cached_iframe_viewport` cache before falling back to JS `_ditingIframeViewport`.
+#[inline]
+fn el_nid_and_vp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Value>,
-    pseudo_name: Option<&str>,
-) -> Option<(u32, String)> {
+) -> Option<ElemNidAndVp> {
     let el_o = Local::<v8::Object>::try_from(el)
         .ok()
         .filter(|_| !el.is_null_or_undefined())?;
@@ -44,35 +151,34 @@ pub(super) fn el_nid_and_arg2(
     if nid_i < 0 {
         return None;
     }
-    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
-    let vp_suffix = if has_iframes {
-        let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-        let is_main_conn = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid_i))
-            .unwrap_or(false)
-            || crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid_v)
-                .is_some();
-        if !is_main_conn {
-            get_prop(scope, el_o, "ownerDocument")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
-                .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el]))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|ivp| get_prop(scope, ivp, "arg"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-        } else {
-            None
-        }
+    let vp = if crate::dom_wrapper::has_child_iframes(scope) {
+        crate::webidl::dom::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el_o)
     } else {
         None
     };
-    let arg2 = match (pseudo_name, vp_suffix) {
-        (Some(p), Some(vp)) => format!("{p}|vp={vp}"),
-        (None, Some(vp)) => format!("|vp={vp}"),
+    Some((nid_i as u32, vp))
+}
+
+pub(super) fn el_nid_and_arg2(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Value>,
+    pseudo_name: Option<&str>,
+) -> Option<(u32, String)> {
+    let (nid, vp) = el_nid_and_vp(scope, global, el)?;
+    let arg2 = match (pseudo_name, vp) {
+        (Some(p), Some((w, h, ns))) => format!(
+            "{p}|vp={}",
+            crate::webidl::dom::domcore_elem_box::format_iframe_vp_arg(w, h, ns)
+        ),
+        (None, Some((w, h, ns))) => format!(
+            "|vp={}",
+            crate::webidl::dom::domcore_elem_box::format_iframe_vp_arg(w, h, ns)
+        ),
         (Some(p), None) => p.to_string(),
         (None, None) => String::new(),
     };
-    Some((nid_i as u32, arg2))
+    Some((nid, arg2))
 }
 
 pub(crate) fn current_snapshot_epoch(
@@ -101,12 +207,12 @@ pub(super) fn try_fast_prop_lookup(
         && kebab.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     if direct_ok
         && pseudo_ref.is_none()
-        && let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, None)
+        && let Some((nid, vp)) = el_nid_and_vp(scope, global, el)
         && cs_elem_snapshot_definitely_empty(scope, nid)
     {
-        let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
-        if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
-            h.computed_style_prop(nid as i32, &prop_arg2)
+        let prop_arg2 = StackArg2::new(kebab, None, vp, !need_layout);
+        if let Some(val) = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.computed_style_prop(nid as i32, prop_arg2.as_str())
         }) && !val.is_empty()
         {
             return FastPropOutcome::Hit(val);
@@ -127,10 +233,10 @@ pub(super) fn try_fast_prop_lookup(
             };
         }
     }
-    if direct_ok && let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, pseudo_ref) {
-        let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
-        if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
-            h.computed_style_prop(nid as i32, &prop_arg2)
+    if direct_ok && let Some((nid, vp)) = el_nid_and_vp(scope, global, el) {
+        let prop_arg2 = StackArg2::new(kebab, pseudo_ref, vp, !need_layout);
+        if let Some(val) = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.computed_style_prop(nid as i32, prop_arg2.as_str())
         }) && !val.is_empty()
         {
             if cur_ep != now && cur_ep >= 0.0 {

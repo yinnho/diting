@@ -9,23 +9,196 @@ use v8::Local;
 
 use super::{
     any_surrogate_attr_ever, clear_raw_attr_surrogate, copy_bytes_off_heap,
-    finish_attr_write_and_sheet, finish_class_name_write, handle_dom_attr_write,
+    finish_attr_write_and_sheet, finish_class_name_write, fmt_i64_ascii, handle_dom_attr_write,
     is_special_set_attr_checked, maybe_prepare_script_attr, maybe_trigger_live_frame_src,
     prop_str_lossy, resolve_elem_global_opt, schedule_anim_checks, set_element_attr_impl,
     sync_raw_attr_surrogate, v8_arg_to_str,
 };
-use crate::dom_core::mutate::try_fast_set_attr_exec;
+use crate::dom_core::mutate::fmt_i32_ascii;
 use crate::dom_wrapper::{
-    DOM_BRAND_ELEMENT, DOM_BRAND_SVG, PooledV8Str, cached_iframe_root_realm,
-    dom_node_nid_and_brand_fast, has_creation_realms, record_attr_creation_realm,
-    v8_str_ascii_fast,
+    DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_SVG, PooledV8Str,
+    cached_iframe_root_realm, dom_node_nid_and_brand_fast, fast_ptrs_from_iso, has_creation_realms,
+    record_attr_creation_realm, v8_str_ascii_fast, with_fast_dom_core_tree,
 };
 use crate::layout_host::DomAttrWrite;
+use crate::webidl::core::v8_util::{istr, priv_get_arr, priv_set};
 use crate::webidl::dom::dom_tokens_life::{with_dom_core_tree_host_fast, with_dom_tree_fast};
 use crate::webidl::dom::domcore_node::nid_i32;
 use crate::webidl::finalize::finalize_ladders::check_min_args;
 use crate::webidl::finalize::finalize_window::{SyncCFunction, SyncCFunctionInfo};
 use crate::webidl::security::trusted_types;
+
+#[cfg(test)]
+pub(crate) static FAST_EL_SET_ATTR_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+const PRIV_NS_URI_CACHE: &[u8] = b"diting#g:nsUriCache";
+
+/// Zero-`StringTable`-probe cached namespace URI string for packed HTML/SVG/MathML
+/// elements (`cb_el_ns_uri_get` — eliminates `v8::StringTable::TryLookupKey` in
+/// `Charts-observable-plot`).
+#[inline]
+pub(crate) fn cached_ns_uri_str<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    brand: i32,
+) -> Option<Local<'s, v8::Value>> {
+    let idx = if (brand & DOM_BRAND_HTML) != 0 {
+        0u32
+    } else if (brand & DOM_BRAND_SVG) != 0 {
+        1u32
+    } else if (brand & DOM_BRAND_MATHML) != 0 {
+        2u32
+    } else {
+        return None;
+    };
+    let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    let arr = priv_get_arr(scope, top_g, PRIV_NS_URI_CACHE).unwrap_or_else(|| {
+        let a = v8::Array::new(scope, 3);
+        let h = istr(scope, b"http://www.w3.org/1999/xhtml");
+        let s = istr(scope, b"http://www.w3.org/2000/svg");
+        let m = istr(scope, b"http://www.w3.org/1998/Math/MathML");
+        a.set_index(scope, 0, h.into());
+        a.set_index(scope, 1, s.into());
+        a.set_index(scope, 2, m.into());
+        priv_set(scope, top_g, PRIV_NS_URI_CACHE, a.into());
+        a
+    });
+    arr.get_index(scope, idx)
+}
+
+/// Zero-`CallbackScope` single-borrow plain/class attribute writer used by
+/// `FAST_EL_SET_ATTR` and `FAST_EL_CLASS_NAME_SET`.
+///
+/// Returns `(need_cr_cold, root_info, write)`:
+/// - Uses `DomTree::set_plain_attr_fast` (single borrow + same-value no-op).
+/// - When `has_cr && !existed` and the element's `DomTree` creation realm already
+///   matches its connected document/iframe root realm (`node_rid == root_rid`),
+///   `need_cr_cold` is `false` — eliminating `CallbackScope` on first-time SVG/HTML
+///   attribute writes inside Speedometer iframes!
+#[inline]
+pub(crate) fn try_fast_plain_attr_write_iso(
+    isolate: &v8::Isolate,
+    nid: i32,
+    n_s: &str,
+    val_str: &str,
+    is_class: bool,
+    has_cr: bool,
+) -> Option<(bool, Option<i32>, DomAttrWrite)> {
+    with_fast_dom_core_tree(isolate, |c, dom, h| {
+        let has_mo = c.has_mo.get();
+        let has_ce = c.has_ce.get();
+        let is_ce_node = has_ce && c.ce_query(nid).0;
+        let can_noop = !is_ce_node
+            && n_s != "rel"
+            && (!has_mo || !crate::dom_core::mo::mo_has_attribute_observer(c));
+        let is_core_special = matches!(n_s, "id" | "name" | "slot" | "href" | "rel" | "style")
+            || n_s.eq_ignore_ascii_case("style");
+        if can_noop && !is_core_special {
+            let has_obs = h.has_layout_observers();
+            let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
+            let (changed, existed, mutated, conn, root_info) =
+                dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, has_cr, !has_obs);
+            if !changed {
+                return (false, None, DomAttrWrite::default());
+            }
+            let need_cr_cold =
+                has_cr && !existed && !same_realm_as_root_iso(isolate, dom, node_id, root_info);
+            if mutated {
+                c.bump_mutation_epoch();
+                if has_obs {
+                    h.invalidate_attr_layout(nid, n_s, Some(val_str), None);
+                }
+                return (
+                    need_cr_cold,
+                    root_info,
+                    DomAttrWrite {
+                        conn: is_class && conn,
+                        ..DomAttrWrite::default()
+                    },
+                );
+            }
+            return (
+                need_cr_cold,
+                root_info,
+                c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
+            );
+        }
+        let (existed, root_info) = if has_cr {
+            let view = dom.read_view();
+            let node_id = diting_dom::NodeId::new(nid as u32);
+            let ex = view
+                .get(node_id)
+                .and_then(|n| n.get_attribute(n_s))
+                .is_some();
+            let rinfo = if !ex {
+                walk_root_info_in_view(&view, nid)
+            } else {
+                None
+            };
+            (ex, rinfo)
+        } else {
+            (true, None)
+        };
+        let need_cr_cold = has_cr
+            && !existed
+            && !same_realm_as_root_iso(
+                isolate,
+                dom,
+                diting_dom::NodeId::new(nid as u32),
+                root_info,
+            );
+        (
+            need_cr_cold,
+            root_info,
+            c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
+        )
+    })
+}
+
+#[inline]
+fn same_realm_as_root_iso(
+    isolate: &v8::Isolate,
+    dom: &diting_dom::DomTree,
+    node_id: diting_dom::NodeId,
+    root_info: Option<i32>,
+) -> bool {
+    let Some(rnid) = root_info else {
+        return false;
+    };
+    let view = dom.read_view();
+    if rnid == 0 {
+        let doc_id = view.document();
+        return view.effective_node_realm_with_root(node_id, doc_id) == 0;
+    }
+    if rnid > 0
+        && let Some(fp) = fast_ptrs_from_iso(isolate)
+        && !fp.wrappers.get().is_null()
+    {
+        // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+        let is_ifr = unsafe { &*fp.wrappers.get() }.borrow().is_iframe_root(rnid);
+        if is_ifr {
+            let r_id = diting_dom::NodeId::new(rnid as u32);
+            let root_rid = view.effective_node_realm_with_root(r_id, r_id);
+            if root_rid != 0 {
+                let node_rid = view.effective_node_realm_with_root(node_id, r_id);
+                return node_rid == root_rid;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn record_attr_realm_from_root_info(
+    scope: &mut v8::PinScope<'_, '_>,
+    recv: Local<'_, v8::Object>,
+    nid: i32,
+    n_s: &str,
+    root_info: Option<i32>,
+) {
+    let rid = resolve_doc_realm_id_from_root(scope, recv, root_info);
+    record_attr_creation_realm(scope, nid, "", n_s, rid);
+}
 
 /// Tiered zero-heap V8 string reader for attribute values:
 /// - `""` for empty strings
@@ -293,7 +466,7 @@ pub(crate) fn set_element_attr_ns_vals(
     let v_s = if !needs_tt {
         v8_arg_to_str(scope, v_arg)?
     } else {
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         trusted_types::check_element_attribute_tt(
             scope,
             global,
@@ -363,7 +536,7 @@ pub(crate) fn set_element_attr_ns_vals(
     {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, false);
     }
@@ -390,12 +563,14 @@ pub(crate) fn set_element_attr_ns_vals(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn finish_fast_set_attr_cold(
     recv: Local<v8::Object>,
     nid: i32,
     bytes: &[u8],
     is_class: bool,
-    existed: bool,
+    need_cr_cold: bool,
+    root_info: Option<i32>,
     w: &DomAttrWrite,
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
@@ -404,9 +579,8 @@ fn finish_fast_set_attr_cold(
     let stable = copy_bytes_off_heap(bytes, &mut stack, &mut heap);
     // SAFETY: `opts` originates from this active Fast API callback.
     v8::callback_scope!(unsafe scope, opts);
-    if !existed && let Ok(n_s) = std::str::from_utf8(stable) {
-        let rid = elem_doc_realm_id_fast(scope, recv, nid);
-        record_attr_creation_realm(scope, nid, "", n_s, rid);
+    if need_cr_cold && let Ok(n_s) = std::str::from_utf8(stable) {
+        record_attr_realm_from_root_info(scope, recv, nid, n_s, root_info);
     }
     if is_class {
         if w.has_reactions() || w.conn || w.sh {
@@ -455,6 +629,127 @@ fn fast_el_set_attr_slow(
     set_element_attr_impl(scope, None, recv, name_s.into(), val, true);
 }
 
+struct F64StackBuf {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl std::fmt::Write for F64StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        if self.len + b.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        Ok(())
+    }
+}
+
+thread_local! {
+    static LARGE_ATTR_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Upgraded zero-TLS V8 Fast API `Element.prototype.setAttribute` writer:
+/// - Single-borrow `DomTree::set_plain_attr_fast` + same-value no-op
+/// - Zero-`CallbackScope` same-realm skip inside iframes
+/// - Zero-heap TLS scratch for large SVG `d="..."` paths (>2KB)
+/// - Handles `v8::String`, `v8::Int32`, integer `v8::Number`, AND normal finite
+///   decimal floats (`1e-6 <= |f| < 1e15`) for Observable Plot SVG coords!
+#[inline]
+fn try_fast_set_attr_exec_v2(
+    isolate: &v8::Isolate,
+    nid: i32,
+    n_s: &str,
+    val: Local<v8::Value>,
+    is_class: bool,
+) -> Option<(bool, Option<i32>, DomAttrWrite)> {
+    if crate::dom_wrapper::fast_ptrs_from_iso(isolate).is_none() {
+        return crate::dom_core::mutate::try_fast_set_attr_exec(
+            isolate,
+            nid,
+            n_s,
+            val,
+            any_surrogate_attr_ever(),
+        )
+        .map(|(ex, w)| (ex, None, w));
+    }
+    let has_cr = super::super::domcore_elem_fast_api::fast_attr_realm_state(isolate, nid)?;
+    if let Ok(val_s) = Local::<v8::String>::try_from(val) {
+        let len = val_s.length();
+        if len == 0 {
+            return try_fast_plain_attr_write_iso(isolate, nid, n_s, "", is_class, has_cr);
+        }
+        if !val_s.is_onebyte() {
+            return None;
+        }
+        if len <= 256 {
+            let mut small = [0u8; 256];
+            let s = v8_str_ascii_fast(isolate, val_s, &mut small)?;
+            return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+        }
+        if len <= 2048 {
+            let mut med = [0u8; 2048];
+            let s = v8_str_ascii_fast(isolate, val_s, &mut med)?;
+            return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+        }
+        return LARGE_ATTR_SCRATCH.with(|cell| {
+            let Ok(mut scratch) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if scratch.len() < len {
+                scratch.resize(len, 0);
+            }
+            let s = v8_str_ascii_fast(isolate, val_s, &mut scratch[..len])?;
+            try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr)
+        });
+    }
+    if let Ok(val_i) = Local::<v8::Int32>::try_from(val) {
+        let mut ibuf = [0u8; 16];
+        let s = fmt_i32_ascii(val_i.value(), &mut ibuf);
+        return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+    }
+    if let Ok(num) = Local::<v8::Number>::try_from(val) {
+        let f = num.value();
+        if f.is_finite() {
+            if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+                let mut ibuf = [0u8; 24];
+                let s = fmt_i64_ascii(f as i64, &mut ibuf);
+                return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+            }
+            let af = f.abs();
+            if (1e-6..1e15).contains(&af) {
+                use std::fmt::Write as _;
+                let mut fbuf = F64StackBuf {
+                    buf: [0u8; 40],
+                    len: 0,
+                };
+                if write!(fbuf, "{f}").is_ok() {
+                    // SAFETY: Rust `f64::Display` writes only ASCII digits, '-', '.'.
+                    let s = unsafe { std::str::from_utf8_unchecked(&fbuf.buf[..fbuf.len]) };
+                    return try_fast_plain_attr_write_iso(isolate, nid, n_s, s, is_class, has_cr);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_aria_elem_ref_attr(n: &str) -> bool {
+    n.starts_with("aria-")
+        && matches!(
+            n,
+            "aria-activedescendant"
+                | "aria-controls"
+                | "aria-describedby"
+                | "aria-details"
+                | "aria-errormessage"
+                | "aria-flowto"
+                | "aria-labelledby"
+        )
+}
+
 // SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
 // `FastApiOneByteString` matching `SeqOneByteString`, and a valid `options` ptr.
 unsafe extern "C" fn fast_el_set_attr(
@@ -463,42 +758,61 @@ unsafe extern "C" fn fast_el_set_attr(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    #[cfg(test)]
+    FAST_EL_SET_ATTR_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
-        if let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
+        if !bytes.is_empty()
+            && bytes.is_ascii()
+            && let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
             && (brand & DOM_BRAND_ELEMENT) != 0
             && nid >= 0
-            && let Ok(n_s) = std::str::from_utf8(bytes)
-            && !n_s.is_empty()
-            && n_s.is_ascii()
-            && {
-                let allow_upper = (brand & DOM_BRAND_SVG) != 0;
-                !n_s.bytes().any(|b| {
-                    (!allow_upper && b.is_ascii_uppercase())
-                        || matches!(
-                            b,
-                            b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
-                        )
-                })
-            }
-            && {
-                let has_upper =
-                    (brand & DOM_BRAND_SVG) != 0 && n_s.bytes().any(|b| b.is_ascii_uppercase());
-                !is_special_set_attr_checked(n_s, has_upper) || n_s == "class"
-            }
-            && !n_s.starts_with("aria-")
         {
-            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-            let isolate = unsafe { opts.isolate_unchecked() };
-            if let Some((existed, w)) =
-                try_fast_set_attr_exec(isolate, nid, n_s, val, any_surrogate_attr_ever())
+            // SAFETY: checked `bytes.is_ascii()` above.
+            let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
+            let allow_upper = (brand & DOM_BRAND_SVG) != 0;
+            let mut has_upper = false;
+            let mut valid = true;
+            for &b in bytes {
+                if b.is_ascii_uppercase() {
+                    if !allow_upper {
+                        valid = false;
+                        break;
+                    }
+                    has_upper = true;
+                } else if matches!(
+                    b,
+                    b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+                ) {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid
+                && (!is_special_set_attr_checked(n_s, has_upper) || n_s == "class")
+                && !is_aria_elem_ref_attr(n_s)
             {
                 let is_class = n_s == "class";
-                if !existed || w.has_reactions() || w.sh || (is_class && w.conn) {
-                    finish_fast_set_attr_cold(recv, nid, bytes, is_class, existed, &w, opts);
+                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                let isolate = unsafe { opts.isolate_unchecked() };
+                if let Some((need_cr_cold, root_info, w)) =
+                    try_fast_set_attr_exec_v2(isolate, nid, n_s, val, is_class)
+                {
+                    if need_cr_cold || w.has_reactions() || w.sh || (is_class && w.conn) {
+                        finish_fast_set_attr_cold(
+                            recv,
+                            nid,
+                            bytes,
+                            is_class,
+                            need_cr_cold,
+                            root_info,
+                            &w,
+                            opts,
+                        );
+                    }
+                    return;
                 }
-                return;
             }
         }
         fast_el_set_attr_slow(recv, bytes, val, opts);

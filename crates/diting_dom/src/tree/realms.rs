@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use rustc_hash::FxHashMap;
 
 use super::super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId, dirty_bits, shadow};
+use super::fast::IdIndexFilter;
 
 /// Sentinel value in [`DomFastAux::node_realm_overrides`] indicating that a
 /// slot inherits its root's default creation realm (no per-node override).
@@ -48,9 +49,18 @@ pub(crate) struct DomFastAux {
     pub(crate) shadow_anc: RefCell<shadow::ShadowAncestorsCache>,
     pub(crate) special_bits: Vec<u64>,
     pub(crate) scratch_old_children: Vec<NodeId>,
+    /// Monotonic generation bumped on every `DomTreeInner::id_index` mutation
+    /// so `bulk_free_fast` reuses its cached 256-bit `IdIndexFilter` in O(1).
+    pub(crate) id_index_gen: u64,
+    pub(crate) cached_id_filter_gen: u64,
+    pub(crate) cached_id_filter: IdIndexFilter,
 }
 
 impl DomFastAux {
+    #[inline(always)]
+    pub(crate) fn bump_id_index_gen(&mut self) {
+        self.id_index_gen = self.id_index_gen.wrapping_add(1);
+    }
     #[inline]
     pub(crate) fn invalidate_shadow_anc(&self) {
         self.shadow_anc.borrow_mut().invalidate();

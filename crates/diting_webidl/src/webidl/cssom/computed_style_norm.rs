@@ -674,82 +674,118 @@ pub(crate) fn is_empty_computed_style(
     scope: &mut v8::PinScope<'_, '_>,
     ctx: v8::Local<'_, v8::Array>,
 ) -> bool {
-    use crate::webidl::core::v8_util::{as_obj, prop_bool};
-    use crate::webidl::fetch::blob_form::{call_method, get_prop};
-    if ctx
+    use crate::webidl::core::v8_util::as_obj;
+    let pseudo_opt = ctx
         .get_index(scope, 2)
         .filter(|v| v.is_string())
-        .is_some_and(|v| v.to_rust_string_lossy(scope) == INVALID_PSEUDO_SENTINEL)
-    {
+        .map(|v| v.to_rust_string_lossy(scope));
+    if pseudo_opt.as_deref() == Some(INVALID_PSEUDO_SENTINEL) {
         return true;
     }
     let Some(el) = ctx.get_index(scope, 0) else {
         return false;
     };
-    let Some(eo) = as_obj(el) else {
+    let el_obj = as_obj(el);
+    let nid_opt = el_obj
+        .and_then(|eo| crate::dom_wrapper::dom_node_nid(scope, eo))
+        .and_then(|n| u32::try_from(n).ok());
+    let sig_opt = if pseudo_opt.is_none() && nid_opt.is_some() {
+        super::computed_style::CsEpochSig::current(scope)
+    } else {
+        None
+    };
+    let global = scope.get_current_context().global(scope);
+    is_empty_computed_style_el(
+        scope,
+        global,
+        el,
+        el_obj,
+        pseudo_opt.as_deref(),
+        nid_opt,
+        sig_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_empty_computed_style_el(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    el: v8::Local<'_, v8::Value>,
+    el_obj: Option<v8::Local<'_, v8::Object>>,
+    pseudo: Option<&str>,
+    nid_opt: Option<u32>,
+    sig_opt: Option<super::computed_style::CsEpochSig>,
+) -> bool {
+    use crate::webidl::core::v8_util::{as_obj, prop_bool};
+    use crate::webidl::fetch::blob_form::{call_method, get_prop};
+    if pseudo == Some(INVALID_PSEUDO_SENTINEL) {
+        return true;
+    }
+    let Some(eo) = el_obj else {
         return false;
     };
     if el.is_null_or_undefined() {
         return false;
     }
-    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, eo) else {
+    if let (Some(sig), Some(nid)) = (sig_opt, nid_opt)
+        && let Some(cached) = super::computed_style::cs_fast_get_empty(scope, sig, nid)
+    {
+        return cached;
+    }
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, eo) else {
         return false;
     };
-    let global = scope.get_current_context().global(scope);
-    if let Some(conn) =
-        crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid)
+    let res = if let Some(conn) =
+        crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid_v)
     {
-        if !conn {
-            return true;
-        }
-        return is_outside_flat_tree(scope, eo);
-    }
-    let doc_opt = get_prop(scope, eo, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj);
-    let is_conn = prop_bool(scope, eo, "isConnected");
-    if is_conn {
-        if doc_opt
-            .and_then(|doc| get_prop(scope, doc, "defaultView"))
-            .is_some_and(|dv| dv.is_null())
-        {
-            return true;
-        }
-        if is_outside_flat_tree(scope, eo) {
-            return true;
-        }
-        return doc_opt.is_some_and(|doc| is_in_hidden_iframe(scope, doc));
-    }
-    if let Some(doc) = doc_opt
-        && get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
-    {
-        let doc_root = get_prop(scope, doc, "documentElement");
-        if doc_root.is_some_and(|dr| dr.strict_equals(el)) {
-            return is_in_hidden_iframe(scope, doc);
-        }
-        if let Some(contains) = get_prop(scope, doc, "contains")
-            && contains.is_function()
-            && call_method(scope, doc, "contains", &[el]).is_some_and(|v| v.boolean_value(scope))
-        {
-            if is_outside_flat_tree(scope, eo) {
-                return true;
+        !conn || is_outside_flat_tree_nid(scope, nid_opt)
+    } else {
+        let doc_opt = get_prop(scope, eo, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj);
+        let is_conn = prop_bool(scope, eo, "isConnected");
+        if is_conn {
+            if doc_opt
+                .and_then(|doc| get_prop(scope, doc, "defaultView"))
+                .is_some_and(|dv| dv.is_null())
+                || is_outside_flat_tree_nid(scope, nid_opt)
+            {
+                true
+            } else {
+                doc_opt.is_some_and(|doc| is_in_hidden_iframe(scope, doc))
             }
-            return is_in_hidden_iframe(scope, doc);
+        } else if let Some(doc) = doc_opt
+            && get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
+        {
+            let doc_root = get_prop(scope, doc, "documentElement");
+            if doc_root.is_some_and(|dr| dr.strict_equals(el)) {
+                is_in_hidden_iframe(scope, doc)
+            } else if let Some(contains) = get_prop(scope, doc, "contains")
+                && contains.is_function()
+                && call_method(scope, doc, "contains", &[el])
+                    .is_some_and(|v| v.boolean_value(scope))
+            {
+                is_outside_flat_tree_nid(scope, nid_opt) || is_in_hidden_iframe(scope, doc)
+            } else {
+                true
+            }
+        } else {
+            true
         }
+    };
+    if let (Some(sig), Some(nid)) = (sig_opt, nid_opt) {
+        super::computed_style::cs_fast_put_empty(scope, sig, nid, res);
     }
-    true
+    res
 }
 
-fn is_outside_flat_tree(scope: &mut v8::PinScope<'_, '_>, el: v8::Local<'_, v8::Object>) -> bool {
-    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
-        return false;
-    };
-    let Some(nid_i) = nid_v.int32_value(scope) else {
+fn is_outside_flat_tree_nid(scope: &mut v8::PinScope<'_, '_>, nid_opt: Option<u32>) -> bool {
+    let Some(nid_u) = nid_opt else {
         return false;
     };
     crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let dom = h.0;
-        let mut cur = diting_dom::NodeId::new(nid_i.max(0) as u32);
+        let mut cur = diting_dom::NodeId::new(nid_u);
         for _ in 0..256 {
             let parent_opt = dom.with_node(cur, |n| n.parent).flatten();
             let Some(p) = parent_opt else {
@@ -786,13 +822,26 @@ fn is_in_hidden_iframe(scope: &mut v8::PinScope<'_, '_>, doc: v8::Local<'_, v8::
         else {
             break;
         };
+        // Fast pure-Rust ancestor chain check when the enclosing `<iframe>`
+        // lives in the main document: replaces up to 64 JS `parentElement` +
+        // `computed_style_prop` calls with a single Rust style-chain query.
+        if let Some(iframe_nid) = crate::dom_wrapper::dom_node_nid(scope, iframe)
+            && iframe_nid >= 0
+            && crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(iframe_nid))
+                == Some(true)
+            && let Some(Some(hidden)) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.has_display_none_chain_in(iframe_nid, None)
+            })
+        {
+            return hidden;
+        }
         let mut cur_el = Some(iframe);
         for _ in 0..64 {
             let Some(e) = cur_el else {
                 break;
             };
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, e)
-                && let Some(nid_i) = nid_v.int32_value(scope)
+            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, e)
+                && nid_i >= 0
                 && let Some(disp) = crate::layout_host::with_layout_host_ref(scope, |h| {
                     h.computed_style_prop(nid_i, "display|style_only")
                 })

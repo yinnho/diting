@@ -222,7 +222,7 @@ webidl_cb!(pub(crate) fn cb_fire_scroll_timer(scope, args) -> Option<()> {
     let pk = scroll_pending_key(scope);
     let fv = v8::Boolean::new(scope, false);
     let _ = el.set_private(scope, pk, fv.into());
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let ev_ctor = get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
     let is_root = is_viewport_root(scope, el);
     let target = if is_root {
@@ -310,7 +310,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, args, mut rv) {
             rv.set_int32(0);
             return;
         }
-        let global = scope.get_current_context().global(scope);
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         if has_no_layout_box(scope, global, this) {
             rv.set_int32(0);
             return;
@@ -330,7 +330,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, args, mut rv) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let (t, is_vp, nid) = resolve_scroll_target_and_vp(scope, global, this);
     let pk = neg_scroll_key(scope, is_x);
     let neg_v = t
@@ -409,7 +409,7 @@ pub(crate) fn el_scroll_pos_set_f64(
             }
         }
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let target = root_scroller(scope, global, this);
     if !target.strict_equals(this.into()) {
         let suppressed =
@@ -745,7 +745,7 @@ webidl_cb!(pub(crate) fn cb_smooth_scroll_tick(scope, args) -> Option<()> {
     if cur_gen != gen_id {
         return None;
     }
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     if promises::is_scroller_detached(scope, global, scroller) {
         set_smooth_active(scope, scroller, false);
         promises::clear_smooth_target(scope, scroller);
@@ -1056,7 +1056,7 @@ pub(crate) fn el_scroll_to_f64(
     }
     let left = if x.is_finite() { x } else { 0.0 };
     let top = if y.is_finite() { y } else { 0.0 };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let _ = perform_scroll_to_coords_inner(
         scope,
         global,
@@ -1083,7 +1083,7 @@ pub(crate) fn el_scroll_by_f64(
     }
     let dl = if dx.is_finite() { dx } else { 0.0 };
     let dt = if dy.is_finite() { dy } else { 0.0 };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let root = root_scroller(scope, global, this);
     let (bl, bt) = if let Some(ni) = fast_nid
         && root.strict_equals(this.into())
@@ -1154,7 +1154,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
         return;
     }
     let arg = args.get(0);
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
 
     let opts = (!arg.is_null() && arg.is_object())
@@ -1246,7 +1246,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_to(scope, args, mut rv) {
                 return;
             }
         };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     rv_opt(&mut rv, perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior));
 });
 
@@ -1272,7 +1272,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_by(scope, args, mut rv) {
             return;
         }
     };
-    let global = scope.get_current_context().global(scope);
+    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let root = root_scroller(scope, global, this);
     let bl = get_prop(scope, root, "scrollLeft")
         .and_then(|v| v.number_value(scope))

@@ -275,7 +275,81 @@ fn unwrap_braced_fallback(raw: &str) -> Result<(&str, bool), ()> {
 /// - Rejects mismatched closing delimiters, top-level `;` or `!`, empty name
 ///   arguments, and `{...}` mixed with other tokens at top level.
 /// - Auto-closes missing `)` at EOF per CSS Syntax 3 §5.4.8.
+#[inline]
 fn parse_var_call(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 4;
+
+    // Fast ASCII path for the 98% case: `var(--ident)` or `var(--ident, simple-fallback)`
+    // with no quotes, escapes, or nested delimiters. Avoids initializing the
+    // 32-byte delimiter stack, `Vec<u8>`, and full token state machine.
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i + 2 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+        let name_start = i;
+        i += 2;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let name_end = i;
+        if name_end > name_start + 2 {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len {
+                let delim = bytes[i];
+                if delim == b')' {
+                    return Some((&rest[name_start..name_end], None, i + 1));
+                }
+                if delim == b',' {
+                    let fb_start = i + 1;
+                    let mut j = fb_start;
+                    let mut simple_fb = true;
+                    while j < len {
+                        let b = bytes[j];
+                        if b == b')' {
+                            return Some((
+                                &rest[name_start..name_end],
+                                Some(&rest[fb_start..j]),
+                                j + 1,
+                            ));
+                        }
+                        if matches!(
+                            b,
+                            b'(' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b'\\' | b';' | b'!'
+                        ) {
+                            simple_fb = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if simple_fb {
+                        // Auto-close missing `)` at EOF per CSS Syntax 3 §5.4.8.
+                        return Some((
+                            &rest[name_start..name_end],
+                            Some(&rest[fb_start..len]),
+                            len,
+                        ));
+                    }
+                }
+            } else {
+                return Some((&rest[name_start..name_end], None, len));
+            }
+        }
+    }
+
+    parse_var_call_slow(rest, start)
+}
+
+#[cold]
+fn parse_var_call_slow(rest: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
     let bytes = rest.as_bytes();
     let mut inline_stack = [0u8; 32];
     inline_stack[0] = b'(';
@@ -453,6 +527,49 @@ pub fn is_valid_var_syntax(value: &str) -> bool {
         true
     }
     check(value, 0)
+}
+
+/// Extract the 64-bit Bloom bitmask of all custom property names (`--*`)
+/// referenced by `var(...)` calls inside `value` (including nested fallbacks).
+/// Returns `u64::MAX` conservatively for dynamic `var(var(...))` / `var(ident(...))`
+/// or syntax edge cases so callers never miss a dependency.
+pub(crate) fn extract_var_ref_mask(value: &str) -> u64 {
+    fn scan(s: &str, depth: usize, mask: &mut u64) {
+        if depth > 16 || *mask == u64::MAX {
+            *mask = u64::MAX;
+            return;
+        }
+        let clean = strip_css_comments(s);
+        let mut rest = clean.as_ref();
+        while let Some(start) = find_var_ci(rest) {
+            let Some((name_arg, fallback, next_offset)) = parse_var_call(rest, start) else {
+                *mask = u64::MAX;
+                return;
+            };
+            if name_arg.as_bytes().contains(&b'(') {
+                *mask = u64::MAX;
+                return;
+            }
+            if is_valid_custom_prop_name(name_arg) {
+                *mask |= crate::custom_props::custom_prop_bloom_bit(name_arg);
+            } else {
+                *mask = u64::MAX;
+                return;
+            }
+            if let Some(fb) = fallback
+                && fb.as_bytes().contains(&b'(')
+            {
+                scan(fb, depth + 1, mask);
+                if *mask == u64::MAX {
+                    return;
+                }
+            }
+            rest = &rest[next_offset..];
+        }
+    }
+    let mut mask = 0u64;
+    scan(value, 0, &mut mask);
+    mask
 }
 
 /// Normalize a `var()` fallback slice: preserve `" "` for whitespace-only
@@ -712,11 +829,11 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
             };
             let resolved = match resolved_name
                 .as_deref()
-                .and_then(|n| super::props::lookup(custom, n))
+                .and_then(|n| super::props::lookup_cow(custom, n))
             {
                 Some(raw_val) => {
                     if !raw_val.as_bytes().contains(&b'(') && !raw_val.contains("/*") {
-                        Some(raw_val)
+                        Some(raw_val.into_owned())
                     } else {
                         substitute_vars(&raw_val, custom, depth + 1)
                     }
@@ -754,21 +871,21 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
             }
             Some(Cow::Borrowed(name_arg))
         };
-        let replacement = match resolved_name
+        let replacement: Cow<'_, str> = match resolved_name
             .as_deref()
-            .and_then(|n| super::props::lookup(custom, n))
-            .and_then(|v| {
+            .and_then(|n| super::props::lookup_cow(custom, n))
+        {
+            Some(v) => {
                 if !v.as_bytes().contains(&b'(') && !v.contains("/*") {
-                    Some(v)
+                    v
                 } else {
-                    substitute_vars(&v, custom, depth + 1)
+                    Cow::Owned(substitute_vars(&v, custom, depth + 1)?)
                 }
-            }) {
-            Some(resolved) => resolved,
+            }
             None => {
                 let f = fallback?;
                 let norm = normalize_fallback(f)?;
-                substitute_vars(norm, custom, depth + 1)?
+                Cow::Owned(substitute_vars(norm, custom, depth + 1)?)
             }
         };
         push_separated(&mut out, &rest[..start]);
@@ -1267,26 +1384,17 @@ pub(crate) fn resolve_custom_properties_layered(
             let _ = resolve_one_custom(name, &mut ctx, 0, false);
         }
     }
-    let mut local_updates: FxHashMap<String, Option<String>> = FxHashMap::default();
-    for name in raw_custom.keys() {
-        if let Some(RState::Done { value: val, .. }) = ctx.memo.remove(name.as_str()) {
-            match val {
-                Some(v) => {
-                    if base_custom.get(name) != Some(&v) {
-                        local_updates.insert(name.clone(), Some(v));
-                    }
-                }
-                None => {
-                    if base_custom.contains_key(name) {
-                        local_updates.insert(name.clone(), None);
-                    }
-                }
-            }
-        }
-    }
-    if !local_updates.is_empty() {
-        *custom = base_custom.with_overlay_fx(local_updates);
-    }
+    let raw_len = raw_custom.len();
+    let mut memo = ctx.memo;
+    *custom = base_custom.with_resolved_entries(
+        raw_len,
+        raw_custom.keys().filter_map(|name| {
+            let Some(RState::Done { value: val, .. }) = memo.remove(name.as_str()) else {
+                return None;
+            };
+            Some((name.clone(), val))
+        }),
+    );
 }
 
 pub(crate) fn resolve_custom_properties(

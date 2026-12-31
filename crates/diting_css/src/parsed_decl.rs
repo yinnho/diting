@@ -7,7 +7,7 @@
 //! false-positives on every rule referencing `var(--token)`) with exact
 //! precomputed flags.
 
-use crate::vars::{is_valid_custom_prop_name, strip_css_comments};
+use crate::vars::{extract_var_ref_mask, is_valid_custom_prop_name, strip_css_comments};
 
 /// True when `s` contains an unquoted, unescaped `{` outside `()` / `[]`
 /// (indicating a nested rule block rather than a braced `var(...)` argument).
@@ -173,11 +173,13 @@ const FLAG_HAS_FONT_FAMILY_OR_FONT: u16 = 1 << 12;
 const FLAG_HAS_FONT_SHORTHAND: u16 = 1 << 13;
 const FLAG_HAS_COLOR: u16 = 1 << 14;
 
-/// Pre-parsed declarations plus O(1) summary flags for one declaration block.
+/// Pre-parsed declarations plus O(1) summary flags and `var(--*)` reference
+/// Bloom mask for one declaration block.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ParsedDeclBlock {
     pub(crate) decls: Box<[ParsedDecl]>,
     flags: u16,
+    var_ref_mask: u64,
 }
 
 impl ParsedDeclBlock {
@@ -270,6 +272,63 @@ impl ParsedDeclBlock {
     pub fn has_color(&self) -> bool {
         (self.flags & FLAG_HAS_COLOR) != 0
     }
+
+    /// 64-bit Bloom bitmask of every custom property referenced via `var(...)`
+    /// inside this block (`u64::MAX` conservatively for dynamic `var()` /
+    /// `revert` / `all` / custom-property `inherit`).
+    #[inline]
+    pub fn var_ref_mask(&self) -> u64 {
+        self.var_ref_mask
+    }
+}
+
+/// Fast 64-bit Bloom mask of custom properties referenced via `var(...)` in an
+/// inline `style` attribute value (zero allocation when no `var(`, `--`,
+/// `revert`, or `all` is present).
+///
+/// Returns `u64::MAX` conservatively when the inline style declares any custom
+/// property (`--*`), `all`, or `revert`, or references a dynamic `var(...)`.
+#[inline]
+pub fn inline_var_ref_mask(inline_css: &str) -> u64 {
+    let has_var = contains_var_ci(inline_css);
+    let has_dd = inline_css.contains("--");
+    let has_rev = contains_revert_ci(inline_css);
+    if !has_var && !has_dd && !has_rev && !contains_all_decl_ci(inline_css) {
+        return 0;
+    }
+    if has_rev {
+        return u64::MAX;
+    }
+    let block = parse_declaration_block(inline_css);
+    if block.has_custom_prop_decl() || block.has_revert() {
+        return u64::MAX;
+    }
+    block.var_ref_mask()
+}
+
+/// Zero-allocation ASCII case-insensitive prefilter for an `all` property
+/// declaration (matches `all` not immediately preceded/followed by ASCII
+/// identifier characters).
+#[inline]
+fn contains_all_decl_ci(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+    let mut i = 0usize;
+    while i + 3 <= b.len() {
+        if (b[i] | 0x20) == b'a'
+            && (b[i + 1] | 0x20) == b'l'
+            && (b[i + 2] | 0x20) == b'l'
+            && (i == 0 || !is_ident(b[i - 1]))
+            && (i + 3 == b.len() || !is_ident(b[i + 3]))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Zero-allocation ASCII case-insensitive check for `"var("`.
@@ -379,6 +438,7 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
     }
     let mut decls = Vec::new();
     let mut flags = 0u16;
+    let mut var_ref_mask = 0u64;
 
     let mut push_chunk = |chunk: &str| {
         let Some(colon) = find_top_level_colon(chunk) else {
@@ -416,6 +476,15 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
             }
             if has_var {
                 flags |= FLAG_HAS_VAR_REF;
+                var_ref_mask |= extract_var_ref_mask(&value);
+            }
+            if has_revert
+                || matches!(
+                    css_wide,
+                    Some(CssWideKeyword::Inherit | CssWideKeyword::Unset)
+                )
+            {
+                var_ref_mask = u64::MAX;
             }
             decls.push(ParsedDecl {
                 name: name.to_string(),
@@ -449,13 +518,18 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
         }
         if has_var {
             flags |= FLAG_HAS_VAR_REF;
+            var_ref_mask |= extract_var_ref_mask(&value);
         }
         if has_revert {
             flags |= FLAG_HAS_REVERT;
+            var_ref_mask = u64::MAX;
         }
         match name_lower.as_str() {
             "font-size" => flags |= FLAG_HAS_FONT_SIZE,
-            "all" => flags |= FLAG_HAS_ALL,
+            "all" => {
+                flags |= FLAG_HAS_ALL;
+                var_ref_mask = u64::MAX;
+            }
             "line-height" => flags |= FLAG_HAS_LINE_HEIGHT,
             "writing-mode" | "direction" => flags |= FLAG_HAS_WM_OR_DIR,
             "font-family" => flags |= FLAG_HAS_FONT_FAMILY_OR_FONT,
@@ -500,5 +574,6 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
     ParsedDeclBlock {
         decls: decls.into_boxed_slice(),
         flags,
+        var_ref_mask,
     }
 }

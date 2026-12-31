@@ -4,6 +4,7 @@ pub(crate) mod iframe_cleanup;
 pub(crate) mod iframe_cleanup_extra;
 pub(crate) mod iframe_context;
 pub(crate) mod iframe_doc;
+pub(crate) mod iframe_fast_apis;
 mod iframe_html;
 pub(crate) mod iframe_isolated;
 pub(crate) mod iframe_module;

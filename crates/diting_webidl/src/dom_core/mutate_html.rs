@@ -65,7 +65,7 @@ fn collect_detached_subtree_nids_and_stats_view(
     let cap = view.node_slot_count().min(200_000);
     let mut out = Vec::with_capacity(roots.len().saturating_mul(8).min(cap));
     let mut extra_roots: Vec<NodeId> = Vec::new();
-    let mut stack = [NodeId::new(0); 64];
+    let mut stack = [std::mem::MaybeUninit::<NodeId>::uninit(); 64];
     let mut spill: Vec<NodeId> = Vec::new();
     let mut old_inline = 0usize;
     let mut old_ss = 0usize;
@@ -159,7 +159,7 @@ fn collect_detached_subtree_nids_and_stats_view(
             if let Some(child) = fc {
                 if let Some(sib) = ns {
                     if sp < stack.len() {
-                        stack[sp] = sib;
+                        stack[sp].write(sib);
                         sp += 1;
                     } else {
                         spill.push(sib);
@@ -168,11 +168,12 @@ fn collect_detached_subtree_nids_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if let Some(next) = spill.pop() {
-                cur = next;
+            } else if !spill.is_empty() {
+                cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
-                cur = stack[sp];
+                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                cur = unsafe { stack[sp].assume_init() };
             } else {
                 break;
             }
@@ -223,7 +224,7 @@ fn collect_detached_subtree_nids_and_stats_view(
             if let Some(child) = fc {
                 if let Some(sib) = ns {
                     if sp < stack.len() {
-                        stack[sp] = sib;
+                        stack[sp].write(sib);
                         sp += 1;
                     } else {
                         spill.push(sib);
@@ -232,11 +233,12 @@ fn collect_detached_subtree_nids_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if let Some(next) = spill.pop() {
-                cur = next;
+            } else if !spill.is_empty() {
+                cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
-                cur = stack[sp];
+                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                cur = unsafe { stack[sp].assume_init() };
             } else {
                 break;
             }
@@ -272,7 +274,7 @@ fn collect_direct_roots_and_stats_view(
         None
     };
 
-    let mut stack = [NodeId::new(0); 64];
+    let mut stack = [std::mem::MaybeUninit::<NodeId>::uninit(); 64];
     let mut spill: Vec<NodeId> = Vec::new();
     let mut old_inline = 0usize;
     let mut old_ss = 0usize;
@@ -285,8 +287,8 @@ fn collect_direct_roots_and_stats_view(
     let mut top = Some(first_child);
     if !need_inline && !need_id && !has_shadow && need_ss {
         // Ultra-tight hot path for detached/iframe `innerHTML` (e.g. TodoMVC-jQuery):
-        // never touches `attrs` or shadow tables; stops scanning descendants on
-        // the very first `<style>`/`<link>` tag while still finishing `det_roots`.
+        // never touches `attrs` or shadow tables; skips leaf Text/Comment nodes
+        // directly; stops scanning descendants on the first `<style>`/`<link>` tag.
         while let Some(root) = top {
             if det_roots.len() >= cap {
                 break;
@@ -299,26 +301,30 @@ fn collect_direct_roots_and_stats_view(
             if done_stats {
                 continue;
             }
-            steps += 1;
-            if steps > cap {
-                truncated = true;
-                done_stats = true;
-                continue;
-            }
-            if let NodeData::Element { name, .. } = &root_node.data
-                && is_style_or_link_local(&name.local)
-            {
-                old_ss += 1;
-                if stop_on_first_ss {
+            if let NodeData::Element { name, .. } = &root_node.data {
+                steps += 1;
+                if steps > cap {
+                    truncated = true;
                     done_stats = true;
                     continue;
                 }
+                if is_style_or_link_local(&name.local) {
+                    old_ss += 1;
+                    if stop_on_first_ss {
+                        done_stats = true;
+                        continue;
+                    }
+                }
+            } else {
+                continue;
             }
             let Some(first_ch) = root_node.first_child.filter(|&c| c != root) else {
                 continue;
             };
             let mut sp = 0usize;
-            spill.clear();
+            if !spill.is_empty() {
+                spill.clear();
+            }
             let mut cur = first_ch;
             loop {
                 steps += 1;
@@ -330,34 +336,36 @@ fn collect_direct_roots_and_stats_view(
                 let Some(cur_node) = view.get(cur) else {
                     break;
                 };
-                if let NodeData::Element { name, .. } = &cur_node.data
-                    && is_style_or_link_local(&name.local)
-                {
-                    old_ss += 1;
-                    if stop_on_first_ss {
-                        done_stats = true;
-                        break;
-                    }
-                }
-                let fc = cur_node.first_child.filter(|&c| c != cur);
                 let ns = cur_node.next_sibling.filter(|&s| s != cur);
-                if let Some(child) = fc {
-                    if let Some(sib) = ns {
-                        if sp < stack.len() {
-                            stack[sp] = sib;
-                            sp += 1;
-                        } else {
-                            spill.push(sib);
+                if let NodeData::Element { name, .. } = &cur_node.data {
+                    if is_style_or_link_local(&name.local) {
+                        old_ss += 1;
+                        if stop_on_first_ss {
+                            done_stats = true;
+                            break;
                         }
                     }
-                    cur = child;
-                } else if let Some(sib) = ns {
+                    if let Some(child) = cur_node.first_child.filter(|&c| c != cur) {
+                        if let Some(sib) = ns {
+                            if sp < stack.len() {
+                                stack[sp].write(sib);
+                                sp += 1;
+                            } else {
+                                spill.push(sib);
+                            }
+                        }
+                        cur = child;
+                        continue;
+                    }
+                }
+                if let Some(sib) = ns {
                     cur = sib;
-                } else if let Some(next) = spill.pop() {
-                    cur = next;
+                } else if !spill.is_empty() {
+                    cur = spill.pop().unwrap();
                 } else if sp > 0 {
                     sp -= 1;
-                    cur = stack[sp];
+                    // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                    cur = unsafe { stack[sp].assume_init() };
                 } else {
                     break;
                 }
@@ -385,7 +393,9 @@ fn collect_direct_roots_and_stats_view(
         }
 
         let mut sp = 0usize;
-        spill.clear();
+        if !spill.is_empty() {
+            spill.clear();
+        }
         let mut cur = root;
         let mut cur_node_opt = Some(root_node);
         loop {
@@ -453,7 +463,7 @@ fn collect_direct_roots_and_stats_view(
             if let Some(child) = fc {
                 if let Some(sib) = ns {
                     if sp < stack.len() {
-                        stack[sp] = sib;
+                        stack[sp].write(sib);
                         sp += 1;
                     } else {
                         spill.push(sib);
@@ -462,11 +472,12 @@ fn collect_direct_roots_and_stats_view(
                 cur = child;
             } else if let Some(sib) = ns {
                 cur = sib;
-            } else if let Some(next) = spill.pop() {
-                cur = next;
+            } else if !spill.is_empty() {
+                cur = spill.pop().unwrap();
             } else if sp > 0 {
                 sp -= 1;
-                cur = stack[sp];
+                // SAFETY: `sp` only increments after `stack[sp].write(sib)`.
+                cur = unsafe { stack[sp].assume_init() };
             } else {
                 break;
             }

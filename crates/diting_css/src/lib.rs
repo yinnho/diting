@@ -79,7 +79,8 @@ pub use cascade::{
 };
 pub use computed::{ComputedStyle, CounterOps};
 pub use custom_props::{
-    CustomProps, CustomPropsIter, CustomPropsValues, with_custom_props_eq_memo,
+    CustomProps, CustomPropsIter, CustomPropsValues, custom_prop_bloom_bit,
+    with_custom_props_eq_memo,
 };
 pub use font_face::{
     CssFontFaceRule, FontFaceSource, parse_font_face_rules, parse_font_face_sources,
@@ -95,7 +96,9 @@ fn eval_calc(expr: &str, fonts: &FontCtx) -> Option<Length> {
 pub use geom::{Color, CssLength, FontCtx, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 pub use geom::{DEFAULT_ROOT_FONT_SIZE, DEFAULT_VIEWPORT};
 pub use media::{CssMediaType, MediaOverrides, media_query_applies, media_query_applies_with};
-pub use parsed_decl::{CssWideKeyword, ParsedDecl, ParsedDeclBlock, parse_declaration_block};
+pub use parsed_decl::{
+    CssWideKeyword, ParsedDecl, ParsedDeclBlock, inline_var_ref_mask, parse_declaration_block,
+};
 pub use shadow_parse::{
     BoxShadow, MixBlendMode, TextShadow, parse_backdrop_blur, parse_box_shadow,
     parse_mix_blend_mode, parse_text_shadow,

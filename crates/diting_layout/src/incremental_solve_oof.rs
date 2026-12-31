@@ -61,6 +61,16 @@ fn is_pure_live_check_dirty(
         })
 }
 
+#[inline(always)]
+fn is_svg_element_node(view: &diting_dom::DomReadView<'_>, nid: NodeId) -> bool {
+    view.get(nid).is_some_and(|n| {
+        n.as_element().is_some_and(|e| {
+            let s = e.local.as_str();
+            s == "svg" || (s.len() == 3 && s.eq_ignore_ascii_case("svg"))
+        })
+    })
+}
+
 /// Partition `raw_dirty_nodes` into Taffy-layout-affecting `dirty_nodes` vs
 /// visual-only repaint roots (`<svg>` internal mutations and pure checkbox/radio
 /// live-checked flips), dropping mutations strictly inside already-unboxed
@@ -83,16 +93,20 @@ pub(crate) fn partition_raw_dirty_nodes(
     let has_shadows = view.has_shadow_roots() && tree.subtree_has_shadow_roots(root_id);
     let cap = view.node_slot_count().saturating_add(16);
     let use_memo = raw_dirty_nodes.len() > 2;
+    let has_pure_checks = !pure_live_checks.is_empty();
     let mut svg_memo: FxHashMap<NodeId, Option<NodeId>> = FxHashMap::default();
     let mut inactive_dn_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
-    let mut trail: Vec<NodeId> = Vec::with_capacity(16);
+    let mut svg_trail: Vec<(NodeId, bool)> = Vec::new();
+    let mut dn_trail: Vec<NodeId> = Vec::new();
     let mut dirty_nodes = Vec::with_capacity(raw_dirty_nodes.len());
     let mut visual_only_roots = Vec::new();
 
     for d in raw_dirty_nodes {
-        // 1. Outermost live `<svg>` strict ancestor check (memoized across shared ancestors).
+        // 1. Outermost live `<svg>` strict ancestor check: check interned `svg`
+        // tag BEFORE hashing `dom_to_taffy`, and record `is_live_svg` in `svg_trail`
+        // so downward memo propagation does zero redundant lookups.
         let svg_anc = {
-            trail.clear();
+            svg_trail.clear();
             let mut cur = view.get(d).and_then(|n| n.parent);
             let mut found = None;
             let mut tail_res: Option<Option<NodeId>> = None;
@@ -102,16 +116,13 @@ pub(crate) fn partition_raw_dirty_nodes(
                     tail_res = Some(cached);
                     break;
                 }
-                let is_live_svg = dom_to_taffy.contains_key(&anc)
-                    && view.get(anc).is_some_and(|n| {
-                        n.as_element()
-                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
-                    });
+                let is_live_svg =
+                    is_svg_element_node(&view, anc) && dom_to_taffy.contains_key(&anc);
                 if is_live_svg {
                     found = Some(anc);
                 }
                 if use_memo {
-                    trail.push(anc);
+                    svg_trail.push((anc, is_live_svg));
                 }
                 if anc == root_id {
                     break;
@@ -122,17 +133,10 @@ pub(crate) fn partition_raw_dirty_nodes(
                 Some(Some(outer)) => Some(outer),
                 _ => found,
             };
-            if use_memo && !trail.is_empty() {
-                // Propagate outermost enclosing live `<svg>` from top of trail downward.
+            if use_memo && !svg_trail.is_empty() {
                 let mut running = tail_res.flatten();
-                for &anc in trail.iter().rev() {
-                    if running.is_none()
-                        && dom_to_taffy.contains_key(&anc)
-                        && view.get(anc).is_some_and(|n| {
-                            n.as_element()
-                                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
-                        })
-                    {
+                for &(anc, is_live_svg) in svg_trail.iter().rev() {
+                    if running.is_none() && is_live_svg {
                         running = Some(anc);
                     }
                     svg_memo.insert(anc, running);
@@ -147,13 +151,15 @@ pub(crate) fn partition_raw_dirty_nodes(
             }
             continue;
         }
-        if is_pure_live_check_dirty(
-            solved,
-            dom_to_taffy,
-            style_dirty_layout,
-            pure_live_checks,
-            d,
-        ) {
+        if has_pure_checks
+            && is_pure_live_check_dirty(
+                solved,
+                dom_to_taffy,
+                style_dirty_layout,
+                pure_live_checks,
+                d,
+            )
+        {
             if !visual_only_roots.contains(&d) {
                 visual_only_roots.push(d);
             }
@@ -164,7 +170,7 @@ pub(crate) fn partition_raw_dirty_nodes(
         let inactive_dn = if dom_to_taffy.contains_key(&d) || solved.flattened.contains_key(&d) {
             false
         } else {
-            trail.clear();
+            dn_trail.clear();
             let mut cur = Some(d);
             let mut res = false;
             for _ in 0..cap {
@@ -181,7 +187,7 @@ pub(crate) fn partition_raw_dirty_nodes(
                     break;
                 }
                 if use_memo {
-                    trail.push(c);
+                    dn_trail.push(c);
                 }
                 if styles
                     .get(&c)
@@ -200,7 +206,7 @@ pub(crate) fn partition_raw_dirty_nodes(
                 };
             }
             if use_memo {
-                for &c in &trail {
+                for &c in &dn_trail {
                     inactive_dn_memo.insert(c, res);
                 }
             }

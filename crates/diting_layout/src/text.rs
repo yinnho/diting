@@ -1365,8 +1365,8 @@ pub use raster::{TextRaster, clear_raster_cache};
 mod wrap;
 
 pub(crate) use wrap::{
-    SMALL_CAPS_RATIO, cached_run_tokens, caps_case_runs, greedy_wrap_metrics, line_clamp_bake,
-    truncate_tokens,
+    SMALL_CAPS_RATIO, ShapedRun, cached_shaped_run, caps_case_runs, greedy_wrap_metrics,
+    line_clamp_bake, measure_text_leaf_shaped, truncate_tokens,
 };
 pub use wrap::{Token, WrapLine, greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of};
 

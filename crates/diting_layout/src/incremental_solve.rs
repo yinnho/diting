@@ -685,6 +685,7 @@ impl PersistentLayoutSession {
 
         let mut verify_spliced_box_unchanged = false;
         let mut external_oof_checks: Vec<ext::ExternalOofCheck> = Vec::new();
+        let mut auto_scrollbar_ancs: Vec<NodeId> = Vec::new();
         let mut plans: Vec<SplicePlan> = Vec::new();
         let mut reparent_roots: Vec<NodeId> = Vec::new();
         let mut reparent_slot_swaps: Vec<(
@@ -804,14 +805,19 @@ impl PersistentLayoutSession {
                     for &bar_dom in solved.used_scrollbars.keys() {
                         if bar_dom != root_id
                             && (bar_dom == sr
-                                || is_descendant_of_single(tree, bar_dom, sr, root_id)
-                                || is_descendant_of_single(tree, sr, bar_dom, root_id))
+                                || is_descendant_of_single(tree, bar_dom, sr, root_id))
                         {
                             return None;
                         }
                     }
                 }
             }
+            auto_scrollbar_ancs = crate::scrollbars::collect_auto_scrollbar_ancestors(
+                tree,
+                styles,
+                &splice_roots,
+                root_id,
+            );
 
             if !ext::check_and_prepare_static_pos_oofs(
                 tree,
@@ -1309,6 +1315,17 @@ impl PersistentLayoutSession {
                     return None;
                 }
             }
+        }
+
+        // Verify any strict `overflow: auto` ancestor (e.g. TipTap `#editor`)
+        // kept its exact scrollbar posture after the incremental splice.
+        if !crate::scrollbars::verify_auto_ancestors_unchanged(
+            solved_mut,
+            styles,
+            &self.dom_to_taffy,
+            &auto_scrollbar_ancs,
+        ) {
+            return None;
         }
 
         // Track whether any spliced box changed outer size or location (for O(dirty) overrides/pack).

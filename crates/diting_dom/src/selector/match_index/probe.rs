@@ -30,10 +30,18 @@ use crate::tree::{DomTree, DomTreeInner, NodeData, NodeId};
 
 #[path = "probe_scratch.rs"]
 mod probe_scratch;
+#[path = "sibling_share.rs"]
+mod sibling_share;
 
 pub(super) use probe_scratch::compact_hit_maps;
+pub(in crate::selector) use probe_scratch::matched_selector_specificity;
 use probe_scratch::{
-    ScratchGuard, insert_hit_vec, insert_pseudo_vec, record_dense_hit, record_dense_pseudo_hit,
+    ScratchGuard, insert_hit_vec, insert_pseudo_vec, matched_selector_specificity_fast,
+    record_dense_hit, record_dense_pseudo_hit,
+};
+use sibling_share::{
+    HAZ_DYNAMIC_NODE, HAZ_INTERACTION, HAZ_POS_SIBLING, LivePointers, PendingShare,
+    PreMatchShareOutcome, analyze_rule_hazards,
 };
 
 fn rule_has_part(r: &CompiledRule) -> bool {
@@ -82,6 +90,8 @@ enum DupExpansion<'a> {
 pub(super) struct ProbeIndex<'a> {
     rules: &'a [CompiledRule],
     rule_hashes: &'a [RuleAncestorHashes],
+    rule_hazards: &'a [u8],
+    any_rule_reads_style_attr: bool,
     buckets: &'a RuleBuckets,
     quirks: bool,
     has_part_rules: bool,
@@ -108,6 +118,8 @@ impl RuleIndex {
         ProbeIndex {
             rules: &self.rules,
             rule_hashes: &self.rule_hashes,
+            rule_hazards: &self.rule_hazards,
+            any_rule_reads_style_attr: self.any_rule_reads_style_attr,
             buckets: &self.buckets,
             quirks: self.quirks,
             has_part_rules: self.has_part_rules,
@@ -379,6 +391,8 @@ impl SubBuckets {
         ProbeIndex {
             rules: &parent.rules,
             rule_hashes: &parent.rule_hashes,
+            rule_hazards: &parent.rule_hazards,
+            any_rule_reads_style_attr: parent.any_rule_reads_style_attr,
             buckets: &self.buckets,
             quirks: parent.quirks,
             has_part_rules: self.has_part_rules,
@@ -626,6 +640,7 @@ impl DomTree {
             .collect();
         buckets.partition_unkeyed(&rule_hashes);
         let has_part_rules = rules.iter().any(rule_has_part);
+        let (rule_hazards, any_rule_reads_style_attr) = analyze_rule_hazards(&rules);
         let invalidation = InvalidationTable::build(&rules);
         let mut specificity: Vec<Option<u32>> = rules.iter().map(|r| r.specificity).collect();
         rules.shrink_to_fit();
@@ -635,6 +650,8 @@ impl DomTree {
             specificity,
             rules,
             rule_hashes,
+            rule_hazards,
+            any_rule_reads_style_attr,
             buckets,
             quirks,
             has_part_rules,
@@ -710,6 +727,25 @@ impl DomTree {
         let is_xml = self.is_xml_document();
         let active_state = active_tree_state(self);
         let focused_node = self.focused_node();
+        let live_ptrs = LivePointers {
+            focused: focused_node,
+            hovered: if active_state != 0 {
+                self.hovered_node()
+            } else {
+                None
+            },
+            active: if active_state != 0 {
+                self.active_node()
+            } else {
+                None
+            },
+            active_control: if active_state != 0 {
+                self.active_control()
+            } else {
+                None
+            },
+        };
+        let has_css_target = self.has_css_target();
         let inner = self.borrow_inner();
         let quirks_mode = if inner.quirks {
             QuirksMode::Quirks
@@ -720,6 +756,27 @@ impl DomTree {
         let mut guard = ScratchGuard::take();
         let scratch = guard.0.as_mut().expect("scratch initialized");
         scratch.prepare_rule_slots(index.rules.len());
+        let probe_iter = probe_ids.into_iter();
+        let is_singleton = probe_iter.size_hint().1.is_some_and(|hi| hi <= 1);
+        let recording = static_candidates_out.is_some();
+        let enable_sibling_share = !recording
+            && !is_singleton
+            && allowed_rules.is_none()
+            && !index.rule_hazards.is_empty()
+            && sibling_share::is_enabled();
+        let ignore_style_attr = !index.any_rule_reads_style_attr;
+        let cousin_allowed = active_state == 0 && !has_css_target;
+        let share_block_mask = HAZ_POS_SIBLING
+            | HAZ_DYNAMIC_NODE
+            | if active_state != 0 {
+                HAZ_INTERACTION
+            } else {
+                0
+            };
+        if enable_sibling_share {
+            scratch.sibling_share.begin_pass();
+        }
+        let sibling_share = &mut scratch.sibling_share;
         let caches = &mut scratch.caches;
         let used_selector_caches = &mut scratch.used_selector_caches;
         let anc_bloom = &mut scratch.anc_bloom;
@@ -738,7 +795,6 @@ impl DomTree {
         let mut last_shadow_parent: Option<(NodeId, bool)> = None;
         let mut last_gated_parent: Option<Option<NodeId>> = None;
         let mut last_parent_info: Option<(NodeId, bool, Option<NodeId>)> = None;
-        let recording = static_candidates_out.is_some();
         let any_live_unkeyed_gated = !index.buckets.unkeyed_gated.is_empty()
             && index
                 .buckets
@@ -766,8 +822,10 @@ impl DomTree {
                 }
             }
         }
-        let need_eager_parent = unkeyed_gated_needs_bloom || !index.buckets.root_only.is_empty();
-        for desc_id in probe_ids {
+        let need_eager_parent = enable_sibling_share
+            || unkeyed_gated_needs_bloom
+            || !index.buckets.root_only.is_empty();
+        for desc_id in probe_iter {
             candidates.clear();
             let idx = desc_id.index();
             if inner.generations.get(idx).copied() != Some(desc_id.generation()) {
@@ -833,6 +891,32 @@ impl DomTree {
             } else {
                 (false, None)
             };
+            let mut share_ctx: Option<PendingShare> = None;
+            if enable_sibling_share {
+                match sibling_share.try_emit_hit(
+                    &inner,
+                    desc_id,
+                    n,
+                    name,
+                    attrs,
+                    is_root,
+                    in_shadow_from_outer_doc,
+                    parent_elem,
+                    ignore_style_attr,
+                    cousin_allowed,
+                    live_ptrs,
+                    hits_by_rule,
+                    hits_unsorted,
+                    touched_hits,
+                    pseudo_by_rule,
+                    pseudo_unsorted,
+                    touched_pseudo,
+                ) {
+                    PreMatchShareOutcome::Hit => continue,
+                    PreMatchShareOutcome::MissEligible(p) => share_ctx = Some(p),
+                    PreMatchShareOutcome::Ineligible => {}
+                }
+            }
             if any_live_unkeyed_gated {
                 if unkeyed_gated_needs_bloom {
                     let fa = fast_anc_bloom.sync_to_parent_blooms(&inner, parent_elem);
@@ -883,6 +967,20 @@ impl DomTree {
                 candidates,
             );
             if candidates.is_empty() {
+                if let Some(pending) = share_ctx {
+                    sibling_share.cur_plain.clear();
+                    sibling_share.cur_before.clear();
+                    sibling_share.cur_after.clear();
+                    sibling_share.record_exemplar(
+                        &inner,
+                        n,
+                        idx,
+                        pending,
+                        0,
+                        cousin_allowed,
+                        in_shadow_from_outer_doc,
+                    );
+                }
                 continue;
             }
             if need_sort {
@@ -1083,6 +1181,19 @@ impl DomTree {
                 }
             };
 
+            let mut entry_haz = 0u8;
+            let record_exemplar = share_ctx.is_some();
+            if record_exemplar {
+                for &ri in candidates.iter() {
+                    entry_haz |= index.rule_hazards[ri];
+                }
+            }
+            let cache_exemplar = record_exemplar && (entry_haz & share_block_mask) == 0;
+            if cache_exemplar {
+                sibling_share.cur_plain.clear();
+                sibling_share.cur_before.clear();
+                sibling_share.cur_after.clear();
+            }
             for &ri in candidates.iter() {
                 let rh = &index.rule_hashes[ri];
                 if let Some(spec) = eval_plan(
@@ -1094,6 +1205,9 @@ impl DomTree {
                     index.rules[ri].plain.as_ref(),
                 ) {
                     record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
+                    if cache_exemplar {
+                        sibling_share.cur_plain.push((ri as u32, spec));
+                    }
                 }
                 if let (Some(routing), Some(pp)) =
                     (index.rules[ri].routing.as_ref(), rh.pseudo_plans.as_deref())
@@ -1115,6 +1229,9 @@ impl DomTree {
                             idx,
                             spec,
                         );
+                        if cache_exemplar {
+                            sibling_share.cur_before.push((ri as u32, spec));
+                        }
                     }
                     if let Some(spec) = eval_plan(
                         &pp.after_plan,
@@ -1133,8 +1250,22 @@ impl DomTree {
                             idx,
                             spec,
                         );
+                        if cache_exemplar {
+                            sibling_share.cur_after.push((ri as u32, spec));
+                        }
                     }
                 }
+            }
+            if cache_exemplar && let Some(pending) = share_ctx {
+                sibling_share.record_exemplar(
+                    &inner,
+                    n,
+                    idx,
+                    pending,
+                    entry_haz,
+                    cousin_allowed,
+                    in_shadow_from_outer_doc,
+                );
             }
             if elem_static_candidate && let Some(out) = static_candidates_out.as_deref_mut() {
                 out.push(desc_id);
@@ -1250,88 +1381,6 @@ impl DomTree {
     }
 }
 
-fn matched_selector_specificity_fast(
-    selectors: &[diting_selectors::parser::Selector<DitingSelector>],
-    hashes: &[SelectorBloomFilter],
-    fast_anc: AncBlooms,
-    active_state: u8,
-    element: DomElement<'_>,
-    context: &mut MatchingContext<DitingSelector>,
-    in_shadow_from_outer_doc: bool,
-) -> Option<u32> {
-    let mut best: Option<u32> = None;
-    for (selector, bloom) in selectors.iter().zip(hashes.iter()) {
-        if in_shadow_from_outer_doc && !bloom.has_part {
-            continue;
-        }
-        if (bloom.req_state_mask & !active_state) != 0 {
-            continue;
-        }
-        let spec = bloom.specificity;
-        if best.is_some_and(|b| spec <= b) {
-            continue;
-        }
-        if !fast_anc.matches(bloom.fast_mask, bloom.parent_mask, bloom.gp_mask) {
-            continue;
-        }
-        if !bloom.any_anc_hashes.is_empty()
-            && let Some(bf) = context.bloom_filter
-            && !bloom
-                .any_anc_hashes
-                .iter()
-                .any(|&h| bf.might_contain_hash(h))
-        {
-            continue;
-        }
-        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
-        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
-            best = Some(spec);
-        }
-    }
-    best
-}
-
-/// CSS Selectors §16: a comma-separated selector list carries the highest
-/// specificity among the sub-selectors that actually matched `element`, NEVER
-/// the specificity of an unrelated sibling selector in the same list.
-///
-/// `in_shadow_from_outer_doc` is precomputed once per element by the caller:
-/// true iff matching an outer-document stylesheet against a shadow descendant
-/// (`isolate_outer_shadow && context.shadow_host().is_none() && in_shadow`),
-/// restricting matching to `::part(...)` sub-selectors.
-pub(in crate::selector) fn matched_selector_specificity(
-    selector_list: &SelectorList<DitingSelector>,
-    hashes: &[SelectorBloomFilter],
-    element: DomElement<'_>,
-    context: &mut MatchingContext<DitingSelector>,
-    in_shadow_from_outer_doc: bool,
-) -> Option<u32> {
-    let mut best: Option<u32> = None;
-    for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
-        if in_shadow_from_outer_doc && !bloom.has_part {
-            continue;
-        }
-        let spec = bloom.specificity;
-        if best.is_some_and(|b| spec <= b) {
-            continue;
-        }
-        if !bloom.any_anc_hashes.is_empty()
-            && let Some(bf) = context.bloom_filter
-            && !bloom
-                .any_anc_hashes
-                .iter()
-                .any(|&h| bf.might_contain_hash(h))
-        {
-            continue;
-        }
-        let anc_opt = (!bloom.crosses_shadow).then_some(&bloom.ancestor);
-        if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
-            best = Some(spec);
-        }
-    }
-    best
-}
-
 /// Chrome-style rule-hash match sets for stylesheet application, built by
 /// [`DomTree::rule_match_sets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1353,6 +1402,10 @@ pub(crate) struct RuleIndex {
     /// Per-rule compiled selectors, rule order.
     pub(in crate::selector) rules: Vec<CompiledRule>,
     pub(in crate::selector) rule_hashes: Vec<RuleAncestorHashes>,
+    /// Per-rule 1-byte sibling/cousin sharing hazard bitmask.
+    pub(in crate::selector) rule_hazards: Box<[u8]>,
+    /// True iff any rule in the stylesheet reads the `style` attribute.
+    pub(in crate::selector) any_rule_reads_style_attr: bool,
     pub(in crate::selector) specificity: Vec<Option<u32>>,
     pub(in crate::selector) buckets: RuleBuckets,
     pub(in crate::selector) quirks: bool,

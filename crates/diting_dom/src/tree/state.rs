@@ -627,6 +627,11 @@ impl DomTree {
         self.inner.borrow().css_target.clone()
     }
 
+    #[inline]
+    pub(crate) fn has_css_target(&self) -> bool {
+        !self.inner.borrow().css_target.is_empty()
+    }
+
     /// Record the fragment from `location.hash` (leading `#` stripped,
     /// percent-decoded). Same-document hash changes call this before
     /// `hashchange` so a listener's `getComputedStyle` already sees the
