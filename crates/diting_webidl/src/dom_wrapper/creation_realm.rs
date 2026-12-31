@@ -45,8 +45,9 @@ struct RealmCtxTemplates {
     /// its child `.prototype` rooted) for plain known HTML tags (`tag_id - 1`),
     /// cleared immediately on `mark_disposed`.
     html_tag_templates: Vec<Option<CachedTmpl>>,
-    /// Per-realm cached C++ `ObjectTemplate` for leaf nodes: 0=Comment, 1=Text.
-    leaf_templates: [Option<CachedTmpl>; 2],
+    /// Per-realm cached C++ `ObjectTemplate` for leaf nodes:
+    /// 0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node, 6=ShadowRoot.
+    leaf_templates: [Option<CachedTmpl>; super::table::LEAF_DOM_SLOT_COUNT],
 }
 
 #[inline(always)]
@@ -110,7 +111,7 @@ fn ensure_ctx_templates_idx(
         ctx_ptr,
         is_top_ctx,
         html_tag_templates: Vec::new(),
-        leaf_templates: [const { None }; 2],
+        leaf_templates: [const { None }; super::table::LEAF_DOM_SLOT_COUNT],
     });
     Some(entry.ctx_templates.len() - 1)
 }
@@ -612,7 +613,7 @@ impl CreationRealmRegistry {
         slot: usize,
         single_ctx_fast: bool,
     ) -> Option<(&v8::Global<v8::ObjectTemplate>, *const v8::ObjectTemplate)> {
-        if rid == 0 || slot >= 2 {
+        if rid == 0 || slot >= super::table::LEAF_DOM_SLOT_COUNT {
             return None;
         }
         find_ctx_templates(self.proto_get(rid)?, scope, single_ctx_fast)?.leaf_templates[slot]
@@ -709,7 +710,7 @@ impl CreationRealmRegistry {
         alloc_fn: Local<'_, v8::Function>,
         is_top_ctx: bool,
     ) {
-        if rid == 0 || slot >= 2 {
+        if rid == 0 || slot >= super::table::LEAF_DOM_SLOT_COUNT {
             return;
         }
         let Some(entry) = self.proto_get_mut(rid) else {
@@ -1292,7 +1293,7 @@ pub(crate) fn cached_realm_leaf_template<'s>(
     rid: u32,
     slot: usize,
 ) -> Option<Local<'s, v8::ObjectTemplate>> {
-    if rid == 0 || slot >= 2 {
+    if rid == 0 || slot >= super::table::LEAF_DOM_SLOT_COUNT {
         return None;
     }
     with_wrappers_ref_mut(scope, |scope, tbl| {
@@ -1311,7 +1312,7 @@ pub(crate) fn store_realm_leaf_template(
     tmpl: Local<'_, v8::ObjectTemplate>,
     alloc_fn: Local<'_, v8::Function>,
 ) {
-    if rid == 0 || slot >= 2 {
+    if rid == 0 || slot >= super::table::LEAF_DOM_SLOT_COUNT {
         return;
     }
     let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
@@ -1369,8 +1370,21 @@ pub(crate) fn maybe_cache_realm_template_from_obj(
         if let Some((tmpl, alloc_fn)) = super::build_dom_obj_template(scope, proto) {
             store_realm_html_tag_template(scope, rid, tag_id, tmpl, alloc_fn);
         }
-    } else if (brand & (super::DOM_BRAND_TEXT | super::DOM_BRAND_CDATA)) == super::DOM_BRAND_TEXT {
-        if cached_realm_leaf_template(scope, rid, 1).is_some() {
+    } else {
+        let leaf_slot = if (brand & (super::DOM_BRAND_TEXT | super::DOM_BRAND_CDATA))
+            == super::DOM_BRAND_TEXT
+        {
+            1
+        } else if (brand & super::DOM_BRAND_COMMENT) != 0 {
+            0
+        } else if (brand & super::DOM_BRAND_SHADOW_ROOT) != 0 {
+            super::table::LEAF_SLOT_SHADOW_ROOT
+        } else if (brand & super::DOM_BRAND_FRAGMENT) != 0 {
+            2
+        } else {
+            return;
+        };
+        if cached_realm_leaf_template(scope, rid, leaf_slot).is_some() {
             return;
         }
         let Some(proto) = obj
@@ -1387,7 +1401,7 @@ pub(crate) fn maybe_cache_realm_template_from_obj(
             return;
         }
         if let Some((tmpl, alloc_fn)) = super::build_dom_obj_template(scope, proto) {
-            store_realm_leaf_template(scope, rid, 1, tmpl, alloc_fn);
+            store_realm_leaf_template(scope, rid, leaf_slot, tmpl, alloc_fn);
         }
     }
 }

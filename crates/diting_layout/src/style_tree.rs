@@ -16,14 +16,14 @@ use diting_dom::tree::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cascade::current_anim_custom_overrides;
-use crate::cascade_walk::{ShareKey, StyleShareCache, shareable_element_flags};
+use crate::cascade_walk::{ShareKey, StyleShareCache};
 use crate::style_memo::{self, CachedNodeBuckets};
 use crate::style_tree_full::{
     CompactRuleMap, ShareCacheEnvKey, clear_thread_iframe_share_cache,
     is_pure_fixed_cb_toggle_cached, lookup_or_compute_hashes, resolve_inc_pseudo_cached,
 };
 pub use crate::style_tree_hash::style_inherited_hash;
-use crate::style_tree_hash::{CLEAN_PARENT_TAG, inspect_style_node_flags, sample_inc_animation};
+use crate::style_tree_hash::{CLEAN_PARENT_TAG, inspect_inc_style_element, sample_inc_animation};
 use crate::style_tree_meta::StyleMetaTable;
 use crate::style_tree_shadow::{
     prepare_shadow_host_for_walk, prune_purged_slots, prune_slot_fallbacks_if_present,
@@ -594,6 +594,8 @@ impl StyleTree {
 
         let storage_for_pseudo = buckets;
         let has_pseudo = storage_for_pseudo.has_pseudo;
+        let has_before_pseudo = has_pseudo && !storage_for_pseudo.node_pseudo[0].is_empty();
+        let has_after_pseudo = has_pseudo && !storage_for_pseudo.node_pseudo[1].is_empty();
         let mut staged_updates: Vec<(NodeId, Arc<ComputedStyle>, StyleNodeMeta, bool)> = Vec::new();
         let mut staged_slot_styles: FxHashMap<NodeId, (Arc<ComputedStyle>, bool)> =
             FxHashMap::default();
@@ -757,19 +759,18 @@ impl StyleTree {
                 };
                 let tag_str = el.local.as_str();
                 let is_html_ns = &*el.ns == "http://www.w3.org/1999/xhtml";
-                let (is_uncacheable, elem_has_inline_inherit) = inspect_style_node_flags(node);
-                let sf = shareable_element_flags(tag_str, is_html_ns, node.attrs());
-                let inline_opt: Option<&str> = match sf {
-                    Some((_, s)) => s,
-                    None => node.get_attribute("style"),
-                };
-                let share_flags = sf.map(|(la, _)| la);
+                let insp = inspect_inc_style_element(
+                    tag_str,
+                    is_html_ns,
+                    node,
+                    !self.tree_has_inline_url && !staged_inline_url,
+                );
+                let is_uncacheable = insp.is_uncacheable;
+                let elem_has_inline_inherit = insp.has_inline_inherit;
+                let inline_opt = insp.inline_style;
+                let share_flags = insp.share_flags;
                 let live_attr_rev = view.attr_rev(frame.nid);
-                let is_checkable = node.first_child.is_none()
-                    && tag_str.eq_ignore_ascii_case("input")
-                    && node.get_attribute_ns("", "type").is_some_and(|ty| {
-                        ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
-                    });
+                let is_checkable = insp.is_checkable_input;
                 let focus_visible = view.is_focus_visible(frame.nid);
                 *visited += 1;
                 if *visited > max_budget && pre_prune_len > 256 {
@@ -779,16 +780,7 @@ impl StyleTree {
                 if elem_has_inline_inherit {
                     staged_inline_inherit = true;
                 }
-                if !self.tree_has_inline_url
-                    && !staged_inline_url
-                    && inline_opt.is_some_and(|s| {
-                        s.len() >= 5
-                            && s.as_bytes().contains(&b'(')
-                            && s.as_bytes()
-                                .windows(4)
-                                .any(|w| w.eq_ignore_ascii_case(b"url("))
-                    })
-                {
+                if insp.has_inline_url {
                     staged_inline_url = true;
                 }
 
@@ -894,9 +886,18 @@ impl StyleTree {
 
                 // Resolve cacheable walk-independent `::before` / `::after` pseudos.
                 let mut elem_has_pseudo = false;
-                if has_pseudo {
-                    let b_bucket = storage_for_pseudo.get_pseudo(0, frame.nid.index());
-                    let a_bucket = storage_for_pseudo.get_pseudo(1, frame.nid.index());
+                if has_before_pseudo || has_after_pseudo {
+                    let slot = frame.nid.index();
+                    let b_bucket = if has_before_pseudo {
+                        storage_for_pseudo.get_pseudo(0, slot)
+                    } else {
+                        &[]
+                    };
+                    let a_bucket = if has_after_pseudo {
+                        storage_for_pseudo.get_pseudo(1, slot)
+                    } else {
+                        &[]
+                    };
                     if !b_bucket.is_empty() || !a_bucket.is_empty() {
                         let pcr = &storage_for_pseudo.pseudo_content_rule;
                         let Ok((before, before_shared)) = resolve_inc_pseudo_cached(
@@ -1123,16 +1124,18 @@ impl StyleTree {
                 let sr_bits = view.dirty_bits(sr);
                 sr_force_subtree = (sr_bits & (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)) != 0;
                 sr_descendant_dirty = (sr_bits & DIRTY_STYLE_MASK) != 0;
-                prepare_shadow_host_for_walk(
-                    tree,
-                    frame.nid,
-                    sr,
-                    &self.styles,
-                    self.structural_change || staged_structural || sr_force_subtree,
-                    &mut force_descend,
-                    &mut staged_removed,
-                    &mut staged_structural,
-                );
+                if is_present || view.get(frame.nid).is_some_and(|n| n.first_child.is_some()) {
+                    prepare_shadow_host_for_walk(
+                        tree,
+                        frame.nid,
+                        sr,
+                        &self.styles,
+                        self.structural_change || staged_structural || sr_force_subtree,
+                        &mut force_descend,
+                        &mut staged_removed,
+                        &mut staged_structural,
+                    );
+                }
             }
 
             let has_force_descend = has_shadows && !force_descend.is_empty();

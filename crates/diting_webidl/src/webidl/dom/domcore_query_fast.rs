@@ -3,15 +3,19 @@
 //! Falls back cleanly (`None`) for quirks class/id, XML, pseudos, siblings,
 //! non-exact attributes, escapes, or invalid syntax (preserving spec fidelity).
 
+#[path = "domcore_query_cache.rs"]
+mod cache;
 #[path = "domcore_query_direct.rs"]
 pub(super) mod direct;
+pub(crate) use cache::build_static_nodelist_direct;
 pub(crate) use direct::QuerySelEpochCache;
 
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 
-use diting_dom::diting_html5ever::{LocalName, local_name, ns};
+use cache::{QSA_CACHE_MAX_KEY, fnv1a_64, qsa_cache_lookup, qsa_cache_store, try_class_idx};
+use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::{DomReadView, DomTree, NodeData, NodeId};
-use v8::Local;
 
 const LRU_CAPACITY: usize = 64;
 
@@ -130,71 +134,8 @@ impl QueryLru {
     }
 }
 
-const QSA_CACHE_SLOTS: usize = 8;
-const QSA_CACHE_MAX_KEY: usize = 64;
-const QSA_CACHE_MAX_IDS: usize = 256;
-
-struct QsaSlot(u32, u64, u8, [u8; QSA_CACHE_MAX_KEY], Vec<NodeId>);
-
-struct QsaEpochCache {
-    key: (u64, u64, bool),
-    len: u8,
-    next: u8,
-    slots: [QsaSlot; QSA_CACHE_SLOTS],
-}
-
-impl QsaEpochCache {
-    const fn new() -> Self {
-        const E: QsaSlot = QsaSlot(0, 0, 0, [0; QSA_CACHE_MAX_KEY], Vec::new());
-        Self {
-            key: (0, u64::MAX, false),
-            len: 0,
-            next: 0,
-            slots: [E; QSA_CACHE_SLOTS],
-        }
-    }
-
-    #[inline]
-    fn lookup(&self, key: (u64, u64, bool), root: u32, h: u64, sel: &[u8]) -> Option<Vec<NodeId>> {
-        if self.key != key {
-            return None;
-        }
-        self.slots[..self.len as usize]
-            .iter()
-            .find(|s| {
-                s.1 == h && s.0 == root && s.2 as usize == sel.len() && &s.3[..sel.len()] == sel
-            })
-            .map(|s| s.4.clone())
-    }
-
-    #[inline]
-    fn store(&mut self, key: (u64, u64, bool), root: u32, h: u64, sel: &[u8], ids: &[NodeId]) {
-        if ids.len() > QSA_CACHE_MAX_IDS {
-            return;
-        }
-        if self.key != key {
-            (self.key, self.len, self.next) = (key, 0, 0);
-        }
-        let idx = if (self.len as usize) < QSA_CACHE_SLOTS {
-            let i = self.len as usize;
-            self.len += 1;
-            i
-        } else {
-            let i = self.next as usize;
-            self.next = ((i + 1) & (QSA_CACHE_SLOTS - 1)) as u8;
-            i
-        };
-        let s = &mut self.slots[idx];
-        (s.0, s.1, s.2) = (root, h, sel.len() as u8);
-        s.3[..sel.len()].copy_from_slice(sel);
-        s.4.clear();
-        s.4.extend_from_slice(ids);
-    }
-}
-
 thread_local! {
     static QUERY_LRU: RefCell<QueryLru> = RefCell::new(QueryLru::new());
-    static QSA_EPOCH_CACHE: RefCell<QsaEpochCache> = const { RefCell::new(QsaEpochCache::new()) };
 }
 
 #[inline(always)]
@@ -246,7 +187,6 @@ impl<'a> DirectAtom<'a> {
     fn uses_class(self) -> bool {
         !matches!(self, DirectAtom::Tag(_))
     }
-
     #[inline]
     fn is_base_tag(self) -> bool {
         matches!(
@@ -254,7 +194,6 @@ impl<'a> DirectAtom<'a> {
             DirectAtom::Tag("base") | DirectAtom::TagClass("base", _)
         )
     }
-
     #[inline]
     fn prepare(self) -> PreparedAtom<'a> {
         let (t, c) = match self {
@@ -290,7 +229,6 @@ impl DirectSel<'_> {
             Self::Pair(anc, child, _) => anc.uses_class() || child.uses_class(),
         }
     }
-
     #[inline]
     fn requires_base(&self) -> bool {
         match *self {
@@ -451,15 +389,6 @@ fn try_parse_direct(sel: &str) -> Option<DirectSel<'_>> {
         }
         _ => None,
     }
-}
-
-#[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
 }
 
 const CSS_WS_MASK: u64 =
@@ -762,57 +691,14 @@ fn matches_prepared_atom(node: &diting_dom::tree::Node, atom: &PreparedAtom<'_>)
 }
 
 #[inline(always)]
-fn elem_tag_cls<'a>(
-    node: &'a diting_dom::tree::Node,
-    tag: &Option<LocalName>,
-    cls: Option<&direct::ClassMatcher<'_>>,
-) -> Option<(
-    &'a diting_dom::diting_html5ever::Namespace,
-    &'a [diting_dom::tree::Attribute],
-)> {
-    let NodeData::Element { name, attrs, .. } = &node.data else {
-        return None;
-    };
-    if attrs.is_empty() || tag.as_ref().is_some_and(|t| name.local != *t) {
-        return None;
+fn find_class_attr(attrs: &[diting_dom::tree::Attribute]) -> Option<&diting_dom::tree::Attribute> {
+    let first = attrs.first()?;
+    if first.name.local == local_name!("class") && first.name.ns == ns!() {
+        return Some(first);
     }
-    if cls.is_some_and(|cm| !elem_has_class_fast(attrs, cm)) {
-        return None;
-    }
-    Some((&name.ns, attrs))
-}
-
-#[inline(always)]
-fn matches_two_class(
-    node: &diting_dom::tree::Node,
-    tag: &Option<LocalName>,
-    m1: &direct::ClassMatcher<'_>,
-    m2: &direct::ClassMatcher<'_>,
-) -> bool {
-    elem_tag_cls(node, tag, None).is_some_and(|(_, attrs)| {
-        attrs.iter().any(|a| {
-            a.name.local == local_name!("class")
-                && a.name.ns == ns!()
-                && m1.matches(&a.value)
-                && m2.matches(&a.value)
-        })
-    })
-}
-
-#[inline(always)]
-fn matches_direct_attr(
-    node: &diting_dom::tree::Node,
-    tag: &Option<LocalName>,
-    cls: Option<&direct::ClassMatcher<'_>>,
-    attr_atom: &LocalName,
-    exact: Option<(&str, bool)>,
-) -> bool {
-    elem_tag_cls(node, tag, cls).is_some_and(|(ns_val, attrs)| match exact {
-        None => attrs
-            .iter()
-            .any(|a| a.name.local == *attr_atom && a.name.ns == ns!()),
-        Some((val, html_ci)) => attrs_has_exact(ns_val, attrs, attr_atom, val, html_ci),
-    })
+    attrs[1..]
+        .iter()
+        .find(|a| a.name.local == local_name!("class") && a.name.ns == ns!())
 }
 
 #[inline(always)]
@@ -820,73 +706,138 @@ fn elem_has_class_fast(
     attrs: &[diting_dom::tree::Attribute],
     m: &direct::ClassMatcher<'_>,
 ) -> bool {
-    for a in attrs {
-        if a.name.local == local_name!("class") && a.name.ns == ns!() {
-            return m.matches(&a.value);
-        }
-    }
-    false
+    find_class_attr(attrs).is_some_and(|a| m.matches(&a.value))
 }
 
-/// Zero-generation-check stack-DFS walker over verified live arena slots
-/// (`rv.raw_nodes_slice()`), eliminating 50% of per-node random memory loads.
+#[inline(always)]
+fn matches_two_class_parts(
+    name: &QualName,
+    attrs: &[diting_dom::tree::Attribute],
+    tag: &Option<LocalName>,
+    m1: &direct::ClassMatcher<'_>,
+    m2: &direct::ClassMatcher<'_>,
+) -> bool {
+    !attrs.is_empty()
+        && !tag.as_ref().is_some_and(|t| name.local != *t)
+        && find_class_attr(attrs).is_some_and(|a| m1.matches(&a.value) && m2.matches(&a.value))
+}
+
+#[inline(always)]
+fn matches_direct_attr_parts(
+    name: &QualName,
+    attrs: &[diting_dom::tree::Attribute],
+    tag: &Option<LocalName>,
+    cls: Option<&direct::ClassMatcher<'_>>,
+    attr_atom: &LocalName,
+    exact: Option<(&str, bool)>,
+) -> bool {
+    if attrs.is_empty() || tag.as_ref().is_some_and(|t| name.local != *t) {
+        return false;
+    }
+    if cls.is_some_and(|cm| !elem_has_class_fast(attrs, cm)) {
+        return false;
+    }
+    match exact {
+        None => attrs
+            .iter()
+            .any(|a| a.name.local == *attr_atom && a.name.ns == ns!()),
+        Some((val, html_ci)) => attrs_has_exact(&name.ns, attrs, attr_atom, val, html_ci),
+    }
+}
+
+/// Zero-generation-check, zero-stack-memset, single-`NodeData`-match stack-DFS
+/// walker over verified live arena slots (`rv.raw_nodes_slice()`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn walk_elem_raw<const ALL: bool>(
     rv: &DomReadView<'_>,
     root: NodeId,
-    mut pred: impl FnMut(&diting_dom::tree::Node) -> bool,
+    mut pred: impl FnMut(
+        NodeId,
+        &diting_dom::tree::Node,
+        &QualName,
+        &[diting_dom::tree::Attribute],
+    ) -> bool,
     out: &mut Vec<NodeId>,
 ) -> Option<NodeId> {
     let (mut cur, nodes) = (rv.get(root)?.first_child?, rv.raw_nodes_slice());
-    let (mut stack, mut sp, mut spill) = ([NodeId::new(0); 64], 0usize, Vec::new());
-    let (mut hits, mut nhits) = ([NodeId::new(0); 64], 0usize);
+    let mut stack = [MaybeUninit::<NodeId>::uninit(); 64];
+    let mut hits = [MaybeUninit::<NodeId>::uninit(); 64];
+    let (mut sp, mut nhits, mut spill) = (0usize, 0usize, Vec::new());
     while let Some(Some(node)) = nodes.get(cur.index()) {
-        let can_descend = if matches!(node.data, NodeData::Element { .. }) {
-            if pred(node) {
-                if !ALL {
-                    return Some(cur);
+        match &node.data {
+            NodeData::Element { name, attrs, .. } => {
+                if pred(cur, node, name, attrs) {
+                    if !ALL {
+                        return Some(cur);
+                    }
+                    hits[nhits].write(cur);
+                    nhits += 1;
+                    if nhits == 64 {
+                        // SAFETY: `hits[0..64]` were all initialized above.
+                        out.extend_from_slice(unsafe {
+                            std::slice::from_raw_parts(hits.as_ptr().cast::<NodeId>(), 64)
+                        });
+                        nhits = 0;
+                    }
                 }
-                hits[nhits] = cur;
-                nhits += 1;
-                if nhits == 64 {
-                    out.extend_from_slice(&hits);
-                    nhits = 0;
+                if let Some(fc) = node.first_child
+                    && fc != cur
+                {
+                    if let Some(ns) = node.next_sibling
+                        && ns != cur
+                    {
+                        if sp < 64 {
+                            stack[sp].write(ns);
+                            sp += 1;
+                        } else {
+                            spill.push(ns);
+                        }
+                    }
+                    cur = fc;
+                    continue;
                 }
             }
-            true
-        } else {
-            matches!(node.data, NodeData::Document | NodeData::DocumentFragment)
-        };
-        if can_descend
-            && let Some(fc) = node.first_child
-            && fc != cur
-        {
-            if let Some(ns) = node.next_sibling
-                && ns != cur
-            {
-                if sp < 64 {
-                    stack[sp] = ns;
-                    sp += 1;
-                } else {
-                    spill.push(ns);
+            NodeData::Document | NodeData::DocumentFragment => {
+                if let Some(fc) = node.first_child
+                    && fc != cur
+                {
+                    if let Some(ns) = node.next_sibling
+                        && ns != cur
+                    {
+                        if sp < 64 {
+                            stack[sp].write(ns);
+                            sp += 1;
+                        } else {
+                            spill.push(ns);
+                        }
+                    }
+                    cur = fc;
+                    continue;
                 }
             }
-            cur = fc;
-        } else if let Some(ns) = node.next_sibling
+            _ => {}
+        }
+        if let Some(ns) = node.next_sibling
             && ns != cur
         {
             cur = ns;
-        } else if let Some(next) = spill.pop() {
+        } else if sp == 64
+            && let Some(next) = spill.pop()
+        {
             cur = next;
         } else if sp > 0 {
             sp -= 1;
-            cur = stack[sp];
+            // SAFETY: `stack[sp]` was initialized before `sp` incremented.
+            cur = unsafe { stack[sp].assume_init() };
         } else {
             break;
         }
     }
     if ALL && nhits > 0 {
-        out.extend_from_slice(&hits[..nhits]);
+        // SAFETY: `hits[0..nhits]` were initialized above.
+        out.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(hits.as_ptr().cast::<NodeId>(), nhits)
+        });
     }
     None
 }
@@ -911,13 +862,16 @@ fn walk_pair<const ALL: bool>(
     m_desc: impl FnMut(&diting_dom::tree::Node) -> bool,
     out: &mut Vec<NodeId>,
 ) -> Option<NodeId> {
-    let (mut hit, mut buf, mut n) = (None, [NodeId::new(0); 64], 0usize);
+    let (mut hit, mut buf, mut n) = (None, [MaybeUninit::<NodeId>::uninit(); 64], 0usize);
     let mut on_match = |id| {
         if ALL {
-            buf[n] = id;
+            buf[n].write(id);
             n += 1;
             if n == 64 {
-                out.extend_from_slice(&buf);
+                // SAFETY: `buf[0..64]` were initialized above.
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr().cast::<NodeId>(), 64)
+                });
                 n = 0;
             }
             false
@@ -932,7 +886,10 @@ fn walk_pair<const ALL: bool>(
         direct::walk_descendant_pair_stack(rv, root, m_anc, m_desc, &mut on_match);
     }
     if ALL && n > 0 {
-        out.extend_from_slice(&buf[..n]);
+        // SAFETY: `buf[0..n]` were initialized above.
+        out.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().cast::<NodeId>(), n)
+        });
     }
     hit
 }
@@ -944,34 +901,50 @@ fn exec_direct<const ALL: bool>(
     direct: DirectSel<'_>,
     out: &mut Vec<NodeId>,
 ) -> Option<NodeId> {
-    macro_rules! walk_tag {
-        ($tag:expr, |$n:ident| $extra:expr) => {
-            if let Some(ta) = static_local_name($tag) {
-                walk_elem_raw::<ALL>(rv, root, |$n| matches!(&$n.data, NodeData::Element { name, .. } if name.local == ta && $extra), out)
-            } else {
-                let tb = $tag.as_bytes();
-                walk_elem_raw::<ALL>(rv, root, |$n| matches!(&$n.data, NodeData::Element { name, .. } if name.local.as_str().as_bytes() == tb && $extra), out)
-            }
-        };
-    }
     match direct {
-        DirectSel::AnyElem => walk_elem_raw::<ALL>(rv, root, |_| true, out),
+        DirectSel::AnyElem => walk_elem_raw::<ALL>(rv, root, |_, _, _, _| true, out),
         DirectSel::Atom(DirectAtom::Class(cls)) => {
             let m = direct::ClassMatcher::new(cls);
             walk_elem_raw::<ALL>(
                 rv,
                 root,
-                |n| matches!(&n.data, NodeData::Element { attrs, .. } if elem_has_class_fast(attrs, &m)),
+                |_, _, _, attrs| elem_has_class_fast(attrs, &m),
                 out,
             )
         }
-        DirectSel::Atom(DirectAtom::Tag(tag)) => walk_tag!(tag, |_n| true),
+        DirectSel::Atom(DirectAtom::Tag(tag)) => {
+            if let Some(ta) = static_local_name(tag) {
+                walk_elem_raw::<ALL>(rv, root, |_, _, name, _| name.local == ta, out)
+            } else {
+                let tb = tag.as_bytes();
+                walk_elem_raw::<ALL>(
+                    rv,
+                    root,
+                    |_, _, name, _| name.local.as_str().as_bytes() == tb,
+                    out,
+                )
+            }
+        }
         DirectSel::Atom(DirectAtom::TagClass(tag, cls)) => {
             let m = direct::ClassMatcher::new(cls);
-            walk_tag!(
-                tag,
-                |n| matches!(&n.data, NodeData::Element { attrs, .. } if elem_has_class_fast(attrs, &m))
-            )
+            if let Some(ta) = static_local_name(tag) {
+                walk_elem_raw::<ALL>(
+                    rv,
+                    root,
+                    |_, _, name, attrs| name.local == ta && elem_has_class_fast(attrs, &m),
+                    out,
+                )
+            } else {
+                let tb = tag.as_bytes();
+                walk_elem_raw::<ALL>(
+                    rv,
+                    root,
+                    |_, _, name, attrs| {
+                        name.local.as_str().as_bytes() == tb && elem_has_class_fast(attrs, &m)
+                    },
+                    out,
+                )
+            }
         }
         DirectSel::TwoClass(tag, c1, c2) => {
             let (tag_a, m1, m2) = (
@@ -979,7 +952,12 @@ fn exec_direct<const ALL: bool>(
                 direct::ClassMatcher::new(c1),
                 direct::ClassMatcher::new(c2),
             );
-            walk_elem_raw::<ALL>(rv, root, |n| matches_two_class(n, &tag_a, &m1, &m2), out)
+            walk_elem_raw::<ALL>(
+                rv,
+                root,
+                |_, _, name, attrs| matches_two_class_parts(name, attrs, &tag_a, &m1, &m2),
+                out,
+            )
         }
         DirectSel::Attr(tag, cls, attr, val_opt) => {
             let exact = val_opt.map(|v| (v, is_ascii_case_insensitive_html_attr(attr)));
@@ -991,7 +969,9 @@ fn exec_direct<const ALL: bool>(
             walk_elem_raw::<ALL>(
                 rv,
                 root,
-                |n| matches_direct_attr(n, &tag_a, cm.as_ref(), &attr_a, exact),
+                |_, _, name, attrs| {
+                    matches_direct_attr_parts(name, attrs, &tag_a, cm.as_ref(), &attr_a, exact)
+                },
                 out,
             )
         }
@@ -1039,7 +1019,12 @@ fn exec_kind<const ALL: bool>(
             out,
         )
     } else {
-        walk_elem_raw::<ALL>(rv, root, |n| matches_any_chain_node(rv, n, chains), out)
+        walk_elem_raw::<ALL>(
+            rv,
+            root,
+            |_, n, _, _| matches_any_chain_node(rv, n, chains),
+            out,
+        )
     }
 }
 
@@ -1238,8 +1223,9 @@ pub(crate) fn try_query_selector_fast(
 }
 
 /// Fast preorder `querySelectorAll` using zero-TLS direct matcher, single-epoch
-/// 8-slot result cache, 64-entry compiled selector LRU, O(1) `#id`/`<base>`/
-/// `[attr="val"]` lookups, and stack-buffered `[NodeId; 64]` stack-DFS traversal.
+/// 8-slot result cache (with structure-epoch survival for pure tag / `*`),
+/// lazy per-epoch `.class` index, 64-entry compiled selector LRU, O(1) `#id`/
+/// `<base>`/`[attr="val"]` lookups, and stack-buffered stack-DFS traversal.
 pub(crate) fn try_query_selector_all_fast(
     dom: &DomTree,
     root: NodeId,
@@ -1266,19 +1252,30 @@ pub(crate) fn try_query_selector_all_fast(
     } else if quick_reject_unsupported(sel) {
         return None;
     }
+    let struct_only = matches!(
+        direct_opt,
+        Some(DirectSel::AnyElem | DirectSel::Atom(DirectAtom::Tag(_)))
+    );
     let cache_key = if sel_bytes.len() <= QSA_CACHE_MAX_KEY && dom.len() >= 16 {
-        let (key, h) = (
-            (dom.tree_id(), dom.mutation_epoch(), is_quirks),
+        let (tid, mep, sep, h) = (
+            dom.tree_id(),
+            dom.mutation_epoch(),
+            (dom.structure_epoch(), dom.within_structure_epoch()),
             fnv1a_64(sel_bytes),
         );
-        if let Some(hit) = QSA_EPOCH_CACHE.with(|c| {
-            c.try_borrow()
-                .ok()
-                .and_then(|g| g.lookup(key, root.raw(), h, sel_bytes))
-        }) {
+        if let Some(hit) = qsa_cache_lookup(
+            tid,
+            mep,
+            sep,
+            is_quirks,
+            root.raw(),
+            h,
+            sel_bytes,
+            struct_only,
+        ) {
             return Some(hit);
         }
-        Some((key, h))
+        Some((tid, mep, sep, h))
     } else {
         None
     };
@@ -1293,9 +1290,17 @@ pub(crate) fn try_query_selector_all_fast(
             if rv.get(root)?.first_child.is_none() {
                 return Some(Vec::new());
             }
-            let mut v = Vec::new();
-            exec_direct::<true>(&rv, root, direct, &mut v);
-            v
+            if let DirectSel::Atom(DirectAtom::Class(cls)) = direct
+                && let Some(v) = try_class_idx(dom, &rv, root, is_quirks, cls, |s| {
+                    s.map_or_else(Vec::new, <[NodeId]>::to_vec)
+                })
+            {
+                v
+            } else {
+                let mut v = Vec::new();
+                exec_direct::<true>(&rv, root, direct, &mut v);
+                v
+            }
         }
     } else {
         let mut v = Vec::new();
@@ -1314,12 +1319,18 @@ pub(crate) fn try_query_selector_all_fast(
         }
         v
     };
-    if let Some((key, h)) = cache_key {
-        QSA_EPOCH_CACHE.with(|c| {
-            if let Ok(mut g) = c.try_borrow_mut() {
-                g.store(key, root.raw(), h, sel_bytes, &out);
-            }
-        });
+    if let Some((tid, mep, sep, h)) = cache_key {
+        qsa_cache_store(
+            tid,
+            mep,
+            sep,
+            is_quirks,
+            root.raw(),
+            h,
+            sel_bytes,
+            struct_only,
+            &out,
+        );
     }
     Some(out)
 }
@@ -1359,22 +1370,25 @@ fn matches_direct_node(
     node: &diting_dom::tree::Node,
     direct: DirectSel<'_>,
 ) -> bool {
+    let NodeData::Element { name, attrs, .. } = &node.data else {
+        return false;
+    };
     match direct {
-        DirectSel::AnyElem => matches!(node.data, NodeData::Element { .. }),
-        DirectSel::BareId(id) => matches!(
-            &node.data,
-            NodeData::Element { attrs, .. }
-                if attrs.iter().any(|a| a.name.local == local_name!("id") && a.name.ns == ns!() && a.value == id)
-        ),
+        DirectSel::AnyElem => true,
+        DirectSel::BareId(id) => attrs
+            .iter()
+            .any(|a| a.name.local == local_name!("id") && a.name.ns == ns!() && a.value == id),
         DirectSel::Atom(a) => matches_prepared_atom(node, &a.prepare()),
-        DirectSel::TwoClass(tag, c1, c2) => matches_two_class(
-            node,
+        DirectSel::TwoClass(tag, c1, c2) => matches_two_class_parts(
+            name,
+            attrs,
             &tag.map(direct::intern_local_name_fast),
             &direct::ClassMatcher::new(c1),
             &direct::ClassMatcher::new(c2),
         ),
-        DirectSel::Attr(tag, cls, attr, val_opt) => matches_direct_attr(
-            node,
+        DirectSel::Attr(tag, cls, attr, val_opt) => matches_direct_attr_parts(
+            name,
+            attrs,
             &tag.map(direct::intern_local_name_fast),
             cls.map(direct::ClassMatcher::new).as_ref(),
             &direct::intern_local_name_fast(attr),
@@ -1402,85 +1416,6 @@ fn matches_direct_node(
             false
         }
     }
-}
-
-#[inline]
-fn fmt_u32_ascii(mut n: u32, buf: &mut [u8; 16]) -> &[u8] {
-    let mut i = 16usize;
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            return &buf[i..];
-        }
-    }
-}
-
-/// Construct a tamper-proof static `NodeList` directly in Rust from a slice of
-/// V8 elements via a native 2-internal-field `IndexedPropertyHandler` instance
-/// (zero per-index `v8::String` / `define_own_property` / `LookupIterator`
-/// overhead), with snapshot-bake and pre-hardening fallbacks.
-pub(crate) fn build_static_nodelist_direct<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    receiver: Local<'_, v8::Object>,
-    elems: &[Local<'s, v8::Value>],
-) -> Option<Local<'s, v8::Value>> {
-    use crate::webidl::core::v8_util;
-    let nl: Local<'s, v8::Value> = if (elems.is_empty() || elems.len() > 8)
-        && let Some(nl_obj) =
-            super::collections_api::try_build_static_nodelist_native(scope, global, elems)
-    {
-        nl_obj.into()
-    } else if v8_util::priv_get(scope, global, b"diting#g:mkCollection").is_some()
-        && let Some(nl_obj) = super::dom_shims_events::alloc_nodelist_obj(scope, global)
-    {
-        let len = elems.len().min(1_000_000) as u32;
-        let items_copy = v8::Array::new_with_elements(scope, &elems[..len as usize]);
-        let mut num_buf = [0u8; 16];
-        for (i, &v) in elems[..len as usize].iter().enumerate() {
-            let digits = fmt_u32_ascii(i as u32, &mut num_buf);
-            if let Some(ik) =
-                v8::String::new_from_one_byte(scope, digits, v8::NewStringType::Normal)
-            {
-                let _ = nl_obj.define_own_property(
-                    scope,
-                    ik.into(),
-                    v,
-                    v8::PropertyAttribute::READ_ONLY,
-                );
-            }
-        }
-        let len_pk = v8_util::priv_key_bytes(scope, b"diting#static-nl-len");
-        let items_pk = v8_util::priv_key_bytes(scope, b"diting#static-nl-items");
-        let _ = nl_obj.set_private(
-            scope,
-            len_pk,
-            v8::Integer::new_from_unsigned(scope, len).into(),
-        );
-        let _ = nl_obj.set_private(scope, items_pk, items_copy.into());
-        nl_obj.into()
-    } else {
-        let out = v8::Array::new_with_elements(scope, elems);
-        let k = v8_util::istr(scope, b"_nodeList");
-        let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-        f.call(scope, global.into(), &[out.into()])?
-    };
-    if crate::dom_wrapper::has_creation_realms(scope) {
-        let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, receiver);
-        if rid != 0
-            && let Ok(nl_obj) = Local::<v8::Object>::try_from(nl)
-        {
-            let top_g =
-                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
-                    .unwrap_or_else(|| Local::new(scope, global));
-            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
-                scope, top_g, rid, nl_obj,
-            );
-        }
-    }
-    Some(nl)
 }
 
 /// Scope-level wrapper for `Element.prototype.matches` delegating to the 64-entry LRU.
@@ -2205,5 +2140,97 @@ mod tests {
             let ref_hit = dom.query_selector_from(root, sel).unwrap();
             assert_eq!(fast, ref_hit, "mismatch for sel={sel:?} root={root:?}");
         }
+    }
+
+    #[test]
+    fn wave22d_struct_epoch_tag_qsa_and_lazy_class_index_parity() {
+        let dom = DomTree::new();
+        let html = dom.new_plain_html_element(local_name!("html"), false);
+        let body = dom.new_plain_html_element(local_name!("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, body);
+        let ul = dom.new_plain_html_element(local_name!("ul"), false);
+        dom.set_attribute_noted(ul, "class", "todo-list");
+        dom.append_child(body, ul);
+
+        // Build >1,024 nodes to trigger `ClassEpochIndex` (threshold = 1024) with
+        // duplicate class tokens (`foo foo`), whitespace tabs/newlines, and text leaves.
+        let mut lis = Vec::new();
+        for i in 0..360usize {
+            let li = dom.new_plain_html_element(local_name!("li"), false);
+            let cls = if i % 3 == 0 {
+                "dup dup\titem-a"
+            } else if i % 3 == 1 {
+                "item-b"
+            } else {
+                "item-c"
+            };
+            dom.set_attribute_noted(li, "class", cls);
+            let btn = dom.new_plain_html_element(local_name!("button"), false);
+            dom.set_attribute_noted(btn, "class", "destroy");
+            let txt = dom.new_node(NodeData::Text {
+                contents: format!("Item {i}"),
+            });
+            dom.append_child(li, btn);
+            dom.append_child(li, txt);
+            dom.append_child(ul, li);
+            lis.push(li);
+        }
+        let tail = dom.new_plain_html_element(local_name!("footer"), false);
+        dom.set_attribute_noted(tail, "class", "footer");
+        dom.append_child(body, tail);
+        assert!(dom.len() >= 1024);
+
+        let doc = dom.document();
+        // Pure tag QSA survives attribute/class mutations via structure-epoch retention.
+        let li_before = try_query_selector_all_fast(&dom, doc, "li").unwrap();
+        assert_eq!(li_before.len(), 360);
+        dom.set_attribute_noted(lis[0], "data-flag", "1");
+        let li_after_attr = try_query_selector_all_fast(&dom, doc, "li").unwrap();
+        assert_eq!(li_after_attr, li_before);
+
+        // Trigger lazy `ClassEpochIndex` on the 4th+ `.class` QSA query at the same epoch.
+        for sel in [
+            ".item-a", ".item-b", ".item-c", ".dup", ".destroy", ".footer", ".missing",
+        ] {
+            let fast_first = try_query_selector_fast(&dom, doc, sel).unwrap();
+            let ref_first = dom.query_selector_from(doc, sel).unwrap();
+            assert_eq!(fast_first, ref_first, "qs mismatch for {sel}");
+
+            let fast_all = try_query_selector_all_fast(&dom, doc, sel).unwrap();
+            let ref_all = dom.query_selector_all_from(doc, sel).unwrap();
+            assert_eq!(fast_all, ref_all, "qsa mismatch for {sel}");
+        }
+        // Verify duplicate class token `"dup dup"` did not emit duplicate NodeIds.
+        assert_eq!(
+            try_query_selector_all_fast(&dom, doc, ".dup")
+                .unwrap()
+                .len(),
+            120
+        );
+
+        // Mutating class invalidates `ClassEpochIndex` immediately while tag QSA stays valid.
+        dom.set_attribute_noted(lis[0], "class", "mutated-only");
+        assert_eq!(
+            try_query_selector_all_fast(&dom, doc, ".dup")
+                .unwrap()
+                .len(),
+            119
+        );
+        assert_eq!(
+            try_query_selector_fast(&dom, doc, ".mutated-only").unwrap(),
+            Some(lis[0])
+        );
+        assert_eq!(
+            try_query_selector_all_fast(&dom, doc, "li").unwrap().len(),
+            360
+        );
+
+        // Structural removal invalidates structure-epoch tag QSA immediately.
+        dom.remove(lis[359]);
+        assert_eq!(
+            try_query_selector_all_fast(&dom, doc, "li").unwrap().len(),
+            359
+        );
     }
 }

@@ -654,13 +654,6 @@ impl PersistentLayoutSession {
             &pending_removed,
             root_id,
         );
-        if oof_toggles.is_none() {
-            for &d in &dirty_nodes {
-                if !node_is_incremental_safe(tree, styles, d, root_id, None) {
-                    return None;
-                }
-            }
-        }
 
         enum SplicePlan {
             Replace {
@@ -756,23 +749,17 @@ impl PersistentLayoutSession {
             }
         } else {
             // Resolve minimal safe splice roots inside `solved.taffy_tree`.
-            let mut splice_roots: Vec<NodeId> = Vec::new();
-            for &d in &dirty_nodes {
-                let sr = ext::choose_splice_root_or_icb_oof(
-                    tree,
-                    styles,
-                    solved,
-                    &self.dom_to_taffy,
-                    icb_node,
-                    d,
-                    root_id,
-                    self.pending_structural_change,
-                    style_dirty_layout_set.contains(&d),
-                )?;
-                if !splice_roots.contains(&sr) {
-                    splice_roots.push(sr);
-                }
-            }
+            let mut splice_roots = ext::resolve_splice_roots_fast(
+                tree,
+                styles,
+                solved,
+                &self.dom_to_taffy,
+                icb_node,
+                &dirty_nodes,
+                &style_dirty_layout_set,
+                root_id,
+                self.pending_structural_change,
+            )?;
             if splice_roots.is_empty() {
                 return None;
             }
@@ -869,7 +856,10 @@ impl PersistentLayoutSession {
                     return None;
                 }
                 old_plan_tnids.insert(old_tnid);
-                for &(_, old_oof_t, _) in &reparent_slot_swaps {
+                for &(oof_dom, old_oof_t, _) in &reparent_slot_swaps {
+                    if !node_is_incremental_safe(tree, styles, oof_dom, root_id, None) {
+                        return None;
+                    }
                     old_plan_tnids.insert(old_oof_t);
                 }
                 plans.push(SplicePlan::Replace {
@@ -1410,26 +1400,15 @@ impl PersistentLayoutSession {
         }
 
         let paint_dirty_set: FxHashSet<NodeId> = self.pending_dirty_paint.iter().copied().collect();
-        mark_paint_dirty_taffy(
-            tree,
+        ext::mark_ext_paint_dirty_and_collect_override_doms(
             solved_mut,
             &self.dom_to_taffy,
+            &local_node_map,
             &paint_dirty_set,
+            &newly_flattened,
             &mut dirty_taffy,
-            None,
-            false,
+            &mut self.last_override_dirty_doms,
         );
-        for &t in &dirty_taffy {
-            if let Some(&d) = solved_mut.node_map.get(&t) {
-                self.last_override_dirty_doms.push(d);
-            }
-        }
-        self.last_override_dirty_doms
-            .extend(local_node_map.values().copied());
-        self.last_override_dirty_doms
-            .extend(paint_dirty_set.iter().copied());
-        self.last_override_dirty_doms
-            .extend(newly_flattened.iter().copied());
         self.last_override_removed_doms
             .extend_from_slice(&pending_removed);
         self.last_override_removed_doms
@@ -5406,5 +5385,225 @@ mod tests {
             Some(7),
             "slot-reassign",
         );
+    }
+
+    #[test]
+    fn wave22c_batch_add_light_shadow_and_non_leaf_sibling_reuse_match_cold_bit_for_bit() {
+        let mut decoys = String::new();
+        for i in 0..120 {
+            decoys.push_str(&format!(
+                "<li class=\"nav-item\"><span>Row {i}</span><em>{i}</em></li>"
+            ));
+        }
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0">
+            <div class="sidebar">
+                <table><tr><td>cell-a</td><td>cell-b</td></tr></table>
+                <ul class="nav">
+                    {decoys}
+                    <li class="nav-item" style="padding:2px"><span>Four</span><em>4</em></li>
+                    <li class="nav-item" style="padding:2px"><span>Five</span><em>5</em></li>
+                </ul>
+            </div>
+            <section class="todoapp">
+                <main class="main"><ul id="list" class="todo-list"></ul></main>
+            </section>
+            <div id="shadow-host-list"></div>
+        </body></html>"#
+        );
+        let html = html.as_str();
+        let css = r#"
+            body { font-size: 14px; color: #111; }
+            .nav { margin: 0; padding: 0; list-style: none; }
+            .nav-item { padding: 4px; color: #333; }
+            .nav-item::before { content: ">"; display: inline-block; width: 6px; }
+            .todoapp { position: relative; width: 500px; }
+            .main { position: relative; border-top: 1px solid #e6e6e6; }
+            .todo-list { margin: 0; padding: 0; list-style: none; }
+            .todo-list li { position: relative; font-size: 24px; border-bottom: 1px solid #ededed; }
+            .todo-list > li:last-child { border-bottom: none; }
+            .todo-list li .toggle { position: absolute; top: 0; bottom: 0; width: 40px; opacity: 0; }
+            .todo-list li label { display: block; padding: 12px 12px 12px 50px; color: #484848; }
+            .todo-list li.completed label { color: #949494; text-decoration: line-through; }
+            .todo-list li .destroy { display: none; position: absolute; top: 0; right: 10px; bottom: 0; width: 40px; height: 40px; }
+            .todo-list li .destroy::after { content: "x"; display: block; }
+            .todo-wrap { position: relative; border-bottom: 1px solid #ddd; }
+        "#;
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+
+        // 1. Light DOM batch add/complete/delete inside an iframe subdoc root with a
+        //    sibling <table> (has_any_table = true) and non-leaf container siblings.
+        let tree = parse_html(html);
+        let root = tree.query_selector("html").unwrap().unwrap();
+        let list = tree.get_element_by_id("list").unwrap();
+        tree.detach(root);
+        tree.set_subdoc_root(root, true);
+        let mut session = PersistentLayoutSession::new(Some(root));
+
+        crate::with_scrollbars_hidden(true, || {
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2201),
+                "w22c-light-cold",
+            );
+
+            let mut items = Vec::new();
+            for i in 0..60 {
+                let li = tree.new_plain_html_element(LocalName::from("li"), false);
+                tree.set_attribute_noted(li, "data-id", &i.to_string());
+                let div = tree.new_plain_html_element(LocalName::from("div"), false);
+                tree.set_attribute_noted(div, "class", "view");
+                let chk = tree.new_plain_html_element(LocalName::from("input"), false);
+                tree.set_attribute_noted(chk, "class", "toggle");
+                tree.set_attribute_noted(chk, "type", "checkbox");
+                let lbl = tree.new_plain_html_element(LocalName::from("label"), false);
+                tree.append_text(lbl, &format!("Todo item {i}"));
+                let btn = tree.new_plain_html_element(LocalName::from("button"), false);
+                tree.set_attribute_noted(btn, "class", "destroy");
+                tree.append_child(div, chk);
+                tree.append_child(div, lbl);
+                tree.append_child(div, btn);
+                tree.append_child(li, div);
+                tree.append_child(list, li);
+                items.push((li, div, chk, lbl, btn));
+            }
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2201),
+                "w22c-light-add60",
+            );
+            assert!(
+                session.last_used_incremental_solve(),
+                "batch adding 60 items must stay incremental"
+            );
+            let uniq_li: FxHashSet<usize> = items
+                .iter()
+                .map(|&(li, ..)| Arc::as_ptr(&session.styles()[&li]) as usize)
+                .collect();
+            let uniq_lbl: FxHashSet<usize> = items
+                .iter()
+                .map(|&(_, _, _, lbl, _)| Arc::as_ptr(&session.styles()[&lbl]) as usize)
+                .collect();
+            assert!(
+                uniq_li.len() <= 2 && uniq_lbl.len() == 1,
+                "identical items must share Arc<ComputedStyle>: li={} lbl={}",
+                uniq_li.len(),
+                uniq_lbl.len()
+            );
+
+            for &(li, _, chk, _, _) in &items {
+                tree.set_attribute_noted(li, "class", "completed");
+                tree.with_node_mut(chk, |n| {
+                    if let diting_dom::tree::NodeData::Element { live_checked, .. } = &mut n.data {
+                        *live_checked = Some(true);
+                    }
+                });
+                tree.note_live_change_for(chk);
+            }
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2201),
+                "w22c-light-comp60",
+            );
+            assert!(session.last_used_incremental_solve());
+
+            for &(li, ..) in &items {
+                tree.remove(li);
+            }
+            assert_matches_cold(
+                &mut session,
+                &tree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2201),
+                "w22c-light-del60",
+            );
+            assert!(session.last_used_incremental_solve());
+        });
+
+        // 2. Shadow DOM batch add of 40 <todo-item> hosts without light children.
+        let stree = parse_html(html);
+        let sroot = stree.query_selector("html").unwrap().unwrap();
+        let shost_list = stree.get_element_by_id("shadow-host-list").unwrap();
+        stree.detach(sroot);
+        stree.set_subdoc_root(sroot, true);
+        let mut ssession = PersistentLayoutSession::new(Some(sroot));
+        crate::with_scrollbars_hidden(true, || {
+            assert_matches_cold(
+                &mut ssession,
+                &stree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2202),
+                "w22c-shadow-cold",
+            );
+            let mut sh_items = Vec::new();
+            for i in 0..40 {
+                let ti = stree.new_plain_html_element(LocalName::from("todo-item"), false);
+                stree.set_attribute_noted(ti, "data-priority", &(i % 5).to_string());
+                let sr = stree.attach_shadow_root(ti, ShadowRootMode::Open).unwrap();
+                let wrap = stree.new_plain_html_element(LocalName::from("div"), false);
+                stree.set_attribute_noted(wrap, "class", "todo-wrap");
+                let lbl = stree.new_plain_html_element(LocalName::from("label"), false);
+                stree.append_text(lbl, &format!("Shadow todo {i}"));
+                stree.append_child(wrap, lbl);
+                stree.append_child(sr, wrap);
+                stree.append_child(shost_list, ti);
+                sh_items.push((ti, wrap, lbl));
+            }
+            assert_matches_cold(
+                &mut ssession,
+                &stree,
+                &rules,
+                &kf,
+                &fonts,
+                vp,
+                &img_cache,
+                Some(2202),
+                "w22c-shadow-add40",
+            );
+            assert!(
+                ssession.last_used_incremental_solve(),
+                "batch adding 40 shadow todo-items must stay incremental"
+            );
+            let uniq_ti: FxHashSet<usize> = sh_items
+                .iter()
+                .map(|&(ti, ..)| Arc::as_ptr(&ssession.styles()[&ti]) as usize)
+                .collect();
+            let uniq_wrap: FxHashSet<usize> = sh_items
+                .iter()
+                .map(|&(_, wrap, _)| Arc::as_ptr(&ssession.styles()[&wrap]) as usize)
+                .collect();
+            assert_eq!(uniq_ti.len(), 1);
+            assert_eq!(uniq_wrap.len(), 1);
+        });
     }
 }

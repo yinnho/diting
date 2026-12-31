@@ -105,98 +105,101 @@ pub fn shadow_scoped_style_roots_with_edits(
     if !tree.has_connected_shadow_roots() {
         return Vec::new();
     }
-    fn collect_into(
-        tree: &diting_dom::DomTree,
-        id: diting_dom::NodeId,
-        adopted_by_host: &std::collections::HashMap<u32, String>,
-        edited_styles: &std::collections::HashMap<u32, String>,
-        raw_pairs: &mut Vec<(String, diting_dom::NodeId)>,
-        depth: usize,
-    ) {
-        if depth >= MAX_COMPOSED_DEPTH {
-            return;
-        }
-        if let Some(root) = tree.shadow_root(id) {
-            for desc in tree.descendants(root) {
-                let is_style = tree
-                    .with_node(desc, |n| {
-                        n.as_element().is_some_and(|e| e.local.as_str() == "style")
-                    })
-                    .unwrap_or(false);
-                if is_style {
-                    let css = edited_styles
-                        .get(&desc.raw())
-                        .cloned()
-                        .unwrap_or_else(|| tree.text_content(desc));
-                    if !css.trim().is_empty() {
-                        raw_pairs.push((css, root));
-                    }
-                }
-                if tree.shadow_root(desc).is_some() {
-                    collect_into(
-                        tree,
-                        desc,
-                        adopted_by_host,
-                        edited_styles,
-                        raw_pairs,
-                        depth + 1,
-                    );
-                }
-            }
-            if let Some(adopted) = adopted_by_host.get(&id.raw())
-                && !adopted.trim().is_empty()
-            {
-                raw_pairs.push((adopted.clone(), root));
+    let mut raw_pairs: Vec<(String, diting_dom::NodeId)> = Vec::new();
+    for (root, style_nids, _) in tree.collect_shadow_root_sheets(tree.document()) {
+        for desc in style_nids {
+            let css = edited_styles
+                .get(&desc.raw())
+                .cloned()
+                .unwrap_or_else(|| tree.text_content(desc));
+            if !css.trim().is_empty() {
+                raw_pairs.push((css, root));
             }
         }
-        for child in tree.children(id) {
-            collect_into(
-                tree,
-                child,
-                adopted_by_host,
-                edited_styles,
-                raw_pairs,
-                depth + 1,
-            );
+        if let Some(host) = tree.shadow_host(root)
+            && let Some(adopted) = adopted_by_host.get(&host.raw())
+            && !adopted.trim().is_empty()
+        {
+            raw_pairs.push((adopted.clone(), root));
         }
     }
-
-    let mut raw_pairs: Vec<(String, diting_dom::NodeId)> = Vec::new();
-    collect_into(
-        tree,
-        tree.document(),
-        adopted_by_host,
-        edited_styles,
-        &mut raw_pairs,
-        0,
-    );
+    // Also capture any shadow root with only `adopted_by_host` (legacy callers
+    // that did not populate `DomTree::shadow_adopted_sheets`).
+    if !adopted_by_host.is_empty() {
+        fn collect_legacy_adopted(
+            tree: &diting_dom::DomTree,
+            id: diting_dom::NodeId,
+            adopted_by_host: &std::collections::HashMap<u32, String>,
+            seen_roots: &mut rustc_hash::FxHashSet<diting_dom::NodeId>,
+            raw_pairs: &mut Vec<(String, diting_dom::NodeId)>,
+            depth: usize,
+        ) {
+            if depth >= MAX_COMPOSED_DEPTH {
+                return;
+            }
+            if let Some(root) = tree.shadow_root(id) {
+                if seen_roots.insert(root)
+                    && let Some(adopted) = adopted_by_host.get(&id.raw())
+                    && !adopted.trim().is_empty()
+                {
+                    raw_pairs.push((adopted.clone(), root));
+                }
+                for desc in tree.descendants(root) {
+                    if tree.shadow_root(desc).is_some() {
+                        collect_legacy_adopted(
+                            tree,
+                            desc,
+                            adopted_by_host,
+                            seen_roots,
+                            raw_pairs,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+            for child in tree.children(id) {
+                collect_legacy_adopted(
+                    tree,
+                    child,
+                    adopted_by_host,
+                    seen_roots,
+                    raw_pairs,
+                    depth + 1,
+                );
+            }
+        }
+        let mut seen_roots: rustc_hash::FxHashSet<diting_dom::NodeId> =
+            raw_pairs.iter().map(|(_, r)| *r).collect();
+        collect_legacy_adopted(
+            tree,
+            tree.document(),
+            adopted_by_host,
+            &mut seen_roots,
+            &mut raw_pairs,
+            0,
+        );
+    }
     if raw_pairs.is_empty() {
         return Vec::new();
     }
 
-    let mut roots_by_sheet: std::collections::HashMap<String, Vec<diting_dom::NodeId>> =
-        std::collections::HashMap::new();
-    let mut ordered_sheets: Vec<String> = Vec::new();
-    let mut seen_last = std::collections::HashSet::new();
-    for (sheet, _) in raw_pairs.iter().rev() {
-        if seen_last.insert(sheet.as_str()) {
-            ordered_sheets.push(sheet.clone());
-        }
-    }
-    ordered_sheets.reverse();
+    // Deduplicate identical sheets while preserving each shadow root's exact
+    // cascade order (`<style>` before `adoptedStyleSheets`).
+    let mut groups: Vec<(String, Vec<diting_dom::NodeId>)> = Vec::new();
+    let mut root_last: rustc_hash::FxHashMap<diting_dom::NodeId, usize> =
+        rustc_hash::FxHashMap::default();
     for (sheet, root) in raw_pairs {
-        let entry = roots_by_sheet.entry(sheet).or_default();
-        if !entry.contains(&root) {
-            entry.push(root);
-        }
-    }
-
-    let mut groups = Vec::with_capacity(ordered_sheets.len());
-    for sheet in ordered_sheets {
-        if let Some(roots) = roots_by_sheet.remove(&sheet)
-            && !roots.is_empty()
-        {
-            groups.push((sheet, roots));
+        let min_pos = root_last.get(&root).map_or(0, |&p| p + 1);
+        if let Some(pos) = groups[min_pos..].iter().position(|(s, _)| s == &sheet) {
+            let idx = min_pos + pos;
+            if !groups[idx].1.contains(&root) {
+                groups[idx].1.push(root);
+            }
+            root_last.insert(root, idx);
+        } else {
+            let idx = groups.len();
+            groups.push((sheet, vec![root]));
+            root_last.insert(root, idx);
         }
     }
     groups

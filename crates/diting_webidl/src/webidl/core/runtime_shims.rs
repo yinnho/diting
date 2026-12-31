@@ -31,7 +31,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, istr, priv_get_obj, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_map, idx_obj, istr, priv_get_obj, priv_set,
+    webidl_cb,
 };
 
 // ---------------------------------------------------------------------------
@@ -699,6 +700,57 @@ fn is_document_render_blocked(
     .unwrap_or(false)
 }
 
+/// HTML §8.1.7.2 "Update the rendering": flush pending incremental style+layout
+/// for up to 4 dirty mounted visible child iframes at the end of an animation frame.
+fn flush_dirty_visible_iframes_on_frame(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    const MAX_FLUSH_FRAMES: usize = 4;
+    let mut targets = [(0i32, 0i32); MAX_FLUSH_FRAMES];
+    let mut count = 0usize;
+    if let Some(frames) = crate::webidl::iframe::iframe_registry::top_frames_array(scope, global) {
+        let scan_cap = frames.length().min(32);
+        for i in 0..scan_cap {
+            let Some(el) = idx_obj(scope, frames, i) else {
+                continue;
+            };
+            let Some(el_nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+            else {
+                continue;
+            };
+            let Some(doc) = super::v8_util::priv_get_obj(scope, el, b"diting#iframeDoc") else {
+                continue;
+            };
+            let Some(root_nid) = crate::dom_wrapper::iframe_fast_doc_root_nid(scope, doc) else {
+                continue;
+            };
+            targets[count] = (el_nid, root_nid);
+            count += 1;
+            if count >= MAX_FLUSH_FRAMES {
+                break;
+            }
+        }
+    }
+    if count == 0
+        && let Some(root_nid) = crate::dom_wrapper::single_iframe_root_nid(scope)
+        && let Some(doc) = crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, root_nid)
+        && let Some(el) = crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, doc)
+        && let Some(el_nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+    {
+        targets[0] = (el_nid, root_nid);
+        count = 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+        for &(el_nid, root_nid) in &targets[..count] {
+            h.flush_dirty_iframe_layout(el_nid, root_nid);
+        }
+    });
+}
+
 webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let rctx = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx")?;
@@ -835,6 +887,11 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     // W3C Intersection Observer §3.2 ("Update intersection observations steps").
     crate::webidl::dom::resize_observer::deliver_resize_observations_on_frame(scope, global);
     crate::webidl::dom::intersection_api::deliver_intersection_observations_on_frame(scope, global);
+    // HTML §8.1.7.2 "Update the rendering": flush pending incremental
+    // style+layout for dirty mounted visible child iframes at end of frame.
+    if crate::dom_wrapper::has_child_iframes(scope) {
+        flush_dirty_visible_iframes_on_frame(scope, global);
+    }
     if keep_css_anim_ticking {
         let has_user_raf = idx_map(scope, rctx, 2).is_some_and(|m| m.size() > 0);
         ensure_raf_scheduled_inner(scope, global, !has_user_raf);

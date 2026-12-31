@@ -614,6 +614,228 @@ pub(super) fn choose_splice_root_or_icb_oof(
     None
 }
 
+/// Resolve minimal safe splice roots for `dirty_nodes`, memoizing composed
+/// ancestry into `covered` so a batch of newly inserted descendants (e.g. 100
+/// TodoMVC `<li>` items under one `<ul class="todo-list">`) runs full
+/// `choose_splice_root` + `table_ancestry_incremental_safe` once per root
+/// instead of O(dirty × depth).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_splice_roots_fast(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    solved: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    dirty_nodes: &[NodeId],
+    style_dirty_layout_set: &FxHashSet<NodeId>,
+    root_id: NodeId,
+    structural_change: bool,
+) -> Option<Vec<NodeId>> {
+    let mut splice_roots: Vec<NodeId> = Vec::new();
+    if dirty_nodes.len() <= 2 {
+        for &d in dirty_nodes {
+            let sr = choose_splice_root_or_icb_oof(
+                tree,
+                styles,
+                solved,
+                dom_to_taffy,
+                icb_node,
+                d,
+                root_id,
+                structural_change,
+                style_dirty_layout_set.contains(&d),
+            )?;
+            if !splice_roots.contains(&sr) {
+                splice_roots.push(sr);
+            }
+        }
+        return Some(splice_roots);
+    }
+
+    let has_shadows = tree.subtree_has_shadow_roots(root_id);
+    let mut covered: FxHashMap<NodeId, NodeId> =
+        FxHashMap::with_capacity_and_hasher(dirty_nodes.len().min(1024), Default::default());
+    let mut trail: Vec<NodeId> = Vec::with_capacity(16);
+
+    for &d in dirty_nodes {
+        if d == root_id {
+            return None;
+        }
+        let pos = styles.get(&d).and_then(|s| s.position);
+        let is_oof = matches!(pos, Some(PositionMode::Absolute | PositionMode::Fixed));
+        let mut hit_sr: Option<NodeId> = None;
+
+        if !covered.is_empty() {
+            if !is_oof {
+                if let Some(&sr) = covered.get(&d) {
+                    hit_sr = Some(sr);
+                } else {
+                    let view = tree.read_view();
+                    trail.clear();
+                    trail.push(d);
+                    let mut cur = if has_shadows {
+                        view.composed_parent(d)
+                    } else {
+                        view.get(d).and_then(|n| n.parent)
+                    };
+                    for _ in 0..16 {
+                        let Some(anc) = cur else { break };
+                        if let Some(&sr) = covered.get(&anc) {
+                            hit_sr = Some(sr);
+                            break;
+                        }
+                        if anc == root_id {
+                            break;
+                        }
+                        trail.push(anc);
+                        cur = if has_shadows {
+                            view.composed_parent(anc)
+                        } else {
+                            view.get(anc).and_then(|n| n.parent)
+                        };
+                    }
+                    if let Some(sr) = hit_sr {
+                        for &t in &trail {
+                            covered.insert(t, sr);
+                        }
+                    }
+                }
+            } else if pos == Some(PositionMode::Absolute) && !dom_to_taffy.contains_key(&d) {
+                let view = tree.read_view();
+                let mut cur = if has_shadows {
+                    view.composed_parent(d)
+                } else {
+                    view.get(d).and_then(|n| n.parent)
+                };
+                let mut cb = None;
+                for _ in 0..view.node_slot_count().saturating_add(16) {
+                    let Some(nid) = cur else { break };
+                    if styles.get(&nid).is_some_and(|anc| {
+                        anc.creates_fixed_containing_block()
+                            || matches!(
+                                anc.position,
+                                Some(
+                                    PositionMode::Relative
+                                        | PositionMode::Absolute
+                                        | PositionMode::Fixed
+                                )
+                            )
+                    }) {
+                        cb = Some(nid);
+                        break;
+                    }
+                    if nid == root_id {
+                        break;
+                    }
+                    cur = if has_shadows {
+                        view.composed_parent(nid)
+                    } else {
+                        view.get(nid).and_then(|n| n.parent)
+                    };
+                }
+                if let Some(cb_dom) = cb
+                    && let Some(&sr) = covered.get(&cb_dom)
+                {
+                    covered.insert(d, sr);
+                    hit_sr = Some(sr);
+                }
+            }
+        }
+
+        if hit_sr.is_some() {
+            continue;
+        }
+
+        let sr = choose_splice_root_or_icb_oof(
+            tree,
+            styles,
+            solved,
+            dom_to_taffy,
+            icb_node,
+            d,
+            root_id,
+            structural_change,
+            style_dirty_layout_set.contains(&d),
+        )?;
+        covered.insert(sr, sr);
+        if !is_oof {
+            let view = tree.read_view();
+            let mut cur = Some(d);
+            for _ in 0..32 {
+                let Some(nid) = cur else { break };
+                covered.insert(nid, sr);
+                if nid == sr || nid == root_id {
+                    break;
+                }
+                cur = if has_shadows {
+                    view.composed_parent(nid)
+                } else {
+                    view.get(nid).and_then(|n| n.parent)
+                };
+            }
+        }
+        if !splice_roots.contains(&sr) {
+            splice_roots.push(sr);
+        }
+    }
+    Some(splice_roots)
+}
+
+/// Mark Taffy ancestors only for paint-dirty DOM nodes that lie OUTSIDE
+/// `local_node_map` (every node inside `local_node_map` is freshly constructed,
+/// guaranteed absent from `SubtreeCollectCache`, and already sits beneath a
+/// dirty splice root or reparented CB), and populate `override_dirty_doms`
+/// without triplicating `local_node_map` entries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mark_ext_paint_dirty_and_collect_override_doms(
+    solved_mut: &SolvedGeometry,
+    dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    local_node_map: &FxHashMap<diting_taffy::tree::NodeId, NodeId>,
+    paint_dirty_set: &FxHashSet<NodeId>,
+    newly_flattened: &[NodeId],
+    dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
+    override_dirty_doms: &mut Vec<NodeId>,
+) {
+    let newly_flat_set: Option<FxHashSet<NodeId>> =
+        (!newly_flattened.is_empty()).then(|| newly_flattened.iter().copied().collect());
+    let mut ext_paint_doms: Vec<NodeId> = Vec::new();
+    for &dom_id in paint_dirty_set {
+        if let Some(&t) = dom_to_taffy.get(&dom_id) {
+            if !local_node_map.contains_key(&t) {
+                crate::incremental_solve_helpers::mark_taffy_ancestors_and_pseudos(
+                    &solved_mut.taffy_tree,
+                    t,
+                    dirty_taffy,
+                );
+                ext_paint_doms.push(dom_id);
+            }
+        } else if newly_flat_set.as_ref().is_none_or(|s| !s.contains(&dom_id))
+            && let Some(kids) = solved_mut.flattened.get(&dom_id)
+        {
+            let mut any_ext = false;
+            for &k in kids {
+                if !local_node_map.contains_key(&k) {
+                    mark_taffy_ancestors(&solved_mut.taffy_tree, k, dirty_taffy);
+                    any_ext = true;
+                }
+            }
+            if any_ext {
+                ext_paint_doms.push(dom_id);
+            }
+        }
+    }
+    for &t in dirty_taffy.iter() {
+        if !local_node_map.contains_key(&t)
+            && let Some(&d) = solved_mut.node_map.get(&t)
+        {
+            override_dirty_doms.push(d);
+        }
+    }
+    override_dirty_doms.extend(local_node_map.values().copied());
+    override_dirty_doms.extend(ext_paint_doms);
+    override_dirty_doms.extend(newly_flattened.iter().copied());
+}
+
 /// Validate `sr`'s composed subtree, collecting element DOMs, pre-existing
 /// external OOF swaps, and newly-inserted definite-inset ICB-parented OOFs.
 #[allow(clippy::too_many_arguments)]

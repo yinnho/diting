@@ -464,9 +464,34 @@ fn iframe_font_hint_key_from(
 }
 
 #[cfg(feature = "screenshot")]
+#[inline]
+fn iframe_scoped_ext_fp(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    has_links: bool,
+) -> (usize, usize, u64) {
+    let ext = gs.ext_sheets.borrow();
+    if has_links || dom.has_doc_adopted_sheets(root) {
+        return sheet_cache::ext_sheets_fingerprint(&ext);
+    }
+    if ext.is_empty() {
+        return (0, 0, 0);
+    }
+    if ext.len() <= 16
+        && !ext
+            .keys()
+            .any(|k| k.starts_with("\u{0}style:") || k.starts_with("\u{0}adopted_iframe:"))
+    {
+        return (0, 0, 0);
+    }
+    sheet_cache::ext_sheets_fingerprint(&ext)
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn iframe_font_hint_key(gs: &JsState, dom: &DomTree, root: NodeId) -> u64 {
     let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
-    let ext_fp = if has_links {
+    let ext_fp = if has_links || dom.has_doc_adopted_sheets(root) {
         let ext = gs.ext_sheets.borrow();
         sheet_cache::ext_sheets_fingerprint(&ext)
     } else {
@@ -496,10 +521,7 @@ fn iframe_resolve_sheet_fast(
     let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
     let doc_url = gs.document.url();
     let media_hash = iframe_media_hash(gs);
-    let ext_fp = {
-        let ext = gs.ext_sheets.borrow();
-        sheet_cache::ext_sheets_fingerprint(&ext)
-    };
+    let ext_fp = iframe_scoped_ext_fp(gs, dom, root, has_links);
     let key = IframeSheetFastKey {
         tree_id,
         root,
@@ -524,7 +546,11 @@ fn iframe_resolve_sheet_fast(
         key.root,
         key.within_ss_epoch,
         key.style_text_len,
-        if has_links { key.ext_fp } else { (0, 0, 0) },
+        if has_links || dom.has_doc_adopted_sheets(root) {
+            key.ext_fp
+        } else {
+            (0, 0, 0)
+        },
         &key.doc_url,
     );
     let css = {
@@ -567,11 +593,8 @@ pub(crate) fn iframe_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree, root: 
     let root = canonical_iframe_root(dom, root);
     let tree_id = dom.tree_id();
     let within_ss_epoch = dom.within_stylesheet_epoch();
-    let (style_text_len, _) = sheet_cache::iframe_style_text_meta(dom, root);
-    let ext_fp = {
-        let ext = gs.ext_sheets.borrow();
-        sheet_cache::ext_sheets_fingerprint(&ext)
-    };
+    let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
+    let ext_fp = iframe_scoped_ext_fp(gs, dom, root, has_links);
     if let Some(hit) = IFRAME_SHEET_FAST_CACHE.with(|c| {
         c.borrow()
             .iter()

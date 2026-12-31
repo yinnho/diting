@@ -31,6 +31,254 @@ use crate::layout_host::{
 };
 
 static NEXT_EXT_SHEETS_INSTANCE: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONSTRUCTED_SHEETS_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// One constructed `CSSStyleSheet`'s pure-Rust backing record stored in
+/// [`ConstructedSheetStore`].
+#[derive(Clone, Debug)]
+pub struct ConstructedSheetRecord {
+    pub raw_css: std::sync::Arc<str>,
+    pub base_url: Option<std::sync::Arc<str>>,
+    pub disabled: bool,
+    pub content_rev: u64,
+}
+
+/// Per-realm pure-Rust registry of constructed `CSSStyleSheet` bodies keyed by
+/// monotonic `sheet_id: u32` (`>= 1`).
+///
+/// Decoupled from `VersionedExtSheets` (`ext_sheets`) so N `ShadowRoot`s
+/// adopting one shared `CSSStyleSheet` hold a single `Arc<str>` here and a
+/// compact `u32` ID on `DomTree::shadow_adopted_sheets` — zero `ext_sheets`
+/// copies, zero synthetic `data-diting-css-host` attributes, and zero strong
+/// V8 references to `ShadowRoot` wrappers.
+#[derive(Debug)]
+pub struct ConstructedSheetStore {
+    next_id: u32,
+    next_rev: u64,
+    sheets: HashMap<u32, ConstructedSheetRecord>,
+}
+
+impl Default for ConstructedSheetStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConstructedSheetStore {
+    pub fn new() -> Self {
+        let inst = NEXT_CONSTRUCTED_SHEETS_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        Self {
+            next_id: 1,
+            next_rev: (inst << 32) | 1,
+            sheets: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    pub fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        id
+    }
+
+    /// Insert or update `id`; returns `(changed, content_rev)`.
+    pub fn upsert(
+        &mut self,
+        id: u32,
+        raw_css: &str,
+        base_url: Option<&str>,
+        disabled: bool,
+    ) -> (bool, u64) {
+        if let Some(cur) = self.sheets.get(&id)
+            && cur.disabled == disabled
+            && cur.raw_css.as_ref() == raw_css
+            && cur.base_url.as_deref() == base_url
+        {
+            return (false, cur.content_rev);
+        }
+        let rev = self.next_rev;
+        self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        self.sheets.insert(
+            id,
+            ConstructedSheetRecord {
+                raw_css: std::sync::Arc::from(raw_css),
+                base_url: base_url.map(std::sync::Arc::from),
+                disabled,
+                content_rev: rev,
+            },
+        );
+        (true, rev)
+    }
+
+    /// Insert or update `id` reusing a pre-allocated `Arc<str>` CSS buffer.
+    pub fn upsert_arc(
+        &mut self,
+        id: u32,
+        raw_css: std::sync::Arc<str>,
+        base_url: Option<&str>,
+        disabled: bool,
+    ) -> (bool, u64) {
+        if let Some(cur) = self.sheets.get(&id)
+            && cur.disabled == disabled
+            && cur.raw_css.as_ref() == raw_css.as_ref()
+            && cur.base_url.as_deref() == base_url
+        {
+            return (false, cur.content_rev);
+        }
+        let rev = self.next_rev;
+        self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        self.sheets.insert(
+            id,
+            ConstructedSheetRecord {
+                raw_css,
+                base_url: base_url.map(std::sync::Arc::from),
+                disabled,
+                content_rev: rev,
+            },
+        );
+        (true, rev)
+    }
+
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<&ConstructedSheetRecord> {
+        self.sheets.get(&id)
+    }
+
+    /// Return `(content_rev, raw_css)` iff `id` exists, is enabled, and has
+    /// non-whitespace CSS rules.
+    #[inline]
+    pub fn get_active(&self, id: u32) -> Option<(u64, std::sync::Arc<str>)> {
+        let rec = self.sheets.get(&id)?;
+        if rec.disabled || rec.raw_css.trim().is_empty() {
+            return None;
+        }
+        Some((rec.content_rev, std::sync::Arc::clone(&rec.raw_css)))
+    }
+
+    #[inline]
+    pub fn contains(&self, id: u32) -> bool {
+        self.sheets.contains_key(&id)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.sheets.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sheets.is_empty()
+    }
+
+    pub fn retain_ids(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        self.sheets.retain(|&id, _| keep(id));
+    }
+
+    /// Join active (non-disabled, non-empty) constructed sheets for a document
+    /// owner in exact adoption order.
+    pub fn join_active_css(&self, sheet_ids: &[u32]) -> String {
+        let mut active: Vec<&str> = Vec::with_capacity(sheet_ids.len());
+        let mut total = 0usize;
+        for &id in sheet_ids {
+            if let Some(rec) = self.sheets.get(&id)
+                && !rec.disabled
+                && !rec.raw_css.trim().is_empty()
+            {
+                total = total.saturating_add(rec.raw_css.len() + 1);
+                active.push(rec.raw_css.as_ref());
+            }
+        }
+        if active.is_empty() {
+            return String::new();
+        }
+        let mut out = String::with_capacity(total);
+        for s in active {
+            out.push_str(s);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Collect and deduplicate shadow-tree scoped stylesheets under
+    /// `root_anchor` (both `<style>` elements and `ShadowRoot.adoptedStyleSheets`),
+    /// preserving each shadow root's exact cascade order (`<style>` before
+    /// `adoptedStyleSheets`) while pairing each distinct sheet with a stable
+    /// content/revision `cache_key` that never depends on the `Vec<NodeId>` list.
+    pub fn collect_shadow_groups(
+        &self,
+        dom: &DomTree,
+        root_anchor: NodeId,
+        ext_map: &HashMap<String, String>,
+    ) -> Vec<ShadowStyleGroup> {
+        use std::hash::Hasher;
+        let raw_roots = dom.collect_shadow_root_sheets(root_anchor);
+        if raw_roots.is_empty() {
+            return Vec::new();
+        }
+        let mut groups: Vec<(u8, u64, std::sync::Arc<str>, Vec<NodeId>)> = Vec::new();
+        let mut root_last: HashMap<NodeId, usize> = HashMap::new();
+        let mut push = |kind: u8, key: u64, css: std::sync::Arc<str>, sr: NodeId| {
+            let min_pos = root_last.get(&sr).map_or(0, |&p| p + 1);
+            let found = groups[min_pos..].iter().position(|g| {
+                g.0 == kind
+                    && g.1 == key
+                    && (std::sync::Arc::ptr_eq(&g.2, &css) || g.2.as_ref() == css.as_ref())
+            });
+            let idx = if let Some(pos) = found {
+                let idx = min_pos + pos;
+                if !groups[idx].3.contains(&sr) {
+                    groups[idx].3.push(sr);
+                }
+                idx
+            } else {
+                groups.push((kind, key, css, vec![sr]));
+                groups.len() - 1
+            };
+            root_last.insert(sr, idx);
+        };
+        for (sr, styles, adopted) in raw_roots {
+            for snid in styles {
+                let css = ext_map
+                    .get(&format!("\u{0}style:{}", snid.raw()))
+                    .and_then(|v| v.strip_prefix('\u{2}'))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| dom.text_content(snid));
+                if !css.trim().is_empty() {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    css.hash(&mut h);
+                    push(0, h.finish() & !(1u64 << 63), std::sync::Arc::from(css), sr);
+                }
+            }
+            for &sid in adopted.as_slice() {
+                if let Some((rev, css)) = self.get_active(sid) {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (sid, rev).hash(&mut h);
+                    push(1, h.finish() | (1u64 << 63), css, sr);
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(_, cache_key, css, roots)| ShadowStyleGroup {
+                cache_key,
+                css,
+                roots,
+            })
+            .collect()
+    }
+}
+
+/// One deduplicated shadow-scoped stylesheet group paired with a stable cache
+/// key and the owning `ShadowRoot` IDs in document order.
+#[derive(Clone, Debug)]
+pub struct ShadowStyleGroup {
+    pub cache_key: u64,
+    pub css: std::sync::Arc<str>,
+    pub roots: Vec<NodeId>,
+}
 
 /// Monotonically versioned stylesheet body map shared between `DomCore` and
 /// `diting_js::JsState`.
@@ -183,6 +431,7 @@ pub struct DomCore {
     pub has_mo: Cell<bool>,
     pub already_started_scripts: RefCell<HashSet<NodeId>>,
     pub ext_sheets: Rc<RefCell<VersionedExtSheets>>,
+    pub constructed_sheets: RefCell<ConstructedSheetStore>,
     pub sheet_link_claims: Rc<RefCell<HashMap<NodeId, String>>>,
     /// Per-realm reusable scratch buffers for `fast_html_parse` (zero TLS).
     pub(crate) fast_parse_scratch: RefCell<fast_html_parse::FastParseScratch>,
@@ -215,6 +464,7 @@ impl DomCore {
             has_mo: Cell::new(false),
             already_started_scripts: RefCell::new(HashSet::new()),
             ext_sheets: Rc::new(RefCell::new(VersionedExtSheets::new())),
+            constructed_sheets: RefCell::new(ConstructedSheetStore::new()),
             sheet_link_claims: Rc::new(RefCell::new(HashMap::new())),
             fast_parse_scratch: RefCell::new(fast_html_parse::FastParseScratch::new()),
             no_ss_inner_html: Cell::new([(0, NodeId::new(0), 0, 0); 4]),

@@ -3,16 +3,201 @@
 //! `custom_elements.rs` and `custom_elements_core.rs` well under 1,500 lines.
 
 use super::super::custom_elements_core::{
-    ascii_or_v8_str, ce_binds_active_fast, ce_collect_candidate_nids_in_dom,
-    ce_collect_connected_nids_in_dom, ce_extends_ever, ce_get_binding_with_state,
-    ce_process_nid_fast_with_foreign, ce_registry_id_with_state, ce_set, cer_has_defs, fast_nid,
-    fast_prop, fire_disconnected_nid, get_state, invoke_connected_cb, upgrade_ce_nids_direct,
-    upgrade_element_inner,
+    ce_binds_active_fast, ce_extends_ever, ce_get_binding_with_state,
+    ce_process_nid_fast_with_foreign, ce_set, cer_has_defs, fast_nid, fast_prop,
+    fire_disconnected_nid, get_state, invoke_connected_cb_for_nid, invoke_connected_fn,
+    upgrade_element_with_def,
 };
+use super::ce_registry_store::{self, CeCallbackLookup, CeDef};
 use crate::webidl::core::convert::throw_type_error;
-use crate::webidl::core::v8_util::{as_map, as_obj, istr, priv_get_arr, prop_bool};
+use crate::webidl::core::v8_util::{as_obj, priv_get_arr, prop_bool};
 use crate::webidl::fetch::blob_form::call_global;
+use std::rc::Rc;
 use v8::Local;
+
+/// Collect shadow-including preorder `NodeId`s rooted at `root` that are
+/// custom-element candidates (either already upgraded & disconnected in
+/// `core.ce_state`, or HTML elements with a hyphenated tag name or `is` attr).
+/// Skips all plain HTML elements (`div`, `li`, `input`, `span`, etc.) so
+/// callers never mint V8 wrappers for non-custom descendants.
+pub(crate) fn ce_collect_candidate_nids_in_dom(
+    dom: &diting_dom::DomTree,
+    core: &crate::dom_core::DomCore,
+    root: diting_dom::NodeId,
+    include_root: bool,
+    check_is_attr: bool,
+    fresh_clone: bool,
+) -> Vec<i32> {
+    let view = dom.read_view();
+    let has_shadow = view.has_shadow_roots();
+    let ce_state = (!fresh_clone && core.has_ce.get()).then(|| core.ce_state.borrow());
+    let mut out = Vec::new();
+    let mut inline_stack = [root; 32];
+    let mut inline_len = 1usize;
+    let mut overflow: Vec<diting_dom::NodeId> = Vec::new();
+    let mut steps = 0usize;
+    loop {
+        let id = if let Some(v) = overflow.pop() {
+            v
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            inline_stack[inline_len]
+        } else {
+            break;
+        };
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        let Some(node) = view.get(id) else {
+            continue;
+        };
+        if (include_root || id != root)
+            && let diting_dom::NodeData::Element { name, attrs, .. } = &node.data
+        {
+            let already_unconn = ce_state
+                .as_ref()
+                .and_then(|m| m.get(&id))
+                .is_some_and(|st| st.upgraded && !st.connected);
+            let is_cand = already_unconn
+                || (name.ns == diting_dom::diting_html5ever::ns!(html)
+                    && (name.local.as_bytes().contains(&b'-')
+                        || (check_is_attr && attrs.iter().any(|a| a.name.local.as_str() == "is"))));
+            if is_cand {
+                out.push(id.raw() as i32);
+            }
+        }
+        let mut child = node.last_child;
+        while let Some(cid) = child {
+            if cid == id {
+                break;
+            }
+            if overflow.is_empty() && inline_len < inline_stack.len() {
+                inline_stack[inline_len] = cid;
+                inline_len += 1;
+            } else {
+                overflow.push(cid);
+            }
+            child = view.get(cid).and_then(|n| n.prev_sibling);
+        }
+        if has_shadow && let Some(sr) = view.shadow_root(id) {
+            if overflow.is_empty() && inline_len < inline_stack.len() {
+                inline_stack[inline_len] = sr;
+                inline_len += 1;
+            } else {
+                overflow.push(sr);
+            }
+        }
+    }
+    out
+}
+
+/// Collect shadow-including preorder `NodeId`s rooted at `root` that currently
+/// have `connected == true` in `core.ce_state`. Zero V8 allocations for trees
+/// with no connected custom elements.
+pub(crate) fn ce_collect_connected_nids_in_dom(
+    dom: &diting_dom::DomTree,
+    core: &crate::dom_core::DomCore,
+    root: diting_dom::NodeId,
+) -> Vec<i32> {
+    if !core.has_ce.get() {
+        return Vec::new();
+    }
+    let ce_state = core.ce_state.borrow();
+    if ce_state.is_empty() {
+        return Vec::new();
+    }
+    let view = dom.read_view();
+    let has_shadow = view.has_shadow_roots();
+    let mut out = Vec::new();
+    let mut stack = Vec::with_capacity(16);
+    stack.push(root);
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        if ce_state.get(&id).is_some_and(|st| st.connected) {
+            out.push(id.raw() as i32);
+        }
+        let Some(node) = view.get(id) else {
+            continue;
+        };
+        let mut child = node.last_child;
+        while let Some(cid) = child {
+            if cid == id {
+                break;
+            }
+            stack.push(cid);
+            child = view.get(cid).and_then(|n| n.prev_sibling);
+        }
+        if has_shadow && let Some(sr) = view.shadow_root(id) {
+            stack.push(sr);
+        }
+    }
+    out
+}
+
+/// Direct Rust custom-element upgrade loop for freshly cloned subtrees
+/// (`Document.importNode`, `DocumentFragment.cloneNode`), bypassing
+/// `call_global("__upgradeCustomElementsIn")`, JS `Map.get`, and V8 String allocs.
+pub(crate) fn upgrade_ce_nids_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nids: &[i32],
+    explicit_reg: Option<Local<'_, v8::Object>>,
+    owner_doc_for_stamp: Option<Local<'_, v8::Value>>,
+    known_fresh: bool,
+) {
+    if nids.is_empty() {
+        return;
+    }
+    let st_opt = priv_get_arr(scope, global, b"diting#g:ceState");
+    if let Some(ce_obj) = explicit_reg
+        && !ce_binds_active_fast(scope)
+    {
+        let Some(rid) = ce_registry_store::ce_registry_id_existing(scope, ce_obj) else {
+            return;
+        };
+        if !ce_registry_store::ce_registry_has_defs(scope, ce_obj) {
+            return;
+        }
+        for &nid_i in nids {
+            let Some(def) =
+                ce_registry_store::ce_lookup_upgrade_def_for_nid(scope, rid, nid_i, known_fresh)
+            else {
+                continue;
+            };
+            let el_v = crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
+            if let Some(el) = as_obj(el_v) {
+                if let Some(od) = owner_doc_for_stamp {
+                    crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), od);
+                }
+                upgrade_element_with_def(
+                    scope,
+                    global,
+                    st_opt,
+                    -1,
+                    ce_obj,
+                    el,
+                    nid_i,
+                    rid,
+                    &def,
+                    known_fresh,
+                );
+            }
+        }
+        return;
+    }
+    let has_foreign = crate::webidl::dom::domcore_node::foreign_doc_state(scope, global)
+        != Some(crate::webidl::dom::domcore_node::FOREIGN_DOC_NONE);
+    for &nid_i in nids {
+        if !ce_process_nid_fast_with_foreign(scope, global, st_opt, -1, nid_i, false, has_foreign) {
+            return;
+        }
+    }
+}
 
 #[inline]
 fn with_ce_core_and_tree<R>(
@@ -97,43 +282,30 @@ pub(super) fn cer_upgrade_op(
         }
         return;
     }
-    let Some(reg) = fast_prop(scope, this, b"_registry").and_then(as_map) else {
+    let Some(rid) = ce_registry_store::ce_registry_id_existing(scope, this) else {
         return;
     };
-    let rid_u = u32::try_from(ce_registry_id_with_state(scope, global, st_opt, slot, this))
-        .ok()
-        .filter(|&r| r != 0);
     for nid_i in nids {
-        let already =
-            crate::dom_wrapper::with_fast_realm(scope, |st| st.dom_core.borrow().ce_query(nid_i).0)
-                .unwrap_or(false);
-        if already {
+        let Some(def) = ce_registry_store::ce_lookup_upgrade_def_for_nid(scope, rid, nid_i, false)
+        else {
             continue;
-        }
+        };
         let el_v = crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
         let Some(el) = as_obj(el_v) else {
             continue;
         };
-        let Some(ln_v) = fast_prop(scope, el, b"localName").filter(|v| v.is_string()) else {
-            continue;
-        };
-        let Some(cls) = reg
-            .get(scope, ln_v)
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        else {
-            continue;
-        };
         if ce_get_binding_with_state(scope, global, st_opt, slot, el_v).strict_equals(this.into()) {
-            upgrade_element_inner(scope, global, st_opt, slot, this, el, cls, false, rid_u);
+            upgrade_element_with_def(
+                scope, global, st_opt, slot, this, el, nid_i, rid, &def, false,
+            );
         }
     }
 }
 
 /// Direct Rust upgrade/connect walk for subtrees just inserted into a live
 /// foreign (iframe) document whose `_customElementRegistry` is `cer_obj`.
-/// Eliminates `call_global("__upgradeCustomElementsIn")`, per-element JS
-/// `isConnected` getters (before any user callback runs), and per-element
-/// `ownerDocument._customElementRegistry` lookups when no scoped bindings exist.
+/// Eliminates `call_global("__upgradeCustomElementsIn")`, JS `Map.get`,
+/// `LookupIterator` on `connectedCallback`, and per-element JS `isConnected`.
 pub(crate) fn upgrade_or_connect_foreign_ce_subtree(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -168,77 +340,91 @@ pub(crate) fn upgrade_or_connect_foreign_ce_subtree(
     }
     let st_opt = priv_get_arr(scope, global, b"diting#g:ceState");
     let no_binds = !ce_binds_active_fast(scope);
-    let reg_map_opt = (no_binds && cer_has_defs(scope, cer_obj))
-        .then(|| fast_prop(scope, cer_obj, b"_registry").and_then(as_map))
-        .flatten()
-        .filter(|m| m.size() > 0);
-    let rid_u = reg_map_opt
-        .as_ref()
-        .and_then(|_| {
-            u32::try_from(ce_registry_id_with_state(
-                scope, global, st_opt, -1, cer_obj,
-            ))
-            .ok()
-        })
-        .filter(|&r| r != 0);
+    let rid_opt = (no_binds && cer_has_defs(scope, cer_obj))
+        .then(|| ce_registry_store::ce_registry_id_existing(scope, cer_obj))
+        .flatten();
     enum Action {
         Done,
         FireConnected,
         CheckConnThenFire,
-        UpgradeInline([u8; 32], usize),
-        UpgradeHeap(String),
+        Upgrade(u32, Rc<CeDef>),
         Fallback,
     }
     let mut any_cb_fired = false;
     for nid_i in nids {
-        let action = with_ce_core_and_tree(scope, |c, dom| {
-            let (up, conn, _) = c.ce_query(nid_i);
+        let action = crate::dom_wrapper::with_fast_realm(scope, |st| {
+            let core = st.dom_core.borrow();
+            let dom_g = st.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
+            let (up, conn, _) = core.ce_query(nid_i);
             if up {
                 if conn {
-                    return Action::Done;
+                    return Some(Action::Done);
                 }
                 if !any_cb_fired {
-                    c.ce_mark(dom, nid_i, true, true, None);
-                    return Action::FireConnected;
+                    core.ce_mark(dom, nid_i, true, true, None);
+                    return Some(Action::FireConnected);
                 }
-                return Action::CheckConnThenFire;
+                return Some(Action::CheckConnThenFire);
             }
             if !no_binds {
-                return Action::Fallback;
+                return Some(Action::Fallback);
             }
-            if reg_map_opt.is_none() {
-                return Action::Done;
-            }
-            dom.with_node(diting_dom::NodeId::new(nid_i as u32), |n| {
-                if let diting_dom::NodeData::Element { name, .. } = &n.data
-                    && name.ns == diting_dom::diting_html5ever::ns!(html)
-                {
-                    let s = name.local.as_str();
-                    let b = s.as_bytes();
-                    if b.len() <= 32 && b.is_ascii() {
-                        let mut buf = [0u8; 32];
-                        buf[..b.len()].copy_from_slice(b);
-                        Action::UpgradeInline(buf, b.len())
+            let Some(rid) = rid_opt else {
+                return Some(Action::Done);
+            };
+            let store = st.ce_registries.borrow();
+            let Some(reg) = store.registries.get(&rid) else {
+                return Some(Action::Done);
+            };
+            let def_opt = dom
+                .with_node(diting_dom::NodeId::new(nid_i as u32), |n| {
+                    if let diting_dom::NodeData::Element { name, .. } = &n.data
+                        && name.ns == diting_dom::diting_html5ever::ns!(html)
+                    {
+                        reg.by_name.get(name.local.as_str()).cloned()
                     } else {
-                        Action::UpgradeHeap(s.to_string())
+                        None
                     }
-                } else {
-                    Action::Done
-                }
+                })
+                .flatten();
+            Some(match def_opt {
+                Some(def) => Action::Upgrade(rid, def),
+                None => Action::Done,
             })
-            .unwrap_or(Action::Done)
-        });
+        })
+        .flatten();
         match action {
             Some(Action::Done) => {}
             Some(Action::FireConnected) => {
-                any_cb_fired = true;
-                if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
-                    as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                        scope, global, nid_i,
-                    ))
-                }) && !invoke_connected_cb(scope, el)
-                {
-                    return;
+                match ce_registry_store::ce_lookup_connected_cb(scope, nid_i, None) {
+                    CeCallbackLookup::Defined(None) => {}
+                    CeCallbackLookup::Defined(Some(cb)) => {
+                        any_cb_fired = true;
+                        if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                            .or_else(|| {
+                                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                                    scope, global, nid_i,
+                                ))
+                            })
+                            && !invoke_connected_fn(scope, el, cb)
+                        {
+                            return;
+                        }
+                    }
+                    CeCallbackLookup::UnknownDef => {
+                        any_cb_fired = true;
+                        if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                            .or_else(|| {
+                                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                                    scope, global, nid_i,
+                                ))
+                            })
+                            && !invoke_connected_cb_for_nid(scope, nid_i, el)
+                        {
+                            return;
+                        }
+                    }
                 }
             }
             Some(Action::CheckConnThenFire) => {
@@ -250,45 +436,21 @@ pub(crate) fn upgrade_or_connect_foreign_ce_subtree(
                 {
                     any_cb_fired = true;
                     ce_set(scope, global, i64::from(nid_i), true, true, None);
-                    if !invoke_connected_cb(scope, el) {
+                    if !invoke_connected_cb_for_nid(scope, nid_i, el) {
                         return;
                     }
                 }
             }
-            Some(Action::UpgradeInline(buf, len)) => {
-                if let Some(reg) = reg_map_opt {
-                    let ln_v: Local<v8::Value> = istr(scope, &buf[..len]).into();
-                    if let Some(cls) = reg.get(scope, ln_v).filter(|v| v.boolean_value(scope))
-                        && let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
-                            .or_else(|| {
-                                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                                    scope, global, nid_i,
-                                ))
-                            })
-                    {
-                        any_cb_fired = true;
-                        upgrade_element_inner(
-                            scope, global, st_opt, -1, cer_obj, el, cls, false, rid_u,
-                        );
-                    }
-                }
-            }
-            Some(Action::UpgradeHeap(s)) => {
-                if let Some(reg) = reg_map_opt {
-                    let ln_v: Local<v8::Value> = ascii_or_v8_str(scope, &s).into();
-                    if let Some(cls) = reg.get(scope, ln_v).filter(|v| v.boolean_value(scope))
-                        && let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
-                            .or_else(|| {
-                                as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                                    scope, global, nid_i,
-                                ))
-                            })
-                    {
-                        any_cb_fired = true;
-                        upgrade_element_inner(
-                            scope, global, st_opt, -1, cer_obj, el, cls, false, rid_u,
-                        );
-                    }
+            Some(Action::Upgrade(rid, def)) => {
+                if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
+                    as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                        scope, global, nid_i,
+                    ))
+                }) {
+                    any_cb_fired = true;
+                    upgrade_element_with_def(
+                        scope, global, st_opt, -1, cer_obj, el, nid_i, rid, &def, false,
+                    );
                 }
             }
             Some(Action::Fallback) | None => {
@@ -438,6 +600,8 @@ mod wave14a_e2e_tests {
         crate::set_layout_host(&mut vm, Rc::new(NoopLayoutHost));
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
+            crate::native::event::install(scope, g);
+            crate::native::event_target::install(scope, g);
             crate::webidl::install_core_bootstrap(scope, g);
             crate::webidl::install_dom_core(scope, g);
             crate::webidl::install_html_core(scope, g);
@@ -706,5 +870,201 @@ mod wave14a_e2e_tests {
             )
             .unwrap();
         assert_eq!(res, "OK");
+    }
+
+    #[test]
+    fn wave22b_ce_define_time_capture_and_zero_own_prop_shadow_root_and_iframe_purge() {
+        let mut vm = boot_full_dom_vm();
+
+        // 1. HTML §4.13.4 define-time lifecycle callback capture + spec errors
+        let res1 = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const log = [];
+                    class CapEl extends HTMLElement {
+                        static get observedAttributes() { return ['data-k']; }
+                        connectedCallback() { log.push('orig-conn'); }
+                        disconnectedCallback() { log.push('orig-disconn'); }
+                        attributeChangedCallback(n, o, v) { log.push('orig-attr:' + n + ':' + o + '>' + v); }
+                    }
+                    customElements.define('x-cap-22b', CapEl);
+                    // Mutate prototype callbacks AND instance callback AFTER define():
+                    // HTML §4.13.4 mandates the define-time captured callbacks still fire!
+                    CapEl.prototype.connectedCallback = function() { log.push('MUTATED-CONN'); };
+                    CapEl.prototype.disconnectedCallback = function() { log.push('MUTATED-DISCONN'); };
+                    CapEl.prototype.attributeChangedCallback = function() { log.push('MUTATED-ATTR'); };
+
+                    const el = document.createElement('x-cap-22b');
+                    el.connectedCallback = function() { log.push('OWN-MUTATED-CONN'); };
+                    el.disconnectedCallback = function() { log.push('OWN-MUTATED-DISCONN'); };
+                    document.body.appendChild(el);
+                    el.setAttribute('data-k', 'v1');
+                    document.body.removeChild(el);
+
+                    // Late-added callback on a class that had NO connectedCallback at define() time must NOT fire!
+                    class NoCbEl extends HTMLElement {}
+                    customElements.define('x-nocb-22b', NoCbEl);
+                    NoCbEl.prototype.connectedCallback = function() { log.push('LATE-CONN'); };
+                    NoCbEl.prototype.disconnectedCallback = function() { log.push('LATE-DISCONN'); };
+                    const el2 = document.createElement('x-nocb-22b');
+                    document.body.appendChild(el2);
+                    document.body.removeChild(el2);
+
+                    // Non-function connectedCallback throws TypeError and recovers defining flag.
+                    let badCbErr = false;
+                    class BadCb extends HTMLElement {}
+                    BadCb.prototype.connectedCallback = 123;
+                    try { customElements.define('x-badcb-22b', BadCb); } catch (e) { badCbErr = e instanceof TypeError; }
+                    class AfterBad extends HTMLElement {}
+                    customElements.define('x-afterbad-22b', AfterBad);
+
+                    // Zero own properties on fresh unused CustomElementRegistry
+                    const freshReg = new CustomElementRegistry();
+                    const freshKeys = Object.getOwnPropertyNames(freshReg).length;
+
+                    // getName + whenDefined round-trip via pure-Rust CeRegistryStore
+                    const nameMatch = customElements.getName(CapEl) === 'x-cap-22b'
+                        && customElements.get('x-cap-22b') === CapEl
+                        && customElements.get('x-afterbad-22b') === AfterBad;
+
+                    return JSON.stringify({ log, badCbErr, freshKeys, nameMatch });
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            res1,
+            r#"{"log":["orig-conn","orig-attr:data-k:null>v1","orig-disconn"],"badCbErr":true,"freshKeys":0,"nameMatch":true}"#
+        );
+
+        // 2. ShadowRoot getters + event_hooks + getHTML with ZERO own JS properties,
+        //    plus zero-alloc Element.prototype.className & id getters.
+        let res2 = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const host = document.createElement('div');
+                    host.id = 'sr-host-22b';
+                    host.className = 'alpha beta';
+                    document.body.appendChild(host);
+                    const sr = host.attachShadow({
+                        mode: 'closed',
+                        delegatesFocus: true,
+                        slotAssignment: 'manual',
+                        clonable: true,
+                        serializable: true,
+                    });
+                    // Strip ALL legacy hidden own properties to prove readers work purely from DomTree!
+                    for (const k of ['_host', '_mode', '_delegatesFocus', '_slotAssignment', '_clonable', '_serializable']) {
+                        delete sr[k];
+                    }
+                    const ownProps = Object.getOwnPropertyNames(sr);
+                    const btn = document.createElement('button');
+                    sr.appendChild(btn);
+
+                    // Verify closed ShadowRoot composedPath hiding + retargeting without `_host`/`_mode`
+                    let outerTargetIsHost = false;
+                    let outerHidesClosedSr = false;
+                    host.addEventListener('ping-22b', (e) => {
+                        outerTargetIsHost = e.target === host;
+                        outerHidesClosedSr = !e.composedPath().includes(sr);
+                    });
+                    btn.dispatchEvent(new CustomEvent('ping-22b', { bubbles: true, composed: true }));
+
+                    // Verify getHTML({ shadowRoots: [sr] }) recognizes ShadowRoot without `_host`
+                    const html = host.getHTML({ shadowRoots: [sr] });
+
+                    // Zero-alloc className & id reads (empty, ASCII, Unicode)
+                    const emptyEl = document.createElement('span');
+                    const uniEl = document.createElement('span');
+                    uniEl.className = '类-α';
+                    uniEl.id = '标识-1';
+
+                    return JSON.stringify({
+                        ownLen: ownProps.length,
+                        hostEq: sr.host === host,
+                        mode: sr.mode,
+                        delegatesFocus: sr.delegatesFocus,
+                        slotAssignment: sr.slotAssignment,
+                        clonable: sr.clonable,
+                        serializable: sr.serializable,
+                        outerTargetIsHost,
+                        outerHidesClosedSr,
+                        htmlHasShadow: html.includes('shadowrootmode="closed"'),
+                        hostClass: host.className,
+                        hostId: host.id,
+                        emptyClass: emptyEl.className,
+                        emptyId: emptyEl.id,
+                        uniClass: uniEl.className,
+                        uniId: uniEl.id,
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            res2,
+            r#"{"ownLen":0,"hostEq":true,"mode":"closed","delegatesFocus":true,"slotAssignment":"manual","clonable":true,"serializable":true,"outerTargetIsHost":true,"outerHidesClosedSr":true,"htmlHasShadow":true,"hostClass":"alpha beta","hostId":"sr-host-22b","emptyClass":"","emptyId":"","uniClass":"类-α","uniId":"标识-1"}"#
+        );
+
+        // 3. Child iframe CustomElementRegistry + scoped registry inside iframe purged cleanly on removal
+        let (base_regs, base_defs) = vm.with_scope(|scope| {
+            crate::dom_wrapper::with_fast_realm(scope, |st| {
+                let s = st.ce_registries.borrow();
+                (s.registry_count(), s.total_def_count())
+            })
+            .unwrap()
+        });
+        let res3 = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    const iwin = f.contentWindow;
+                    iwin.eval(`
+                        class IframeEl extends HTMLElement {
+                            connectedCallback() { this.dataset.ok = '1'; }
+                        }
+                        customElements.define('x-if-22b', IframeEl);
+                        const scoped = new CustomElementRegistry();
+                        class ScopedIfEl extends HTMLElement {}
+                        scoped.define('x-if-scoped-22b', ScopedIfEl);
+                        const e = document.createElement('x-if-22b');
+                        document.body.appendChild(e);
+                        window.__ifOk = e.dataset.ok === '1';
+                    `);
+                    globalThis.__testFrame22b = f;
+                    return String(iwin.__ifOk);
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(res3, "true");
+        let (during_regs, during_defs) = vm.with_scope(|scope| {
+            crate::dom_wrapper::with_fast_realm(scope, |st| {
+                let s = st.ce_registries.borrow();
+                (s.registry_count(), s.total_def_count())
+            })
+            .unwrap()
+        });
+        assert_eq!(during_regs, base_regs + 2);
+        assert_eq!(during_defs, base_defs + 2);
+
+        vm.eval_string("document.body.removeChild(globalThis.__testFrame22b); delete globalThis.__testFrame22b;")
+            .unwrap();
+        let (after_regs, after_defs) = vm.with_scope(|scope| {
+            crate::dom_wrapper::with_fast_realm(scope, |st| {
+                let s = st.ce_registries.borrow();
+                (s.registry_count(), s.total_def_count())
+            })
+            .unwrap()
+        });
+        assert_eq!(
+            (after_regs, after_defs),
+            (base_regs, base_defs),
+            "child iframe CE registries leaked in CeRegistryStore after iframe removal"
+        );
     }
 }

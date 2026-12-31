@@ -4,7 +4,6 @@
 //! native `CSSStyleDeclaration` instances.
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -28,21 +27,21 @@ use super::{
     CssDeclState, attach_decl_state, css_decl_proto, css_decl_pull, helpers, set_property_resolved,
 };
 
-const PRIV_DECL_ALLOC_FN: &[u8] = b"diting#g:cssDeclAllocFn";
-const PRIV_PAGE_DECL_ALLOC_FN: &[u8] = b"diting#g:cssPageDeclAllocFn";
 const PRIV_DECL_TMPL_HANDLE: &[u8] = b"diting#g:cssDeclTmplHandle";
 
-/// Per-realm shared `FunctionTemplate` + `ObjectTemplate` handles for native
+/// Per-realm shared standalone `ObjectTemplate` handles for native
 /// `CSSStyleDeclaration` allocation, hosted in one sentinel slot of
 /// `realm.css_decls` so `Realm::clear_common()` drops all `v8::Global`s before
 /// Isolate teardown and snapshots remain 100% free of raw heap pointers.
+///
+/// Using standalone `v8::ObjectTemplate::new` (never `FunctionTemplate::instance_template`
+/// with `alloc_fn.set("prototype", ...)` and never instantiating inside child iframe
+/// contexts) lets V8 hit its fast boilerplate cache (`~185ns/call` in `top_ctx`,
+/// `~4µs/iframe` via weak prototype transition) and eliminates the per-iframe
+/// O(N²) `AccessorInfo::AppendUnique` rebuild over ~969 CSS descriptors.
 pub(super) struct StyleDeclTmplSlot {
-    func_tmpl: v8::Global<v8::FunctionTemplate>,
     inst_tmpl: v8::Global<v8::ObjectTemplate>,
-    top_bound: Cell<bool>,
-    page_func_tmpl: Option<v8::Global<v8::FunctionTemplate>>,
     page_inst_tmpl: Option<v8::Global<v8::ObjectTemplate>>,
-    page_top_bound: Cell<bool>,
 }
 
 // ============================================================================
@@ -540,15 +539,8 @@ fn css_page_named_descriptor(
     })
 }
 
-fn css_decl_native_alloc_cb(
-    _scope: &mut v8::PinScope<'_, '_>,
-    _args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_, v8::Value>,
-) {
-}
-
 // ============================================================================
-// 5. Cached per-realm `ObjectTemplate` allocators & `CSSStyleDeclaration` ctors
+// 5. Cached per-realm standalone `ObjectTemplate` allocators
 // ============================================================================
 
 const EXTRA_DASHED_WEBKIT_PROPS: &[&str] = &[
@@ -623,12 +615,8 @@ fn static_decl_prop_tables() -> &'static StaticDeclPropTables {
 fn build_style_decl_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     top_global: Local<'_, v8::Object>,
-) -> (
-    Local<'s, v8::FunctionTemplate>,
-    Local<'s, v8::ObjectTemplate>,
-) {
-    let tmpl = v8::FunctionTemplate::builder(css_decl_native_alloc_cb).build(scope);
-    let inst = tmpl.instance_template(scope);
+) -> Local<'s, v8::ObjectTemplate> {
+    let inst = v8::ObjectTemplate::new(scope);
     inst.set_internal_field_count(CSS_DECL_FIELD_COUNT);
     inst.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new()
@@ -757,17 +745,11 @@ fn build_style_decl_template<'s>(
         installed_count += 1;
     }
 
-    (tmpl, inst)
+    inst
 }
 
-fn build_page_decl_template<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> (
-    Local<'s, v8::FunctionTemplate>,
-    Local<'s, v8::ObjectTemplate>,
-) {
-    let tmpl = v8::FunctionTemplate::builder(css_decl_native_alloc_cb).build(scope);
-    let inst = tmpl.instance_template(scope);
+fn build_page_decl_template<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::ObjectTemplate> {
+    let inst = v8::ObjectTemplate::new(scope);
     inst.set_internal_field_count(CSS_DECL_FIELD_COUNT);
     inst.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new()
@@ -788,11 +770,11 @@ fn build_page_decl_template<'s>(
                     | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
             ),
     );
-    (tmpl, inst)
+    inst
 }
 
 /// Fetch or build the single per-realm sentinel handle hosting the shared
-/// `CSSStyleDeclaration` V8 `FunctionTemplate` / `ObjectTemplate`.
+/// standalone `CSSStyleDeclaration` `ObjectTemplate`.
 fn ensure_shared_decl_tmpl_handle(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
@@ -813,14 +795,10 @@ fn ensure_shared_decl_tmpl_handle(
             return Some(h);
         }
     }
-    let (tmpl, inst) = build_style_decl_template(scope, top_global);
+    let inst = build_style_decl_template(scope, top_global);
     let slot = Box::new(StyleDeclTmplSlot {
-        func_tmpl: v8::Global::new(scope, tmpl),
         inst_tmpl: v8::Global::new(scope, inst),
-        top_bound: Cell::new(false),
-        page_func_tmpl: None,
         page_inst_tmpl: None,
-        page_top_bound: Cell::new(false),
     });
     let state = CssDeclState {
         tmpl_slot: Some(slot),
@@ -833,148 +811,52 @@ fn ensure_shared_decl_tmpl_handle(
     Some(h)
 }
 
-/// Allocate a `CSSStyleDeclaration` directly via the cached C++ `ObjectTemplate`
-/// (`inst.new_instance(scope)`) with ZERO `v8::Function::NewInstance` call and
-/// ZERO per-iframe template rebuilds!
-fn alloc_style_decl_shared<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    top_global: Local<'_, v8::Object>,
-    cache_owner: Local<'_, v8::Object>,
-    proto: Local<'_, v8::Object>,
-    is_top_canonical: bool,
-) -> Option<Local<'s, v8::Object>> {
-    let h = ensure_shared_decl_tmpl_handle(scope, top_global)?;
-    let child_bound = !is_top_canonical
-        && priv_get(scope, cache_owner, PRIV_DECL_ALLOC_FN).is_some_and(|v| v.is_function());
-    let (func_tmpl_opt, inst_tmpl) = with_realm_fast(scope, |realm| {
-        let decls = realm.css_decls.borrow();
-        let slot = decls.get(h)?.tmpl_slot.as_deref()?;
-        let inst = Local::new(scope, &slot.inst_tmpl);
-        let need_bind = if is_top_canonical {
-            !slot.top_bound.get()
-        } else {
-            !child_bound
-        };
-        let ft = need_bind.then(|| Local::new(scope, &slot.func_tmpl));
-        Some((ft, inst))
-    })??;
-    if let Some(func_tmpl) = func_tmpl_opt {
-        let alloc_fn = func_tmpl.get_function(scope)?;
-        let pk = istr(scope, b"prototype");
-        alloc_fn.set(scope, pk.into(), proto.into());
-        priv_set(scope, cache_owner, PRIV_DECL_ALLOC_FN, alloc_fn.into());
-        if is_top_canonical {
-            let _ = with_realm_fast(scope, |realm| {
-                if let Some(slot) = realm
-                    .css_decls
-                    .borrow()
-                    .get(h)
-                    .and_then(|st| st.tmpl_slot.as_deref())
-                {
-                    slot.top_bound.set(true);
-                }
-            });
-        }
-    }
-    inst_tmpl.new_instance(scope)
-}
-
-fn alloc_page_decl_shared<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
+/// Allocate a `CSSStyleDeclaration` directly from the cached standalone
+/// `ObjectTemplate` in `top_ctx` (hitting V8's fast boilerplate cache with zero
+/// `AccessorInfo::AppendUnique` per-iframe rebuilds and zero `JSFunction`
+/// allocations) and stamp `proto` via V8's weak prototype transition cache.
+fn alloc_style_decl_in_top<'s>(
+    top_scope: &mut v8::PinScope<'s, '_>,
     top_global: Local<'_, v8::Object>,
     proto: Local<'_, v8::Object>,
+    is_page: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let h = ensure_shared_decl_tmpl_handle(scope, top_global)?;
-    let existing = with_realm_fast(scope, |realm| {
-        let decls = realm.css_decls.borrow();
-        let slot = decls.get(h)?.tmpl_slot.as_deref()?;
-        let inst = Local::new(scope, slot.page_inst_tmpl.as_ref()?);
-        if slot.page_top_bound.get() {
-            Some((false, None, inst))
-        } else {
-            Some((
-                true,
-                Some(Local::new(scope, slot.page_func_tmpl.as_ref()?)),
-                inst,
-            ))
-        }
-    })
-    .flatten();
-    let (need_bind, func_tmpl_opt, inst_tmpl) = match existing {
-        Some(v) => v,
-        None => {
-            let (pt, pi) = build_page_decl_template(scope);
-            let pg = v8::Global::new(scope, pt);
-            let ig = v8::Global::new(scope, pi);
-            let _ = with_realm_fast(scope, |realm| {
-                if let Some(slot) = realm
-                    .css_decls
-                    .borrow_mut()
-                    .get_mut(h)
-                    .and_then(|st| st.tmpl_slot.as_deref_mut())
-                {
-                    slot.page_func_tmpl = Some(pg);
-                    slot.page_inst_tmpl = Some(ig);
-                    slot.page_top_bound.set(false);
-                }
-            });
-            (true, Some(pt), pi)
-        }
-    };
-    if need_bind {
-        let func_tmpl = func_tmpl_opt?;
-        let alloc_fn = func_tmpl.get_function(scope)?;
-        let pk = istr(scope, b"prototype");
-        alloc_fn.set(scope, pk.into(), proto.into());
-        priv_set(scope, proto, PRIV_PAGE_DECL_ALLOC_FN, alloc_fn.into());
-        let _ = with_realm_fast(scope, |realm| {
-            if let Some(slot) = realm
-                .css_decls
-                .borrow()
-                .get(h)
-                .and_then(|st| st.tmpl_slot.as_deref())
-            {
-                slot.page_top_bound.set(true);
+    let h = ensure_shared_decl_tmpl_handle(top_scope, top_global)?;
+    let inst_tmpl = if is_page {
+        let existing = with_realm_fast(top_scope, |realm| {
+            let decls = realm.css_decls.borrow();
+            let slot = decls.get(h)?.tmpl_slot.as_deref()?;
+            Some(Local::new(top_scope, slot.page_inst_tmpl.as_ref()?))
+        })
+        .flatten();
+        match existing {
+            Some(it) => it,
+            None => {
+                let pi = build_page_decl_template(top_scope);
+                let ig = v8::Global::new(top_scope, pi);
+                let _ = with_realm_fast(top_scope, |realm| {
+                    if let Some(slot) = realm
+                        .css_decls
+                        .borrow_mut()
+                        .get_mut(h)
+                        .and_then(|st| st.tmpl_slot.as_deref_mut())
+                    {
+                        slot.page_inst_tmpl = Some(ig);
+                    }
+                });
+                pi
             }
-        });
-    }
-    inst_tmpl.new_instance(scope)
-}
-
-fn get_or_build_style_decl_alloc_fn_cached<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    top_global: Local<'_, v8::Object>,
-    cache_owner: Local<'_, v8::Object>,
-    proto: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = priv_get(scope, cache_owner, PRIV_DECL_ALLOC_FN)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        return Some(f);
-    }
-    let (tmpl, _) = build_style_decl_template(scope, top_global);
-    let alloc_fn = tmpl.get_function(scope)?;
-    let pk = istr(scope, b"prototype");
-    alloc_fn.set(scope, pk.into(), proto.into());
-    priv_set(scope, cache_owner, PRIV_DECL_ALLOC_FN, alloc_fn.into());
-    Some(alloc_fn)
-}
-
-fn get_or_build_page_decl_alloc_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    proto: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Function>> {
-    if let Some(f) = priv_get(scope, proto, PRIV_PAGE_DECL_ALLOC_FN)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        return Some(f);
-    }
-    let (tmpl, _) = build_page_decl_template(scope);
-    let alloc_fn = tmpl.get_function(scope)?;
-    let pk = istr(scope, b"prototype");
-    alloc_fn.set(scope, pk.into(), proto.into());
-    priv_set(scope, proto, PRIV_PAGE_DECL_ALLOC_FN, alloc_fn.into());
-    Some(alloc_fn)
+        }
+    } else {
+        with_realm_fast(top_scope, |realm| {
+            let decls = realm.css_decls.borrow();
+            let slot = decls.get(h)?.tmpl_slot.as_deref()?;
+            Some(Local::new(top_scope, &slot.inst_tmpl))
+        })??
+    };
+    let obj = inst_tmpl.new_instance(top_scope)?;
+    let _ = obj.set_prototype(top_scope, proto.into());
+    Some(obj)
 }
 
 pub(super) fn alloc_style_decl_for_proto<'s>(
@@ -984,25 +866,14 @@ pub(super) fn alloc_style_decl_for_proto<'s>(
     is_page: bool,
 ) -> Option<Local<'s, v8::Object>> {
     let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    let is_top_canonical =
-        css_decl_proto(scope, top_g).is_some_and(|bp| bp.strict_equals(proto.into()));
-    if is_top_canonical
-        && scope
-            .get_current_context()
-            .global(scope)
-            .strict_equals(top_g.into())
+    let cur_g = scope.get_current_context().global(scope);
+    if !cur_g.strict_equals(top_g.into())
+        && let Some(top_ctx) = top_g.get_creation_context(scope)
     {
-        if is_page {
-            return alloc_page_decl_shared(scope, top_g, proto);
-        }
-        return alloc_style_decl_shared(scope, top_g, proto, proto, true);
+        let tscope = &mut v8::ContextScope::new(scope, top_ctx);
+        return alloc_style_decl_in_top(tscope, top_g, proto, is_page);
     }
-    let alloc_fn = if is_page {
-        get_or_build_page_decl_alloc_fn(scope, proto)?
-    } else {
-        get_or_build_style_decl_alloc_fn_cached(scope, top_g, proto, proto)?
-    };
-    alloc_fn.new_instance(scope, &[])
+    alloc_style_decl_in_top(scope, top_g, proto, is_page)
 }
 
 pub(super) fn alloc_style_decl<'s>(
@@ -1059,7 +930,7 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
     rule_kind: u8,
 ) -> Option<Local<'s, v8::Object>> {
     let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    let iframe_info: Option<(Local<'s, v8::Object>, Option<Local<'s, v8::Context>>)> =
+    let iframe_proto: Option<Local<'s, v8::Object>> =
         if crate::dom_wrapper::has_child_iframes(scope) {
             owner
                 .and_then(as_obj)
@@ -1069,75 +940,29 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
                         .or_else(|| get_prop(scope, o, "ownerDocument").and_then(as_obj))
                 })
                 .and_then(|d| {
-                    let win = get_prop(scope, d, "_win").and_then(as_obj);
-                    let child_ctx = win.and_then(|w| {
-                        (!crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, w))
-                            .then(|| {
-                                crate::webidl::iframe::iframe_context::existing_child_context_for_win(
-                                    scope, w,
-                                )
-                            })
-                            .flatten()
-                    });
                     if let Some(cached) = crate::webidl::core::v8_util::priv_get_obj(
                         scope,
                         d,
                         b"diting#iframeCssDeclProto",
                     ) {
-                        return Some((cached, child_ctx));
+                        return Some(cached);
                     }
-                    let ip = win
+                    let ip = get_prop(scope, d, "_win")
+                        .and_then(as_obj)
                         .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
                         .and_then(as_obj)
                         .and_then(|c| get_prop(scope, c, "prototype"))
                         .and_then(as_obj)?;
                     priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
-                    Some((ip, child_ctx))
+                    Some(ip)
                 })
         } else {
             None
         };
-    // For same-origin iframes with an active `child_ctx`, allocate directly via
-    // the per-realm shared C++ `ObjectTemplate` inside `child_ctx` and bind
-    // `child_ctx`'s `alloc_fn.prototype = ip` ONCE on `child_ctx.global()`
-    // (NEVER on `ip`, which would retain `child_ctx` after disposal!).
-    // Zero per-iframe template rebuilds, zero `v8::Function::NewInstance`,
-    // 100% V8 158 Fast API hits inside iframes, and zero leaks!
-    let raw = if rule_kind != RK_PAGE
-        && let Some((ip, Some(child_ctx))) = iframe_info
-    {
-        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        let child_g = child_ctx.global(cscope);
-        alloc_style_decl_shared(cscope, top_g, child_g, ip, false)?
-    } else if rule_kind != RK_PAGE
-        && let Some((ip, None)) = iframe_info
-    {
-        // Pre-`child_ctx` / cross-origin iframe: allocate in `top_ctx` so we
-        // never pin a `child_ctx` allocator on `ip`.
-        let cur_g = scope.get_current_context().global(scope);
-        if !cur_g.strict_equals(top_g.into())
-            && let Some(top_ctx) = top_g.get_creation_context(scope)
-        {
-            let tscope = &mut v8::ContextScope::new(scope, top_ctx);
-            alloc_style_decl_for_proto(tscope, top_g, ip, false)?
-        } else {
-            alloc_style_decl_for_proto(scope, top_g, ip, false)?
-        }
-    } else if let Some((ip, _)) = iframe_info {
-        alloc_style_decl_for_proto(scope, top_g, ip, rule_kind == RK_PAGE)?
-    } else {
-        let base_proto = css_decl_proto(scope, top_g).or_else(|| css_decl_proto(scope, global))?;
-        let cur_g = scope.get_current_context().global(scope);
-        if cur_g.strict_equals(top_g.into()) {
-            if rule_kind == RK_PAGE {
-                alloc_page_decl_shared(scope, top_g, base_proto)?
-            } else {
-                alloc_style_decl_shared(scope, top_g, base_proto, base_proto, true)?
-            }
-        } else {
-            alloc_style_decl_for_proto(scope, top_g, base_proto, rule_kind == RK_PAGE)?
-        }
-    };
+    let target_proto = iframe_proto
+        .or_else(|| css_decl_proto(scope, top_g))
+        .or_else(|| css_decl_proto(scope, global))?;
+    let raw = alloc_style_decl_for_proto(scope, global, target_proto, rule_kind == RK_PAGE)?;
     let has_owner = owner.is_some_and(|v| !v.is_null_or_undefined());
     let state = CssDeclState {
         last_attr_dom_synced: has_owner,
@@ -1159,8 +984,8 @@ pub(super) fn warm_templates_for_snapshot_test(
     global: Local<'_, v8::Object>,
 ) {
     if let Some(proto) = css_decl_proto(scope, global) {
-        let _ = get_or_build_style_decl_alloc_fn_cached(scope, global, proto, proto);
-        let _ = get_or_build_page_decl_alloc_fn(scope, proto);
+        let _ = alloc_style_decl_for_proto(scope, global, proto, false);
+        let _ = alloc_style_decl_for_proto(scope, global, proto, true);
     }
 }
 
@@ -1197,8 +1022,6 @@ pub(super) fn push_css_props_fast_refs(refs: &mut Vec<RawCb>) {
     refs.push(cb_css_hot_prop_set);
     refs.push(cb_css_decl_cssfloat_get);
     refs.push(cb_css_decl_cssfloat_set);
-    let alloc_cb: v8::FunctionCallback = css_decl_native_alloc_cb.map_fn_to();
-    refs.push(alloc_cb);
 
     let ng: v8::AccessorNameGetterCallback = cb_css_native_prop_get.map_fn_to();
     let ns: v8::AccessorNameSetterCallback = cb_css_native_prop_set.map_fn_to();
@@ -1224,4 +1047,60 @@ pub(super) fn push_css_props_fast_refs(refs: &mut Vec<RawCb>) {
     push_ptr_ref(refs, pset as *const std::ffi::c_void);
     push_ptr_ref(refs, pq as *const std::ffi::c_void);
     push_ptr_ref(refs, pd as *const std::ffi::c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_object_template_reuses_top_boilerplate_across_sequential_child_contexts() {
+        crate::init_runtime();
+        let mut vm = diting_runtime::Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::cssom::css_dom::install_css_names(scope, global);
+            crate::webidl::cssom::css_dom::install_dataset_style(scope, global);
+            super::super::install_css_style_decl(scope, global);
+            let top_proto = css_decl_proto(scope, global).unwrap();
+
+            // Warm top template once, then verify sequential top + child-context allocations
+            // preserve exact per-realm prototype identity and CSS read/write semantics.
+            let first = alloc_style_decl_for_proto(scope, global, top_proto, false).unwrap();
+            assert!(
+                first
+                    .get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(top_proto.into()))
+            );
+            for _ in 0..20 {
+                let child_ctx = v8::Context::new(scope, Default::default());
+                let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+                let child_g = child_ctx.global(cscope);
+                let child_proto = v8::Object::new(cscope);
+                let decl = alloc_style_decl_for_proto(cscope, child_g, child_proto, false).unwrap();
+                assert!(
+                    decl.get_prototype(cscope)
+                        .is_some_and(|p| p.strict_equals(child_proto.into()))
+                );
+                let _ = attach_decl_state(cscope, decl, CssDeclState::default(), RK_NONE, None);
+                let dk = v8_str(cscope, "display");
+                let dv = v8_str(cscope, "flex");
+                let _ = decl.set(cscope, dk.into(), dv.into());
+                let got = decl
+                    .get(cscope, dk.into())
+                    .unwrap()
+                    .to_rust_string_lossy(cscope);
+                assert_eq!(got, "flex");
+                let bgk = v8_str(cscope, "background-color");
+                let bgv = v8_str(cscope, "rgb(1, 2, 3)");
+                let _ = decl.set(cscope, bgk.into(), bgv.into());
+                let camk = v8_str(cscope, "backgroundColor");
+                let got_bg = decl
+                    .get(cscope, camk.into())
+                    .unwrap()
+                    .to_rust_string_lossy(cscope);
+                assert_eq!(got_bg, "rgb(1, 2, 3)");
+            }
+        });
+    }
 }

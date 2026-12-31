@@ -659,6 +659,9 @@ pub trait LayoutStyleHost {
         None
     }
     fn purge_iframe_layout_caches(&self, _old_root_nid: i32) {}
+    /// HTML §8.1.7.2 "Update the rendering": flush pending incremental style+layout
+    /// for a dirty mounted visible child iframe at the end of an animation frame.
+    fn flush_dirty_iframe_layout(&self, _iframe_el_nid: i32, _iframe_root_nid: i32) {}
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

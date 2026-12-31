@@ -7,7 +7,7 @@
 mod drain;
 #[path = "table_gc_fast.rs"]
 mod fast;
-pub(super) use fast::{FxIntMap, HotIframeTmplCache, wrapper_insert_fast};
+pub(super) use fast::{FxIntMap, HotIframeTmplCache, wrapper_insert_fast_with_root};
 pub(crate) use fast::{FxIntSet, alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
 
 use std::cell::RefCell;

@@ -1424,12 +1424,12 @@ async fn test_shadow_adopted_shared_sheet_dedups_host_tokens() {
               const sb = b.attachShadow({ mode: 'open' });
               sa.adoptedStyleSheets = [shared];
               sb.adoptedStyleSheets = [shared];
-              const sameToken = a.getAttribute('data-diting-css-host') === b.getAttribute('data-diting-css-host')
-                && !!a.getAttribute('data-diting-css-host');
+              const noSyntheticAttr = !a.hasAttribute('data-diting-css-host')
+                && !b.hasAttribute('data-diting-css-host');
               const c1 = getComputedStyle(a).color + '|' + getComputedStyle(b).color;
               sa.adoptedStyleSheets = [];
               const c2 = getComputedStyle(a).color + '|' + getComputedStyle(b).color;
-              return [sameToken, c1, c2, a.hasAttribute('data-diting-css-host')].join('::');
+              return [noSyntheticAttr, c1, c2, a.hasAttribute('data-diting-css-host')].join('::');
             })()"#,
         )
         .unwrap();
@@ -1504,8 +1504,8 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
                 root.appendChild(el);
                 g2.push(el);
               }
-              const tok1 = new Set(g1.map((e) => e.getAttribute('data-diting-css-host')));
-              const tok2 = new Set(g2.map((e) => e.getAttribute('data-diting-css-host')));
+              const anySyntheticAttr = g1.some((e) => e.hasAttribute('data-diting-css-host'))
+                || g2.some((e) => e.hasAttribute('data-diting-css-host'));
               const c1 = getComputedStyle(g1[0]).color + '|' + getComputedStyle(g1[99]).color;
               const c2 = getComputedStyle(g2[0]).color + '|' + getComputedStyle(g2[19]).color;
               const innerColors = getComputedStyle(g1[99].shadowRoot.querySelector('.p')).color
@@ -1515,9 +1515,7 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
                 + '|' + getComputedStyle(g1[0].shadowRoot.querySelector('.p')).color
                 + '|' + getComputedStyle(g1[99].shadowRoot.querySelector('.p')).color;
               return JSON.stringify({
-                tok1Size: tok1.size,
-                tok2Size: tok2.size,
-                distinct: [...tok1][0] !== [...tok2][0],
+                anySyntheticAttr,
                 c1,
                 c2,
                 innerColors,
@@ -1527,9 +1525,7 @@ async fn test_adopted_stylesheets_100_shadow_hosts_scale_and_isolation() {
         )
         .unwrap();
     let o: serde_json::Value = serde_json::from_str(v.as_str().unwrap()).unwrap();
-    assert_eq!(o["tok1Size"], 1);
-    assert_eq!(o["tok2Size"], 1);
-    assert_eq!(o["distinct"], true);
+    assert_eq!(o["anySyntheticAttr"], false);
     assert_eq!(o["c1"], "rgb(11, 22, 33)|rgb(11, 22, 33)");
     assert_eq!(o["c2"], "rgb(44, 55, 66)|rgb(44, 55, 66)");
     assert_eq!(o["innerColors"], "rgb(1, 2, 3)|rgb(44, 55, 66)");
@@ -2124,4 +2120,314 @@ fn round38_css_decl_canonicalizes_numeric_values_and_important_priority() {
         serde_json::json!(["blue", "important", true])
     );
     assert_eq!(got["afterRemoveColor"], serde_json::json!(["", ""]));
+}
+
+/// Wave 22A: W3C CSS Cascade L4 §6.1 encapsulation context priority via JS
+/// `adoptedStyleSheets`:
+/// - normal outer > normal inner `:host` (even when `:host(.h)` has higher specificity)
+/// - `!important` outer > normal inner `:host`
+/// - `!important` inner `:host` > normal outer
+/// - `!important` inner `:host` > `!important` outer
+/// Plus nested shadow host (Lit `<todo-app>` `.hidden { display: none }` vs
+/// `<todo-footer>` `:host { display: block }`).
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_shadow_host_vs_outer_document_cascade_priority_all_four_combos() {
+    let mut rt = setup_runtime(
+        "<html><head><style>\
+         div { color: rgb(10, 0, 0); background-color: rgb(20, 0, 0) !important; \
+               border-top-color: rgb(30, 0, 0); border-bottom-color: rgb(40, 0, 0) !important; }\
+         </style></head><body>\
+         <div id='h' class='h'></div>\
+         <div id='app'></div>\
+         </body></html>",
+    );
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              const h = document.getElementById('h');
+              const sr = h.attachShadow({ mode: 'open' });
+              const hs = new CSSStyleSheet();
+              hs.replaceSync(
+                ':host(.h) { color: rgb(0, 10, 0); background-color: rgb(0, 20, 0); ' +
+                'border-top-color: rgb(0, 30, 0) !important; border-bottom-color: rgb(0, 40, 0) !important; }'
+              );
+              sr.adoptedStyleSheets = [hs];
+              const cs = getComputedStyle(h);
+
+              // Nested shadow host: outer shadow `.hidden` beats inner `:host` normal,
+              // while inner `:host !important` beats outer shadow normal and `!important`.
+              const app = document.getElementById('app');
+              const srApp = app.attachShadow({ mode: 'open' });
+              const appSheet = new CSSStyleSheet();
+              appSheet.replaceSync(
+                '.hidden { display: none; color: rgb(1, 2, 3); background-color: rgb(4, 5, 6) !important; }'
+              );
+              srApp.adoptedStyleSheets = [appSheet];
+              const footer = document.createElement('div');
+              footer.className = 'hidden';
+              srApp.appendChild(footer);
+              const srFooter = footer.attachShadow({ mode: 'open' });
+              const footerSheet = new CSSStyleSheet();
+              footerSheet.replaceSync(
+                ':host { display: block; color: rgb(9, 9, 9) !important; background-color: rgb(8, 8, 8) !important; }'
+              );
+              srFooter.adoptedStyleSheets = [footerSheet];
+              const fcs = getComputedStyle(footer);
+
+              return {
+                normalVsNormal: cs.color,
+                outerImpVsInnerNormal: cs.backgroundColor,
+                outerNormalVsInnerImp: cs.borderTopColor,
+                outerImpVsInnerImp: cs.borderBottomColor,
+                nestedDisp: fcs.display,
+                nestedColor: fcs.color,
+                nestedBg: fcs.backgroundColor,
+                noAttrH: !h.hasAttribute('data-diting-css-host'),
+                noAttrFooter: !footer.hasAttribute('data-diting-css-host'),
+              };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(got["normalVsNormal"], serde_json::json!("rgb(10, 0, 0)"));
+    assert_eq!(
+        got["outerImpVsInnerNormal"],
+        serde_json::json!("rgb(20, 0, 0)")
+    );
+    assert_eq!(
+        got["outerNormalVsInnerImp"],
+        serde_json::json!("rgb(0, 30, 0)")
+    );
+    assert_eq!(
+        got["outerImpVsInnerImp"],
+        serde_json::json!("rgb(0, 40, 0)")
+    );
+    assert_eq!(got["nestedDisp"], serde_json::json!("none"));
+    assert_eq!(got["nestedColor"], serde_json::json!("rgb(9, 9, 9)"));
+    assert_eq!(got["nestedBg"], serde_json::json!("rgb(8, 8, 8)"));
+    assert_eq!(got["noAttrH"], serde_json::json!(true));
+    assert_eq!(got["noAttrFooter"], serde_json::json!(true));
+}
+
+/// Wave 22A: 100 ShadowRoots sharing 1 constructed `CSSStyleSheet`:
+/// - zero synthetic `data-diting-css-host` attributes
+/// - zero `\0adopted_shadow:*` keys in `ext_sheets` and zero `:host` bleed into `\0adopted`
+/// - deduplicates to a single `ShadowStyleGroup`
+/// - live `replaceSync()` updates all 100 hosts
+/// - removing hosts + V8 GC / `bulk_free` prunes `dom.shadow_adopted_count()` to 0
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_shadow_adopted_100_hosts_shared_sheet_zero_attr_zero_ext_leak_and_gc_cleanup() {
+    let mut rt = setup_runtime("<html><body><div id='root'></div></body></html>");
+    let got = rt
+        .evaluate(
+            r#"(() => {
+              globalThis.__shared = new CSSStyleSheet();
+              __shared.replaceSync(':host { color: rgb(11, 22, 33); } .item { color: rgb(44, 55, 66); }');
+              const root = document.getElementById('root');
+              let anySyntheticAttr = false;
+              for (let i = 0; i < 100; i++) {
+                const el = document.createElement('div');
+                const sr = el.attachShadow({ mode: 'open' });
+                sr.innerHTML = '<span class="item">x</span>';
+                sr.adoptedStyleSheets = [__shared];
+                if (el.hasAttribute('data-diting-css-host')) anySyntheticAttr = true;
+                root.appendChild(el);
+              }
+              const before0 = getComputedStyle(root.firstElementChild).color;
+              const before99 = getComputedStyle(root.lastElementChild).color;
+              const inner99Before = getComputedStyle(root.lastElementChild.shadowRoot.querySelector('.item')).color;
+
+              __shared.replaceSync(':host { color: rgb(77, 88, 99); } .item { color: rgb(12, 34, 56); }');
+              const after0 = getComputedStyle(root.firstElementChild).color;
+              const after99 = getComputedStyle(root.lastElementChild).color;
+              const inner99After = getComputedStyle(root.lastElementChild.shadowRoot.querySelector('.item')).color;
+              return { anySyntheticAttr, before0, before99, inner99Before, after0, after99, inner99After };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(got["anySyntheticAttr"], serde_json::json!(false));
+    assert_eq!(got["before0"], serde_json::json!("rgb(11, 22, 33)"));
+    assert_eq!(got["before99"], serde_json::json!("rgb(11, 22, 33)"));
+    assert_eq!(got["inner99Before"], serde_json::json!("rgb(44, 55, 66)"));
+    assert_eq!(got["after0"], serde_json::json!("rgb(77, 88, 99)"));
+    assert_eq!(got["after99"], serde_json::json!("rgb(77, 88, 99)"));
+    assert_eq!(got["inner99After"], serde_json::json!("rgb(12, 34, 56)"));
+
+    {
+        let st = rt.state.borrow();
+        let ext = st.ext_sheets.borrow();
+        assert!(
+            !ext.keys().any(|k| k.starts_with("\0adopted_shadow:")),
+            "must never write \\0adopted_shadow:* entries into ext_sheets: {:?}",
+            ext.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !ext.contains_key("\0adopted"),
+            "shadow root adoption must not write main-doc \\0adopted"
+        );
+        let dom = st.dom.as_ref().unwrap();
+        assert_eq!(dom.shadow_adopted_count(), 100);
+        let store = st.dom_core.constructed_sheets.borrow();
+        let groups = store.collect_shadow_groups(dom, dom.document(), &ext);
+        assert_eq!(
+            groups.len(),
+            1,
+            "100 ShadowRoots sharing 1 constructed sheet must deduplicate to 1 group"
+        );
+        assert_eq!(groups[0].roots.len(), 100);
+    }
+
+    // Detach all 100 hosts, drop JS references, force V8 GC + bulk_free -> count drops to 0.
+    let _ = rt
+        .call_function_on_remote(
+            r#"async () => { document.getElementById('root').innerHTML = ''; return true; }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    let (remaining, dom_len, has_shadows) = {
+        let st = rt.state.borrow();
+        let dom = st.dom.as_ref().unwrap();
+        (
+            dom.shadow_adopted_count(),
+            dom.len(),
+            dom.has_shadow_roots(),
+        )
+    };
+    assert_eq!(
+        remaining, 0,
+        "detached ShadowRoots with no strong retainers must be freed and pruned from shadow_adopted_sheets (dom_len={dom_len}, has_shadows={has_shadows})"
+    );
+    assert!(
+        !has_shadows,
+        "all 100 detached ShadowRoots must be reclaimed"
+    );
+}
+
+/// Wave 22A: Iframe ShadowRoot `adoptedStyleSheets` must NOT pollute main-doc
+/// `\0adopted` / `\0adopted_shadow:*` and must NOT wipe main-doc `layout_cache`
+/// or `iframe_vp_cache` or bump `main_doc_layout_epoch`.
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_shadow_adopted_sheets_do_not_pollute_main_doc_or_wipe_iframe_vp_cache() {
+    use diting_webidl::layout_host::{IframeVpLookup, LayoutStyleHost};
+
+    let mut rt = setup_runtime(
+        "<html><body><div id='main-box' style='width:200px;height:40px'>M</div></body></html>",
+    );
+    rt.evaluate(
+        r#"(() => {
+          const f = document.createElement('iframe');
+          f.id = 'f';
+          f.setAttribute('style', 'width:400px;height:300px;border:0');
+          f.setAttribute('srcdoc', '<!doctype html><html><body><div id="root" style="width:120px;height:30px"></div></body></html>');
+          document.body.appendChild(f);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    // Warm main-doc layout_cache AND iframe_vp_cache.
+    let warmed = rt
+        .evaluate(
+            r#"(() => {
+              const f = document.getElementById('f');
+              const mr = document.getElementById('main-box').getBoundingClientRect();
+              const ir = f.contentDocument.getElementById('root').getBoundingClientRect();
+              return { mw: mr.width, iw: ir.width };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(warmed["mw"], serde_json::json!(200), "warmed={warmed}");
+    assert_eq!(warmed["iw"], serde_json::json!(120), "warmed={warmed}");
+
+    let iframe_root_nid = {
+        let st = rt.state.borrow();
+        let dom = st.dom.as_ref().unwrap();
+        (0u32..512)
+            .map(diting_dom::NodeId::new)
+            .find(|&id| dom.is_subdoc_root(id))
+            .expect("iframe subdoc root exists")
+            .raw() as i32
+    };
+    let host = crate::ops::JsLayoutStyleHost::new(rt.state.clone());
+    assert!(
+        matches!(
+            host.cached_iframe_viewport(iframe_root_nid),
+            Some(IframeVpLookup::CachedIframe { .. })
+        ),
+        "iframe_vp_cache must be warm before iframe shadow adoptions"
+    );
+    let (epoch_before, solves_before) = {
+        let st = rt.state.borrow();
+        let dom = st.dom.as_ref().unwrap();
+        (dom.main_doc_layout_epoch(), st.solves.get())
+    };
+
+    // Adopt a shared constructed sheet on 50 ShadowRoots inside the iframe and mutate it live.
+    rt.evaluate(
+        r#"(() => {
+          const f = document.getElementById('f');
+          const idoc = f.contentDocument;
+          const iwin = f.contentWindow;
+          const shared = new iwin.CSSStyleSheet();
+          shared.replaceSync(':host { display: block; color: rgb(255, 0, 0); } .item { color: rgb(0, 128, 0); }');
+          const root = idoc.getElementById('root');
+          for (let i = 0; i < 50; i++) {
+            const el = idoc.createElement('div');
+            const sr = el.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<span class="item">row</span>';
+            sr.adoptedStyleSheets = [shared];
+            root.appendChild(el);
+          }
+          shared.replaceSync(':host { display: block; color: rgb(0, 0, 255); } .item { color: rgb(1, 2, 3); }');
+        })()"#,
+    )
+    .unwrap();
+
+    // Verify iframe_vp_cache is STILL warm and main-doc layout_cache STILL hits without re-solving.
+    assert!(
+        matches!(
+            host.cached_iframe_viewport(iframe_root_nid),
+            Some(IframeVpLookup::CachedIframe { .. })
+        ),
+        "iframe ShadowRoot adoption + replaceSync must NOT wipe main-doc iframe_vp_cache"
+    );
+    let main_w_after = rt
+        .evaluate("document.getElementById('main-box').getBoundingClientRect().width")
+        .unwrap();
+    assert_eq!(main_w_after.as_f64(), Some(200.0));
+
+    let st = rt.state.borrow();
+    let dom = st.dom.as_ref().unwrap();
+    let ext = st.ext_sheets.borrow();
+    assert!(
+        !ext.contains_key("\0adopted"),
+        "iframe ShadowRoot adoption must NOT pollute main-doc \\0adopted"
+    );
+    assert!(
+        !ext.keys().any(|k| k.starts_with("\0adopted_shadow:")),
+        "iframe ShadowRoot adoption must NOT create \\0adopted_shadow:* entries"
+    );
+    assert_eq!(
+        dom.main_doc_layout_epoch(),
+        epoch_before,
+        "iframe ShadowRoot adoption + replaceSync must NOT bump main_doc_layout_epoch"
+    );
+    assert_eq!(
+        st.solves.get(),
+        solves_before,
+        "iframe ShadowRoot adoption + replaceSync must NOT wipe main-doc layout_cache or trigger a full re-solve"
+    );
+    assert_eq!(dom.shadow_adopted_count(), 50);
 }

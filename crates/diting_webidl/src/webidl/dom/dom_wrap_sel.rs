@@ -132,7 +132,7 @@ use crate::dom_wrapper::{
     DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_SELECT, alloc_dom_node_from_ctor,
     alloc_dom_node_from_template, build_dom_obj_template, cached_html_tag_template,
     dom_brand_with_tag, dom_node_nid_val, known_html_tag_id, reset_cached_main_doc_info,
-    store_html_tag_template, wrapper_birth, wrapper_get_fast, wrapper_insert_weak,
+    store_html_tag_template, wrapper_birth, wrapper_get_fast,
 };
 use crate::layout_host::DomWrapMeta;
 use crate::webidl::core::v8_util::{istr, read_slot_obj, webidl_cb};
@@ -238,6 +238,7 @@ pub(crate) fn mint_cdata<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
+    crate::dom_wrapper::mark_cdata_present(scope);
     let ctor = intrinsic_dom_ctor(scope, global, 1, "CDATASection")?;
     alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_TEXT | DOM_BRAND_CDATA)
 }
@@ -336,32 +337,52 @@ pub(crate) fn mint_shadow_root<'s>(
     global: Local<'_, v8::Object>,
     nid: i32,
     host: Local<'_, v8::Value>,
-    is_closed: bool,
-    is_manual: bool,
-    delegates_focus: bool,
-    clonable: bool,
-    serializable: bool,
+    _is_closed: bool,
+    _is_manual: bool,
+    _delegates_focus: bool,
+    _clonable: bool,
+    _serializable: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 8, "ShadowRoot")
-        .or_else(|| priv_get_fn(scope, global, b"diting#g:srCtorSlot"))?;
-    let obj = alloc_dom_node_from_ctor(
+    let brand = DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT;
+    let obj = if crate::dom_wrapper::has_creation_realms(scope)
+        && let Ok(ho) = Local::<v8::Object>::try_from(host)
+        && let Some(hnid) = crate::dom_wrapper::dom_node_nid(scope, ho).filter(|&n| n >= 0)
+        && let rid = crate::dom_wrapper::node_creation_realm(scope, hnid)
+        && rid != 0
+        && let Some(tmpl) = crate::dom_wrapper::cached_realm_leaf_template(
+            scope,
+            rid,
+            crate::dom_wrapper::LEAF_SLOT_SHADOW_ROOT,
+        )
+        && let Some(o) = alloc_dom_node_from_template(scope, tmpl, nid, brand)
+    {
+        o
+    } else if let Some(tmpl) = crate::dom_wrapper::cached_leaf_dom_template(
         scope,
-        ctor.into(),
-        nid,
-        DOM_BRAND_FRAGMENT | DOM_BRAND_SHADOW_ROOT,
-    )?;
-    super::domcore_node::mark_native_shadow_root(scope, global, obj.into());
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_host", host);
-    let mv = v8_str(scope, if is_closed { "closed" } else { "open" });
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_mode", mv.into());
-    let dfv = v8::Boolean::new(scope, delegates_focus);
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_delegatesFocus", dfv.into());
-    let sav = v8_str(scope, if is_manual { "manual" } else { "named" });
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_slotAssignment", sav.into());
-    let clv = v8::Boolean::new(scope, clonable);
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_clonable", clv.into());
-    let srv = v8::Boolean::new(scope, serializable);
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, obj, "_serializable", srv.into());
+        crate::dom_wrapper::LEAF_SLOT_SHADOW_ROOT,
+    ) && let Some(o) = alloc_dom_node_from_template(scope, tmpl, nid, brand)
+    {
+        o
+    } else {
+        let ctor = intrinsic_dom_ctor(scope, global, 8, "ShadowRoot")
+            .or_else(|| priv_get_fn(scope, global, b"diting#g:srCtorSlot"))?;
+        let ctor_obj: Local<v8::Object> = ctor.into();
+        if let Some(proto) = get_key(scope, ctor_obj, b"prototype")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && let Some((tmpl, alloc_fn)) = build_dom_obj_template(scope, proto)
+        {
+            crate::dom_wrapper::store_leaf_dom_template(
+                scope,
+                crate::dom_wrapper::LEAF_SLOT_SHADOW_ROOT,
+                tmpl,
+                alloc_fn,
+            );
+            alloc_dom_node_from_template(scope, tmpl, nid, brand)
+                .or_else(|| alloc_dom_node_from_ctor(scope, ctor_obj, nid, brand))?
+        } else {
+            alloc_dom_node_from_ctor(scope, ctor_obj, nid, brand)?
+        }
+    };
     Some(obj)
 }
 
@@ -682,10 +703,11 @@ fn wrap_impl<'s>(
         3 => {
             let is_cdata = crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_cdata(nid_i32))
                 .unwrap_or(false)
-                || priv_get(scope, global, b"diting#g:cdataNids")
-                    .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                    .and_then(|s| s.has(scope, nid))
-                    .unwrap_or(false);
+                || (crate::dom_wrapper::has_cdata_present(scope)
+                    && priv_get(scope, global, b"diting#g:cdataNids")
+                        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                        .and_then(|s| s.has(scope, nid))
+                        .unwrap_or(false));
             if is_cdata {
                 mint_cdata(scope, global, nid_i32)
             } else {
@@ -795,7 +817,7 @@ fn wrap_new_html_elem_with_state<'s>(
     {
         let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
         let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
-        wrapper_insert_weak(scope, nid_i32, el);
+        crate::dom_wrapper::wrapper_insert_weak_with_known_root(scope, nid_i32, el, nid_i32);
         return Some(el.into());
     }
     let ctor_v = resolve_html_ctor_for_tag(scope, global, state, lower_tag, lower_v, true);
@@ -807,26 +829,28 @@ fn wrap_new_html_elem_with_state<'s>(
     } else {
         el
     };
-    wrapper_insert_weak(scope, nid_i32, n_obj);
+    crate::dom_wrapper::wrapper_insert_weak_with_known_root(scope, nid_i32, n_obj, nid_i32);
     Some(n_obj.into())
 }
 
-/// Zero-allocation fast path for wrapping a plain known HTML element or `Text`
-/// node directly from its realm's cached C++ `ObjectTemplate` (skipping
-/// `wrap_meta` String allocation, `wrapState` lookup, `wrapper_birth`'s double
-/// ancestor walk, and `reproto_host_obj_to_realm`'s `set_prototype`).
+/// Zero-allocation fast path for wrapping a plain known HTML element or leaf
+/// node (`Text`, `Comment`, non-ShadowRoot `DocumentFragment`) directly from
+/// its realm's cached C++ `ObjectTemplate` (skipping `wrap_meta` String
+/// allocation, `wrapState` lookup, `wrapper_birth`'s double ancestor walk, and
+/// `reproto_host_obj_to_realm`'s `set_prototype`).
 fn try_wrap_nid_ultra_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     nid_i32: i32,
-    allow_text: bool,
+    allow_leaves: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let (tag_id, is_text, in_main_doc, root_nid) =
+    let (tag_id, leaf_slot, in_main_doc, root_nid) =
         crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
             let rv = h.0.read_view();
             let id = diting_dom::NodeId::new(nid_i32 as u32);
             let node = rv.get(id)?;
-            let (tag_id, is_text) = match &node.data {
+            let has_shadow = rv.has_shadow_roots();
+            let (tag_id, leaf_slot) = match &node.data {
                 diting_dom::NodeData::Element { name, .. } => {
                     if name.ns != diting_dom::diting_html5ever::ns!(html) || name.prefix.is_some() {
                         return None;
@@ -839,23 +863,28 @@ fn try_wrap_nid_ultra_fast<'s>(
                     {
                         return None;
                     }
-                    (tid, false)
+                    (tid, None)
                 }
-                diting_dom::NodeData::Text { .. } if allow_text => {
+                diting_dom::NodeData::Text { .. } if allow_leaves => {
                     if h.0.is_cdata(id) {
                         return None;
                     }
-                    (0, true)
+                    (0, Some(1usize))
+                }
+                diting_dom::NodeData::Comment { .. } if allow_leaves => (0, Some(0usize)),
+                diting_dom::NodeData::DocumentFragment
+                    if allow_leaves && (!has_shadow || rv.shadow_host(id).is_none()) =>
+                {
+                    (0, Some(2usize))
                 }
                 _ => return None,
             };
-            let has_shadow = rv.has_shadow_roots();
             let has_tmpl = rv.has_template_hosts();
             let doc_id = h.0.document();
             let mut cur = id;
             for _ in 0..100_000 {
                 if cur == doc_id {
-                    return Some((tag_id, is_text, true, doc_id.raw() as i32));
+                    return Some((tag_id, leaf_slot, true, doc_id.raw() as i32));
                 }
                 if let Some(p) = rv.get(cur).and_then(|n| n.parent) {
                     cur = p;
@@ -871,29 +900,30 @@ fn try_wrap_nid_ultra_fast<'s>(
                 }
                 break;
             }
-            Some((tag_id, is_text, cur == doc_id, cur.raw() as i32))
+            Some((tag_id, leaf_slot, cur == doc_id, cur.raw() as i32))
         })??;
-    if is_text && priv_get(scope, global, b"diting#g:cdataNids").is_some() {
+    if leaf_slot == Some(1) && crate::dom_wrapper::has_cdata_present(scope) {
         return None;
     }
     let (tmpl, is_strong) = crate::dom_wrapper::resolve_fast_wrap_template(
         scope,
         nid_i32,
         tag_id,
-        is_text.then_some(1usize),
+        leaf_slot,
         in_main_doc,
         root_nid,
     )?;
-    let brand = if is_text {
-        DOM_BRAND_TEXT
-    } else {
-        dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id)
+    let brand = match leaf_slot {
+        Some(0) => DOM_BRAND_COMMENT,
+        Some(1) => DOM_BRAND_TEXT,
+        Some(2) => DOM_BRAND_FRAGMENT,
+        _ => dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id),
     };
     let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
     if is_strong {
         crate::dom_wrapper::wrapper_insert_strong(scope, nid_i32, el);
     } else {
-        wrapper_insert_weak(scope, nid_i32, el);
+        crate::dom_wrapper::wrapper_insert_weak_with_known_root(scope, nid_i32, el, root_nid);
     }
     Some(el)
 }
@@ -1011,7 +1041,7 @@ pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
     {
         let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
         if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand) {
-            wrapper_insert_weak(scope, nid_i32, el);
+            crate::dom_wrapper::wrapper_insert_weak_with_known_root(scope, nid_i32, el, nid_i32);
             return el.into();
         }
     }

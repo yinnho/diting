@@ -570,52 +570,87 @@ pub(crate) fn match_shadow_scoped_rows(
         }
         _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
     };
-    let mut shadow_sets: Vec<(usize, usize, diting_dom::selector::RuleMatchSets)> =
+    let mut shadow_sets: Vec<(usize, usize, &[NodeId], diting_dom::selector::RuleMatchSets)> =
         Vec::with_capacity(shadow_ranges.len());
     for (start, end, roots) in shadow_ranges {
         let s = (*start).min(n);
         let e = (*end).min(n);
         if s < e {
             let sets = tree.rule_match_sets_for_shadow_roots(roots, &rule_selectors[s..e]);
-            shadow_sets.push((s, e, sets));
+            shadow_sets.push((s, e, roots.as_slice(), sets));
         }
     }
     let t_match = t_styles.map(|t| t.elapsed()).unwrap_or_default();
     let matched_len = outer_sets.hits.len()
         + shadow_sets
             .iter()
-            .map(|(_, _, s)| s.hits.len())
+            .map(|(_, _, _, s)| s.hits.len())
             .sum::<usize>();
 
+    let nested_host_check = tree.shadow_root_count() > 1 && !shadow_sets.is_empty();
+    let mut outer_hit_slots: FxHashSet<usize> = FxHashSet::default();
     for (local_i, &abs_ri) in outer_indices.iter().enumerate() {
         if let Some(hits) = outer_sets.hits.get(&local_i) {
             for &(hi, spec) in hits {
+                if nested_host_check {
+                    outer_hit_slots.insert(hi);
+                }
                 normal_rows.push((hi, abs_ri, spec));
             }
         }
         if let Some(slots) = outer_sets.pseudo_hits.get(&local_i) {
             for (slot, hits) in slots.iter().enumerate() {
                 for &(hi, spec) in hits {
+                    if nested_host_check {
+                        outer_hit_slots.insert(hi);
+                    }
                     pseudo_rows[slot].push((hi, abs_ri, spec));
                 }
             }
         }
     }
+    let contains_ci = |hay: &str, needle: &[u8]| {
+        hay.len() >= needle.len()
+            && hay
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+    };
     let has_shadow_rules = !shadow_sets.is_empty();
-    for (start, _end, sets) in shadow_sets {
+    for (start, _end, roots, sets) in shadow_sets {
+        let tag_spec = |hi: usize, abs_ri: usize, spec: u32| -> u32 {
+            // W3C CSS Cascade L4 §6.1 for nested shadow trees: when an outer
+            // shadow root matches a descendant that is itself a shadow host
+            // (and no outer-document ::part rule matched it), give the outer
+            // shadow rule `encap_rank = 0` so outer normal beats inner :host
+            // normal, and inner :host !important beats outer !important.
+            if nested_host_check
+                && !outer_hit_slots.contains(&hi)
+                && let Some(nid) = tree.live_node_id_at_slot(hi)
+                && let Some(inner_sr) = tree.shadow_root(nid)
+            {
+                let sel = rule_selectors[abs_ri];
+                if !contains_ci(sel, b"::slotted")
+                    && (!roots.contains(&inner_sr) || !contains_ci(sel, b":host"))
+                {
+                    return spec;
+                }
+            }
+            spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT
+        };
         for (local_i, hits) in sets.hits {
             let abs_ri = start + local_i;
             for (hi, spec) in hits {
-                normal_rows.push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                normal_rows.push((hi, abs_ri, tag_spec(hi, abs_ri, spec)));
             }
         }
         for (local_i, [b_hits, a_hits]) in sets.pseudo_hits {
             let abs_ri = start + local_i;
             for (hi, spec) in b_hits {
-                pseudo_rows[0].push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                pseudo_rows[0].push((hi, abs_ri, tag_spec(hi, abs_ri, spec)));
             }
             for (hi, spec) in a_hits {
-                pseudo_rows[1].push((hi, abs_ri, spec | diting_css::SHADOW_ENCAPSULATED_SPEC_BIT));
+                pseudo_rows[1].push((hi, abs_ri, tag_spec(hi, abs_ri, spec)));
             }
         }
     }
@@ -625,4 +660,157 @@ pub(crate) fn match_shadow_scoped_rows(
         pseudo_rows[1].sort_unstable_by_key(|&(hi, ri, _)| (ri, hi));
     }
     (matched_len, t_match)
+}
+
+#[cfg(test)]
+mod shadow_cascade_priority_tests {
+    use diting_css::{Color, CssMediaType, Display};
+    use diting_dom::{ShadowRootMode, parse_html};
+    use diting_html5ever::LocalName;
+
+    fn run_shadow_cascade(
+        tree: &diting_dom::DomTree,
+        outer_css: &str,
+        shadow_sheets: &[(&str, Vec<diting_dom::NodeId>)],
+    ) -> crate::SharedStyleMap {
+        let vp = (800.0, 600.0);
+        let (mut rules, mut kf) =
+            diting_css::parse_stylesheet_timed(outer_css, vp, CssMediaType::Screen);
+        let mut ranges = Vec::new();
+        for (css, roots) in shadow_sheets {
+            let (sr_rules, sr_kf) =
+                diting_css::parse_stylesheet_timed(css, vp, CssMediaType::Screen);
+            let start = rules.len();
+            rules.extend(sr_rules);
+            let end = rules.len();
+            if start < end {
+                ranges.push((start, end, roots.clone()));
+            }
+            kf.extend(sr_kf);
+        }
+        crate::compute_styles_shadow_scoped_cached_shared(
+            tree,
+            &rules,
+            &kf,
+            None,
+            &[],
+            &ranges,
+            None,
+            vp,
+            Some(1),
+        )
+    }
+
+    /// W3C CSS Cascade L4 §6.1 / CSS Scoping L1 §3.1:
+    /// Verify all 4 combinations of outer-document vs shadow `:host` rules:
+    /// 1. outer normal vs inner :host normal         -> outer wins (even with lower specificity!)
+    /// 2. outer !important vs inner :host normal     -> outer wins
+    /// 3. outer normal vs inner :host !important     -> inner wins
+    /// 4. outer !important vs inner :host !important -> inner wins
+    #[test]
+    fn host_vs_outer_document_cascade_priority_all_four_combos() {
+        let tree = parse_html(
+            "<html><body>\
+               <x-a id='h1' class='host'></x-a>\
+               <x-b id='h2' class='host'></x-b>\
+               <x-c id='h3' class='host'></x-c>\
+               <x-d id='h4' class='host'></x-d>\
+             </body></html>",
+        );
+        let h1 = tree.get_element_by_id("h1").unwrap();
+        let h2 = tree.get_element_by_id("h2").unwrap();
+        let h3 = tree.get_element_by_id("h3").unwrap();
+        let h4 = tree.get_element_by_id("h4").unwrap();
+        let sr1 = tree.attach_shadow_root(h1, ShadowRootMode::Open).unwrap();
+        let sr2 = tree.attach_shadow_root(h2, ShadowRootMode::Open).unwrap();
+        let sr3 = tree.attach_shadow_root(h3, ShadowRootMode::Open).unwrap();
+        let sr4 = tree.attach_shadow_root(h4, ShadowRootMode::Open).unwrap();
+
+        let outer_css = "\
+            x-a { color: rgb(10, 0, 0); }\
+            x-b { color: rgb(20, 0, 0) !important; }\
+            x-c { color: rgb(30, 0, 0); }\
+            x-d { color: rgb(40, 0, 0) !important; }";
+        let styles = run_shadow_cascade(
+            &tree,
+            outer_css,
+            &[
+                (":host(.host) { color: rgb(0, 100, 0); }", vec![sr1]),
+                (":host(.host) { color: rgb(0, 100, 0); }", vec![sr2]),
+                (
+                    ":host(.host) { color: rgb(0, 100, 0) !important; }",
+                    vec![sr3],
+                ),
+                (
+                    ":host(.host) { color: rgb(0, 100, 0) !important; }",
+                    vec![sr4],
+                ),
+            ],
+        );
+        assert_eq!(
+            styles[&h1].color,
+            Some(Color(10, 0, 0, 255)),
+            "outer normal (0,0,1) must beat inner :host(.host) normal (0,2,0)"
+        );
+        assert_eq!(
+            styles[&h2].color,
+            Some(Color(20, 0, 0, 255)),
+            "outer !important must beat inner :host normal"
+        );
+        assert_eq!(
+            styles[&h3].color,
+            Some(Color(0, 100, 0, 255)),
+            "inner :host !important must beat outer normal"
+        );
+        assert_eq!(
+            styles[&h4].color,
+            Some(Color(0, 100, 0, 255)),
+            "inner :host !important must beat outer !important"
+        );
+    }
+
+    /// Nested shadow host cascade parity (e.g., Lit `<todo-app>`'s `.hidden { display: none }`
+    /// vs `<todo-footer>`'s `:host { display: block }`, plus all 4 !important combos).
+    #[test]
+    fn nested_shadow_host_outer_shadow_beats_inner_host_normal_and_inverts_for_important() {
+        let tree = parse_html("<html><body><todo-app id='app'></todo-app></body></html>");
+        let app = tree.get_element_by_id("app").unwrap();
+        let sr_app = tree.attach_shadow_root(app, ShadowRootMode::Open).unwrap();
+        let footer = tree.new_plain_html_element(LocalName::from("todo-footer"), false);
+        tree.set_attribute_noted(footer, "class", "hidden");
+        tree.append_child(sr_app, footer);
+        let sr_footer = tree
+            .attach_shadow_root(footer, ShadowRootMode::Open)
+            .unwrap();
+
+        let styles = run_shadow_cascade(
+            &tree,
+            "",
+            &[
+                (
+                    ".hidden { display: none; color: rgb(1, 2, 3); background-color: rgb(4, 5, 6) !important; }",
+                    vec![sr_app],
+                ),
+                (
+                    ":host { display: block; color: rgb(9, 9, 9) !important; background-color: rgb(8, 8, 8) !important; }",
+                    vec![sr_footer],
+                ),
+            ],
+        );
+        assert_eq!(
+            styles[&footer].display,
+            Some(Display::None),
+            "outer shadow `.hidden {{ display: none }}` must beat inner `:host {{ display: block }}`"
+        );
+        assert_eq!(
+            styles[&footer].color,
+            Some(Color(9, 9, 9, 255)),
+            "inner `:host` !important must beat outer shadow normal"
+        );
+        assert_eq!(
+            styles[&footer].background_color,
+            Some(Color(8, 8, 8, 255)),
+            "inner `:host` !important must beat outer shadow !important"
+        );
+    }
 }

@@ -1000,6 +1000,85 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         #[cfg(not(feature = "screenshot"))]
         let _ = old_root_nid;
     }
+
+    fn flush_dirty_iframe_layout(&self, iframe_el_nid: i32, iframe_root_nid: i32) {
+        #[cfg(feature = "screenshot")]
+        {
+            if iframe_el_nid < 0 || iframe_root_nid < 0 {
+                return;
+            }
+            let Ok(gs) = self.shared.try_borrow() else {
+                return;
+            };
+            if !gs.layout_policy.uses_real_layout() {
+                return;
+            }
+            let Some(dom) = gs.dom.as_ref() else {
+                return;
+            };
+            let iframe_el_id = NodeId::new(iframe_el_nid as u32);
+            let root = NodeId::new(iframe_root_nid as u32);
+            if root == dom.document()
+                || !dom.is_connected(iframe_el_id)
+                || !dom.is_subdoc_root(root)
+            {
+                return;
+            }
+            let (vw, vh, no_scroll) =
+                match super::layout_run::iframe_run::lookup_iframe_viewport(&gs, dom, root) {
+                    IframeVpLookup::CachedIframe {
+                        w, h, no_scroll, ..
+                    } => (w, h, no_scroll),
+                    IframeVpLookup::UncachedSubtree { .. } => {
+                        let Some(g) =
+                            super::dom_style::iframe_host_geom_vals(&gs, dom, iframe_el_id, "")
+                        else {
+                            return;
+                        };
+                        let (cw, ch) = (g[2], g[3]);
+                        if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+                            return;
+                        }
+                        let (vw, vh) = (cw.round() as f32, ch.round() as f32);
+                        if vw <= 0.0 || vh <= 0.0 {
+                            return;
+                        }
+                        let no_scroll = dom
+                            .with_node(iframe_el_id, |n| {
+                                n.get_attribute("scrolling").is_some_and(|s| {
+                                    let t = s.trim();
+                                    t.eq_ignore_ascii_case("no")
+                                        || t.eq_ignore_ascii_case("noscroll")
+                                        || t.eq_ignore_ascii_case("off")
+                                })
+                            })
+                            .unwrap_or(false);
+                        super::layout_run::iframe_run::store_iframe_viewport(
+                            &gs, dom, root, vw, vh, no_scroll,
+                        );
+                        (vw, vh, no_scroll)
+                    }
+                    IframeVpLookup::MainDoc => return,
+                };
+            if vw <= 0.0 || vh <= 0.0 {
+                return;
+            }
+            if super::layout_run::has_warm_iframe_layout_shared(&gs, dom, root, vw, vh, no_scroll) {
+                return;
+            }
+            let _ = super::layout_run::with_iframe_layout_shared(
+                &gs,
+                dom,
+                root,
+                vw,
+                vh,
+                no_scroll,
+                |_, _| (),
+            );
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = (iframe_el_nid, iframe_root_nid);
+    }
 }
 
 #[cfg(feature = "screenshot")]
@@ -2260,6 +2339,162 @@ mod tests {
         assert!(
             !iframe_has_paint && iframe_mat_styles == 0,
             "iframe box/SVG client geometry must never materialize HashMap<NodeId, ComputedStyle>"
+        );
+    }
+
+    #[cfg(all(test, feature = "screenshot"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn wave22c_raf_flushes_dirty_visible_iframe_skips_warm_hidden_canvas() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            r#"<!doctype html><html><body style="margin:0"></body></html>"#,
+        ));
+        rt.set_url("http://example.com/raf-sync");
+
+        // 1. Dynamically mount visible + display:none iframes (Speedometer 3
+        //    pattern) WITHOUT calling .focus() or getBoundingClientRect(), then
+        //    wait for one requestAnimationFrame.
+        let setup_script = r#"
+            async () => {
+                const vis = document.createElement('iframe');
+                vis.id = 'vis';
+                vis.style.cssText = 'width:420px;height:300px;border:0';
+                document.body.appendChild(vis);
+                const hid = document.createElement('iframe');
+                hid.id = 'hid';
+                hid.style.cssText = 'display:none;width:420px;height:300px;border:0';
+                document.body.appendChild(hid);
+                const vdoc = vis.contentDocument;
+                const hdoc = hid.contentDocument;
+                vdoc.body.style.margin = '0';
+                vdoc.body.innerHTML = '<div id="box" style="width:120px;height:40px">hi</div><canvas id="cv" width="60" height="40"></canvas>';
+                hdoc.body.style.margin = '0';
+                hdoc.body.innerHTML = '<div id="hbox" style="width:120px;height:40px">hidden</div>';
+                await new Promise(r => requestAnimationFrame(r));
+                return 'OK';
+            }
+        "#;
+        let setup_res = rt
+            .call_function_on_remote(setup_script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(setup_res.value.unwrap(), serde_json::json!("OK"));
+
+        let (vis_root, hid_root) = rt.with_state(|st| {
+            let dom = st.dom.as_ref().unwrap();
+            let view = dom.read_view();
+            let find_root = |id_val: &str| {
+                let nid = (0..view.node_slot_count())
+                    .find_map(|slot| {
+                        let id = dom.live_node_id_at_slot(slot)?;
+                        view.get(id)
+                            .is_some_and(|n| n.get_attribute("id") == Some(id_val))
+                            .then_some(id)
+                    })
+                    .expect("iframe child node");
+                super::super::layout_run::incremental::subtree_doc_root(dom, nid)
+            };
+            (find_root("box"), find_root("hbox"))
+        });
+
+        let (vis_gen_1, vis_warm_1, hid_has_slot, hid_has_vp) = rt.with_state(|st| {
+            let dom = st.dom.as_ref().unwrap();
+            let vis_warm = super::super::layout_run::has_warm_iframe_layout_shared(
+                st, dom, vis_root, 420.0, 300.0, false,
+            );
+            let sessions = st.incremental_sessions.borrow();
+            let vis_gen = sessions.iframe_slot(vis_root).map_or(0, |s| s.solve_gen);
+            let hid_slot = sessions.iframe_slot(hid_root).is_some();
+            let hid_vp = st.iframe_vp_cache.borrow().contains_key(&hid_root);
+            (vis_gen, vis_warm, hid_slot, hid_vp)
+        });
+        assert!(
+            vis_warm_1 && vis_gen_1 == 1,
+            "end-of-rAF must warm dirty visible iframe once: warm={vis_warm_1} gen={vis_gen_1}"
+        );
+        assert!(
+            !hid_has_slot && !hid_has_vp,
+            "end-of-rAF must skip display:none hidden iframe: slot={hid_has_slot} vp={hid_has_vp}"
+        );
+
+        // 2. Clean rAF must hit O(1) warm skip (solve_gen unchanged).
+        let _ = rt
+            .call_function_on_remote(
+                "async () => { await new Promise(r => requestAnimationFrame(r)); return 'OK'; }",
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let vis_gen_2 = rt.with_state(|st| {
+            st.incremental_sessions
+                .borrow()
+                .iframe_slot(vis_root)
+                .map_or(0, |s| s.solve_gen)
+        });
+        assert_eq!(
+            vis_gen_2, vis_gen_1,
+            "clean rAF must skip already-warm iframe in O(1)"
+        );
+
+        // 3. Canvas-only draw inside visible iframe followed by rAF must NOT trigger
+        //    an extra iframe layout solve.
+        let canvas_script = r#"
+            async () => {
+                const cv = document.getElementById('vis').contentDocument.getElementById('cv');
+                const ctx = cv.getContext('2d');
+                ctx.fillStyle = '#ff0000';
+                ctx.fillRect(0, 0, 20, 20);
+                await new Promise(r => requestAnimationFrame(r));
+                return 'OK';
+            }
+        "#;
+        let _ = rt
+            .call_function_on_remote(canvas_script, None, &[], true, true)
+            .await
+            .unwrap();
+        let vis_gen_3 = rt.with_state(|st| {
+            st.incremental_sessions
+                .borrow()
+                .iframe_slot(vis_root)
+                .map_or(0, |s| s.solve_gen)
+        });
+        assert_eq!(
+            vis_gen_3, vis_gen_1,
+            "canvas-only paint in iframe must NOT trigger extra rAF layout solve"
+        );
+
+        // 4. Mutating visible iframe DOM and waiting for rAF must flush incrementally.
+        let mutate_script = r#"
+            async () => {
+                const vdoc = document.getElementById('vis').contentDocument;
+                const extra = vdoc.createElement('div');
+                extra.style.cssText = 'width:100px;height:25px';
+                extra.textContent = 'added';
+                vdoc.body.appendChild(extra);
+                await new Promise(r => requestAnimationFrame(r));
+                return 'OK';
+            }
+        "#;
+        let _ = rt
+            .call_function_on_remote(mutate_script, None, &[], true, true)
+            .await
+            .unwrap();
+        let (vis_gen_4, vis_inc_4) = rt.with_state(|st| {
+            let sessions = st.incremental_sessions.borrow();
+            let slot = sessions.iframe_slot(vis_root).expect("vis slot");
+            (slot.solve_gen, slot.session.last_used_incremental_solve())
+        });
+        assert_eq!(
+            vis_gen_4,
+            vis_gen_1 + 1,
+            "dirty iframe DOM mutation must flush once at end of rAF"
+        );
+        assert!(
+            vis_inc_4,
+            "dirty iframe DOM flush on rAF must use incremental layout solve"
         );
     }
 }

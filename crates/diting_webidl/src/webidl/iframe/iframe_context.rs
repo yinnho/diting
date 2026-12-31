@@ -34,6 +34,7 @@ use crate::webidl::core::v8_util::{
     as_fn, as_obj, priv_get, priv_get_obj, priv_key_bytes, priv_set, prop_bool, prop_fn, prop_i32,
     prop_obj, prop_u32, webidl_cb,
 };
+use crate::webidl::dom::custom_elements::ce_registry_store as ce_store;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
@@ -231,6 +232,7 @@ impl IframeContextRegistry {
         const NODE_DETACHED_CHURN: usize = 12_000;
         const NODE_CRIT: usize = 25_000;
         self.modules.remove(&id);
+        ce_store::purge_iframe_ce_by_ctx_id(scope, id);
         iframe_fast_dispose_child_ctx(scope, id);
         if let Some(sids) = self.script_ids.remove(&id)
             && !sids.is_empty()
@@ -434,7 +436,7 @@ pub(crate) fn any_iframe_domain_set(scope: &v8::PinScope<'_, '_>) -> bool {
     with_iframe_ctx_reg_ref(scope, |b| b.any_iframe_domain_set).unwrap_or(false)
 }
 
-pub(super) fn ctx_id_for_context(
+pub(crate) fn ctx_id_for_context(
     scope: &mut v8::PinScope<'_, '_>,
     ctx: Local<'_, v8::Context>,
 ) -> Option<u32> {
@@ -448,7 +450,7 @@ pub(super) fn ctx_id_for_context(
     None
 }
 
-pub(super) fn ctx_id_of_win(
+pub(crate) fn ctx_id_of_win(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<u32> {
@@ -986,6 +988,7 @@ pub(crate) fn ensure_child_context_for_win<'s>(
     }
     let id_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, ctx_id).into();
     priv_set(scope, win, PRIV_IFRAME_CTX_ID, id_v);
+    ce_store::stamp_iframe_ce_ctx(scope, win, ctx_id);
     existing_child_context_for_win(scope, win)
 }
 
@@ -1344,6 +1347,7 @@ fn dispose_for_win_depth(
         let pk = priv_key_bytes(scope, slot);
         let _ = win.delete_private(scope, pk);
     }
+    ce_store::purge_iframe_ce_for_win(scope, win);
     let Some(id) = ctx_id_of_win(scope, win) else {
         return should_pressure;
     };

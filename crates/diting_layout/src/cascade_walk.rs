@@ -334,6 +334,7 @@ struct WalkFrame {
     children: FrameChildren,
     share_sig: Option<(u8, bool)>,
     from_alt_inherit: bool,
+    reused_sibling: bool,
     last_sibling: Option<LastSiblingStyle>,
 }
 
@@ -753,6 +754,7 @@ fn cascade_enter<S: StyleSink>(
         children,
         share_sig,
         from_alt_inherit: false,
+        reused_sibling: false,
         last_sibling: None,
     })
 }
@@ -920,6 +922,23 @@ fn cascade_leave<S: StyleSink>(
     memo: &mut Option<style_memo::MemoRun>,
     share_cache: &mut StyleShareCache,
 ) -> Option<LastSiblingStyle> {
+    if frame.reused_sibling {
+        pop_out_of_scope(counters, frame.depth);
+        if S::NEEDS_META {
+            out.insert_arc_meta(
+                frame.nid,
+                frame.cs,
+                frame.my_share_id,
+                frame.my_inherit_face,
+                frame.child_root_fs,
+                frame.attr_rev,
+                frame.node_flags,
+            );
+        } else {
+            out.insert_arc(frame.nid, frame.cs);
+        }
+        return None;
+    }
     let (after_pseudo, after_shared) = eval_pseudo_slot(
         ctx,
         frame.nid,
@@ -1019,18 +1038,30 @@ fn cascade_leave<S: StyleSink>(
     sib_entry
 }
 
+enum SiblingReuse {
+    Miss,
+    EmittedLeaf,
+    PushContainer(WalkFrame),
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn try_emit_leaf_sibling<S: StyleSink>(
+fn try_reuse_sibling<S: StyleSink>(
     ctx: &CascadeWalkCtx<'_>,
     view: &diting_dom::DomReadView<'_>,
     prev: &LastSiblingStyle,
     child_id: NodeId,
     child_shadow: bool,
     child_root_fs: f32,
+    child_z: f32,
+    child_depth: usize,
     out: &mut S,
-) -> bool {
+) -> SiblingReuse {
+    if (child_z - 1.0).abs() > f32::EPSILON {
+        return SiblingReuse::Miss;
+    }
     let Some(cnode) = view.get(child_id) else {
-        return false;
+        return SiblingReuse::Miss;
     };
     let (ci, pi) = (child_id.index(), prev.prev_nid.index());
     let ok = prev.matches_sibling(
@@ -1045,26 +1076,56 @@ fn try_emit_leaf_sibling<S: StyleSink>(
                     && ctx.buckets.get_pseudo(1, ci) == ctx.buckets.get_pseudo(1, pi))
         },
     );
-    if !ok
-        || (ctx.has_shadows && (child_shadow || view.shadow_root(child_id).is_some()))
-        || first_element_child(view, cnode.first_child).is_some()
-    {
-        return false;
+    if !ok || (ctx.has_shadows && (child_shadow || view.shadow_root(child_id).is_some())) {
+        return SiblingReuse::Miss;
     }
-    if S::NEEDS_META {
-        out.insert_arc_meta(
-            child_id,
-            Arc::clone(&prev.final_cs),
-            prev.my_share_id,
-            prev.my_inherit_face,
-            child_root_fs,
-            view.attr_rev(child_id),
-            prev.node_flags,
-        );
-    } else {
-        out.insert_arc(child_id, Arc::clone(&prev.final_cs));
+    let first_kid = first_element_child(view, cnode.first_child);
+    if first_kid.is_none() {
+        if S::NEEDS_META {
+            out.insert_arc_meta(
+                child_id,
+                Arc::clone(&prev.final_cs),
+                prev.my_share_id,
+                prev.my_inherit_face,
+                child_root_fs,
+                view.attr_rev(child_id),
+                prev.node_flags,
+            );
+        } else {
+            out.insert_arc(child_id, Arc::clone(&prev.final_cs));
+        }
+        return SiblingReuse::EmittedLeaf;
     }
-    true
+    if prev.my_inherit_face.is_none() {
+        return SiblingReuse::Miss;
+    }
+    SiblingReuse::PushContainer(WalkFrame {
+        nid: child_id,
+        cs: Arc::clone(&prev.final_cs),
+        before_pseudo: None,
+        before_shared: true,
+        my_version: None,
+        my_share_id: prev.my_share_id,
+        my_inherit_face: prev.my_inherit_face,
+        cached_raw_layout_hash: None,
+        pseudo_cacheable: true,
+        in_shadow_tree: false,
+        node_flags: prev.node_flags,
+        attr_rev: if S::NEEDS_META {
+            view.attr_rev(child_id)
+        } else {
+            0
+        },
+        z: 1.0,
+        root_fs: child_root_fs,
+        child_root_fs,
+        depth: child_depth,
+        children: FrameChildren::Direct(first_kid),
+        share_sig: None,
+        from_alt_inherit: false,
+        reused_sibling: true,
+        last_sibling: None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1203,17 +1264,25 @@ pub(crate) fn visit_with_share_cache<S: StyleSink>(
                 && ctx.gated.is_none()
                 && alt_inherit.is_none()
                 && let Some(prev) = stack.last().and_then(|t| t.last_sibling.as_ref())
-                && try_emit_leaf_sibling(
+            {
+                match try_reuse_sibling(
                     ctx,
                     &view,
                     prev,
                     child_id,
                     child_shadow,
                     child_root_fs,
+                    child_z,
+                    child_depth,
                     out,
-                )
-            {
-                continue;
+                ) {
+                    SiblingReuse::EmittedLeaf => continue,
+                    SiblingReuse::PushContainer(frame) => {
+                        stack.push(frame);
+                        continue;
+                    }
+                    SiblingReuse::Miss => {}
+                }
             }
             let next_frame = {
                 let top = stack.last().expect("non-empty");

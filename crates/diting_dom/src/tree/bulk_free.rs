@@ -191,6 +191,7 @@ fn free_taken_node_cold_subdoc(
     let hit = if let Some(single) = st.subdoc_single {
         if id == single {
             inner.subdoc_roots.remove(&id);
+            inner.doc_adopted_sheets.remove(&id);
             st.subdoc_single = None;
             st.has_subdoc = false;
             true
@@ -198,6 +199,7 @@ fn free_taken_node_cold_subdoc(
             false
         }
     } else if inner.subdoc_roots.remove(&id) {
+        inner.doc_adopted_sheets.remove(&id);
         st.has_subdoc = !inner.subdoc_roots.is_empty();
         st.subdoc_single =
             (inner.subdoc_roots.len() == 1).then(|| *inner.subdoc_roots.iter().next().unwrap());
@@ -315,12 +317,13 @@ fn free_taken_node_cold_side_tables(
         }
     }
     rm_tbl!(1 << 11, is_elem, custom_invalid_elements, set);
-    rm_tbl!(
-        1 << 12,
-        kind == FreedNodeKind::DocFrag,
-        shadow_root_flags,
-        map
-    );
+    if (sm & (1 << 12)) != 0 && kind == FreedNodeKind::DocFrag {
+        inner.shadow_root_flags.remove(&id);
+        inner.shadow_adopted_sheets.remove(&id);
+        if inner.shadow_root_flags.is_empty() && inner.shadow_adopted_sheets.is_empty() {
+            st.side_mask &= !(1 << 12);
+        }
+    }
     if (sm & (1 << 13)) != 0 {
         inner.manual_slot_assignments.remove(&id);
         for assigned in inner.manual_slot_assignments.values_mut() {
@@ -361,6 +364,7 @@ fn detach_owned_shadow_or_tmpl_cold(
     {
         inner.shadow_roots.remove(&sr);
         inner.shadow_root_flags.remove(&sr);
+        inner.shadow_adopted_sheets.remove(&sr);
         super::shadow::sac_note_detached_shadow_root_removed(inner, id, sr);
         st.sac_dirty = true;
         stack.push(sr);
@@ -563,7 +567,7 @@ impl DomTree {
             !inner.hidden_nonces.is_empty(),
             !inner.parser_form_owners.is_empty() || !inner.parser_form_by_form.is_empty(),
             !inner.custom_invalid_elements.is_empty(),
-            !inner.shadow_root_flags.is_empty(),
+            !inner.shadow_root_flags.is_empty() || !inner.shadow_adopted_sheets.is_empty(),
             !inner.manual_slot_assignments.is_empty(),
             !inner.named_doc_item_nodes.is_empty(),
         ]
@@ -643,6 +647,28 @@ impl DomTree {
 
         if st.sac_dirty {
             super::shadow::bump_shadow_topo(&mut inner);
+            if !inner.shadow_adopted_sheets.is_empty() {
+                if inner.shadow_roots.is_empty() {
+                    inner.shadow_adopted_sheets.clear();
+                } else {
+                    let DomTreeInner {
+                        shadow_roots,
+                        shadow_adopted_sheets,
+                        ..
+                    } = &mut *inner;
+                    shadow_adopted_sheets.retain(|sr, _| shadow_roots.contains_key(sr));
+                }
+            }
+        }
+        if st.was_subdoc_root && !inner.doc_adopted_sheets.is_empty() {
+            let DomTreeInner {
+                document,
+                subdoc_roots,
+                doc_adopted_sheets,
+                ..
+            } = &mut *inner;
+            let doc = *document;
+            doc_adopted_sheets.retain(|&k, _| k == doc || subdoc_roots.contains(&k));
         }
         if st.freed_count > 0 {
             inner.live_nodes -= st.freed_count;
@@ -711,5 +737,441 @@ impl DomTree {
             inner.fast_aux.scratch_old_children.clear();
             inner.fast_aux.scratch_old_children.shrink_to_fit();
         }
+    }
+}
+
+/// Compact inline storage for constructed `CSSStyleSheet` IDs adopted by a
+/// `ShadowRoot` or `Document` root (zero heap allocation for 0–2 sheets).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AdoptedSheetIds {
+    #[default]
+    Empty,
+    One(u32),
+    Two([u32; 2]),
+    Many(Box<[u32]>),
+}
+
+impl AdoptedSheetIds {
+    #[inline]
+    pub fn from_slice(ids: &[u32]) -> Self {
+        match ids {
+            [] => Self::Empty,
+            [a] => Self::One(*a),
+            [a, b] => Self::Two([*a, *b]),
+            many => Self::Many(many.into()),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    pub fn contains(&self, id: u32) -> bool {
+        self.as_slice().contains(&id)
+    }
+}
+
+impl DomTree {
+    /// Bind constructed stylesheet IDs to `sr_id` (`ShadowRoot`), marking only
+    /// `sr_id` and its `host_id` dirty and bumping strictly the owning
+    /// document's epoch (never main-doc epochs for iframe/detached shadow roots).
+    /// Returns `(changed, host_is_connected_to_main_doc)`.
+    pub fn set_shadow_adopted_sheets(&self, sr_id: NodeId, sheet_ids: &[u32]) -> (bool, bool) {
+        let mut inner = self.inner.borrow_mut();
+        let Some(host_id) = inner.shadow_roots.get(&sr_id).map(|sr| sr.host) else {
+            return (false, false);
+        };
+        let connected = Self::is_connected_inner(&inner, host_id);
+        let unchanged = inner
+            .shadow_adopted_sheets
+            .get(&sr_id)
+            .map_or(sheet_ids.is_empty(), |cur| cur.as_slice() == sheet_ids);
+        if unchanged {
+            return (false, connected);
+        }
+        if sheet_ids.is_empty() {
+            inner.shadow_adopted_sheets.remove(&sr_id);
+        } else {
+            inner
+                .shadow_adopted_sheets
+                .insert(sr_id, AdoptedSheetIds::from_slice(sheet_ids));
+        }
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            sr_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+        );
+        super::dirty_bits::mark_dirty_inner(
+            &mut inner,
+            host_id,
+            super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+        );
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if connected {
+            inner.bump_main_layout_epoch();
+            inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        }
+        (true, connected)
+    }
+
+    /// Return the constructed stylesheet IDs bound to `sr_id`.
+    #[inline]
+    pub fn shadow_adopted_sheet_ids(&self, sr_id: NodeId) -> AdoptedSheetIds {
+        let inner = self.inner.borrow();
+        inner
+            .shadow_adopted_sheets
+            .get(&sr_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// True iff at least one `ShadowRoot` has adopted constructed stylesheets.
+    #[inline]
+    pub fn has_any_shadow_adopted_sheets(&self) -> bool {
+        !self.inner.borrow().shadow_adopted_sheets.is_empty()
+    }
+
+    /// Number of `ShadowRoot`s currently holding non-empty `adoptedStyleSheets`.
+    #[inline]
+    pub fn shadow_adopted_count(&self) -> usize {
+        self.inner.borrow().shadow_adopted_sheets.len()
+    }
+
+    /// Mark every live `ShadowRoot` (and its host) adopting `sheet_id` dirty
+    /// after that constructed stylesheet's content or `disabled` state mutated.
+    /// Returns `(any_main_doc_connected, any_detached_or_iframe)`.
+    pub fn mark_shadow_adopted_sheet_mutated(&self, sheet_id: u32) -> (bool, bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.shadow_adopted_sheets.is_empty() {
+            return (false, false);
+        }
+        let mut affected: Vec<(NodeId, NodeId)> = Vec::new();
+        let mut stale: Vec<NodeId> = Vec::new();
+        for (&sr_id, ids) in &inner.shadow_adopted_sheets {
+            let Some(sr) = inner.shadow_roots.get(&sr_id) else {
+                stale.push(sr_id);
+                continue;
+            };
+            if ids.contains(sheet_id) {
+                affected.push((sr_id, sr.host));
+            }
+        }
+        for sr_id in stale {
+            inner.shadow_adopted_sheets.remove(&sr_id);
+        }
+        if affected.is_empty() {
+            return (false, false);
+        }
+        let mut any_connected = false;
+        let mut any_detached = false;
+        for (sr_id, host_id) in affected {
+            let conn = Self::is_connected_inner(&inner, host_id);
+            any_connected |= conn;
+            any_detached |= !conn;
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                sr_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF,
+            );
+            super::dirty_bits::mark_dirty_inner(
+                &mut inner,
+                host_id,
+                super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
+            );
+        }
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        if any_connected {
+            inner.bump_main_layout_epoch();
+            inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+        }
+        if any_detached {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        }
+        (any_connected, any_detached)
+    }
+
+    /// Bind constructed stylesheet IDs to a document root (`self.document()`
+    /// for the main document, or an iframe subdoc root `NodeId`).
+    pub fn set_doc_adopted_sheets(&self, doc_root: NodeId, sheet_ids: &[u32]) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let unchanged = inner
+            .doc_adopted_sheets
+            .get(&doc_root)
+            .map_or(sheet_ids.is_empty(), |cur| cur.as_slice() == sheet_ids);
+        if unchanged {
+            return false;
+        }
+        if sheet_ids.is_empty() {
+            inner.doc_adopted_sheets.remove(&doc_root);
+        } else {
+            inner
+                .doc_adopted_sheets
+                .insert(doc_root, AdoptedSheetIds::from_slice(sheet_ids));
+        }
+        if doc_root == inner.document {
+            inner.bump_main_layout_epoch();
+            inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+        }
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        true
+    }
+
+    /// Return the constructed stylesheet IDs bound to `doc_root`.
+    #[inline]
+    pub fn doc_adopted_sheet_ids(&self, doc_root: NodeId) -> AdoptedSheetIds {
+        let inner = self.inner.borrow();
+        inner
+            .doc_adopted_sheets
+            .get(&doc_root)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// True iff `doc_root` currently has at least one adopted constructed sheet.
+    #[inline]
+    pub fn has_doc_adopted_sheets(&self, doc_root: NodeId) -> bool {
+        self.inner
+            .borrow()
+            .doc_adopted_sheets
+            .contains_key(&doc_root)
+    }
+
+    /// Return every live document root (`document` or `subdoc_roots`) currently
+    /// adopting `sheet_id`, lazily pruning dead subdoc entries.
+    pub fn doc_roots_with_adopted_sheet(&self, sheet_id: u32) -> Vec<NodeId> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.doc_adopted_sheets.is_empty() {
+            return Vec::new();
+        }
+        let doc = inner.document;
+        let mut out = Vec::new();
+        let mut stale = Vec::new();
+        for (&root_id, ids) in &inner.doc_adopted_sheets {
+            if root_id != doc && !inner.subdoc_roots.contains(&root_id) {
+                stale.push(root_id);
+                continue;
+            }
+            if ids.contains(sheet_id) {
+                out.push(root_id);
+            }
+        }
+        for root_id in stale {
+            inner.doc_adopted_sheets.remove(&root_id);
+        }
+        out
+    }
+
+    /// Collect the set of all constructed `sheet_id`s currently referenced by
+    /// any live `ShadowRoot` or document root (used to bound `ConstructedSheetStore`).
+    pub fn collect_referenced_constructed_sheets(&self) -> rustc_hash::FxHashSet<u32> {
+        let inner = self.inner.borrow();
+        let mut out = rustc_hash::FxHashSet::default();
+        for ids in inner.shadow_adopted_sheets.values() {
+            for &id in ids.as_slice() {
+                out.insert(id);
+            }
+        }
+        for ids in inner.doc_adopted_sheets.values() {
+            for &id in ids.as_slice() {
+                out.insert(id);
+            }
+        }
+        out
+    }
+
+    /// Single-borrow composed-tree walk under `root_anchor` returning, for each
+    /// reachable `ShadowRoot` in document order, `(sr_id, inline_style_nids,
+    /// adopted_sheet_ids)`. Skips shadow-free light subtrees in O(1) via
+    /// `ShadowAncestorsCache`.
+    pub fn collect_shadow_root_sheets(
+        &self,
+        root_anchor: NodeId,
+    ) -> Vec<(NodeId, Vec<NodeId>, AdoptedSheetIds)> {
+        let inner = self.inner.borrow();
+        if inner.shadow_roots.is_empty()
+            || !super::shadow::sac_subtree_has_shadow_roots(&inner, root_anchor)
+        {
+            return Vec::new();
+        }
+        const MAX_DEPTH: usize = 256;
+        let max_nodes = inner.nodes.len().saturating_add(16);
+        let mut out: Vec<(NodeId, Vec<NodeId>, AdoptedSheetIds)> = Vec::new();
+        // Stack entries: `(node_id, depth, inside_shadow_root_scan)`
+        // We recurse cleanly via an explicit stack keeping exact document order.
+        fn walk_host_tree(
+            inner: &DomTreeInner,
+            id: NodeId,
+            out: &mut Vec<(NodeId, Vec<NodeId>, AdoptedSheetIds)>,
+            depth: usize,
+            max_nodes: usize,
+        ) {
+            if depth >= MAX_DEPTH {
+                return;
+            }
+            if let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
+                let mut styles: Vec<NodeId> = Vec::new();
+                let mut nested_hosts: Vec<NodeId> = Vec::new();
+                let mut sr_stack: Vec<NodeId> = Vec::new();
+                if let Some(sr_node) = inner.nodes.get(sr.index()).and_then(Option::as_ref) {
+                    let mut c = sr_node.last_child;
+                    let mut sibs = 0usize;
+                    while let Some(cid) = c {
+                        sibs += 1;
+                        if sibs > max_nodes {
+                            break;
+                        }
+                        sr_stack.push(cid);
+                        c = inner
+                            .nodes
+                            .get(cid.index())
+                            .and_then(Option::as_ref)
+                            .and_then(|n| n.prev_sibling);
+                    }
+                }
+                let mut steps = 0usize;
+                while let Some(desc) = sr_stack.pop() {
+                    steps += 1;
+                    if steps > max_nodes {
+                        break;
+                    }
+                    let Some(dn) = inner.nodes.get(desc.index()).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    if let Some(el) = dn.as_element()
+                        && el.local.as_str() == "style"
+                    {
+                        styles.push(desc);
+                    }
+                    if inner.shadow_roots_by_host.contains_key(&desc) {
+                        nested_hosts.push(desc);
+                    }
+                    let mut kc = dn.last_child;
+                    let mut ksibs = 0usize;
+                    while let Some(kcid) = kc {
+                        ksibs += 1;
+                        if ksibs > max_nodes {
+                            break;
+                        }
+                        sr_stack.push(kcid);
+                        kc = inner
+                            .nodes
+                            .get(kcid.index())
+                            .and_then(Option::as_ref)
+                            .and_then(|n| n.prev_sibling);
+                    }
+                }
+                let adopted = inner
+                    .shadow_adopted_sheets
+                    .get(&sr)
+                    .cloned()
+                    .unwrap_or_default();
+                if !styles.is_empty() || !adopted.is_empty() {
+                    out.push((sr, styles, adopted));
+                }
+                for nh in nested_hosts {
+                    walk_host_tree(inner, nh, out, depth + 1, max_nodes);
+                }
+            }
+            let Some(node) = inner.nodes.get(id.index()).and_then(Option::as_ref) else {
+                return;
+            };
+            let mut child = node.first_child;
+            let mut steps = 0usize;
+            while let Some(cid) = child {
+                steps += 1;
+                if steps > max_nodes {
+                    break;
+                }
+                if super::shadow::sac_subtree_has_shadow_roots(inner, cid) {
+                    walk_host_tree(inner, cid, out, depth + 1, max_nodes);
+                }
+                child = inner
+                    .nodes
+                    .get(cid.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|n| n.next_sibling);
+            }
+        }
+        walk_host_tree(&inner, root_anchor, &mut out, 0, max_nodes);
+        out
+    }
+}
+
+#[cfg(test)]
+mod adopted_sheets_tree_tests {
+    use crate::{ShadowRootMode, parse_html};
+    use diting_html5ever::LocalName;
+
+    #[test]
+    fn shadow_adopted_sheets_isolate_epochs_and_auto_prune_on_remove_and_bulk_free() {
+        let tree = parse_html("<html><body><div id='main-host'></div></body></html>");
+        let main_host = tree.get_element_by_id("main-host").unwrap();
+        let main_sr = tree
+            .attach_shadow_root(main_host, ShadowRootMode::Open)
+            .unwrap();
+
+        // Build an orphan iframe subdocument with 100 shadow hosts sharing sheet_id=7.
+        let iframe_root = tree.new_plain_html_element(LocalName::from("html"), false);
+        tree.set_subdoc_root(iframe_root, true);
+        let iframe_body = tree.new_plain_html_element(LocalName::from("body"), false);
+        tree.append_child(iframe_root, iframe_body);
+
+        let main_ep0 = tree.main_doc_layout_epoch();
+        let main_ss0 = tree.stylesheet_epoch();
+
+        let mut iframe_hosts = Vec::new();
+        for _ in 0..100 {
+            let h = tree.new_plain_html_element(LocalName::from("todo-item"), false);
+            let sr = tree.attach_shadow_root(h, ShadowRootMode::Open).unwrap();
+            tree.append_child(iframe_body, h);
+            let within_ss_before = tree.within_stylesheet_epoch();
+            let (changed, conn) = tree.set_shadow_adopted_sheets(sr, &[7]);
+            assert!(changed);
+            assert!(!conn);
+            assert_eq!(tree.within_stylesheet_epoch(), within_ss_before);
+            iframe_hosts.push(h);
+        }
+        // Iframe shadow adoption MUST NOT bump main_doc_layout_epoch or main stylesheet_epoch!
+        assert_eq!(tree.main_doc_layout_epoch(), main_ep0);
+        assert_eq!(tree.stylesheet_epoch(), main_ss0);
+        assert_eq!(tree.shadow_adopted_count(), 100);
+
+        // Main-doc shadow adoption DOES bump main epochs and marks host + sr dirty.
+        let (changed, conn) = tree.set_shadow_adopted_sheets(main_sr, &[7, 9]);
+        assert!(changed);
+        assert!(conn);
+        assert!(tree.main_doc_layout_epoch() > main_ep0);
+        assert!(tree.stylesheet_epoch() > main_ss0);
+        assert_eq!(tree.shadow_adopted_sheet_ids(main_sr).as_slice(), &[7, 9]);
+        assert_eq!(tree.shadow_adopted_count(), 101);
+
+        // Removing via `remove()` auto-prunes main_sr.
+        tree.remove(main_host);
+        assert_eq!(tree.shadow_adopted_count(), 100);
+        assert!(tree.shadow_adopted_sheet_ids(main_sr).is_empty());
+
+        // Document adopted sheets + iframe teardown via bulk_free auto-prunes everything!
+        assert!(tree.set_doc_adopted_sheets(iframe_root, &[11]));
+        assert_eq!(tree.doc_roots_with_adopted_sheet(11), vec![iframe_root]);
+        assert!(tree.free_detached_subtrees_bulk(&[iframe_root]));
+        assert_eq!(tree.shadow_adopted_count(), 0);
+        assert!(tree.doc_roots_with_adopted_sheet(11).is_empty());
+        assert!(tree.collect_referenced_constructed_sheets().is_empty());
     }
 }

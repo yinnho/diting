@@ -1,12 +1,14 @@
 //! Core helpers, Rust CE state bridge, and upgrade/disconnect walks for `custom_elements`.
 
+use super::custom_elements::ce_registry_store::{self, CeCallbackLookup, CeDef, CeDisconnectStep};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_obj, istr, priv_get_arr, priv_get_bool, priv_set_bool,
     prop_bool, prop_obj,
 };
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};
-use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
+use crate::webidl::fetch::blob_form::get_prop;
+use std::rc::Rc;
 use v8::Local;
 
 pub(crate) const PRIV_CER_HAS_DEFS: &[u8] = b"diting#cerHasDefs";
@@ -110,18 +112,6 @@ pub(crate) fn fast_nid(
         .map(|(n, _)| n)
         .or_else(|| crate::dom_wrapper::dom_node_nid(scope, obj))
         .filter(|&n| n >= 0)
-}
-
-#[inline]
-pub(crate) fn ascii_or_v8_str<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    s: &str,
-) -> Local<'s, v8::String> {
-    if s.len() <= 32 && s.is_ascii() {
-        istr(scope, s.as_bytes())
-    } else {
-        v8_str(scope, s)
-    }
 }
 
 #[inline]
@@ -258,51 +248,11 @@ pub(crate) fn ce_set(
     }
 }
 
-pub(crate) fn ce_registry_id_with_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    st_opt: Option<Local<'s, v8::Array>>,
-    slot: i32,
-    reg: Local<'_, v8::Object>,
-) -> i64 {
-    if let Some(existing) = fast_prop(scope, reg, b"_ceRid")
-        && let Some(n) = existing.int32_value(scope).filter(|&v| v > 0)
-    {
-        return i64::from(n);
-    }
-    if let Some(existing) = fast_prop(scope, reg, b"_ceRid")
-        && existing.boolean_value(scope)
-    {
-        return existing.number_value(scope).unwrap_or(0.0) as i64;
-    }
-    let rid = crate::dom_wrapper::with_fast_realm(scope, |st| {
-        i64::from(st.dom_core.borrow().ce_registry_alloc())
-    })
-    .unwrap_or(0);
-    let rv = v8::Number::new(scope, rid as f64);
-    let key = istr(scope, b"_ceRid");
-    let _ = call_global(scope, global, "__def", &[reg.into(), key.into(), rv.into()]);
-    if let Some(st) = get_ce_state_arr(scope, global, st_opt, slot)
-        && let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS).and_then(as_map)
-    {
-        let _ = map.set(scope, rv.into(), reg.into());
-    }
-    rid
-}
-
-pub(crate) fn ce_registry_id(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    slot: i32,
-    reg: Local<v8::Object>,
-) -> i64 {
-    ce_registry_id_with_state(scope, global, None, slot, reg)
-}
-
-pub(crate) fn ce_set_upgraded_with_rid(
+pub(crate) fn ce_set_upgraded_with_rid_and_el(
     scope: &mut v8::PinScope<'_, '_>,
     nid_i: i32,
     rid_u: Option<u32>,
+    el_opt: Option<Local<'_, v8::Object>>,
 ) {
     let marked = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
         let (_, conn, _) = c.ce_query(nid_i);
@@ -314,21 +264,31 @@ pub(crate) fn ce_set_upgraded_with_rid(
             c.ce_mark(dom, nid_i, true, conn, rid_u);
         });
     }
+    if let Some(rid) = rid_u {
+        ce_registry_store::ce_bind_node_def_auto(scope, nid_i, rid, el_opt);
+    }
+}
+
+pub(crate) fn ce_set_upgraded_with_rid(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid_i: i32,
+    rid_u: Option<u32>,
+) {
+    ce_set_upgraded_with_rid_and_el(scope, nid_i, rid_u, None);
 }
 
 pub(crate) fn ce_set_upgraded_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    st_opt: Option<Local<'s, v8::Array>>,
-    slot: i32,
+    _global: Local<'_, v8::Object>,
+    _st_opt: Option<Local<'s, v8::Array>>,
+    _slot: i32,
     nid_i: i32,
     reg: Option<Local<'_, v8::Object>>,
 ) {
     let rid_u = reg
-        .map(|r| ce_registry_id_with_state(scope, global, st_opt, slot, r))
-        .and_then(|r| u32::try_from(r).ok())
+        .map(|r| ce_registry_store::ensure_ce_registry_id(scope, r))
         .filter(|&r| r != 0);
-    ce_set_upgraded_with_rid(scope, nid_i, rid_u);
+    ce_set_upgraded_with_rid_and_el(scope, nid_i, rid_u, None);
 }
 
 pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
@@ -337,7 +297,11 @@ pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
 
 #[inline]
 pub(crate) fn cer_has_defs(scope: &mut v8::PinScope<'_, '_>, cer: Local<'_, v8::Object>) -> bool {
-    priv_get_bool(scope, cer, PRIV_CER_HAS_DEFS)
+    if !ce_registry_store::ce_store_has_any_defs(scope) {
+        return false;
+    }
+    ce_registry_store::ce_registry_has_defs(scope, cer)
+        || priv_get_bool(scope, cer, PRIV_CER_HAS_DEFS)
 }
 
 #[inline]
@@ -345,7 +309,11 @@ pub(crate) fn cer_has_extends(
     scope: &mut v8::PinScope<'_, '_>,
     cer: Local<'_, v8::Object>,
 ) -> bool {
-    priv_get_bool(scope, cer, PRIV_CER_HAS_EXTENDS)
+    if !ce_registry_store::ce_store_has_any_extends(scope) {
+        return false;
+    }
+    ce_registry_store::ce_registry_has_extends(scope, cer)
+        || priv_get_bool(scope, cer, PRIV_CER_HAS_EXTENDS)
 }
 
 /// Fast check for whether any node in the realm currently holds an explicit
@@ -464,129 +432,9 @@ pub(crate) fn ce_extends_ever(
     priv_get_bool(scope, global, b"diting#g:ceExtendsEver")
 }
 
-/// Collect shadow-including preorder `NodeId`s rooted at `root` that are
-/// custom-element candidates (either already upgraded & disconnected in
-/// `core.ce_state`, or HTML elements with a hyphenated tag name or `is` attr).
-/// Skips all plain HTML elements (`div`, `li`, `input`, `span`, etc.) so
-/// callers never mint V8 wrappers for non-custom descendants.
-pub(crate) fn ce_collect_candidate_nids_in_dom(
-    dom: &diting_dom::DomTree,
-    core: &crate::dom_core::DomCore,
-    root: diting_dom::NodeId,
-    include_root: bool,
-    check_is_attr: bool,
-    fresh_clone: bool,
-) -> Vec<i32> {
-    let view = dom.read_view();
-    let has_shadow = view.has_shadow_roots();
-    let ce_state = (!fresh_clone && core.has_ce.get()).then(|| core.ce_state.borrow());
-    let mut out = Vec::new();
-    let mut inline_stack = [root; 32];
-    let mut inline_len = 1usize;
-    let mut overflow: Vec<diting_dom::NodeId> = Vec::new();
-    let mut steps = 0usize;
-    loop {
-        let id = if let Some(v) = overflow.pop() {
-            v
-        } else if inline_len > 0 {
-            inline_len -= 1;
-            inline_stack[inline_len]
-        } else {
-            break;
-        };
-        steps += 1;
-        if steps > 100_000 {
-            break;
-        }
-        let Some(node) = view.get(id) else {
-            continue;
-        };
-        if (include_root || id != root)
-            && let diting_dom::NodeData::Element { name, attrs, .. } = &node.data
-        {
-            let already_unconn = ce_state
-                .as_ref()
-                .and_then(|m| m.get(&id))
-                .is_some_and(|st| st.upgraded && !st.connected);
-            let is_cand = already_unconn
-                || (name.ns == diting_dom::diting_html5ever::ns!(html)
-                    && (name.local.as_bytes().contains(&b'-')
-                        || (check_is_attr && attrs.iter().any(|a| a.name.local.as_str() == "is"))));
-            if is_cand {
-                out.push(id.raw() as i32);
-            }
-        }
-        let mut child = node.last_child;
-        while let Some(cid) = child {
-            if cid == id {
-                break;
-            }
-            if overflow.is_empty() && inline_len < inline_stack.len() {
-                inline_stack[inline_len] = cid;
-                inline_len += 1;
-            } else {
-                overflow.push(cid);
-            }
-            child = view.get(cid).and_then(|n| n.prev_sibling);
-        }
-        if has_shadow && let Some(sr) = view.shadow_root(id) {
-            if overflow.is_empty() && inline_len < inline_stack.len() {
-                inline_stack[inline_len] = sr;
-                inline_len += 1;
-            } else {
-                overflow.push(sr);
-            }
-        }
-    }
-    out
-}
-
-/// Collect shadow-including preorder `NodeId`s rooted at `root` that currently
-/// have `connected == true` in `core.ce_state`. Zero V8 allocations for trees
-/// with no connected custom elements.
-pub(crate) fn ce_collect_connected_nids_in_dom(
-    dom: &diting_dom::DomTree,
-    core: &crate::dom_core::DomCore,
-    root: diting_dom::NodeId,
-) -> Vec<i32> {
-    if !core.has_ce.get() {
-        return Vec::new();
-    }
-    let ce_state = core.ce_state.borrow();
-    if ce_state.is_empty() {
-        return Vec::new();
-    }
-    let view = dom.read_view();
-    let has_shadow = view.has_shadow_roots();
-    let mut out = Vec::new();
-    let mut stack = Vec::with_capacity(16);
-    stack.push(root);
-    let mut steps = 0usize;
-    while let Some(id) = stack.pop() {
-        steps += 1;
-        if steps > 100_000 {
-            break;
-        }
-        if ce_state.get(&id).is_some_and(|st| st.connected) {
-            out.push(id.raw() as i32);
-        }
-        let Some(node) = view.get(id) else {
-            continue;
-        };
-        let mut child = node.last_child;
-        while let Some(cid) = child {
-            if cid == id {
-                break;
-            }
-            stack.push(cid);
-            child = view.get(cid).and_then(|n| n.prev_sibling);
-        }
-        if has_shadow && let Some(sr) = view.shadow_root(id) {
-            stack.push(sr);
-        }
-    }
-    out
-}
+pub(crate) use super::custom_elements::fast::{
+    ce_collect_candidate_nids_in_dom, upgrade_ce_nids_direct,
+};
 
 pub(crate) fn ce_registry_for_el_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -595,7 +443,10 @@ pub(crate) fn ce_registry_for_el_fast<'s>(
     slot: i32,
     el: Local<'_, v8::Object>,
     known_main_connected: bool,
-) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Map>)> {
+) -> Option<(Local<'s, v8::Object>, u32)> {
+    if !ce_registry_store::ce_store_has_any_defs(scope) {
+        return None;
+    }
     let ce_obj = if known_main_connected && !ce_binds_active_fast(scope) {
         fast_prop(scope, global, b"customElements").and_then(as_obj)?
     } else {
@@ -612,11 +463,8 @@ pub(crate) fn ce_registry_for_el_fast<'s>(
         }
         as_obj(ce_val)?
     };
-    if !cer_has_defs(scope, ce_obj) {
-        return None;
-    }
-    let reg = fast_prop(scope, ce_obj, b"_registry").and_then(as_map)?;
-    (reg.size() > 0).then_some((ce_obj, reg))
+    let rid = ce_registry_store::ce_registry_id_existing(scope, ce_obj)?;
+    ce_registry_store::ce_registry_has_defs(scope, ce_obj).then_some((ce_obj, rid))
 }
 
 pub(crate) fn ce_name_registered(
@@ -625,23 +473,21 @@ pub(crate) fn ce_name_registered(
     slot: i32,
     el: Local<v8::Object>,
 ) -> bool {
-    let Some((_, reg)) = ce_registry_for_el_fast(scope, global, None, slot, el, false) else {
+    let Some((_, rid)) = ce_registry_for_el_fast(scope, global, None, slot, el, false) else {
         return false;
     };
     let Some(ln) = fast_prop(scope, el, b"localName") else {
         return false;
     };
-    reg.has(scope, ln).unwrap_or(false)
+    ce_registry_store::ce_get_ctor_by_v8_name(scope, rid, ln).is_some()
 }
 
 #[inline]
-pub(crate) fn invoke_connected_cb(
+pub(crate) fn invoke_connected_fn(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
 ) -> bool {
-    let Some(cb) = fast_prop(scope, el, b"connectedCallback").and_then(as_fn) else {
-        return true;
-    };
     v8::tc_scope!(let tc, scope);
     let _ = cb.call(tc, el.into(), &[]);
     if tc.has_caught() {
@@ -653,9 +499,27 @@ pub(crate) fn invoke_connected_cb(
     true
 }
 
+#[inline]
+pub(crate) fn invoke_connected_cb_for_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid_i: i32,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    match ce_registry_store::ce_lookup_connected_cb(scope, nid_i, Some(el)) {
+        CeCallbackLookup::Defined(Some(cb)) => invoke_connected_fn(scope, el, cb),
+        CeCallbackLookup::Defined(None) => true,
+        CeCallbackLookup::UnknownDef => {
+            let Some(cb) = fast_prop(scope, el, b"connectedCallback").and_then(as_fn) else {
+                return true;
+            };
+            invoke_connected_fn(scope, el, cb)
+        }
+    }
+}
+
 /// Fast single-borrow CE upgrade / connect processor by `nid`.
 /// Already-upgraded elements (e.g. `new TodoItem()` appended into DOM) skip
-/// registry lookup, `localName`, `Map.get`, and `isConnected` getter completely.
+/// registry lookup, `localName`, `Map.get`, `LookupIterator`, and `isConnected`.
 pub(crate) fn ce_process_nid_fast_with_foreign<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -685,8 +549,6 @@ pub(crate) fn ce_process_nid_fast_with_foreign<'s>(
             if !has_foreign {
                 return Step::Done;
             }
-            // Only probe foreign document connectivity when attached under a
-            // non-DocumentFragment root (e.g. iframe doc or `createHTMLDocument()`).
             let view = dom.read_view();
             let mut cur = id;
             let mut has_parent = false;
@@ -732,51 +594,55 @@ pub(crate) fn ce_process_nid_fast_with_foreign<'s>(
     match step {
         Some(Step::Done) => true,
         Some(Step::FireConnected) => {
-            let el_opt = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
-                let v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-                as_obj(v)
-            });
-            el_opt.is_none_or(|el| invoke_connected_cb(scope, el))
+            match ce_registry_store::ce_lookup_connected_cb(scope, nid_i, None) {
+                CeCallbackLookup::Defined(None) => true,
+                CeCallbackLookup::Defined(Some(cb)) => {
+                    let el_opt = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
+                        as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i))
+                    });
+                    el_opt.is_none_or(|el| invoke_connected_fn(scope, el, cb))
+                }
+                CeCallbackLookup::UnknownDef => {
+                    let el_opt = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
+                        as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i))
+                    });
+                    el_opt.is_none_or(|el| invoke_connected_cb_for_nid(scope, nid_i, el))
+                }
+            }
         }
         Some(Step::CheckForeignConnected) => {
-            let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
-                let v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-                as_obj(v)
-            }) else {
+            let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                .or_else(|| as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i)))
+            else {
                 return true;
             };
             if prop_bool(scope, el, "isConnected") {
                 ce_set(scope, global, i64::from(nid_i), true, true, None);
-                return invoke_connected_cb(scope, el);
+                return invoke_connected_cb_for_nid(scope, nid_i, el);
             }
             true
         }
         Some(Step::TryUpgrade(ln_opt, dom_conn)) => {
-            let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
-                let v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-                as_obj(v)
-            }) else {
+            let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                .or_else(|| as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i)))
+            else {
                 return true;
             };
-            let Some((ce_obj, reg)) =
+            let Some((ce_obj, rid)) =
                 ce_registry_for_el_fast(scope, global, st_opt, slot, el, dom_conn)
             else {
                 return true;
             };
-            let ln_v: Local<v8::Value> = match ln_opt.as_deref() {
-                Some(s) => ascii_or_v8_str(scope, s).into(),
-                None => {
-                    let Some(v) = fast_prop(scope, el, b"localName") else {
-                        return true;
-                    };
-                    v
-                }
+            let def_opt = match ln_opt.as_deref() {
+                Some(s) => ce_registry_store::ce_get_def_by_name(scope, rid, s),
+                None => fast_prop(scope, el, b"localName")
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .and_then(|s| ce_registry_store::ce_get_def_by_name(scope, rid, &s)),
             };
-            let Some(cls) = reg.get(scope, ln_v) else {
-                return true;
-            };
-            if cls.boolean_value(scope) {
-                upgrade_element_with_state(scope, global, st_opt, slot, ce_obj, el, cls);
+            if let Some(def) = def_opt {
+                upgrade_element_with_def(
+                    scope, global, st_opt, slot, ce_obj, el, nid_i, rid, &def, false,
+                );
             }
             true
         }
@@ -797,105 +663,6 @@ pub(crate) fn ce_process_nid_fast_with_foreign<'s>(
     }
 }
 
-/// Direct Rust custom-element upgrade loop for freshly cloned subtrees
-/// (`Document.importNode`, `DocumentFragment.cloneNode`), bypassing
-/// `call_global("__upgradeCustomElementsIn")` and non-CE wrapper minting.
-/// Works for BOTH main-document and iframe `CustomElementRegistry` instances.
-pub(crate) fn upgrade_ce_nids_direct(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    nids: &[i32],
-    explicit_reg: Option<Local<'_, v8::Object>>,
-    owner_doc_for_stamp: Option<Local<'_, v8::Value>>,
-    known_fresh: bool,
-) {
-    if nids.is_empty() {
-        return;
-    }
-    let st_opt = priv_get_arr(scope, global, b"diting#g:ceState");
-    if let Some(ce_obj) = explicit_reg
-        && !ce_binds_active_fast(scope)
-    {
-        if !cer_has_defs(scope, ce_obj) {
-            return;
-        }
-        let Some(reg) = fast_prop(scope, ce_obj, b"_registry").and_then(as_map) else {
-            return;
-        };
-        if reg.size() == 0 {
-            return;
-        }
-        let rid_u = u32::try_from(ce_registry_id_with_state(scope, global, st_opt, -1, ce_obj))
-            .ok()
-            .filter(|&r| r != 0);
-        enum LocalNameBuf {
-            Inline([u8; 32], usize),
-            Heap(String),
-        }
-        for &nid_i in nids {
-            let ln_opt = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-                if !known_fresh && c.ce_query(nid_i).0 {
-                    return None;
-                }
-                dom.with_node(diting_dom::NodeId::new(nid_i as u32), |n| {
-                    if let diting_dom::NodeData::Element { name, .. } = &n.data
-                        && name.ns == diting_dom::diting_html5ever::ns!(html)
-                    {
-                        let s = name.local.as_str();
-                        let bytes = s.as_bytes();
-                        if bytes.len() <= 32 && bytes.is_ascii() {
-                            let mut buf = [0u8; 32];
-                            buf[..bytes.len()].copy_from_slice(bytes);
-                            Some(LocalNameBuf::Inline(buf, bytes.len()))
-                        } else {
-                            Some(LocalNameBuf::Heap(s.to_string()))
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-            })
-            .flatten();
-            let Some(ln_buf) = ln_opt else {
-                continue;
-            };
-            let ln_v: Local<v8::Value> = match &ln_buf {
-                LocalNameBuf::Inline(buf, len) => istr(scope, &buf[..*len]).into(),
-                LocalNameBuf::Heap(s) => ascii_or_v8_str(scope, s).into(),
-            };
-            let Some(cls) = reg.get(scope, ln_v).filter(|v| v.boolean_value(scope)) else {
-                continue;
-            };
-            let el_v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-            if let Some(el) = as_obj(el_v) {
-                if let Some(od) = owner_doc_for_stamp {
-                    crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), od);
-                }
-                upgrade_element_inner(
-                    scope,
-                    global,
-                    st_opt,
-                    -1,
-                    ce_obj,
-                    el,
-                    cls,
-                    known_fresh,
-                    rid_u,
-                );
-            }
-        }
-        return;
-    }
-    let has_foreign = super::domcore_node::foreign_doc_state(scope, global)
-        != Some(super::domcore_node::FOREIGN_DOC_NONE);
-    for &nid_i in nids {
-        if !ce_process_nid_fast_with_foreign(scope, global, st_opt, -1, nid_i, false, has_foreign) {
-            return;
-        }
-    }
-}
-
 /// Upgrade an un-upgraded custom element or fire `connectedCallback` on an
 /// already-upgraded connected custom element using the element's own
 /// `CustomElementRegistry` (main window, iframe window, or scoped registry).
@@ -912,24 +679,24 @@ pub(crate) fn ce_process_el(
     if up {
         if !conn && prop_bool(scope, el, "isConnected") {
             ce_set(scope, global, nid, true, true, None);
-            return invoke_connected_cb(scope, el);
+            return invoke_connected_cb_for_nid(scope, nid as i32, el);
         }
         return true;
     }
     if kind == Some("c") {
         return true;
     }
-    let Some((ce_obj, reg)) = ce_registry_for_el_fast(scope, global, None, slot, el, false) else {
+    let Some((ce_obj, rid)) = ce_registry_for_el_fast(scope, global, None, slot, el, false) else {
         return true;
     };
-    let Some(ln) = fast_prop(scope, el, b"localName") else {
+    let Some(ln_v) = fast_prop(scope, el, b"localName") else {
         return true;
     };
-    let Some(cls) = reg.get(scope, ln) else {
-        return true;
-    };
-    if cls.boolean_value(scope) {
-        upgrade_element_with_state(scope, global, None, slot, ce_obj, el, cls);
+    let ln = ln_v.to_rust_string_lossy(scope);
+    if let Some(def) = ce_registry_store::ce_get_def_by_name(scope, rid, &ln) {
+        upgrade_element_with_def(
+            scope, global, None, slot, ce_obj, el, nid as i32, rid, &def, false,
+        );
     }
     true
 }
@@ -973,6 +740,9 @@ pub(crate) fn ce_get_binding_with_state<'s>(
     }
     if r == 0 {
         return v8::null(scope).into();
+    }
+    if let Some(reg_obj) = ce_registry_store::ce_get_reg_local(scope, r as u32) {
+        return reg_obj.into();
     }
     if let Some(st) = get_ce_state_arr(scope, global, st_opt, slot)
         && let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS).and_then(as_map)
@@ -1018,7 +788,11 @@ pub(crate) fn ce_bind_with_state<'s>(
     let rid_u32 = if reg.is_null_or_undefined() {
         0u32
     } else if let Some(robj) = as_obj(reg) {
-        u32::try_from(ce_registry_id_with_state(scope, global, st_opt, slot, robj)).unwrap_or(0)
+        let rid = ce_registry_store::ensure_ce_registry_id(scope, robj);
+        if rid != 0 {
+            ce_registry_store::ce_mark_reg_bound_strong(scope, rid, robj);
+        }
+        rid
     } else {
         0u32
     };
@@ -1038,18 +812,18 @@ pub(crate) fn ce_bind(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn upgrade_element_inner<'s>(
+pub(crate) fn upgrade_element_with_def<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st_opt: Option<Local<'s, v8::Array>>,
     slot: i32,
-    reg: Local<'_, v8::Object>,
+    _reg: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    cls: Local<'_, v8::Value>,
+    nid_i: i32,
+    rid: u32,
+    def: &Rc<CeDef>,
     known_fresh: bool,
-    known_rid: Option<u32>,
 ) {
-    let nid_i = fast_nid(scope, el).unwrap_or(-1);
     let nid = i64::from(nid_i.max(0));
     if !known_fresh {
         if nid_i >= 0
@@ -1069,20 +843,227 @@ pub(crate) fn upgrade_element_inner<'s>(
             return;
         }
     }
-    if known_rid.is_some() {
-        ce_set_upgraded_with_rid(scope, nid_i.max(0), known_rid);
-    } else {
-        ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i.max(0), Some(reg));
+    let marked = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+        let (_, conn, _) = c.ce_query(nid_i.max(0));
+        c.ce_mark(dom, nid_i.max(0), true, conn, Some(rid));
+    });
+    if marked.is_none() {
+        let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            let (_, conn, _) = c.ce_query(nid_i.max(0));
+            c.ce_mark(dom, nid_i.max(0), true, conn, Some(rid));
+        });
     }
+    ce_registry_store::ce_bind_node_def(scope, nid_i, rid, def.def_id);
+
     v8::tc_scope!(let tc, scope);
     let orig_proto = el.get_prototype(tc);
-    if let Some(cls_obj) = as_obj(cls) {
-        if let Some(proto) = fast_prop(tc, cls_obj, b"prototype") {
-            let _ = el.set_prototype(tc, proto);
+    let proto_l = Local::new(tc, &def.proto);
+    let _ = el.set_prototype(tc, proto_l.into());
+    let cls_fn = Local::new(tc, &def.ctor);
+    if def.form_associated {
+        crate::webidl::window::face::face_mark_if_needed(tc, global, el, cls_fn.into());
+    }
+    let st = get_ce_state_arr(tc, global, st_opt, slot);
+    let prev = st
+        .and_then(|s| s.get_index(tc, ST_UPGRADE_TARGET))
+        .unwrap_or_else(|| v8::null(tc).into());
+    if let Some(s) = st {
+        s.set_index(tc, ST_UPGRADE_TARGET, el.into());
+    }
+    let mut ctor_err: Option<Local<v8::Value>> = None;
+    {
+        let _guard = CeUpgradeGuard::enter();
+        v8::tc_scope!(let inner_tc, tc);
+        let _ = cls_fn.new_instance(inner_tc, &[]);
+        if inner_tc.has_caught() {
+            ctor_err = inner_tc.exception();
+            diting_runtime::tc_reset_safe!(inner_tc);
         }
-        if !priv_get_bool(tc, cls_obj, PRIV_CLS_NOT_FACE) {
-            crate::webidl::window::face::face_mark_if_needed(tc, global, el, cls_obj);
+    }
+    if let Some(s) = st {
+        s.set_index(tc, ST_UPGRADE_TARGET, prev);
+    }
+    if let Some(ex) = ctor_err {
+        ce_set(tc, global, nid, false, false, None);
+        ce_registry_store::ce_unbind_node_def(tc, nid_i);
+        if let Some(op) = orig_proto {
+            let _ = el.set_prototype(tc, op);
         }
+        let bt = v8::Boolean::new(tc, true);
+        crate::webidl::html::htmlelem_core::def_own_hidden(tc, el, "_ceFailed", bt.into());
+        let _ = crate::webidl::core::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:reportUncaughtError",
+            &[ex],
+        );
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+        }
+        return;
+    }
+
+    let mut deferred_nonce_hide: Option<String> = None;
+    let mut dom_connected_and_marked = false;
+    let mut dom_connected_known: Option<bool> = None;
+    let has_attr_cb = def.attr_changed_cb.is_some() && !def.observed_attrs.is_empty();
+    if nid_i >= 0 {
+        let has_iframes = crate::dom_wrapper::has_child_iframes(tc);
+        let (attrs, pending_nonce, conn_opt, marked_conn) =
+            crate::dom_wrapper::with_fast_dom_core_tree(tc, |c, dom, _| {
+                let attrs = if has_attr_cb {
+                    c.ce_upgrade_attrs(dom, nid_i)
+                } else {
+                    Vec::new()
+                };
+                let id = diting_dom::NodeId::new(nid_i as u32);
+                let pn = if has_attr_cb {
+                    dom.take_ce_pending_nonce_hide(id)
+                } else {
+                    None
+                };
+                if attrs.is_empty() {
+                    if dom.is_connected(id) {
+                        c.ce_mark(dom, nid_i, true, true, None);
+                        (attrs, pn, Some(true), true)
+                    } else if !has_iframes {
+                        (attrs, pn, Some(false), false)
+                    } else {
+                        let view = dom.read_view();
+                        let mut cur = id;
+                        for _ in 0..256 {
+                            let next = view
+                                .get(cur)
+                                .and_then(|n| n.parent)
+                                .or_else(|| view.shadow_host(cur));
+                            match next {
+                                Some(p) if p != cur => cur = p,
+                                _ => break,
+                            }
+                        }
+                        let provably_detached = cur == id
+                            || view.get(cur).is_some_and(|n| {
+                                matches!(n.data, diting_dom::NodeData::DocumentFragment)
+                            });
+                        (attrs, pn, provably_detached.then_some(false), false)
+                    }
+                } else {
+                    (attrs, pn, None, false)
+                }
+            })
+            .unwrap_or_default();
+        if attrs.is_empty() {
+            dom_connected_known = conn_opt;
+            dom_connected_and_marked = marked_conn;
+        } else if let Some(acc_g) = &def.attr_changed_cb {
+            let acc = Local::new(tc, acc_g);
+            for (local, mut val, ns) in attrs {
+                if local == "nonce"
+                    && ns.is_none()
+                    && val.is_empty()
+                    && let Some(ref orig) = pending_nonce
+                {
+                    val = orig.clone();
+                    deferred_nonce_hide = Some(orig.clone());
+                }
+                super::dom_patches_api::call_ce_attr_cb_direct(
+                    tc,
+                    el,
+                    acc,
+                    &local,
+                    None,
+                    Some(&val),
+                    ns.as_deref(),
+                );
+            }
+        }
+    }
+    let connected = match dom_connected_known {
+        Some(v) => v,
+        None => prop_bool(tc, el, "isConnected"),
+    };
+    if connected {
+        if !dom_connected_and_marked {
+            ce_set(tc, global, nid, true, true, None);
+        }
+        if let Some(cb_g) = &def.connected_cb {
+            let cb = Local::new(tc, cb_g);
+            let _ = invoke_connected_fn(tc, el, cb);
+        }
+        if let Some(orig) = deferred_nonce_hide
+            && let Some(acc_g) = &def.attr_changed_cb
+        {
+            let acc = Local::new(tc, acc_g);
+            super::dom_patches_api::call_ce_attr_cb_direct(
+                tc,
+                el,
+                acc,
+                "nonce",
+                Some(&orig),
+                Some(""),
+                None,
+            );
+        }
+    }
+    if priv_get_bool(tc, global, b"diting#g:faceEver") {
+        crate::webidl::window::face::sync_face_form_one(tc, global, el);
+        crate::webidl::window::face::sync_face_disabled_one(tc, el);
+    }
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upgrade_element_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st_opt: Option<Local<'s, v8::Array>>,
+    slot: i32,
+    reg: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    cls: Local<'_, v8::Value>,
+    known_fresh: bool,
+    known_rid: Option<u32>,
+) {
+    let nid_i = fast_nid(scope, el).unwrap_or(-1);
+    let rid = known_rid
+        .filter(|&r| r != 0)
+        .or_else(|| ce_registry_store::ce_registry_id_existing(scope, reg));
+    if let Some(rid_u) = rid
+        && let Some(def) = ce_registry_store::ce_get_def_by_ctor(scope, rid_u, cls)
+    {
+        upgrade_element_with_def(
+            scope,
+            global,
+            st_opt,
+            slot,
+            reg,
+            el,
+            nid_i,
+            rid_u,
+            &def,
+            known_fresh,
+        );
+        return;
+    }
+    // Defensive fallback when `_upgradeElement(el, cls)` is invoked directly with
+    // an unregistered constructor.
+    let nid = i64::from(nid_i.max(0));
+    if !known_fresh
+        && nid_i >= 0
+        && crate::dom_wrapper::with_fast_realm(scope, |st| st.dom_core.borrow().ce_query(nid_i).0)
+            .unwrap_or(false)
+    {
+        return;
+    }
+    ce_set_upgraded_fast(scope, global, st_opt, slot, nid_i.max(0), Some(reg));
+    v8::tc_scope!(let tc, scope);
+    let orig_proto = el.get_prototype(tc);
+    if let Some(cls_obj) = as_obj(cls)
+        && let Some(proto) = fast_prop(tc, cls_obj, b"prototype")
+    {
+        let _ = el.set_prototype(tc, proto);
     }
     let st = get_ce_state_arr(tc, global, st_opt, slot);
     let prev = st
@@ -1127,101 +1108,9 @@ pub(crate) fn upgrade_element_inner<'s>(
         }
         return;
     }
-
-    let mut deferred_nonce_hide: Option<String> = None;
-    let mut dom_connected_and_marked = false;
-    let mut dom_connected_known: Option<bool> = None;
-    if nid_i >= 0 {
-        let has_iframes = crate::dom_wrapper::has_child_iframes(tc);
-        let (attrs, pending_nonce, conn_opt, marked_conn) =
-            crate::dom_wrapper::with_fast_dom_core_tree(tc, |c, dom, _| {
-                let attrs = c.ce_upgrade_attrs(dom, nid_i);
-                let id = diting_dom::NodeId::new(nid_i as u32);
-                let pn = dom.take_ce_pending_nonce_hide(id);
-                if attrs.is_empty() {
-                    if dom.is_connected(id) {
-                        c.ce_mark(dom, nid_i, true, true, None);
-                        (attrs, pn, Some(true), true)
-                    } else if !has_iframes {
-                        (attrs, pn, Some(false), false)
-                    } else {
-                        // Even with child iframes (e.g. Speedometer), a node whose root is itself
-                        // (createElement) or a DocumentFragment (importNode(template.content)) is
-                        // provably disconnected in Rust without invoking JS `isConnected`.
-                        let view = dom.read_view();
-                        let mut cur = id;
-                        for _ in 0..256 {
-                            let next = view
-                                .get(cur)
-                                .and_then(|n| n.parent)
-                                .or_else(|| view.shadow_host(cur));
-                            match next {
-                                Some(p) if p != cur => cur = p,
-                                _ => break,
-                            }
-                        }
-                        let provably_detached = cur == id
-                            || view.get(cur).is_some_and(|n| {
-                                matches!(n.data, diting_dom::NodeData::DocumentFragment)
-                            });
-                        (attrs, pn, provably_detached.then_some(false), false)
-                    }
-                } else {
-                    (attrs, pn, None, false)
-                }
-            })
-            .unwrap_or_default();
-        if attrs.is_empty() {
-            dom_connected_known = conn_opt;
-            dom_connected_and_marked = marked_conn;
-        } else {
-            for (local, mut val, ns) in attrs {
-                if local == "nonce"
-                    && ns.is_none()
-                    && val.is_empty()
-                    && let Some(ref orig) = pending_nonce
-                {
-                    val = orig.clone();
-                    deferred_nonce_hide = Some(orig.clone());
-                }
-                super::dom_patches_api::invoke_ce_attr_changed_direct(
-                    tc,
-                    Some(global),
-                    el,
-                    &local,
-                    None,
-                    Some(&val),
-                    ns.as_deref(),
-                    true,
-                );
-            }
-        }
-    }
-    let connected = match dom_connected_known {
-        Some(v) => v,
-        None => prop_bool(tc, el, "isConnected"),
-    };
-    if connected {
-        if !dom_connected_and_marked {
-            ce_set(tc, global, nid, true, true, None);
-        }
-        let _ = invoke_connected_cb(tc, el);
-        if let Some(orig) = deferred_nonce_hide {
-            super::dom_patches_api::invoke_ce_attr_changed_direct(
-                tc,
-                Some(global),
-                el,
-                "nonce",
-                Some(&orig),
-                Some(""),
-                None,
-                true,
-            );
-        }
-    }
-    if priv_get_bool(tc, global, b"diting#g:faceEver") {
-        crate::webidl::window::face::sync_face_form_one(tc, global, el);
-        crate::webidl::window::face::sync_face_disabled_one(tc, el);
+    if prop_bool(tc, el, "isConnected") {
+        ce_set(tc, global, nid, true, true, None);
+        let _ = invoke_connected_cb_for_nid(tc, nid_i, el);
     }
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
@@ -1260,35 +1149,39 @@ pub(crate) fn ce_upgrade_from_with_state<'s>(
     reg_v: Local<'_, v8::Value>,
     name: &str,
 ) {
+    if !ce_registry_store::ce_store_has_any_defs(scope) {
+        return;
+    }
     let Some(reg) = as_obj(reg_v) else {
         return;
     };
-    if !cer_has_defs(scope, reg) {
-        return;
-    }
-    let Some(map) = fast_prop(scope, reg, b"_registry").and_then(as_map) else {
+    let Some(rid) = ce_registry_store::ce_registry_id_existing(scope, reg) else {
         return;
     };
-    let low_v: Local<v8::Value> = if name.bytes().all(|b| !b.is_ascii_uppercase()) {
-        ascii_or_v8_str(scope, name).into()
+    let def_opt = if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        ce_registry_store::ce_get_def_by_name(scope, rid, name)
+    } else if name.len() <= 64 && name.is_ascii() {
+        let mut buf = [0u8; 64];
+        for (d, &s) in buf[..name.len()].iter_mut().zip(name.as_bytes()) {
+            *d = s.to_ascii_lowercase();
+        }
+        let low = std::str::from_utf8(&buf[..name.len()]).unwrap_or(name);
+        ce_registry_store::ce_get_def_by_name(scope, rid, low)
     } else {
         let low = name.to_ascii_lowercase();
-        ascii_or_v8_str(scope, &low).into()
+        ce_registry_store::ce_get_def_by_name(scope, rid, &low)
     };
-    let Some(cls) = map.get(scope, low_v) else {
+    let Some(def) = def_opt else {
         return;
     };
-    if cls.boolean_value(scope) {
-        let already = fast_nid(scope, el)
-            .and_then(|nid_i| {
-                crate::dom_wrapper::with_fast_realm(scope, |st| {
-                    st.dom_core.borrow().ce_query(nid_i).0
-                })
-            })
+    let nid_i = fast_nid(scope, el).unwrap_or(-1);
+    let already = (nid_i >= 0)
+        && crate::dom_wrapper::with_fast_realm(scope, |st| st.dom_core.borrow().ce_query(nid_i).0)
             .unwrap_or(false);
-        if !already {
-            upgrade_element_with_state(scope, global, st_opt, slot, reg, el, cls);
-        }
+    if !already {
+        upgrade_element_with_def(
+            scope, global, st_opt, slot, reg, el, nid_i, rid, &def, false,
+        );
     }
 }
 
@@ -1342,10 +1235,11 @@ pub(crate) fn ce_option<'s>(
 }
 
 #[inline]
-fn invoke_disconnected_cb(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
-    let Some(cb) = fast_prop(scope, el, b"disconnectedCallback").and_then(as_fn) else {
-        return;
-    };
+fn invoke_disconnected_fn(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) {
     v8::tc_scope!(let tc, scope);
     let _ = cb.call(tc, el.into(), &[]);
     if tc.has_caught() {
@@ -1353,33 +1247,50 @@ fn invoke_disconnected_cb(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Ob
     }
 }
 
+#[inline]
+fn invoke_disconnected_cb(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    if let Some(nid_i) = fast_nid(scope, el) {
+        match ce_registry_store::ce_lookup_disconnected_cb(scope, nid_i, Some(el)) {
+            CeCallbackLookup::Defined(Some(cb)) => invoke_disconnected_fn(scope, el, cb),
+            CeCallbackLookup::Defined(None) => {}
+            CeCallbackLookup::UnknownDef => {
+                if let Some(cb) = fast_prop(scope, el, b"disconnectedCallback").and_then(as_fn) {
+                    invoke_disconnected_fn(scope, el, cb);
+                }
+            }
+        }
+        return;
+    }
+    if let Some(cb) = fast_prop(scope, el, b"disconnectedCallback").and_then(as_fn) {
+        invoke_disconnected_fn(scope, el, cb);
+    }
+}
+
 /// Fast single-borrow disconnect callback trigger by `nid`.
-/// Skips wrapper resolution, `nodeType`, and `ce_name_registered` completely
-/// when `nid` is not a connected custom element.
+/// Skips wrapper resolution, `nodeType`, `LookupIterator`, and
+/// `ce_name_registered` when `nid` is not connected or has no `disconnectedCallback`.
 pub(crate) fn fire_disconnected_nid(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     nid_i: i32,
 ) {
-    let was_conn = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-        let (up, conn, _) = c.ce_query(nid_i);
-        if !conn {
-            return false;
+    match ce_registry_store::ce_mark_disconnected_and_lookup_cb(scope, nid_i) {
+        CeDisconnectStep::NotConnected | CeDisconnectStep::DisconnectedNoCb => {}
+        CeDisconnectStep::DisconnectedCall(cb) => {
+            if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                .or_else(|| as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i)))
+            {
+                invoke_disconnected_fn(scope, el, cb);
+            }
         }
-        c.ce_mark(dom, nid_i, up, false, None);
-        true
-    })
-    .unwrap_or(false);
-    if !was_conn {
-        return;
+        CeDisconnectStep::DisconnectedUnknownDef => {
+            if let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i)
+                .or_else(|| as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i)))
+            {
+                invoke_disconnected_cb(scope, el);
+            }
+        }
     }
-    let Some(el) = crate::dom_wrapper::wrapper_get_fast(scope, nid_i).or_else(|| {
-        let v = super::dom_wrap_sel::wrap_nid_fast(scope, global, nid_i);
-        as_obj(v)
-    }) else {
-        return;
-    };
-    invoke_disconnected_cb(scope, el);
 }
 
 pub(crate) fn fire_disconnected(
@@ -1388,17 +1299,10 @@ pub(crate) fn fire_disconnected(
     el: Local<v8::Object>,
 ) {
     if let Some(nid_i) = fast_nid(scope, el) {
-        let was_conn = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-            let (up, conn, _) = c.ce_query(nid_i);
-            if !conn {
-                return false;
-            }
-            c.ce_mark(dom, nid_i, up, false, None);
-            true
-        })
-        .unwrap_or(false);
-        if was_conn {
-            invoke_disconnected_cb(scope, el);
+        match ce_registry_store::ce_mark_disconnected_and_lookup_cb(scope, nid_i) {
+            CeDisconnectStep::NotConnected | CeDisconnectStep::DisconnectedNoCb => {}
+            CeDisconnectStep::DisconnectedCall(cb) => invoke_disconnected_fn(scope, el, cb),
+            CeDisconnectStep::DisconnectedUnknownDef => invoke_disconnected_cb(scope, el),
         }
         return;
     }

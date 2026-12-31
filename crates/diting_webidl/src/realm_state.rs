@@ -80,6 +80,8 @@ pub struct WebidlRealmState {
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
     pub(crate) iframe_contexts: RefCell<Option<Rc<RefCell<IframeContextRegistry>>>>,
+    pub(crate) ce_registries:
+        RefCell<crate::webidl::dom::custom_elements::ce_registry_store::CeRegistryStore>,
     pub(crate) sw_contexts: RefCell<std::collections::HashMap<String, v8::Global<v8::Context>>>,
     /// Weak handles tracking live `CompressionStream`/`DecompressionStream`
     /// wrappers so GC'd abandoned streams enqueue their `CodecRegistry` IDs
@@ -218,6 +220,9 @@ impl WebidlRealmState {
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
             iframe_contexts: RefCell::new(None),
+            ce_registries: RefCell::new(
+                crate::webidl::dom::custom_elements::ce_registry_store::CeRegistryStore::new(),
+            ),
             sw_contexts: RefCell::new(std::collections::HashMap::new()),
             codec_weaks: Rc::new(RefCell::new(std::collections::HashMap::new())),
             dead_codec_ids: Rc::new(RefCell::new(Vec::new())),
@@ -277,6 +282,7 @@ impl WebidlRealmState {
     }
 
     fn clear_common(&self) {
+        self.ce_registries.borrow_mut().clear();
         self.dom_wrappers.borrow_mut().clear();
         self.headers.borrow_mut().clear();
         self.headers_iters.borrow_mut().clear();
@@ -375,6 +381,9 @@ impl RealmAttachment for WebidlRealmState {
 
     fn drain_gc(&self) {
         crate::dom_wrapper::drain_pending_gc_for_state(self);
+        self.ce_registries
+            .borrow_mut()
+            .drain_gc(&self.dom_core.borrow(), self.dom_tree.borrow().as_ref());
         self.headers.borrow_mut().drain_gc();
         self.headers_iters.borrow_mut().drain_gc();
         self.urls.borrow_mut().drain_gc();
@@ -412,6 +421,7 @@ impl RealmAttachment for WebidlRealmState {
     }
 
     fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        self.ce_registries.borrow_mut().clear();
         if let Some(reg) = self.worker_modules.borrow_mut().take() {
             reg.borrow_mut().clear_with_scope(scope);
         }
@@ -435,6 +445,7 @@ impl RealmAttachment for WebidlRealmState {
     }
 
     fn clear_globals(&self) {
+        self.ce_registries.borrow_mut().clear();
         if let Some(reg) = self.worker_modules.borrow_mut().take() {
             reg.borrow_mut().clear();
         }

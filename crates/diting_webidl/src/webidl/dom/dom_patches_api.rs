@@ -136,9 +136,8 @@ fn ce_capture_into_map(
     Some(obs_vec)
 }
 
-/// Direct Rust entry point for `CustomElementRegistry.prototype.define` to
-/// capture `attributeChangedCallback` + `observedAttributes` without bouncing
-/// through `priv_call("diting#g:ceCapture")`.
+/// Direct test entry point for standalone `ce_capture_into_map`.
+#[cfg(test)]
 pub(crate) fn ce_capture_direct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -239,9 +238,41 @@ fn ce_opt_str_to_v8<'s>(
     }
 }
 
+/// Direct invocation of an already-resolved `attributeChangedCallback`.
+#[inline]
+pub(crate) fn call_ce_attr_cb_direct(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    acc: Local<'_, v8::Function>,
+    local: &str,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+    ns: Option<&str>,
+) {
+    let name_v: Local<v8::Value> = if local.len() <= 32 && local.is_ascii() {
+        istr(scope, local.as_bytes()).into()
+    } else {
+        v8::String::new(scope, local)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into())
+    };
+    let old_v = ce_opt_str_to_v8(scope, old_val);
+    let new_v = ce_opt_str_to_v8(scope, new_val);
+    let ns_v: Local<v8::Value> = match ns {
+        None | Some("") => v8::null(scope).into(),
+        Some(s) => v8::String::new(scope, s)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into()),
+    };
+    v8::tc_scope!(let tc, scope);
+    let _ = acc.call(tc, el.into(), &[name_v, old_v, new_v, ns_v]);
+}
+
 /// Direct O(1) Rust invocation of a custom element's `attributeChangedCallback`.
-/// Bypasses `priv_call("diting#g:ceAttrInvoke")`, `global.get("_ceUpgraded")`,
-/// `defs_map.as_array()`, and linear `cls.get("prototype")` scans.
+/// Primary path reads pure-Rust [`super::custom_elements::ce_registry_store::CeRegistryStore`]
+/// by `nid` (zero `get_prototype`, zero `PRIV_CE_PROTO_ENTRY`, zero `v8::Set::has`);
+/// falls back to `PRIV_CE_PROTO_ENTRY` / `diting#g:ceDefsMap` only for unbacked
+/// standalone `ce_capture_direct` objects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn invoke_ce_attr_changed_direct(
     scope: &mut v8::PinScope<'_, '_>,
@@ -261,6 +292,23 @@ pub(crate) fn invoke_ce_attr_changed_direct(
     } else {
         el
     };
+    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el_obj))
+        .filter(|&n| n >= 0);
+    if let Some(nid_i) = nid_opt {
+        use super::custom_elements::ce_registry_store::{
+            CeAttrCallbackLookup, ce_lookup_attr_changed_cb,
+        };
+        match ce_lookup_attr_changed_cb(scope, nid_i, local, Some(el_obj), known_upgraded) {
+            CeAttrCallbackLookup::Skip => return,
+            CeAttrCallbackLookup::Call(acc) => {
+                call_ce_attr_cb_direct(scope, el, acc, local, old_val, new_val, ns);
+                return;
+            }
+            CeAttrCallbackLookup::UnknownDef => {}
+        }
+    }
     if !known_upgraded && !ce_el_is_upgraded_fast(scope, el_obj) {
         return;
     }
@@ -296,10 +344,6 @@ pub(crate) fn invoke_ce_attr_changed_direct(
 }
 
 webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
-    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
-    if defs_map.size() == 0 {
-        return None;
-    }
     let el = args.get(0);
     let raw_el = as_obj(el)?;
     let el_obj = if raw_el.internal_field_count() == 0 && raw_el.is_proxy() {
@@ -307,18 +351,7 @@ webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
     } else {
         raw_el
     };
-    if !ce_el_is_upgraded_fast(scope, el_obj) {
-        return None;
-    }
-    let proto_v = el_obj.get_prototype(scope)?;
-    let entry = resolve_ce_attr_entry(scope, proto_v, Some(defs_map), None)?;
-    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
-        return None;
-    };
     let name = args.get(1);
-    if !obs_set.has(scope, name).unwrap_or(false) {
-        return None;
-    }
     let old_val = args.get(2);
     let new_val = args.get(3);
     let ns_raw = args.get(4);
@@ -340,6 +373,49 @@ webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {
                 .unwrap_or_else(|| v8::String::empty(scope).into())
         }
     };
+    if let Some(nid_i) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el_obj))
+        .filter(|&n| n >= 0)
+    {
+        use super::custom_elements::ce_registry_store::{
+            CeAttrCallbackLookup, ce_lookup_attr_changed_cb,
+        };
+        let mut buf = [0u8; 64];
+        let owned;
+        let local_s: &str = if let Ok(ns) = Local::<v8::String>::try_from(name)
+            && let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, ns, &mut buf)
+        {
+            a
+        } else {
+            owned = name.to_rust_string_lossy(scope);
+            &owned
+        };
+        match ce_lookup_attr_changed_cb(scope, nid_i, local_s, Some(el_obj), false) {
+            CeAttrCallbackLookup::Skip => return None,
+            CeAttrCallbackLookup::Call(acc) => {
+                v8::tc_scope!(let tc, scope);
+                let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
+                return None;
+            }
+            CeAttrCallbackLookup::UnknownDef => {}
+        }
+    }
+    let defs_map = read_patch_slot(scope, args.data()).and_then(as_map)?;
+    if defs_map.size() == 0 {
+        return None;
+    }
+    if !ce_el_is_upgraded_fast(scope, el_obj) {
+        return None;
+    }
+    let proto_v = el_obj.get_prototype(scope)?;
+    let entry = resolve_ce_attr_entry(scope, proto_v, Some(defs_map), None)?;
+    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
+        return None;
+    };
+    if !obs_set.has(scope, name).unwrap_or(false) {
+        return None;
+    }
     v8::tc_scope!(let tc, scope);
     let _ = acc.call(tc, el, &[name, old_val, new_val, ns_v]);
 });

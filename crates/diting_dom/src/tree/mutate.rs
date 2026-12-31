@@ -670,6 +670,7 @@ impl DomTree {
                 if let Some(root) = inner.shadow_roots.remove(&id) {
                     removed_shadow_count += 1;
                     inner.shadow_root_flags.remove(&id);
+                    inner.shadow_adopted_sheets.remove(&id);
                     if inner.shadow_roots_by_host.get(&root.host) == Some(&id) {
                         inner.shadow_roots_by_host.remove(&root.host);
                     }
@@ -684,6 +685,7 @@ impl DomTree {
                         removed_shadow_count += 1;
                     }
                     inner.shadow_root_flags.remove(&root_id);
+                    inner.shadow_adopted_sheets.remove(&root_id);
                 }
                 inner.template_hosts_by_contents.remove(&id);
                 let owned_contents = inner
@@ -769,8 +771,9 @@ impl DomTree {
                 inner.fast_aux.bump_link_topo();
                 super::dirty_bits::clear_slot(&mut inner, idx);
                 inner.live_nodes -= 1;
-                if has_subdoc {
-                    was_subdoc_root |= inner.subdoc_roots.remove(&id);
+                if has_subdoc && inner.subdoc_roots.remove(&id) {
+                    was_subdoc_root = true;
+                    inner.doc_adopted_sheets.remove(&id);
                 }
                 if has_within_id && inner.within_id_cache.as_ref().is_some_and(|c| c.root == id) {
                     inner.within_id_cache = None;

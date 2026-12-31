@@ -832,18 +832,33 @@ fn shadow_host_of_obj<'s>(
     if !dom_has_shadow_roots(scope) {
         return None;
     }
-    if super::domcore_node::is_native_shadow_root(scope, global, obj.into())
-        && let Some(h) = prop_obj(scope, obj, "_host")
-    {
-        return Some(h);
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj) {
+        if (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0 {
+            return None;
+        }
+        let host_nid = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.shadow_host_of(nid))?;
+        if host_nid < 0 {
+            return None;
+        }
+        return crate::dom_wrapper::wrapper_get_fast(scope, host_nid).or_else(|| {
+            let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, top_g, host_nid))
+        });
     }
-    let nid = super::domcore_node::nid_i32(scope, obj)?;
-    let host_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_host_of(nid))?;
-    if host_nid < 0 {
+    if let Some(nid) = super::domcore_node::nid_i32(scope, obj) {
+        let host_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_host_of(nid))?;
+        if host_nid >= 0 {
+            return crate::dom_wrapper::wrapper_get_fast(scope, host_nid).or_else(|| {
+                let top_g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+                as_obj(super::dom_wrap_sel::wrap_nid_fast(scope, top_g, host_nid))
+            });
+        }
         return None;
     }
-    let hv = v8::Integer::new(scope, host_nid);
-    as_obj(super::domcore_node::wrap_node(scope, global, hv.into()))
+    if super::domcore_node::is_native_shadow_root(scope, global, obj.into()) {
+        return prop_obj(scope, obj, "_host");
+    }
+    None
 }
 
 fn tree_scope_root_obj<'s>(
@@ -1041,9 +1056,22 @@ pub(crate) fn visible_composed_path_for_current<'s>(
     let mut hidden_closed_roots: Vec<Local<'s, v8::Object>> = Vec::new();
     for &entry in path {
         if shadow_host_of_obj(scope, global, entry).is_some() {
-            let is_closed = get_prop(scope, entry, "_mode")
-                .map(|v| v.to_rust_string_lossy(scope) == "closed")
-                .unwrap_or(false);
+            let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(entry)
+                .map(|(n, _)| n)
+                .or_else(|| super::domcore_node::nid_i32(scope, entry))
+                .filter(|&n| n >= 0);
+            let is_closed = nid_opt
+                .and_then(|nid| {
+                    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                        h.0.shadow_root_info(diting_dom::NodeId::new(nid as u32))
+                            .map(|info| matches!(info.mode, diting_dom::ShadowRootMode::Closed))
+                    })
+                    .flatten()
+                })
+                .unwrap_or_else(|| {
+                    get_prop(scope, entry, "_mode")
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == "closed")
+                });
             if is_closed && !can_access_shadow_root(scope, global, current_target, entry) {
                 hidden_closed_roots.push(entry);
             }

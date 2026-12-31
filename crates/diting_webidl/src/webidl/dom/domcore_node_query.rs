@@ -88,13 +88,107 @@ webidl_cb!(pub(crate) fn cb_node_has_child_nodes(scope, args, mut rv) {
     rv.set_bool(false);
 });
 
+fn resolve_clone_source_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    nid_i: i32,
+) -> (Option<Local<'s, v8::Object>>, u32, bool) {
+    let fstate = crate::dom_wrapper::cached_realm_doc_flags(scope).map(|(f, _)| i32::from(f));
+    if fstate == Some(0) {
+        return (None, 0, false);
+    }
+    let direct_od = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let src_doc_opt = if let Some(od) = direct_od {
+        let is_main = crate::dom_wrapper::cached_main_doc_fast(scope)
+            .map(Local::<v8::Value>::from)
+            .or_else(|| get_prop(scope, global, "document"))
+            .is_some_and(|md| od.strict_equals(md));
+        (!is_main).then_some(od)
+    } else {
+        let fast_res = if nid_i >= 0 {
+            crate::dom_wrapper::iframe_fast_resolve_owner_doc(scope, nid_i, fstate)
+        } else {
+            crate::dom_wrapper::FastOwnerDocResult::Unavailable
+        };
+        match fast_res {
+            crate::dom_wrapper::FastOwnerDocResult::MainDoc => None,
+            crate::dom_wrapper::FastOwnerDocResult::ForeignDoc(doc) => Some(doc),
+            crate::dom_wrapper::FastOwnerDocResult::Slow { .. }
+            | crate::dom_wrapper::FastOwnerDocResult::Unavailable => {
+                let main_doc = crate::dom_wrapper::cached_main_doc_fast(scope)
+                    .map(Local::<v8::Value>::from)
+                    .or_else(|| get_prop(scope, global, "document"));
+                get_prop(scope, this, "ownerDocument")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            }
+        }
+    };
+    let Some(d) = src_doc_opt else {
+        return (None, 0, false);
+    };
+    let direct_rid = crate::dom_wrapper::iframe_fast_doc_realm_id(scope, d)
+        .filter(|&r| r != 0)
+        .unwrap_or_else(|| crate::webidl::iframe::iframe_proto::doc_realm_id(scope, d));
+    if direct_rid != 0 {
+        let is_fast_od = matches!(fstate, Some(1 | 2))
+            && crate::dom_wrapper::iframe_fast_doc_for_rid(scope, direct_rid)
+                .is_some_and(|fd| fd.strict_equals(d.into()));
+        return (Some(d), direct_rid, is_fast_od);
+    }
+    let tpl_rid = get_prop(scope, d, "_templateParentDoc")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .map(|pd| {
+            crate::dom_wrapper::iframe_fast_doc_realm_id(scope, pd)
+                .filter(|&r| r != 0)
+                .unwrap_or_else(|| crate::webidl::iframe::iframe_proto::doc_realm_id(scope, pd))
+        })
+        .unwrap_or(0);
+    let rid = if tpl_rid != 0 {
+        tpl_rid
+    } else if nid_i >= 0 {
+        crate::dom_wrapper::node_creation_realm(scope, nid_i)
+    } else {
+        0
+    };
+    (Some(d), rid, false)
+}
+
 webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let deep = args.get(0).boolean_value(scope);
     let global = scope.get_current_context().global(scope);
-    let t = get_prop(scope, this, "nodeType")
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    // fast-path: decode native Node nid + brand from packed internal fields;
+    // proxy/non-native fallback below reads JS `nodeType` and `nid_val`.
+    let (fast_nid_opt, fast_brand, t) =
+        if let Some((nid_i, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+            let nt = if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                1
+            } else if (brand & crate::dom_wrapper::DOM_BRAND_CDATA) != 0 {
+                4
+            } else if (brand & crate::dom_wrapper::DOM_BRAND_TEXT) != 0 {
+                3
+            } else if (brand & crate::dom_wrapper::DOM_BRAND_COMMENT) != 0 {
+                8
+            } else if (brand & crate::dom_wrapper::DOM_BRAND_FRAGMENT) != 0 {
+                11
+            } else if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+                9
+            } else {
+                get_prop(scope, this, "nodeType")
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0)
+            };
+            (Some(nid_i), brand, nt)
+        } else {
+            let nt = get_prop(scope, this, "nodeType")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            (None, 0, nt)
+        };
     if t == 2 {
         let name_v = get_prop(scope, this, "name").unwrap_or_else(|| v8_str(scope, "").into());
         let val_v = get_prop(scope, this, "value").unwrap_or_else(|| v8_str(scope, "").into());
@@ -132,77 +226,161 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
             return None;
         }
     }
-    if t == 1 {
-        let a1 = nid_val(scope, this);
-        if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, a1) {
-            return None;
+    let is_fast_dom_type = match t {
+        1 | 3 | 8 => true,
+        11 => {
+            (fast_brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0
+                && !super::domcore_node::is_native_shadow_root(scope, global, this.into())
         }
-        let nid_i = a1.int32_value(scope).unwrap_or(-1);
-        let cn_nid =
-            crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))?;
-        let c = wrap_nid_fast(scope, global, cn_nid);
-        if c.boolean_value(scope) {
-            if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
-                if is_script_elem_fast(scope, global, this) {
-                    maybe_mark_parser_script_started_before_mutation(scope, global, this);
-                    if get_prop(scope, this, "_ditingScriptStarted")
-                        .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        let tr = v8::Boolean::new(scope, true);
-                        crate::webidl::fetch::blob_form::set_prop(
-                            scope,
-                            dst_o,
-                            "_ditingScriptStarted",
-                            tr.into(),
-                        );
-                        if let Some(dnid_i) = nid_i32(scope, dst_o) {
-                            let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
-                                c.mark_script_started(dom, dnid_i)
-                            });
+        _ => false,
+    };
+    let fast_nid = if !is_fast_dom_type {
+        None
+    } else if let Some(n) = fast_nid_opt {
+        Some(n)
+    } else {
+        let a1 = nid_val(scope, this);
+        if t == 1 {
+            if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, a1) {
+                return None;
+            }
+            Some(a1.int32_value(scope).unwrap_or(-1))
+        } else if !a1.is_null_or_undefined() {
+            if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, a1) {
+                return None;
+            }
+            a1.int32_value(scope).filter(|&n| n >= 0)
+        } else {
+            None
+        }
+    };
+    if let Some(nid_i) = fast_nid {
+        let scan_ce = (t == 1 || (t == 11 && deep)) && super::domcore_scan::ce_ever_fast(scope, global);
+        let check_is = scan_ce && super::custom_elements_core::ce_extends_ever(scope, global);
+        let (cn_nid, ce_nids) = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
+            let cn = c.clone_node(dom, nid_i, deep);
+            if cn < 0 {
+                return (-1, Vec::new());
+            }
+            let ce_nids = if scan_ce {
+                super::custom_elements_core::ce_collect_candidate_nids_in_dom(
+                    dom,
+                    c,
+                    diting_dom::NodeId::new(cn as u32),
+                    t == 1,
+                    check_is,
+                    true,
+                )
+            } else {
+                Vec::new()
+            };
+            (cn, ce_nids)
+        })
+        .or_else(|| {
+            let cn = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                c.clone_node(dom, nid_i, deep)
+            })?;
+            Some((cn, Vec::new()))
+        })?;
+        if cn_nid >= 0 || t == 1 {
+            let (src_doc_opt, target_rid, fast_od) = if cn_nid >= 0 {
+                resolve_clone_source_doc(scope, global, this, nid_i)
+            } else {
+                (None, 0, false)
+            };
+            if target_rid != 0 && cn_nid >= 0 {
+                // O(1) root creation-realm stamp: lazily wrapped descendants inherit
+                // `target_rid` prototype & `ownerDocument` with ZERO eager wrapper
+                // materialization or `childNodes` walks!
+                crate::dom_wrapper::stamp_subtree_creation_realm(scope, cn_nid, target_rid, true);
+            }
+            let c = wrap_nid_fast(scope, global, cn_nid);
+            if c.boolean_value(scope) {
+                if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
+                    if t == 1 && is_script_elem_fast(scope, global, this) {
+                        maybe_mark_parser_script_started_before_mutation(scope, global, this);
+                        if get_prop(scope, this, "_ditingScriptStarted")
+                            .is_some_and(|v| v.boolean_value(scope))
+                        {
+                            let tr = v8::Boolean::new(scope, true);
+                            crate::webidl::fetch::blob_form::set_prop(
+                                scope,
+                                dst_o,
+                                "_ditingScriptStarted",
+                                tr.into(),
+                            );
+                            if let Some(dnid_i) = nid_i32(scope, dst_o) {
+                                let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                                    c.mark_script_started(dom, dnid_i)
+                                });
+                            }
+                        }
+                    }
+                    if deep && crate::dom_wrapper::has_cdata_present(scope) {
+                        preserve_cdata_wrappers_in_clone(scope, global, this, dst_o);
+                    }
+                    if let Some(src_doc) = src_doc_opt {
+                        if fast_od {
+                            crate::webidl::core::v8_util::priv_set(
+                                scope,
+                                dst_o,
+                                crate::webidl::core::v8_util::PRIV_OWNER_DOC,
+                                src_doc.into(),
+                            );
+                        } else {
+                            crate::webidl::core::v8_util::owner_doc_set(
+                                scope,
+                                global,
+                                dst_o.into(),
+                                src_doc.into(),
+                            );
+                        }
+                        if target_rid == 0
+                            && let Some(win) = get_prop(scope, src_doc, "_win")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                                scope, global, win, dst_o,
+                            );
                         }
                     }
                 }
-                if deep {
-                    preserve_cdata_wrappers_in_clone(scope, global, this, dst_o);
-                }
-                let main_doc = get_prop(scope, global, "document");
-                if let Some(src_doc) = get_prop(scope, this, "ownerDocument")
-                    .filter(|v| v.is_object() && !v.is_null())
-                    .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
-                {
-                    let iframe_win = Local::<v8::Object>::try_from(src_doc)
-                        .ok()
-                        .and_then(|d| get_prop(scope, d, "_win"))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    let mut stk = vec![dst_o];
-                    while let Some(cur) = stk.pop() {
-                        crate::webidl::core::v8_util::owner_doc_set(
+                if !ce_nids.is_empty() {
+                    if let Some(src_doc) = src_doc_opt {
+                        let reg_opt = super::custom_elements_core::fast_prop(
                             scope,
-                            global,
-                            cur.into(),
                             src_doc,
-                        );
-                        if let Some(win) = iframe_win {
-                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
-                                scope, global, win, cur,
+                            b"_customElementRegistry",
+                        )
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        if reg_opt.is_some()
+                            || super::custom_elements_core::ce_binds_active_fast(scope)
+                        {
+                            super::custom_elements_core::upgrade_ce_nids_direct(
+                                scope,
+                                global,
+                                &ce_nids,
+                                reg_opt,
+                                (!fast_od).then_some(src_doc.into()),
+                                true,
                             );
                         }
-                        if deep
-                            && let Some(cn) = get_prop(scope, cur, "childNodes")
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                for ch in collect_array_like(scope, cn) {
-                                    stk.push(ch);
-                                }
-                            }
+                    } else {
+                        let reg_opt = super::custom_elements_core::fast_prop(
+                            scope,
+                            global,
+                            b"customElements",
+                        )
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                        super::custom_elements_core::upgrade_ce_nids_direct(
+                            scope, global, &ce_nids, reg_opt, None, true,
+                        );
                     }
                 }
             }
-            let bt = v8::Boolean::new(scope, true);
-            let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bt.into()]);
+            rv.set(c);
+            return None;
         }
-        rv.set(c);
-        return None;
     }
     let root_v = call_global(scope, global, "_shallowCloneNode", &[this.into()])?;
     if !deep || !root_v.boolean_value(scope) {

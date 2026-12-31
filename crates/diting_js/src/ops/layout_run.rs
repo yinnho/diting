@@ -208,15 +208,22 @@ pub(super) fn layout_run_all(
                 font_hint_exact,
                 mut doc_base,
             } = sheet_cache::collect_light_sheets(gs, dom, ext_map);
-            let shadow_groups = sheet_cache::collect_shadow_groups(dom, ext_map);
+            let shadow_groups = sheet_cache::collect_shadow_groups(gs, dom, ext_map);
 
             // Hash the sheet slices once in exact concatenated byte order.
+            // Hash ONLY distinct shadow sheet identities (`cache_key`), never
+            // the `Vec<NodeId>` of owning shadow roots, so adding new component
+            // instances sharing an existing constructed sheet keeps outer match
+            // and `StyleMemo` caches warm.
             let css_content_hash = sheet_cache::hash_css_pieces(&pieces, css_bytes);
             let css_key = {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 css_content_hash.hash(&mut hasher);
                 css_bytes.hash(&mut hasher);
-                shadow_groups.hash(&mut hasher);
+                shadow_groups.len().hash(&mut hasher);
+                for g in &shadow_groups {
+                    g.cache_key.hash(&mut hasher);
+                }
                 reg_props_snap.hash(&mut hasher);
                 env_sig.hash(&mut hasher);
                 hasher.finish()
@@ -453,11 +460,11 @@ pub(super) fn layout_run_all(
                 let mut shadow_prop_snaps: Vec<diting_css::props::RegistrySnapshot> = Vec::new();
                 let inner =
                     std::sync::Arc::make_mut(lease.parsed.as_mut().expect("lease holds sheets"));
-                for (sheet_text, roots) in &shadow_groups {
+                for group in &shadow_groups {
                     let skey = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
-                        sheet_text.hash(&mut h);
+                        group.cache_key.hash(&mut h);
                         env_sig.hash(&mut h);
                         h.finish()
                     };
@@ -471,7 +478,7 @@ pub(super) fn layout_run_all(
                                 let (s_rules, s_kf, s_snap) =
                                     diting_css::props::with_session_props(None, &[], || {
                                         let (r, kf, _) = diting_css::parse_stylesheet_full(
-                                            sheet_text,
+                                            group.css.as_ref(),
                                             (viewport_width, viewport_height),
                                             gs.media_type,
                                             &gs.media_overrides,
@@ -493,7 +500,7 @@ pub(super) fn layout_run_all(
                     inner.0.extend(parsed_shadow.0.iter().cloned());
                     let end = inner.0.len();
                     if start < end {
-                        shadow_ranges.push((start, end, roots.clone()));
+                        shadow_ranges.push((start, end, group.roots.clone()));
                     }
                     for (k, v) in parsed_shadow.1.iter() {
                         let prev = inner.1.insert(k.clone(), v.clone());

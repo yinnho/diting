@@ -504,6 +504,15 @@ pub(crate) fn is_native_shadow_root(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> bool {
+    // fast-path: native packed wrappers carry `DOM_BRAND_SHADOW_ROOT` directly
+    // in internal field 1 (no JS WeakSet.has bounce); non-packed/proxy objects
+    // fall through to the WeakSet below.
+    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj).unwrap_or(obj);
+        if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(raw) {
+            return (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) != 0;
+        }
+    }
     let Some(arr) = sr_slot_arr(scope, global) else {
         return false;
     };
@@ -517,23 +526,6 @@ pub(crate) fn is_native_shadow_root(
     has_fn
         .call(scope, ws, &[val])
         .is_some_and(|r| r.boolean_value(scope))
-}
-
-pub(crate) fn mark_native_shadow_root(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    let Some(arr) = sr_slot_arr(scope, global) else {
-        return;
-    };
-    if let (Some(ws), Some(add_fn)) = (
-        arr.get_index(scope, 0),
-        arr.get_index(scope, 2)
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
-    ) {
-        let _ = add_fn.call(scope, ws, &[val]);
-    }
 }
 
 // ---------- Shared DOM op helpers -------------------------------------------

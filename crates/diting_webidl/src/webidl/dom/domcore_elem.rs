@@ -99,54 +99,61 @@ webidl_cb!(fn cb_el_local_name_get(scope, args, mut rv) {
     rv.set(lnv.into());
 });
 
-webidl_cb!(fn cb_el_id_get(scope, args, mut rv) {
-    let this = args.this();
-    if let Some(nid) = nid_i32(scope, this)
-        && let Some(attr) =
-            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.get_attribute(nid, "id"))
+/// Zero-heap-alloc attribute reader for `Element.prototype.{id,className}`.
+#[inline]
+fn el_attr_get_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    attr: &str,
+    attr_b: &[u8],
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, this))
+        .filter(|&n| n >= 0)
+        && let Some(v) = crate::dom_wrapper::with_fast_realm_mut(scope, |scope, st| {
+            let dom_g = st.dom_tree.borrow();
+            let id = diting_dom::NodeId::new(nid as u32);
+            let out = dom_g
+                .as_ref()?
+                .with_node(id, |n| match n.get_attribute(attr) {
+                    Some("") | None => v8::String::empty(scope).into(),
+                    Some(s) if s.is_ascii() => v8::String::new_from_one_byte(
+                        scope,
+                        s.as_bytes(),
+                        v8::NewStringType::Normal,
+                    )
+                    .map_or_else(|| v8_text_str(scope, s).into(), Into::into),
+                    Some(s) => v8_text_str(scope, s).into(),
+                });
+            Some(out.unwrap_or_else(|| v8::String::empty(scope).into()))
+        })
+        .flatten()
     {
-        rv.set(match attr {
-            Some(s) => v8_text_str(scope, &s).into(),
-            None => v8::String::empty(scope).into(),
-        });
+        rv.set(v);
         return;
     }
-    let ak = istr(scope, b"id");
-    let v = call_method(scope, this, "getAttribute", &[ak.into()])
-        .filter(|x| x.boolean_value(scope))
-        .unwrap_or_else(|| v8::String::empty(scope).into());
-    rv.set(v);
+    let ak = istr(scope, attr_b);
+    rv.set(
+        call_method(scope, this, "getAttribute", &[ak.into()])
+            .filter(|x| x.boolean_value(scope))
+            .unwrap_or_else(|| v8::String::empty(scope).into()),
+    );
+}
+
+webidl_cb!(fn cb_el_id_get(scope, args, mut rv) {
+    el_attr_get_cb(scope, args.this(), "id", b"id", &mut rv);
 });
 
 webidl_cb!(pub(crate) fn cb_el_id_set(scope, args) {
     let ak = istr(scope, b"id");
-    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    super::domcore_elem_attr::set_element_attr_native(
-        scope,
-        global,
-        args.this(),
-        ak.into(),
-        args.get(0),
-    );
+    let g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+    super::domcore_elem_attr::set_element_attr_native(scope, g, args.this(), ak.into(), args.get(0));
 });
 
 webidl_cb!(fn cb_el_class_name_get(scope, args, mut rv) {
-    let this = args.this();
-    if let Some(nid) = nid_i32(scope, this)
-        && let Some(attr) =
-            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.get_attribute(nid, "class"))
-    {
-        rv.set(match attr {
-            Some(s) => v8_text_str(scope, &s).into(),
-            None => v8::String::empty(scope).into(),
-        });
-        return;
-    }
-    let ak = istr(scope, b"class");
-    let v = call_method(scope, this, "getAttribute", &[ak.into()])
-        .filter(|x| x.boolean_value(scope))
-        .unwrap_or_else(|| v8::String::empty(scope).into());
-    rv.set(v);
+    el_attr_get_cb(scope, args.this(), "class", b"class", &mut rv);
 });
 
 pub(crate) use super::domcore_elem_fast_api::FAST_EL_CLASS_NAME_SET;
@@ -340,12 +347,14 @@ pub(crate) fn get_node_html_with_options_native<'s>(
                 let Some(item) = sr_arr.get_index(scope, i) else {
                     continue;
                 };
-                let is_sr = sr_ctor
-                    .is_some_and(|c| super::event_hooks::is_instance_of_ctor(scope, item, c))
-                    || Local::<v8::Object>::try_from(item)
-                        .ok()
-                        .and_then(|o| get_prop(scope, o, "_host"))
-                        .is_some_and(|v| !v.is_null_or_undefined());
+                let item_obj = Local::<v8::Object>::try_from(item).ok();
+                let is_sr = item_obj.is_some_and(|o| {
+                    super::domcore_sub::sr_meta_fast(scope, o).is_some()
+                        || sr_ctor.is_some_and(|c| {
+                            super::event_hooks::is_instance_of_ctor(scope, item, c)
+                        })
+                        || get_prop(scope, o, "_host").is_some_and(|v| !v.is_null_or_undefined())
+                });
                 if !is_sr {
                     crate::webidl::core::convert::throw_type_error(
                         scope,
@@ -353,11 +362,7 @@ pub(crate) fn get_node_html_with_options_native<'s>(
                     );
                     return None;
                 }
-                if let Some(rn) = Local::<v8::Object>::try_from(item)
-                    .ok()
-                    .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
-                    .filter(|&n| n >= 0)
-                {
+                if let Some(rn) = item_obj.and_then(|o| nid_i32(scope, o)).filter(|&n| n >= 0) {
                     explicit_nids.push(rn);
                 }
             }

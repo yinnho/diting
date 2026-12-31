@@ -86,11 +86,12 @@ impl Drop for PooledCheckedRoots<'_> {
 /// filtering so wrapping children inside unwatched detached trees (e.g.
 /// `DOMParser` results) does not invalidate `UnarmedRootWatch` epochs.
 #[inline]
-pub(in super::super) fn wrapper_insert_fast(
+pub(in super::super) fn wrapper_insert_fast_with_root(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
     obj: Local<'_, v8::Object>,
     strong: bool,
+    known_root: Option<i32>,
 ) {
     if fast_ptrs_from_iso(scope).is_none() {
         sync_isolate_fast_ptrs(scope);
@@ -103,6 +104,15 @@ pub(in super::super) fn wrapper_insert_fast(
             false
         } else if nid < 0 {
             true
+        } else if let Some(r) = known_root {
+            r >= 0
+                && r != nid
+                && st
+                    .dom_wrappers
+                    .borrow()
+                    .pending_gc
+                    .watch_bloom
+                    .may_contain(r)
         } else {
             let root_opt = st.dom_tree.borrow().as_ref().map(|dom| {
                 let rv = dom.read_view();
@@ -224,91 +234,10 @@ impl ShadowHostCheck {
     }
 }
 
-const HOT_IF_TAG_CAP: usize = 32;
-
-/// Compact L1-hot single-iframe HTML tag template cache owned by `DomWrapperTable`.
-///
-/// Eliminates repeated `realm_dense -> ctx_templates -> html_tag_templates`
-/// pointer chases when wrapping elements inside an active `<iframe>`. Every
-/// non-null pointer in `ptrs` / `ctx_ptr` is backed by a live `v8::Global` in
-/// `owners` / `ctx_owner` (zero UAF even across disposal), and `clear()` drops
-/// all globals on `insert_iframe_root` / `remove_iframe_root` / `clear()`
-/// (zero cross-iteration memory retention).
-pub(in super::super) struct HotIframeTmplCache {
-    root_nid: i32,
-    rid: u32,
-    ctx_ptr: *const v8::Context,
-    ptrs: [*const v8::ObjectTemplate; HOT_IF_TAG_CAP],
-    /// 1-based index into `owners` for `Local::new` callers (0 = miss).
-    owner_idx: [u8; HOT_IF_TAG_CAP],
-    ctx_owner: Option<v8::Global<v8::Context>>,
-    owners: Vec<v8::Global<v8::ObjectTemplate>>,
-}
-
-impl HotIframeTmplCache {
-    pub(in super::super) const fn new() -> Self {
-        Self {
-            root_nid: -1,
-            rid: 0,
-            ctx_ptr: std::ptr::null(),
-            ptrs: [std::ptr::null(); HOT_IF_TAG_CAP],
-            owner_idx: [0; HOT_IF_TAG_CAP],
-            ctx_owner: None,
-            owners: Vec::new(),
-        }
-    }
-
-    pub(in super::super) fn clear(&mut self) {
-        if self.root_nid == -1 && self.owners.is_empty() && self.ctx_owner.is_none() {
-            return;
-        }
-        self.root_nid = -1;
-        self.rid = 0;
-        self.ctx_ptr = std::ptr::null();
-        self.ptrs = [std::ptr::null(); HOT_IF_TAG_CAP];
-        self.owner_idx = [0; HOT_IF_TAG_CAP];
-        self.ctx_owner = None;
-        self.owners.clear();
-    }
-
-    fn insert(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        root_nid: i32,
-        rid: u32,
-        tag_id: u8,
-        tmpl_global: &v8::Global<v8::ObjectTemplate>,
-    ) -> *const v8::ObjectTemplate {
-        let cur_ctx = scope.get_current_context();
-        let ctx_matches = !self.ctx_ptr.is_null()
-            // SAFETY: `self.ctx_ptr` points to `self.ctx_owner`, a live
-            // `v8::Global<v8::Context>` owned by this cache in `scope`'s isolate.
-            && unsafe { &*self.ctx_ptr } == &*cur_ctx;
-        if self.root_nid != root_nid || self.rid != rid || !ctx_matches {
-            self.clear();
-            let g_ctx = v8::Global::new(scope, cur_ctx);
-            // SAFETY: `g_ctx` was just created in `scope`; its GlobalHandles
-            // slot address stays fixed until `g_ctx` is dropped in `clear()`.
-            self.ctx_ptr = unsafe { g_ctx.open(scope) as *const v8::Context };
-            self.ctx_owner = Some(g_ctx);
-            self.root_nid = root_nid;
-            self.rid = rid;
-        }
-        let idx = tag_id as usize;
-        if !self.ptrs[idx].is_null() {
-            return self.ptrs[idx];
-        }
-        let loc = Local::new(scope, tmpl_global);
-        let g_tmpl = v8::Global::new(scope, loc);
-        // SAFETY: `g_tmpl` was just created in `scope`; its GlobalHandles
-        // slot address stays fixed until dropped in `clear()`.
-        let own_ptr = unsafe { g_tmpl.open(scope) as *const v8::ObjectTemplate };
-        self.owners.push(g_tmpl);
-        self.ptrs[idx] = own_ptr;
-        self.owner_idx[idx] = self.owners.len() as u8;
-        own_ptr
-    }
-}
+#[path = "hot_iframe_tmpl.rs"]
+mod hot_iframe_tmpl;
+pub(in super::super) use hot_iframe_tmpl::HotIframeTmplCache;
+use hot_iframe_tmpl::{HOT_IF_TAG_CAP, hot_if_slot};
 
 impl DomWrapperTable {
     #[inline(always)]
@@ -317,6 +246,16 @@ impl DomWrapperTable {
             && !self.has_membrane_objects
             && !self.fast_ptrs.multi_realm.get()
             && self.fast_ptrs.alive.get()
+    }
+
+    #[inline(always)]
+    fn resolve_effective_rid(&self, nid: i32, dom_rid: u32) -> u32 {
+        if self.creation_realms.has_any_tracked_nodes_or_attrs() {
+            let tbl_rid = self.creation_realms.node_realm(nid);
+            if tbl_rid != 0 { tbl_rid } else { dom_rid }
+        } else {
+            dom_rid
+        }
     }
 
     #[inline]
@@ -335,8 +274,7 @@ impl DomWrapperTable {
         *const v8::ObjectTemplate,
         bool,
     )> {
-        let tbl_rid = self.creation_realms.node_realm(nid);
-        let creation_rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
+        let creation_rid = self.resolve_effective_rid(nid, dom_rid);
         let in_iframe_root = !in_main_doc && root_nid >= 0 && self.is_iframe_root(root_nid);
         let is_strong = in_main_doc || in_iframe_root;
         let (g, ptr) = if creation_rid != 0 {
@@ -373,21 +311,24 @@ impl DomWrapperTable {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn resolve_wrap_template_ptr_iframe_miss(
         &self,
         scope: &mut v8::PinScope<'_, '_>,
         nid: i32,
         tag_id: u8,
+        leaf_slot: Option<usize>,
+        slot_idx: usize,
         root_nid: i32,
         rid: u32,
     ) -> Option<(*const v8::ObjectTemplate, bool)> {
         let (g, ptr, is_strong) =
-            self.resolve_wrap_template_entry(scope, nid, tag_id, None, false, root_nid, rid)?;
+            self.resolve_wrap_template_entry(scope, nid, tag_id, leaf_slot, false, root_nid, rid)?;
         if is_strong {
             let own_ptr = self
                 .hot_iframe_tmpls
                 .borrow_mut()
-                .insert(scope, root_nid, rid, tag_id, g);
+                .insert(scope, root_nid, rid, slot_idx, g);
             return Some((own_ptr, true));
         }
         Some((ptr, is_strong))
@@ -410,30 +351,27 @@ impl DomWrapperTable {
             && root_nid == self.single_iframe_root
             && (tag_id as usize) < HOT_IF_TAG_CAP
         {
-            let rid = if self.creation_realms.has_any_tracked_nodes_or_attrs() {
-                let tbl_rid = self.creation_realms.node_realm(nid);
-                if tbl_rid != 0 { tbl_rid } else { dom_rid }
-            } else {
-                dom_rid
-            };
+            let rid = self.resolve_effective_rid(nid, dom_rid);
             if rid != 0 {
                 let single_ctx = self.single_v8_ctx_fast();
-                let c = self.hot_iframe_tmpls.get_mut();
-                if c.root_nid == root_nid && c.rid == rid && !c.ctx_ptr.is_null() {
-                    let p = c.ptrs[tag_id as usize];
-                    if !p.is_null() {
-                        if single_ctx {
-                            return Some((p, true));
-                        }
-                        let cur_ctx = scope.get_current_context();
-                        // SAFETY: `c.ctx_ptr` points to `c.ctx_owner`, live in this isolate.
-                        if unsafe { &*c.ctx_ptr } == &*cur_ctx {
-                            return Some((p, true));
-                        }
-                    }
+                if let Some(p) = self.hot_iframe_tmpls.get_mut().get_ptr(
+                    scope,
+                    root_nid,
+                    rid,
+                    tag_id as usize,
+                    single_ctx,
+                ) {
+                    return Some((p, true));
                 }
-                return self
-                    .resolve_wrap_template_ptr_iframe_miss(scope, nid, tag_id, root_nid, rid);
+                return self.resolve_wrap_template_ptr_iframe_miss(
+                    scope,
+                    nid,
+                    tag_id,
+                    None,
+                    tag_id as usize,
+                    root_nid,
+                    rid,
+                );
             }
         }
         self.resolve_wrap_template_entry(scope, nid, tag_id, None, false, root_nid, dom_rid)
@@ -452,39 +390,24 @@ impl DomWrapperTable {
         root_nid: i32,
         dom_rid: u32,
     ) -> Option<(*const v8::ObjectTemplate, bool)> {
-        if leaf_slot.is_none()
-            && !in_main_doc
+        if !in_main_doc
             && root_nid >= 0
             && root_nid == self.single_iframe_root
-            && (tag_id as usize) < HOT_IF_TAG_CAP
+            && let Some(slot_idx) = hot_if_slot(tag_id, leaf_slot)
         {
-            let tbl_rid = self.creation_realms.node_realm(nid);
-            let rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
+            let rid = self.resolve_effective_rid(nid, dom_rid);
             if rid != 0 {
-                let hit = {
-                    let c = self.hot_iframe_tmpls.borrow();
-                    if c.root_nid == root_nid && c.rid == rid && !c.ctx_ptr.is_null() {
-                        let p = c.ptrs[tag_id as usize];
-                        if !p.is_null() {
-                            let cur_ctx = scope.get_current_context();
-                            // SAFETY: `c.ctx_ptr` points to `c.ctx_owner`, live in this isolate.
-                            if unsafe { &*c.ctx_ptr } == &*cur_ctx {
-                                Some(p)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
+                let single_ctx = self.single_v8_ctx_fast();
+                let hit = self
+                    .hot_iframe_tmpls
+                    .borrow()
+                    .get_ptr(scope, root_nid, rid, slot_idx, single_ctx);
                 if let Some(p) = hit {
                     return Some((p, true));
                 }
-                return self
-                    .resolve_wrap_template_ptr_iframe_miss(scope, nid, tag_id, root_nid, rid);
+                return self.resolve_wrap_template_ptr_iframe_miss(
+                    scope, nid, tag_id, leaf_slot, slot_idx, root_nid, rid,
+                );
             }
         }
         self.resolve_wrap_template_entry(
@@ -511,37 +434,30 @@ impl DomWrapperTable {
         root_nid: i32,
         dom_rid: u32,
     ) -> Option<(Local<'s, v8::ObjectTemplate>, bool)> {
-        if leaf_slot.is_none()
-            && !in_main_doc
+        if !in_main_doc
             && root_nid >= 0
             && root_nid == self.single_iframe_root
-            && (tag_id as usize) < HOT_IF_TAG_CAP
+            && let Some(slot_idx) = hot_if_slot(tag_id, leaf_slot)
         {
-            let tbl_rid = self.creation_realms.node_realm(nid);
-            let rid = if tbl_rid != 0 { tbl_rid } else { dom_rid };
+            let rid = self.resolve_effective_rid(nid, dom_rid);
             if rid != 0 {
-                let hit = {
-                    let c = self.hot_iframe_tmpls.borrow();
-                    if c.root_nid == root_nid && c.rid == rid && !c.ctx_ptr.is_null() {
-                        let slot = c.owner_idx[tag_id as usize];
-                        if slot != 0 {
-                            let cur_ctx = scope.get_current_context();
-                            // SAFETY: `c.ctx_ptr` points to `c.ctx_owner`, live in this isolate.
-                            if unsafe { &*c.ctx_ptr } == &*cur_ctx {
-                                Some(Local::new(scope, &c.owners[(slot - 1) as usize]))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
+                let single_ctx = self.single_v8_ctx_fast();
+                let hit = self
+                    .hot_iframe_tmpls
+                    .borrow()
+                    .get_local(scope, root_nid, rid, slot_idx, single_ctx);
                 if let Some(loc) = hit {
                     return Some((loc, true));
                 }
+                let (g, _, is_strong) = self.resolve_wrap_template_entry(
+                    scope, nid, tag_id, leaf_slot, false, root_nid, rid,
+                )?;
+                if is_strong {
+                    self.hot_iframe_tmpls
+                        .borrow_mut()
+                        .insert(scope, root_nid, rid, slot_idx, g);
+                }
+                return Some((Local::new(scope, g), is_strong));
             }
         }
         let (g, _, is_strong) = self.resolve_wrap_template_entry(
@@ -811,6 +727,32 @@ pub(super) fn has_live_in_subtree_fast(
     found_live
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn record_unarmed_watch(
+    uw: &mut Vec<UnarmedRootWatch>,
+    pg: &PendingGcQueue,
+    view: &diting_dom::DomReadView<'_>,
+    r: i32,
+    root_id: diting_dom::NodeId,
+    start: u32,
+    len: u32,
+    wrap_epoch: u64,
+    attach_epoch: u64,
+) {
+    uw.push(UnarmedRootWatch {
+        root: r,
+        start,
+        len,
+        scav_age: 0,
+        major_age: 0,
+        wrap_epoch,
+        attach_epoch,
+    });
+    pg.watch_bloom.note_unarmed(r);
+    view.note_watched_root(root_id);
+}
+
 /// Specialized plain-subtree demotion & synchronous leaf/unwrapped reclamation
 /// when `!has_shadow && !has_tmpl && !has_overflow && !has_cr && has_wrappers`.
 ///
@@ -902,17 +844,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
             } else if unarmed {
                 need_sentinel = true;
                 if root_plain_no_st && let Some(uw) = uw_vec.as_deref_mut() {
-                    uw.push(UnarmedRootWatch {
-                        root: r,
-                        start: 0,
-                        len: 0,
-                        scav_age: 0,
-                        major_age: 0,
-                        wrap_epoch,
-                        attach_epoch,
-                    });
-                    pg.watch_bloom.note_unarmed(r);
-                    view.note_watched_root(root_id);
+                    record_unarmed_watch(uw, pg, view, r, root_id, 0, 0, wrap_epoch, attach_epoch);
                     unarmed_pushed += 1;
                     any_watch_added = true;
                 } else if let Some(u) = u_vec.as_deref_mut() {
@@ -995,17 +927,17 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                     && uwn_vec.is_some()
                     && let Some(uw) = uw_vec.as_deref_mut()
                 {
-                    uw.push(UnarmedRootWatch {
-                        root: r,
-                        start: watch_start as u32,
-                        len: wn_len as u32,
-                        scav_age: 0,
-                        major_age: 0,
+                    record_unarmed_watch(
+                        uw,
+                        pg,
+                        view,
+                        r,
+                        root_id,
+                        watch_start as u32,
+                        wn_len as u32,
                         wrap_epoch,
                         attach_epoch,
-                    });
-                    pg.watch_bloom.note_unarmed(r);
-                    view.note_watched_root(root_id);
+                    );
                     unarmed_pushed += 1;
                     any_watch_added = true;
                     kept_watch = true;
@@ -1382,17 +1314,7 @@ pub(super) fn wrapper_demote_subtrees_general(
             } else if unarmed {
                 need_sentinel = true;
                 if root_plain_no_st && let Some(uw) = uw_guard.as_mut() {
-                    uw.push(UnarmedRootWatch {
-                        root: r,
-                        start: 0,
-                        len: 0,
-                        scav_age: 0,
-                        major_age: 0,
-                        wrap_epoch,
-                        attach_epoch,
-                    });
-                    pg.watch_bloom.note_unarmed(r);
-                    view.note_watched_root(root_id);
+                    record_unarmed_watch(uw, pg, view, r, root_id, 0, 0, wrap_epoch, attach_epoch);
                     pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                 } else if let Some(u) = u_guard.as_mut() {
@@ -1450,17 +1372,17 @@ pub(super) fn wrapper_demote_subtrees_general(
                     && uwn_guard.is_some()
                     && let Some(uw) = uw_guard.as_mut()
                 {
-                    uw.push(UnarmedRootWatch {
-                        root: r,
-                        start: watch_start as u32,
-                        len: wn_len as u32,
-                        scav_age: 0,
-                        major_age: 0,
+                    record_unarmed_watch(
+                        uw,
+                        pg,
+                        view,
+                        r,
+                        root_id,
+                        watch_start as u32,
+                        wn_len as u32,
                         wrap_epoch,
                         attach_epoch,
-                    });
-                    pg.watch_bloom.note_unarmed(r);
-                    view.note_watched_root(root_id);
+                    );
                     pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                     kept_watch = true;

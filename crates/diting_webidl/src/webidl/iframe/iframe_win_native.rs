@@ -246,46 +246,22 @@ fn try_fast_construct_iframe_ce_direct(
     let Some(ce) = prop_obj(scope, win, "customElements") else {
         return false;
     };
-    let Some(by_ctor) =
-        get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    let Some(ce_rid) =
+        crate::webidl::dom::custom_elements::ce_registry_store::ce_registry_id_existing(scope, ce)
     else {
         return false;
     };
-    let Some(tag_v) = by_ctor
-        .get(scope, new_target)
-        .filter(|v| v.is_string())
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-    else {
+    let Some(def) = crate::webidl::dom::custom_elements::ce_registry_store::ce_get_def_by_ctor(
+        scope, ce_rid, new_target,
+    ) else {
         return false;
     };
-    let Some(ce_rid) = get_prop(scope, ce, "_ceRid")
-        .and_then(|v| v.int32_value(scope))
-        .filter(|&n| n > 0)
-    else {
+    if def.extends.is_some() {
         return false;
-    };
-    let Some(nt_proto) = get_prop(scope, nto, "prototype").and_then(as_obj) else {
-        return false;
-    };
-    let mut raw_buf = [0u8; 64];
-    let mut low_buf = [0u8; 64];
-    let tag_owned;
-    let tag_lc: &str =
-        if let Some(raw) = crate::dom_wrapper::v8_str_ascii_fast(scope, tag_v, &mut raw_buf) {
-            if raw.bytes().any(|b| b.is_ascii_uppercase()) {
-                for (d, &s) in low_buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
-                    *d = s.to_ascii_lowercase();
-                }
-                std::str::from_utf8(&low_buf[..raw.len()]).unwrap_or(raw)
-            } else {
-                raw
-            }
-        } else {
-            tag_owned = tag_v.to_rust_string_lossy(scope).to_ascii_lowercase();
-            tag_owned.as_str()
-        };
+    }
+    let nt_proto = Local::new(scope, &def.proto);
     let Some(nid) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        h.create_element(tag_lc, "http://www.w3.org/1999/xhtml")
+        h.create_element(def.name.as_ref(), "http://www.w3.org/1999/xhtml")
     })
     .filter(|&n| n >= 0) else {
         return false;
@@ -306,13 +282,14 @@ fn try_fast_construct_iframe_ce_direct(
         let pk = priv_key_bytes(scope, crate::webidl::core::v8_util::PRIV_OWNER_DOC);
         let _ = fresh_o.set_private(scope, pk, owner_doc);
     }
-    if let Some(host_global) = idx_obj(scope, pack, 2) {
+    if def.form_associated
+        && let Some(host_global) = idx_obj(scope, pack, 2)
+    {
         crate::webidl::window::face::face_mark_if_needed(scope, host_global, fresh_o, nto);
     }
-    crate::webidl::dom::custom_elements_core::ce_set_upgraded_with_rid(
-        scope,
-        nid,
-        Some(ce_rid as u32),
+    crate::webidl::dom::custom_elements_core::ce_set_upgraded_with_rid(scope, nid, Some(ce_rid));
+    crate::webidl::dom::custom_elements::ce_registry_store::ce_bind_node_def(
+        scope, nid, ce_rid, def.def_id,
     );
     rv.set(fresh_o.into());
     true

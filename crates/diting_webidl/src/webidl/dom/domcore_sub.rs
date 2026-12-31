@@ -610,17 +610,59 @@ webidl_cb!(fn cb_shadow_root_ctor(scope, args) {
     );
 });
 
-// 0=_host, 1=_mode, 2=innerHTML, 3=_delegatesFocus, 4=_slotAssignment,
-// 5=_clonable, 6=_serializable, 7=activeElement(null), 8=styleSheets([])
+#[inline]
+pub(crate) fn sr_meta_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> Option<(i32, bool, diting_dom::ShadowRootFlags)> {
+    let sr_nid = if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+        (nid >= 0 && (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) != 0).then_some(nid)
+    } else {
+        let u = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)?;
+        let brand = crate::dom_wrapper::dom_node_brand(scope, u)?;
+        ((brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) != 0)
+            .then(|| nid_i32(scope, u).filter(|&n| n >= 0))
+            .flatten()
+    }?;
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let id = diting_dom::NodeId::new(sr_nid as u32);
+        let info = h.0.shadow_root_info(id)?;
+        let closed = matches!(info.mode, diting_dom::ShadowRootMode::Closed);
+        Some((info.host.raw() as i32, closed, h.0.shadow_root_flags(id)))
+    })
+    .flatten()
+}
+
+// 0=host, 1=mode, 2=innerHTML, 3=delegatesFocus, 4=slotAssignment,
+// 5=clonable, 6=serializable, 7=activeElement(null), 8=styleSheets([])
 webidl_cb!(fn cb_sr_get(scope, args, mut rv) {
     let this = args.this();
-    match args.data().int32_value(scope).unwrap_or(0) {
-        0 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_host"));
+    let code = args.data().int32_value(scope).unwrap_or(0);
+    if matches!(code, 0 | 1 | 3 | 4 | 5 | 6) {
+        if let Some((host_nid, closed, f)) = sr_meta_fast(scope, this) {
+            match code {
+                0 => rv.set(
+                    crate::dom_wrapper::wrapper_get_fast(scope, host_nid).map_or_else(
+                        || {
+                            let g = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+                            wrap_nid_fast(scope, g, host_nid)
+                        },
+                        Into::into,
+                    ),
+                ),
+                1 => rv.set(crate::webidl::core::v8_util::istr(scope, if closed { b"closed" } else { b"open" }).into()),
+                3 => rv.set_bool(f.delegates_focus),
+                4 => rv.set(crate::webidl::core::v8_util::istr(scope, if f.manual_slots { b"manual" } else { b"named" }).into()),
+                5 => rv.set_bool(f.clonable),
+                _ => rv.set_bool(f.serializable),
+            }
+            return;
         }
-        1 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_mode"));
-        }
+        let fb = ["_host", "_mode", "", "_delegatesFocus", "_slotAssignment", "_clonable", "_serializable"][code as usize];
+        rv_opt(&mut rv, get_prop(scope, this, fb));
+        return;
+    }
+    match code {
         2 => {
             let Some(nid_i) = nid_i32(scope, this) else {
                 crate::webidl::core::convert::illegal_invocation(scope);
@@ -628,18 +670,6 @@ webidl_cb!(fn cb_sr_get(scope, args, mut rv) {
             };
             let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.inner_html(nid_i)).unwrap_or_default();
             rv.set(v8_str(scope, &s).into());
-        }
-        3 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_delegatesFocus"));
-        }
-        4 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_slotAssignment"));
-        }
-        5 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_clonable"));
-        }
-        6 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_serializable"));
         }
         7 => {
             let global = scope.get_current_context().global(scope);

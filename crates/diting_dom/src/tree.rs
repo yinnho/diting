@@ -404,6 +404,12 @@ pub(crate) struct DomTreeInner {
     pub(crate) shadow_root_flags: FxHashMap<NodeId, ShadowRootFlags>,
     pub(crate) manual_slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
     pub(crate) shadow_roots_by_host: FxHashMap<NodeId, NodeId>,
+    /// Constructed `CSSStyleSheet` IDs adopted on each `ShadowRoot` (keyed by
+    /// `shadow_root_id`, auto-pruned on `remove` / `bulk_free`).
+    pub(crate) shadow_adopted_sheets: FxHashMap<NodeId, bulk_free::AdoptedSheetIds>,
+    /// Constructed `CSSStyleSheet` IDs adopted on each document root
+    /// (`document` for main doc, `iframe_root` for fabricated iframe subdocs).
+    pub(crate) doc_adopted_sheets: FxHashMap<NodeId, bulk_free::AdoptedSheetIds>,
     /// Reverse index from `<template>`'s `template_contents` DocumentFragment
     /// back to its host `<template>` element (WHATWG DOM §4.2.4 host-including
     /// ancestor check: prevents `t.content.appendChild(t)` cycles).
@@ -630,6 +636,7 @@ mod shadow;
 mod style_epoch;
 mod text;
 mod walk;
+pub use bulk_free::AdoptedSheetIds;
 pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
     DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
@@ -676,6 +683,8 @@ impl DomTree {
                 shadow_root_flags: FxHashMap::default(),
                 manual_slot_assignments: FxHashMap::default(),
                 shadow_roots_by_host: FxHashMap::default(),
+                shadow_adopted_sheets: FxHashMap::default(),
+                doc_adopted_sheets: FxHashMap::default(),
                 template_hosts_by_contents: FxHashMap::default(),
                 subdoc_roots: FxHashSet::default(),
                 quirks: false,
@@ -1075,6 +1084,7 @@ impl DomTree {
             }
         } else {
             let removed = inner.subdoc_roots.remove(&node);
+            inner.doc_adopted_sheets.remove(&node);
             if inner
                 .within_id_cache
                 .as_ref()

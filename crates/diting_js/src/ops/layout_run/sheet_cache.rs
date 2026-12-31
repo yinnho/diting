@@ -1224,38 +1224,22 @@ pub(in crate::ops) fn parse_css_pieces(
     Arc::new((all_rules, all_keyframes, all_containers, final_snap))
 }
 
-/// Collect shadow-tree scoped stylesheets, honoring both `adoptedStyleSheets`
-/// (`\0adopted_shadow:{host_nid}`) and CSSOM edits to `<style>` elements
-/// (`\0style:{style_nid}`).
+/// Collect shadow-tree scoped stylesheets from `DomTree::shadow_adopted_sheets`
+/// and `DomCore::constructed_sheets`, plus shadow `<style>` elements (honoring
+/// CSSOM edits `\0style:{nid}`), preserving exact per-root cascade order.
 #[cfg(feature = "screenshot")]
 pub(in crate::ops) fn collect_shadow_groups(
+    gs: &JsState,
     dom: &DomTree,
     ext_map: &HashMap<String, String>,
-) -> Vec<(String, Vec<NodeId>)> {
+) -> Vec<diting_webidl::dom_core::ShadowStyleGroup> {
     if !dom.has_connected_shadow_roots() {
         return Vec::new();
     }
-    let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
-    let mut edited_styles: HashMap<u32, String> = HashMap::new();
-    for (k, v) in ext_map.iter() {
-        if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
-            if let Ok(hnid) = rest.parse::<u32>()
-                && !v.is_empty()
-            {
-                adopted_shadow_by_host.insert(hnid, v.clone());
-            }
-        } else if let Some(rest) = k.strip_prefix("\u{0}style:")
-            && let Ok(snid) = rest.parse::<u32>()
-            && let Some(ed) = v.strip_prefix('\u{2}')
-        {
-            edited_styles.insert(snid, ed.to_string());
-        }
-    }
-    diting_layout::shadow_scoped_style_roots_with_edits(
-        dom,
-        &adopted_shadow_by_host,
-        &edited_styles,
-    )
+    gs.dom_core
+        .constructed_sheets
+        .borrow()
+        .collect_shadow_groups(dom, dom.document(), ext_map)
 }
 
 #[cfg(feature = "screenshot")]

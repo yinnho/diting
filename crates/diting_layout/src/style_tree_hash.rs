@@ -1132,13 +1132,105 @@ pub(crate) fn resolve_inc_pseudo(
     Ok(Some(p))
 }
 
+/// Combined single-pass element attribute inspection for incremental style walks.
+pub(crate) struct IncElemInspect<'a> {
+    pub(crate) share_flags: Option<u8>,
+    pub(crate) inline_style: Option<&'a str>,
+    pub(crate) is_uncacheable: bool,
+    pub(crate) has_inline_inherit: bool,
+    pub(crate) has_inline_url: bool,
+    pub(crate) is_checkable_input: bool,
+}
+
+#[inline]
+pub(crate) fn inspect_inc_style_element<'a>(
+    tag: &str,
+    is_html_ns: bool,
+    node: &'a Node,
+    check_inline_url: bool,
+) -> IncElemInspect<'a> {
+    let is_dialog = tag.eq_ignore_ascii_case("dialog");
+    let (is_input, is_td_th) = (
+        tag.eq_ignore_ascii_case("input"),
+        matches!(tag, "td" | "th"),
+    );
+    let is_td_th_tr = is_td_th || tag == "tr";
+    let (mut is_uncacheable, mut shareable_ok) = (
+        is_dialog,
+        !(is_dialog
+            || tag.eq_ignore_ascii_case("audio")
+            || tag.eq_ignore_ascii_case("iframe")
+            || tag == "bdi"),
+    );
+    let (mut extra_flags, mut inline_style) = (0u8, None);
+    let (mut has_inline_inherit, mut has_inline_url, mut is_checkable_input) =
+        (false, false, false);
+    let (mut seen_dir, mut seen_style, mut seen_no_ns_type) = (false, false, false);
+    if let Some(attrs) = node.attrs() {
+        for attr in attrs {
+            match attr.name.local.as_str() {
+                "popover" => (is_uncacheable, shareable_ok) = (true, false),
+                "dir" => {
+                    if !seen_dir {
+                        seen_dir = true;
+                        is_uncacheable |= attr.value.trim().eq_ignore_ascii_case("auto");
+                    }
+                    shareable_ok = false;
+                }
+                "lang" | "xml:lang" => shareable_ok = false,
+                "hidden" if attr.value.trim().eq_ignore_ascii_case("until-found") => {
+                    shareable_ok = false;
+                }
+                "hidden" => extra_flags |= 1 << 3,
+                "type" if is_input => {
+                    if !seen_no_ns_type && attr.name.ns.is_empty() {
+                        seen_no_ns_type = true;
+                        is_checkable_input = node.first_child.is_none()
+                            && (attr.value.eq_ignore_ascii_case("checkbox")
+                                || attr.value.eq_ignore_ascii_case("radio"));
+                    }
+                    let t = attr.value.trim();
+                    if t.eq_ignore_ascii_case("hidden") || t.eq_ignore_ascii_case("tel") {
+                        shareable_ok = false;
+                    }
+                }
+                "height" if is_td_th_tr => shareable_ok = false,
+                "width" | "valign" | "nowrap" if is_td_th => shareable_ok = false,
+                "clip-path" if !is_html_ns => shareable_ok = false,
+                "style" if !seen_style => {
+                    seen_style = true;
+                    let s = attr.value.as_str();
+                    inline_style = Some(s);
+                    if s.len() > MAX_SHARED_INLINE_STYLE_LEN {
+                        shareable_ok = false;
+                    }
+                    has_inline_inherit = contains_inherit_ascii_ci(s);
+                    has_inline_url = check_inline_url
+                        && s.len() >= 5
+                        && s.as_bytes().contains(&b'(')
+                        && s.as_bytes()
+                            .windows(4)
+                            .any(|w| w.eq_ignore_ascii_case(b"url("));
+                }
+                "href" if tag == "a" => extra_flags |= 1 << 2,
+                _ => {}
+            }
+        }
+    }
+    IncElemInspect {
+        share_flags: shareable_ok.then_some(extra_flags),
+        inline_style,
+        is_uncacheable,
+        has_inline_inherit,
+        has_inline_url,
+        is_checkable_input,
+    }
+}
+
 /// Returns `Some((extra_flags, short_inline_style))` iff every input
 /// `cascade_element_indexed` reads from this element's DOM node is purely
 /// determined by `(tag, is_html_ns, extra_flags, focus_visible,
 /// short_inline_style, parent, root_fs, matched_idx)`.
-///
-/// `extra_flags` occupies bits `2..=3` (`bit 2` = linked `<a href>`,
-/// `bit 3` = presentational `hidden` attribute excluding `"until-found"`).
 #[inline]
 pub(crate) fn shareable_element_flags<'a>(
     tag: &str,
@@ -1152,22 +1244,18 @@ pub(crate) fn shareable_element_flags<'a>(
     {
         return None;
     }
-    let is_input = tag.eq_ignore_ascii_case("input");
-    let is_td_th = matches!(tag, "td" | "th");
+    let (is_input, is_td_th) = (
+        tag.eq_ignore_ascii_case("input"),
+        matches!(tag, "td" | "th"),
+    );
     let is_td_th_tr = is_td_th || tag == "tr";
-    let mut extra_flags = 0u8;
-    let mut inline_style: Option<&'a str> = None;
+    let (mut extra_flags, mut inline_style) = (0u8, None);
     if let Some(attrs) = attrs {
         for attr in attrs {
-            let local = attr.name.local.as_str();
-            match local {
+            match attr.name.local.as_str() {
                 "popover" | "lang" | "xml:lang" | "dir" => return None,
-                "hidden" => {
-                    if attr.value.trim().eq_ignore_ascii_case("until-found") {
-                        return None;
-                    }
-                    extra_flags |= 1 << 3;
-                }
+                "hidden" if attr.value.trim().eq_ignore_ascii_case("until-found") => return None,
+                "hidden" => extra_flags |= 1 << 3,
                 "type" if is_input => {
                     let t = attr.value.trim();
                     if t.eq_ignore_ascii_case("hidden") || t.eq_ignore_ascii_case("tel") {
@@ -1177,13 +1265,11 @@ pub(crate) fn shareable_element_flags<'a>(
                 "height" if is_td_th_tr => return None,
                 "width" | "valign" | "nowrap" if is_td_th => return None,
                 "clip-path" if !is_html_ns => return None,
-                "style" => {
-                    if inline_style.is_none() {
-                        if attr.value.len() > MAX_SHARED_INLINE_STYLE_LEN {
-                            return None;
-                        }
-                        inline_style = Some(attr.value.as_str());
+                "style" if inline_style.is_none() => {
+                    if attr.value.len() > MAX_SHARED_INLINE_STYLE_LEN {
+                        return None;
                     }
+                    inline_style = Some(attr.value.as_str());
                 }
                 "href" if tag == "a" => extra_flags |= 1 << 2,
                 _ => {}

@@ -1045,11 +1045,14 @@ pub(crate) fn main_doc_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree) -> b
     if ext_map.get("\u{0}adopted").is_some_and(|v| has_kw(v)) {
         return true;
     }
-    if dom.has_shadow_roots() {
-        for (k, v) in ext_map {
-            if k.starts_with("\u{0}adopted_shadow:") && has_kw(v) {
-                return true;
-            }
+    if dom.has_connected_shadow_roots() {
+        let store = gs.dom_core.constructed_sheets.borrow();
+        if store
+            .collect_shadow_groups(dom, dom.document(), ext_map)
+            .iter()
+            .any(|g| has_kw(&g.css))
+        {
+            return true;
         }
     }
     false

@@ -14,10 +14,59 @@ use super::{DomTreeInner, Node, NodeData, NodeId};
 
 #[inline(always)]
 fn local_is_style(local: &diting_html5ever::LocalName) -> bool {
-    *local == diting_html5ever::local_name!("style")
-        || (local.len() == 5
-            && (local.as_bytes()[0] | 0x20) == b's'
-            && local.as_str().eq_ignore_ascii_case("style"))
+    if *local == diting_html5ever::local_name!("style") {
+        return true;
+    }
+    // Fast static-atom rejection for common HTML/SVG ancestors before
+    // dereferencing the atom's string slice for rare mixed-case XML `<STYLE>`.
+    if matches!(
+        *local,
+        diting_html5ever::local_name!("div")
+            | diting_html5ever::local_name!("span")
+            | diting_html5ever::local_name!("li")
+            | diting_html5ever::local_name!("ul")
+            | diting_html5ever::local_name!("body")
+            | diting_html5ever::local_name!("html")
+            | diting_html5ever::local_name!("section")
+            | diting_html5ever::local_name!("article")
+            | diting_html5ever::local_name!("main")
+            | diting_html5ever::local_name!("header")
+            | diting_html5ever::local_name!("footer")
+            | diting_html5ever::local_name!("nav")
+            | diting_html5ever::local_name!("aside")
+            | diting_html5ever::local_name!("p")
+            | diting_html5ever::local_name!("a")
+            | diting_html5ever::local_name!("form")
+            | diting_html5ever::local_name!("table")
+            | diting_html5ever::local_name!("tbody")
+            | diting_html5ever::local_name!("thead")
+            | diting_html5ever::local_name!("tr")
+            | diting_html5ever::local_name!("td")
+            | diting_html5ever::local_name!("th")
+            | diting_html5ever::local_name!("label")
+            | diting_html5ever::local_name!("button")
+            | diting_html5ever::local_name!("input")
+            | diting_html5ever::local_name!("h1")
+            | diting_html5ever::local_name!("h2")
+            | diting_html5ever::local_name!("h3")
+            | diting_html5ever::local_name!("h4")
+            | diting_html5ever::local_name!("ol")
+            | diting_html5ever::local_name!("dl")
+            | diting_html5ever::local_name!("dd")
+            | diting_html5ever::local_name!("dt")
+            | diting_html5ever::local_name!("figure")
+            | diting_html5ever::local_name!("img")
+            | diting_html5ever::local_name!("svg")
+            | diting_html5ever::local_name!("g")
+            | diting_html5ever::local_name!("path")
+            | diting_html5ever::local_name!("rect")
+            | diting_html5ever::local_name!("defs")
+            | diting_html5ever::local_name!("slot")
+    ) {
+        return false;
+    }
+    let b = local.as_bytes();
+    b.len() == 5 && (b[0] | 0x20) == b's' && local.as_str().eq_ignore_ascii_case("style")
 }
 
 #[inline(always)]
@@ -101,52 +150,65 @@ pub(crate) struct AncestorInfo {
 }
 
 /// Single ancestor walk from `node` up to the root (crossing `ShadowRoot -> host`
-/// edges). Reports the shadow-including root, whether `node` is connected to
+/// edges), backed by `DomFastAux`'s zero-TLS 8-slot `ParentRootCache`.
+/// Reports the shadow-including root, whether `node` is connected to
 /// `inner.document`, whether `node` itself or any ancestor is a `<style>`
 /// element, and whether any `ShadowRoot -> host` boundary was crossed.
+#[inline]
 pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> AncestorInfo {
     let doc = inner.document;
-    let mut current = node;
-    let mut inside_style = false;
-    let mut crossed_shadow = false;
-    for _ in 0..=inner.nodes.len() {
-        if current == doc {
-            return AncestorInfo {
-                root: doc,
-                connected: true,
-                inside_style,
-                crossed_shadow,
-            };
-        }
-        let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref()) else {
-            return AncestorInfo {
-                root: current,
-                connected: false,
-                inside_style,
-                crossed_shadow,
-            };
+    if node == doc {
+        return AncestorInfo {
+            root: doc,
+            connected: true,
+            inside_style: false,
+            crossed_shadow: false,
         };
-        if is_style_element(current_node) {
-            inside_style = true;
-        }
-        if let Some(parent) = current_node.parent {
-            current = parent;
-        } else if let Some(root) = inner.shadow_roots.get(&current) {
-            crossed_shadow = true;
-            current = root.host;
-        } else {
+    }
+    let nodes = inner.nodes.as_slice();
+    let Some(first_node) = nodes.get(node.index()).and_then(Option::as_ref) else {
+        return AncestorInfo {
+            root: node,
+            connected: false,
+            inside_style: false,
+            crossed_shadow: false,
+        };
+    };
+    let self_style = is_style_element(first_node);
+    let Some(parent) = first_node.parent else {
+        if !inner.shadow_roots.is_empty()
+            && let Some(sr) = inner.shadow_roots.get(&node)
+        {
+            let (root, anc_style, _) =
+                super::alloc_pool::parent_ancestor_info_cached(inner, sr.host);
             return AncestorInfo {
-                root: current,
-                connected: false,
-                inside_style,
-                crossed_shadow,
+                root,
+                connected: root == doc,
+                inside_style: self_style || anc_style,
+                crossed_shadow: true,
             };
         }
+        return AncestorInfo {
+            root: node,
+            connected: false,
+            inside_style: self_style,
+            crossed_shadow: false,
+        };
+    };
+    if parent == doc {
+        return AncestorInfo {
+            root: doc,
+            connected: true,
+            inside_style: self_style,
+            crossed_shadow: false,
+        };
     }
+    let (root, anc_style, crossed_shadow) =
+        super::alloc_pool::parent_ancestor_info_cached(inner, parent);
     AncestorInfo {
-        root: current,
-        connected: false,
-        inside_style,
+        root,
+        connected: root == doc,
+        inside_style: self_style || anc_style,
         crossed_shadow,
     }
 }
@@ -724,5 +786,53 @@ mod tests {
             &tree.inner.borrow(),
             det_root
         ));
+    }
+
+    #[test]
+    fn wave22d_ancestor_info_cache_parity_across_siblings_style_and_shadow_churn() {
+        // Deep Complex-DOM-like chain where consecutive siblings share a parent.
+        let tree = parse_html(
+            "<html><body><div class='a'><div class='b'><div class='c'><ul id='u'></ul></div></div></div></body></html>",
+        );
+        let ul = tree.get_element_by_id("u").unwrap();
+        let mut items = Vec::new();
+        for _ in 0..32 {
+            let li = make_elem(&tree, "li", vec![("class", "item")]);
+            let txt = make_text(&tree, "row");
+            tree.append_child(li, txt);
+            tree.append_child(ul, li);
+            items.push((li, txt));
+        }
+        // Consecutive sibling queries must hit the thread-local ancestor cache and stay exact.
+        let anc_of = |n: NodeId| {
+            let a = super::ancestor_info_inner(&tree.inner.borrow(), n);
+            (a.connected, a.inside_style, a.crossed_shadow)
+        };
+        for &(li, txt) in &items {
+            assert_eq!(anc_of(li), (true, false, false));
+            assert_eq!(anc_of(txt), (true, false, false));
+        }
+        // Detaching `ul` bumps `link_topo_gen` and invalidates cached `(true, false, false)`.
+        let body = tree.query_selector("body").unwrap().unwrap();
+        tree.detach(ul);
+        for &(li, txt) in &items[..4] {
+            assert_eq!(anc_of(li), (false, false, false));
+            assert_eq!(anc_of(txt), (false, false, false));
+        }
+        // Re-attaching under a mixed-case `<STYLE>` element flips `inside_style` to true.
+        let upper_style = make_elem(&tree, "STYLE", vec![]);
+        tree.append_child(body, upper_style);
+        tree.append_child(upper_style, ul);
+        assert_eq!(anc_of(items[0].0), (true, true, false));
+        assert_eq!(anc_of(items[0].1), (true, true, false));
+        // Moving `ul` into a ShadowRoot on a detached host -> disconnected & crossed_shadow,
+        // then connecting host -> connected & crossed_shadow.
+        let host = make_elem(&tree, "div", vec![]);
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        tree.append_child(sr, ul);
+        assert_eq!(anc_of(items[0].0), (false, false, true));
+        tree.append_child(body, host);
+        assert_eq!(anc_of(items[0].0), (true, false, true));
+        assert_eq!(anc_of(items[1].1), (true, false, true));
     }
 }

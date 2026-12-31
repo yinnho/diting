@@ -54,6 +54,9 @@ pub(super) const FP_HAS_CAPTURE: u8 = 1 << 2;
 pub(super) const FP_HAS_MEMBRANE: u8 = 1 << 3;
 pub(super) const FP_HAS_WIN_SELF: u8 = 1 << 4;
 pub(super) const FP_CE_BINDS: u8 = 1 << 5;
+pub(super) const FP_HAS_CDATA: u8 = 1 << 6;
+pub(crate) const LEAF_SLOT_SHADOW_ROOT: usize = 6;
+pub(crate) const LEAF_DOM_SLOT_COUNT: usize = 7;
 pub(super) const PENDING_GC_AUTO_BATCH: usize = 256;
 
 /// Per-isolate fast pointer table in V8 `Isolate::set_data(0)`, eliminating
@@ -149,8 +152,8 @@ pub(crate) struct DomWrapperTable {
     pub(super) lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     pub(super) node_name_strings: [Option<v8::Global<v8::String>>; 5],
     pub(super) html_tag_templates: Vec<Option<CachedDomTmpl>>,
-    /// 0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node.
-    pub(super) leaf_dom_templates: [Option<CachedDomTmpl>; 6],
+    /// 0=Comment, 1=Text, 2=DocumentFragment, 3=HTMLDocument, 4=Document, 5=Node, 6=ShadowRoot.
+    pub(super) leaf_dom_templates: [Option<CachedDomTmpl>; LEAF_DOM_SLOT_COUNT],
     live_nl_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     live_hc_template: Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>,
     child_nodes_priv: Option<v8::Global<v8::Private>>,
@@ -167,6 +170,7 @@ pub(crate) struct DomWrapperTable {
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     pub(super) ce_binds_ever: bool,
+    pub(super) has_cdata_ever: bool,
     pub(super) has_membrane_objects: bool,
     pub(super) has_child_iframes: bool,
     pub(super) has_surrogate_attrs: bool,
@@ -227,7 +231,7 @@ impl DomWrapperTable {
             lower_tag_strings: Vec::new(),
             node_name_strings: [const { None }; 5],
             html_tag_templates: Vec::new(),
-            leaf_dom_templates: [const { None }; 6],
+            leaf_dom_templates: [const { None }; LEAF_DOM_SLOT_COUNT],
             live_nl_template: None,
             live_hc_template: None,
             child_nodes_priv: None,
@@ -242,6 +246,7 @@ impl DomWrapperTable {
             main_doc_nid: -1,
             main_doc_ct_kind: -1,
             ce_binds_ever: false,
+            has_cdata_ever: false,
             has_membrane_objects: false,
             has_child_iframes: false,
             has_surrogate_attrs: false,
@@ -745,7 +750,8 @@ pub(crate) fn sync_isolate_fast_ptrs(scope: &mut v8::PinScope<'_, '_>) {
             | (u8::from(t.has_capture_listeners) * FP_HAS_CAPTURE)
             | (u8::from(t.has_membrane_objects) * FP_HAS_MEMBRANE)
             | (u8::from(t.has_win_self_override) * FP_HAS_WIN_SELF)
-            | (u8::from(t.ce_binds_ever) * FP_CE_BINDS);
+            | (u8::from(t.ce_binds_ever) * FP_CE_BINDS)
+            | (u8::from(t.has_cdata_ever) * FP_HAS_CDATA);
         fp.flags.set(f);
         fp
     };
@@ -1240,6 +1246,7 @@ realm_bool_flag!(has_child_iframes, pub(crate) mark_child_iframes_present, has_c
 realm_bool_flag!(has_surrogate_attrs, pub(crate) mark_surrogate_attrs_present, has_surrogate_attrs, FP_HAS_SURROGATE);
 realm_bool_flag!(has_win_self_override, pub mark_win_self_override, has_win_self_override, FP_HAS_WIN_SELF);
 realm_bool_flag!(has_capture_listeners, pub(crate) mark_capture_listeners_present, has_capture_listeners, FP_HAS_CAPTURE);
+realm_bool_flag!(has_cdata_present, pub(crate) mark_cdata_present, has_cdata_ever, FP_HAS_CDATA);
 
 #[inline]
 pub(crate) fn cached_realm_doc_flags(scope: &v8::PinScope<'_, '_>) -> Option<(i8, i8)> {
@@ -1455,6 +1462,10 @@ pub(crate) fn wrapper_birth(
             creation_rid,
             obj,
         );
+        if super::dom_node_brand_fast(obj).is_some_and(|b| (b & super::DOM_BRAND_SHADOW_ROOT) != 0)
+        {
+            super::maybe_cache_realm_template_from_obj(scope, nid, obj);
+        }
     } else if in_iframe_root && let Some(root_el) = wrapper_get_fast(scope, root_nid) {
         crate::webidl::iframe::iframe_proto::reproto_from_iframe_root(scope, root_el, obj);
     }
@@ -1466,7 +1477,17 @@ pub(crate) fn wrapper_insert_weak(
     nid: i32,
     obj: Local<'_, v8::Object>,
 ) {
-    super::table_gc::wrapper_insert_fast(scope, nid, obj, false);
+    super::table_gc::wrapper_insert_fast_with_root(scope, nid, obj, false, None);
+}
+
+#[inline]
+pub(crate) fn wrapper_insert_weak_with_known_root(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    obj: Local<'_, v8::Object>,
+    root_nid: i32,
+) {
+    super::table_gc::wrapper_insert_fast_with_root(scope, nid, obj, false, Some(root_nid));
 }
 
 #[inline]
@@ -1475,7 +1496,7 @@ pub(crate) fn wrapper_insert_strong(
     nid: i32,
     obj: Local<'_, v8::Object>,
 ) {
-    super::table_gc::wrapper_insert_fast(scope, nid, obj, true);
+    super::table_gc::wrapper_insert_fast_with_root(scope, nid, obj, true, None);
 }
 
 #[inline]
