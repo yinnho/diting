@@ -154,61 +154,53 @@ fn find_byte_swar(bytes: &[u8], start: usize, stop: u8) -> usize {
 ///
 /// Zero false positives: all four low nibbles (`0x0`, `0xD`, `0x6`, `stop & 0xF`)
 /// are pairwise distinct and paired with non-overlapping high-nibble bitmasks.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub(super) fn find_special_lemire(bytes: &[u8], start: usize, stop: u8) -> usize {
+    use std::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
+        vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
+    };
     let len = bytes.len();
     let mut i = start;
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::{
-            vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
-            vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
-        };
-        // Bit assignment:
-        // - 0x01: 0x00 ('\0')  hi=0, lo=0
-        // - 0x02: 0x0D ('\r')  hi=0, lo=D
-        // - 0x04: 0x26 ('&')   hi=2, lo=6
-        // - 0x08: stop ('<'=0x3C, '"'=0x22, '\''=0x27)
-        const LO_LT: [u8; 16] = [1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 2, 0, 0];
-        const HI_LT: [u8; 16] = [3, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        const LO_DQ: [u8; 16] = [1, 0, 8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0];
-        const HI_DQ: [u8; 16] = [3, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        const LO_SQ: [u8; 16] = [1, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 2, 0, 0];
-        const HI_SQ: [u8; 16] = [3, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let (lo_arr, hi_arr) = match stop {
-            b'<' => (&LO_LT, &HI_LT),
-            b'"' => (&LO_DQ, &HI_DQ),
-            b'\'' => (&LO_SQ, &HI_SQ),
-            _ => {
-                return super::super::fast_html_tables::find_text_or_attr_special(
-                    bytes, start, stop,
-                );
-            }
-        };
-        let ptr = bytes.as_ptr();
-        // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
-        unsafe {
-            let v_lo_mask = vdupq_n_u8(0x0F);
-            let v_lo_lut = vld1q_u8(lo_arr.as_ptr());
-            let v_hi_lut = vld1q_u8(hi_arr.as_ptr());
-            while i + 16 <= len {
-                let c = vld1q_u8(ptr.add(i));
-                let lo = vqtbl1q_u8(v_lo_lut, vandq_u8(c, v_lo_mask));
-                let hi = vqtbl1q_u8(v_hi_lut, vshrq_n_u8::<4>(c));
-                let m = vtstq_u8(lo, hi);
-                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                    vreinterpretq_u16_u8(m),
-                )));
-                if mask != 0 {
-                    return i + (mask.trailing_zeros() >> 2) as usize;
-                }
-                i += 16;
-            }
+    // Bit assignment:
+    // - 0x01: 0x00 ('\0')  hi=0, lo=0
+    // - 0x02: 0x0D ('\r')  hi=0, lo=D
+    // - 0x04: 0x26 ('&')   hi=2, lo=6
+    // - 0x08: stop ('<'=0x3C, '"'=0x22, '\''=0x27)
+    const LO_LT: [u8; 16] = [1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 2, 0, 0];
+    const HI_LT: [u8; 16] = [3, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LO_DQ: [u8; 16] = [1, 0, 8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0];
+    const HI_DQ: [u8; 16] = [3, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const LO_SQ: [u8; 16] = [1, 0, 0, 0, 0, 0, 4, 8, 0, 0, 0, 0, 0, 2, 0, 0];
+    const HI_SQ: [u8; 16] = [3, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let (lo_arr, hi_arr) = match stop {
+        b'<' => (&LO_LT, &HI_LT),
+        b'"' => (&LO_DQ, &HI_DQ),
+        b'\'' => (&LO_SQ, &HI_SQ),
+        _ => {
+            return super::super::fast_html_tables::find_text_or_attr_special(bytes, start, stop);
         }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        return super::super::fast_html_tables::find_text_or_attr_special(bytes, start, stop);
+    };
+    let ptr = bytes.as_ptr();
+    // SAFETY: NEON is mandatory on aarch64; `i + 16 <= len` bounds every load.
+    unsafe {
+        let v_lo_mask = vdupq_n_u8(0x0F);
+        let v_lo_lut = vld1q_u8(lo_arr.as_ptr());
+        let v_hi_lut = vld1q_u8(hi_arr.as_ptr());
+        while i + 16 <= len {
+            let c = vld1q_u8(ptr.add(i));
+            let lo = vqtbl1q_u8(v_lo_lut, vandq_u8(c, v_lo_mask));
+            let hi = vqtbl1q_u8(v_hi_lut, vshrq_n_u8::<4>(c));
+            let m = vtstq_u8(lo, hi);
+            let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                vreinterpretq_u16_u8(m),
+            )));
+            if mask != 0 {
+                return i + (mask.trailing_zeros() >> 2) as usize;
+            }
+            i += 16;
+        }
     }
     let hi = stop.max(b'&');
     while i < len {
@@ -219,6 +211,12 @@ pub(super) fn find_special_lemire(bytes: &[u8], start: usize, stop: u8) -> usize
         i += 1;
     }
     len
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+pub(super) fn find_special_lemire(bytes: &[u8], start: usize, stop: u8) -> usize {
+    super::super::fast_html_tables::find_text_or_attr_special(bytes, start, stop)
 }
 
 /// Daniel Lemire (`arXiv:2503.01662`) ARM64 NEON 16-byte `vqtbl1q_u8` structural
