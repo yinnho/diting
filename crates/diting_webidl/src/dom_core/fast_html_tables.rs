@@ -563,31 +563,39 @@ pub(super) fn contains_amp_cr_or_nul(bytes: &[u8]) -> bool {
             let v_cr = vdupq_n_u8(b'\r');
             let v_nul = vdupq_n_u8(0);
             let ptr = bytes.as_ptr();
+            // Accumulate NEON matches across 1024-byte blocks before reducing
+            // to GPR via `vmaxvq_u8`, avoiding a NEON->GPR stall every 64 bytes
+            // on the common clean-HTML path while preserving fast early exit.
             while i + 64 <= len {
-                let c0 = vld1q_u8(ptr.add(i));
-                let c1 = vld1q_u8(ptr.add(i + 16));
-                let c2 = vld1q_u8(ptr.add(i + 32));
-                let c3 = vld1q_u8(ptr.add(i + 48));
-                let m0 = vorrq_u8(
-                    vorrq_u8(vceqq_u8(c0, v_amp), vceqq_u8(c0, v_cr)),
-                    vceqq_u8(c0, v_nul),
-                );
-                let m1 = vorrq_u8(
-                    vorrq_u8(vceqq_u8(c1, v_amp), vceqq_u8(c1, v_cr)),
-                    vceqq_u8(c1, v_nul),
-                );
-                let m2 = vorrq_u8(
-                    vorrq_u8(vceqq_u8(c2, v_amp), vceqq_u8(c2, v_cr)),
-                    vceqq_u8(c2, v_nul),
-                );
-                let m3 = vorrq_u8(
-                    vorrq_u8(vceqq_u8(c3, v_amp), vceqq_u8(c3, v_cr)),
-                    vceqq_u8(c3, v_nul),
-                );
-                if vmaxvq_u8(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) != 0 {
+                let block_end = (i + 1024).min(len & !63);
+                let mut acc = vdupq_n_u8(0);
+                while i < block_end {
+                    let c0 = vld1q_u8(ptr.add(i));
+                    let c1 = vld1q_u8(ptr.add(i + 16));
+                    let c2 = vld1q_u8(ptr.add(i + 32));
+                    let c3 = vld1q_u8(ptr.add(i + 48));
+                    let m0 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(c0, v_amp), vceqq_u8(c0, v_cr)),
+                        vceqq_u8(c0, v_nul),
+                    );
+                    let m1 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(c1, v_amp), vceqq_u8(c1, v_cr)),
+                        vceqq_u8(c1, v_nul),
+                    );
+                    let m2 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(c2, v_amp), vceqq_u8(c2, v_cr)),
+                        vceqq_u8(c2, v_nul),
+                    );
+                    let m3 = vorrq_u8(
+                        vorrq_u8(vceqq_u8(c3, v_amp), vceqq_u8(c3, v_cr)),
+                        vceqq_u8(c3, v_nul),
+                    );
+                    acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3)));
+                    i += 64;
+                }
+                if vmaxvq_u8(acc) != 0 {
                     return true;
                 }
-                i += 64;
             }
             while i + 16 <= len {
                 let c = vld1q_u8(ptr.add(i));

@@ -887,22 +887,23 @@ pub(super) fn try_fast_fill_text_native(c2d_id: u64, str_s: &str, x: f64, y: f64
         if ns.gpu_active || !ns.global_composite_default {
             return false;
         }
-        let (Some(rgba), Some(font), Some(store)) =
-            (ns.fill_rgba, ns.font.as_ref(), ns.backing_store.as_deref())
-        else {
+        let (Some(rgba), Some(store)) = (ns.fill_rgba, ns.backing_store.as_deref()) else {
             return false;
         };
+        let (font_size, bold, mono) = ns.font.as_ref().map_or((10, false, false), |f| {
+            (f.raster_size, f.raster_bold, f.raster_mono)
+        });
         let tile_style = GlyphTileStyle {
-            font_size: font.raster_size,
-            bold: font.raster_bold,
-            mono: font.raster_mono,
+            font_size,
+            bold,
+            mono,
             rgba,
         };
         let hit_and_wrote = TEXT_CACHES.with(|tc| {
             let guard = tc.borrow();
             let ct = guard.tiles.get(&tile_style)?.get(str_s)?;
             if ct.tw <= 0 || ct.th <= 0 {
-                return Some(false);
+                return Some(None);
             }
             let top = match ns.text_baseline {
                 "top" | "hanging" => y,
@@ -917,7 +918,7 @@ pub(super) fn try_fast_fill_text_native(c2d_id: u64, str_s: &str, x: f64, y: f64
             };
             let x0 = js_round(left) as i64;
             let y0 = js_round(top) as i64;
-            Some(c2d_blit_rgba_u8_tile(
+            let wrote = c2d_blit_rgba_u8_tile(
                 store,
                 &ns.clip,
                 ns.w,
@@ -928,15 +929,15 @@ pub(super) fn try_fast_fill_text_native(c2d_id: u64, str_s: &str, x: f64, y: f64
                 x0,
                 y0,
                 ns.global_alpha,
-            ))
+            );
+            Some(wrote.then_some((y0 as i32, (y0 + i64::from(ct.th)) as i32)))
         });
         match hit_and_wrote {
-            Some(wrote) => {
-                if wrote {
-                    ns.bump_dirty();
-                }
+            Some(Some((dy0, dy1))) => {
+                ns.bump_dirty_rows(dy0, dy1);
                 true
             }
+            Some(None) => true,
             None => false,
         }
     })
@@ -1319,16 +1320,53 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     fill_text_core(scope, args.this(), args.get(0), x, y);
 }
 
-webidl_cb!(pub(crate) fn cb_c2d_fill_text(scope, args) {
+#[inline(never)]
+fn cb_c2d_fill_text_slow(info: &v8::FunctionCallbackInfo) {
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
     let iface = if args.data().int32_value(scope).unwrap_or(0) == 1 {
         "OffscreenCanvasRenderingContext2D"
     } else {
         "CanvasRenderingContext2D"
     };
-    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 3, iface, "fillText") {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        3,
+        iface,
+        "fillText",
+    ) {
         return;
     }
     fill_text_impl(scope, &args);
+}
+
+webidl_cb!(@entry pub(crate) fn cb_c2d_fill_text(info) {
+    let parts = info.get_parts();
+    if parts.length >= 3 {
+        let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        if let Some(c2d_id) = super::canvas2d_raster::c2d_id_fast(args.this())
+            && let Ok(s) = Local::<v8::String>::try_from(args.get(0))
+            && let Ok(xn) = Local::<v8::Number>::try_from(args.get(1))
+            && let Ok(yn) = Local::<v8::Number>::try_from(args.get(2))
+        {
+            let (x, y) = (xn.value(), yn.value());
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
+            // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+            let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+            let mut buf = [0u8; 128];
+            if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                && (ascii.is_empty() || try_fast_fill_text_native(c2d_id, ascii, x, y))
+            {
+                return;
+            }
+        }
+    }
+    cb_c2d_fill_text_slow(info);
 });
 
 webidl_cb!(pub(crate) fn cb_c2d_stroke_text(scope, args) {

@@ -6,11 +6,12 @@
 
 use diting_dom::DomReadView;
 use diting_dom::tree::{DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DomTree, NodeId};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::style_memo::CachedNodeBuckets;
-use crate::style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree};
+use crate::style_tree::{SharedStyleMap, StyleTree};
 use crate::style_tree_hash::is_attached_under_root;
+use crate::style_tree_meta::StyleMetaTable;
 
 const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
@@ -56,8 +57,7 @@ pub(crate) fn prune_purged_slots(
     has_shadows: bool,
     purged_slots: &mut Vec<usize>,
     styles: &mut SharedStyleMap,
-    meta: &mut FxHashMap<NodeId, StyleNodeMeta>,
-    slot_to_node: &mut FxHashMap<u32, NodeId>,
+    meta: &mut StyleMetaTable,
     pseudo_nodes: &mut FxHashSet<NodeId>,
     removed_nodes: &mut Vec<NodeId>,
 ) -> bool {
@@ -66,29 +66,20 @@ pub(crate) fn prune_purged_slots(
     }
     if purged_slots.len() == 1 {
         let slot = purged_slots[0];
-        if let Some(&old_nid) = slot_to_node.get(&(slot as u32))
+        if let Some(old_nid) = meta.node_at_slot(slot)
             && !is_attached_under_root(tree, old_nid, within_root)
         {
             if has_shadows {
                 let view = tree.read_view();
                 let cap = view.node_slot_count().saturating_add(16);
                 let prev_rm_len = removed_nodes.len();
-                prune_detached_subtree_view(
-                    &view,
-                    cap,
-                    old_nid,
-                    styles,
-                    meta,
-                    slot_to_node,
-                    removed_nodes,
-                );
+                prune_detached_subtree_view(&view, cap, old_nid, styles, meta, removed_nodes);
                 for &rm in &removed_nodes[prev_rm_len..] {
                     pseudo_nodes.remove(&rm);
                 }
             } else {
-                slot_to_node.remove(&(slot as u32));
                 styles.remove(&old_nid);
-                meta.remove(&old_nid);
+                meta.remove(old_nid);
                 pseudo_nodes.remove(&old_nid);
                 removed_nodes.push(old_nid);
             }
@@ -102,27 +93,18 @@ pub(crate) fn prune_purged_slots(
     let view = tree.read_view();
     let cap = view.node_slot_count().saturating_add(16);
     for &slot in purged_slots.iter() {
-        if let Some(&old_nid) = slot_to_node.get(&(slot as u32))
+        if let Some(old_nid) = meta.node_at_slot(slot)
             && !is_attached_under_root_view(&view, old_nid, within_root, cap)
         {
             if has_shadows {
                 let prev_rm_len = removed_nodes.len();
-                prune_detached_subtree_view(
-                    &view,
-                    cap,
-                    old_nid,
-                    styles,
-                    meta,
-                    slot_to_node,
-                    removed_nodes,
-                );
+                prune_detached_subtree_view(&view, cap, old_nid, styles, meta, removed_nodes);
                 for &rm in &removed_nodes[prev_rm_len..] {
                     pseudo_nodes.remove(&rm);
                 }
             } else {
-                slot_to_node.remove(&(slot as u32));
                 styles.remove(&old_nid);
-                meta.remove(&old_nid);
+                meta.remove(old_nid);
                 pseudo_nodes.remove(&old_nid);
                 removed_nodes.push(old_nid);
             }
@@ -133,15 +115,14 @@ pub(crate) fn prune_purged_slots(
 }
 
 /// Recursively prune `root_id` and any light or shadow descendants currently
-/// stored in `styles` / `meta` / `slot_to_node`, appending each removed element
+/// stored in `styles` / `meta`, appending each removed element
 /// to `removed_nodes` under an already-held [`DomReadView`].
 fn prune_detached_subtree_view(
     view: &DomReadView<'_>,
     cap: usize,
     root_id: NodeId,
     styles: &mut SharedStyleMap,
-    meta: &mut FxHashMap<NodeId, StyleNodeMeta>,
-    slot_to_node: &mut FxHashMap<u32, NodeId>,
+    meta: &mut StyleMetaTable,
     removed_nodes: &mut Vec<NodeId>,
 ) {
     let mut stack = vec![root_id];
@@ -152,10 +133,7 @@ fn prune_detached_subtree_view(
             break;
         }
         if styles.remove(&nid).is_some() {
-            meta.remove(&nid);
-            if slot_to_node.get(&(nid.index() as u32)) == Some(&nid) {
-                slot_to_node.remove(&(nid.index() as u32));
-            }
+            meta.remove(nid);
             removed_nodes.push(nid);
         }
         if let Some(sr) = view.shadow_root(nid) {
@@ -545,12 +523,9 @@ pub(crate) fn recover_buckets_diff(
         st.structural_change = true;
         for rm in removed {
             if st.styles.remove(&rm).is_some() {
-                st.meta.remove(&rm);
+                st.meta.remove(rm);
                 st.pseudo_nodes.remove(&rm);
                 st.animated_nodes.remove(&rm);
-                if st.slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
-                    st.slot_to_node.remove(&(rm.index() as u32));
-                }
                 st.removed_nodes.push(rm);
             }
         }

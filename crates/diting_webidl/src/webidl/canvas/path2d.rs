@@ -44,6 +44,30 @@ pub(crate) struct SubPath {
     pub(crate) closed: bool,
 }
 
+const CUBIC_BASIS_16: [[f64; 4]; 16] = {
+    let mut out = [[0.0; 4]; 16];
+    let mut i = 0;
+    while i < 16 {
+        let t = ((i + 1) as f64) / 16.0;
+        let u = 1.0 - t;
+        out[i] = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        i += 1;
+    }
+    out
+};
+
+const QUAD_BASIS_16: [[f64; 3]; 16] = {
+    let mut out = [[0.0; 3]; 16];
+    let mut i = 0;
+    while i < 16 {
+        let t = ((i + 1) as f64) / 16.0;
+        let u = 1.0 - t;
+        out[i] = [u * u, 2.0 * u * t, t * t];
+        i += 1;
+    }
+    out
+};
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn sample_cubic(
@@ -57,12 +81,10 @@ fn sample_cubic(
     y: f64,
 ) -> [[f64; 2]; 16] {
     let mut pts = [[0.0f64; 2]; 16];
-    for (i, slot) in pts.iter_mut().enumerate() {
-        let t = ((i + 1) as f64) / 16.0;
-        let u = 1.0 - t;
+    for (slot, &[b0, b1, b2, b3]) in pts.iter_mut().zip(CUBIC_BASIS_16.iter()) {
         *slot = [
-            u * u * u * x0 + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * x,
-            u * u * u * y0 + 3.0 * u * u * t * c1y + 3.0 * u * t * t * c2y + t * t * t * y,
+            b0 * x0 + b1 * c1x + b2 * c2x + b3 * x,
+            b0 * y0 + b1 * c1y + b2 * c2y + b3 * y,
         ];
     }
     pts
@@ -71,13 +93,8 @@ fn sample_cubic(
 #[inline]
 fn sample_quad(x0: f64, y0: f64, cx: f64, cy: f64, x: f64, y: f64) -> [[f64; 2]; 16] {
     let mut pts = [[0.0f64; 2]; 16];
-    for (i, slot) in pts.iter_mut().enumerate() {
-        let t = ((i + 1) as f64) / 16.0;
-        let u = 1.0 - t;
-        *slot = [
-            u * u * x0 + 2.0 * u * t * cx + t * t * x,
-            u * u * y0 + 2.0 * u * t * cy + t * t * y,
-        ];
+    for (slot, &[b0, b1, b2]) in pts.iter_mut().zip(QUAD_BASIS_16.iter()) {
+        *slot = [b0 * x0 + b1 * cx + b2 * x, b0 * y0 + b1 * cy + b2 * y];
     }
     pts
 }
@@ -130,28 +147,48 @@ fn sample_ellipse_pts(
             return (p0, 0);
         }
         let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).clamp(8, 256);
-        let inv_n = 1.0 / (n as f64);
+        let step = sweep / (n as f64);
+        let (ds, dc) = step.sin_cos();
+        let (mut ca, mut sa) = (c0, s0);
         for (idx, slot) in out[..n].iter_mut().enumerate() {
-            let (sa, ca) = (start + sweep * ((idx + 1) as f64) * inv_n).sin_cos();
+            if idx > 0 && (idx & 63) == 0 {
+                let (s_ref, c_ref) = (start + step * (idx as f64)).sin_cos();
+                ca = c_ref;
+                sa = s_ref;
+            }
+            let next_c = ca * dc - sa * ds;
+            let next_s = sa * dc + ca * ds;
+            ca = next_c;
+            sa = next_s;
             *slot = [x + rx * ca, y + ry * sa];
         }
         return (p0, n);
     }
     let (sin_r, cos_r) = rot.sin_cos();
-    let pt_at = |a: f64| -> [f64; 2] {
-        let (sa, ca) = a.sin_cos();
-        let ex = rx * ca;
-        let ey = ry * sa;
-        [x + ex * cos_r - ey * sin_r, y + ex * sin_r + ey * cos_r]
-    };
-    let p0 = pt_at(start);
+    let (s0, c0) = start.sin_cos();
+    let ex0 = rx * c0;
+    let ey0 = ry * s0;
+    let p0 = [x + ex0 * cos_r - ey0 * sin_r, y + ex0 * sin_r + ey0 * cos_r];
     if sweep == 0.0 || (rx == 0.0 && ry == 0.0) {
         return (p0, 0);
     }
     let n = ((sweep.abs() / (std::f64::consts::PI / 32.0)).ceil() as usize).clamp(8, 256);
-    let inv_n = 1.0 / (n as f64);
+    let step = sweep / (n as f64);
+    let (ds, dc) = step.sin_cos();
+    let (mut ca, mut sa) = (c0, s0);
     for (idx, slot) in out[..n].iter_mut().enumerate() {
-        *slot = pt_at(start + sweep * ((idx + 1) as f64) * inv_n);
+        if idx > 0 && (idx & 63) == 0 {
+            let (s_ref, c_ref) = (start + step * (idx as f64)).sin_cos();
+            ca = c_ref;
+            sa = s_ref;
+        }
+        let next_c = ca * dc - sa * ds;
+        let next_s = sa * dc + ca * ds;
+        ca = next_c;
+        sa = next_s;
+        let ex = rx * ca;
+        let ey = ry * sa;
+        *slot = [x + ex * cos_r - ey * sin_r, y + ex * sin_r + ey * cos_r];
     }
     (p0, n)
 }
@@ -205,7 +242,7 @@ fn compute_arc_to(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NativePath2D {
     pub(crate) subs: Vec<SubPath>,
-    spare_pts: Vec<[f64; 2]>,
+    spare_pts: Vec<Vec<[f64; 2]>>,
     pub(crate) cur_sub: Option<usize>,
     pub(crate) cx: f64,
     pub(crate) cy: f64,
@@ -219,11 +256,11 @@ pub(crate) struct NativePath2D {
 impl NativePath2D {
     #[inline]
     pub(crate) fn clear(&mut self) {
-        if let Some(mut first) = self.subs.drain(..).next()
-            && first.pts.capacity() <= 4096
-        {
-            first.pts.clear();
-            self.spare_pts = first.pts;
+        for mut sub in self.subs.drain(..) {
+            if self.spare_pts.len() < 32 && sub.pts.capacity() > 0 && sub.pts.capacity() <= 4096 {
+                sub.pts.clear();
+                self.spare_pts.push(sub.pts);
+            }
         }
         self.cur_sub = None;
         self.cx = 0.0;
@@ -244,11 +281,10 @@ impl NativePath2D {
     #[inline]
     pub(crate) fn move_to(&mut self, x: f64, y: f64) {
         if self.subs.len() < MAX_PATH_SUBS && self.total_pts < MAX_PATH_TOTAL_PTS {
-            let mut pts = if self.spare_pts.capacity() > 0 {
-                std::mem::take(&mut self.spare_pts)
-            } else {
-                Vec::with_capacity(8)
-            };
+            let mut pts = self
+                .spare_pts
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(8));
             pts.push([x, y]);
             let idx = self.subs.len();
             self.subs.push(SubPath { pts, closed: false });

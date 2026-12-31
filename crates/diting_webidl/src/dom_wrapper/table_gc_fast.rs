@@ -912,6 +912,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    view.note_watched_root(root_id);
                     unarmed_pushed += 1;
                     any_watch_added = true;
                 } else if let Some(u) = u_vec.as_deref_mut() {
@@ -1004,6 +1005,7 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    view.note_watched_root(root_id);
                     unarmed_pushed += 1;
                     any_watch_added = true;
                     kept_watch = true;
@@ -1390,6 +1392,7 @@ pub(super) fn wrapper_demote_subtrees_general(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    view.note_watched_root(root_id);
                     pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                 } else if let Some(u) = u_guard.as_mut() {
@@ -1457,6 +1460,7 @@ pub(super) fn wrapper_demote_subtrees_general(
                         attach_epoch,
                     });
                     pg.watch_bloom.note_unarmed(r);
+                    view.note_watched_root(root_id);
                     pg.note_unarmed_pushed(1);
                     pg.has_watches.set(true);
                     kept_watch = true;

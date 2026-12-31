@@ -12,19 +12,20 @@ use std::cell::Cell;
 
 use self::blend::{
     BlendLutSpanPainter, CircleSpanPainter, FastBlend255SpanPainter, OpaqueSpanPainter,
-    blend_cells32_blend_lut,
 };
 use super::canvas2d_clip::{
     C2dClip, clear_polys_clipped, clear_rect_device_clipped, fill_polys_clipped,
-    fill_rect_device_clipped, fill_subs_clipped_ref,
+    fill_rect_device_clipped, fill_subs_aligned_painter, fill_subs_clipped_ref,
 };
 pub(crate) use super::canvas2d_draw::NativeStyleSnap;
 pub(super) use super::canvas2d_draw::{pop_restore_native_style_snap, push_native_style_snap};
 use super::canvas2d_gpu::materialize_deferred_p2d_native;
 use super::canvas2d_raster::{
-    BlendStyle, BlendStyleRef, NativeC2dState, SubPath, c2d_clear_rect_unclipped, js_round,
+    BlendStyle, BlendStyleRef, NativeC2dState, c2d_clear_rect_unclipped, js_round,
     resolve_cached_blend, resolve_cached_blend_entry, tp_pt, with_c2d_native_mut,
 };
+pub(crate) use super::canvas2d_stroke::stamp_seg_prepared;
+pub(super) use super::canvas2d_stroke::{stamp_seg_painter, stroke_subs_painter, stroke_subs_ref};
 
 /// Analytic representation of a standalone full-circle `arc(cx, cy, r, s, e, ccw)`
 /// path prior to materialization into `NativePath2D`.
@@ -64,69 +65,6 @@ fn is_aligned_full_buf(store: &[Cell<u8>], w: i32, h: i32) -> bool {
 }
 
 #[inline(always)]
-fn fill_cells32_opaque(store: &[Cell<u8>], row: usize, px0: i32, px1: i32, px32: u32) {
-    let n = (px1 - px0) as usize;
-    if n == 0 {
-        return;
-    }
-    // SAFETY: Caller verified `store` is 4-byte aligned, `row` is a multiple of 4,
-    // and `row + px1 * 4 <= store.len()`. Single-threaded V8 isolate preserves `Cell` rules.
-    let mut ptr = unsafe { (store.as_ptr() as *mut u8).add(row + (px0 as usize) * 4) };
-    if n == 1 {
-        unsafe { ptr.cast::<u32>().write_unaligned(px32) };
-        return;
-    }
-    let px64 = u64::from(px32) | (u64::from(px32) << 32);
-    if n <= 3 {
-        unsafe {
-            ptr.cast::<u64>().write_unaligned(px64);
-            if n == 3 {
-                ptr.add(8).cast::<u32>().write_unaligned(px32);
-            }
-        }
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::{vdupq_n_u32, vreinterpretq_u8_u32, vst1q_u8};
-        let v = vreinterpretq_u8_u32(vdupq_n_u32(px32));
-        let end = ptr.add(n * 4);
-        let mut rem = n;
-        while rem >= 8 {
-            vst1q_u8(ptr, v);
-            vst1q_u8(ptr.add(16), v);
-            ptr = ptr.add(32);
-            rem -= 8;
-        }
-        if rem >= 4 {
-            vst1q_u8(ptr, v);
-            rem -= 4;
-        }
-        if rem != 0 {
-            vst1q_u8(end.sub(16), v);
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    unsafe {
-        let end = ptr.add(n * 4);
-        let mut rem = n;
-        while rem >= 4 {
-            ptr.cast::<u64>().write_unaligned(px64);
-            ptr.add(8).cast::<u64>().write_unaligned(px64);
-            ptr = ptr.add(16);
-            rem -= 4;
-        }
-        if rem >= 2 {
-            ptr.cast::<u64>().write_unaligned(px64);
-            rem -= 2;
-        }
-        if rem != 0 {
-            end.sub(8).cast::<u64>().write_unaligned(px64);
-        }
-    }
-}
-
-#[inline(always)]
 fn clamp_x<const UNCLIPPED: bool>(x: f64, bx0_f: f64, bx1_f: f64) -> i32 {
     if UNCLIPPED {
         x.ceil() as i32
@@ -140,10 +78,12 @@ struct CircleGeom {
     py1: i32,
     stride: usize,
     tcx_m: f64,
+    tcy: f64,
     dy: f64,
     bx0_f: f64,
     bx1_f: f64,
     unclipped_x: bool,
+    sym_sum: Option<i32>,
     tr: f64,
     r_outer: f64,
 }
@@ -160,6 +100,125 @@ fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
     painter: &P,
 ) -> bool {
     let (stride, tcx_m, bx0_f, bx1_f) = (g.stride, g.tcx_m, g.bx0_f, g.bx1_f);
+    // Exact vertical mirror symmetry when `2 * tcy` is an integer and `py0 + py1 == sym_sum`:
+    // `dy(py_m) == -dy(py)` bit-for-bit, cutting `sqrt` work in half with zero overdraw.
+    if let Some(sym_sum) = g.sym_sum
+        && py0 < py1
+        && py0 + py1 == sym_sum
+    {
+        let half_end = (py0 + py1 - 1) >> 1;
+        let has_mid = ((py1 - py0) & 1) == 0;
+        let mut row_top = unsafe { base_ptr.add((py0 as usize) * stride) };
+        let mut row_bot = unsafe { base_ptr.add((py1 as usize) * stride) };
+        let (mut touched, mut py, mut dy) = (false, py0, dy0);
+        #[cfg(target_arch = "aarch64")]
+        if py < half_end {
+            unsafe {
+                use std::arch::aarch64::*;
+                let (v_r2, v_tcx_m, v_zero, v_two) = (
+                    vdupq_n_f64(r2),
+                    vdupq_n_f64(tcx_m),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(2.0),
+                );
+                let (v_bx0, v_bx1) = if !UNCLIPPED {
+                    (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f))
+                } else {
+                    (v_zero, v_zero)
+                };
+                let dy_pair = [dy, dy + 1.0];
+                let mut v_dy = vld1q_f64(dy_pair.as_ptr());
+                let mut v_dx =
+                    vsqrtq_f64(vmaxq_f64(vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy)), v_zero));
+                let paint_pair =
+                    |rt: *mut u8, rb: *mut u8, v_dx: float64x2_t, touched: &mut bool| {
+                        let v_lo = vsubq_f64(v_tcx_m, v_dx);
+                        let v_hi = vaddq_f64(v_tcx_m, v_dx);
+                        let (i0, i1) = if UNCLIPPED {
+                            (vcvtpq_s64_f64(v_lo), vcvtpq_s64_f64(v_hi))
+                        } else {
+                            let c0 = vminq_f64(vmaxq_f64(vrndpq_f64(v_lo), v_bx0), v_bx1);
+                            let c1 = vminq_f64(vmaxq_f64(vrndpq_f64(v_hi), v_bx0), v_bx1);
+                            (vcvtq_s64_f64(c0), vcvtq_s64_f64(c1))
+                        };
+                        let packed = vreinterpretq_u64_s32(vuzp1q_s32(
+                            vreinterpretq_s32_s64(i0),
+                            vreinterpretq_s32_s64(i1),
+                        ));
+                        let lo_pair = vgetq_lane_u64::<0>(packed);
+                        let hi_pair = vgetq_lane_u64::<1>(packed);
+                        let (px0a, px0b) = (lo_pair as i32, (lo_pair >> 32) as i32);
+                        let (px1a, px1b) = (hi_pair as i32, (hi_pair >> 32) as i32);
+                        if px0a < px1a {
+                            let off = (px0a as usize) * 4;
+                            let n = (px1a - px0a) as usize;
+                            painter.paint_span(rt.add(off), n);
+                            painter.paint_span(rb.add(off), n);
+                            *touched = true;
+                        }
+                        if px0b < px1b {
+                            let off = (px0b as usize) * 4;
+                            let n = (px1b - px0b) as usize;
+                            painter.paint_span(rt.add(stride + off), n);
+                            painter.paint_span(rb.sub(stride).add(off), n);
+                            *touched = true;
+                        }
+                    };
+                while py + 2 < half_end {
+                    v_dy = vaddq_f64(v_dy, v_two);
+                    let next_dx =
+                        vsqrtq_f64(vmaxq_f64(vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy)), v_zero));
+                    paint_pair(row_top, row_bot, v_dx, &mut touched);
+                    row_top = row_top.add(stride * 2);
+                    row_bot = row_bot.sub(stride * 2);
+                    py += 2;
+                    v_dx = next_dx;
+                }
+                paint_pair(row_top, row_bot, v_dx, &mut touched);
+                row_top = row_top.add(stride * 2);
+                row_bot = row_bot.sub(stride * 2);
+                py += 2;
+                dy = vgetq_lane_f64::<0>(v_dy) + 2.0;
+            }
+        }
+        while py <= half_end {
+            let rem = r2 - dy * dy;
+            dy += 1.0;
+            if rem > 0.0 {
+                let dx = rem.sqrt();
+                let px0 = clamp_x::<UNCLIPPED>(tcx_m - dx, bx0_f, bx1_f);
+                let px1 = clamp_x::<UNCLIPPED>(tcx_m + dx, bx0_f, bx1_f);
+                if px0 < px1 {
+                    let off = (px0 as usize) * 4;
+                    let n = (px1 - px0) as usize;
+                    unsafe {
+                        painter.paint_span(row_top.add(off), n);
+                        painter.paint_span(row_bot.add(off), n);
+                    }
+                    touched = true;
+                }
+            }
+            row_top = unsafe { row_top.add(stride) };
+            row_bot = unsafe { row_bot.sub(stride) };
+            py += 1;
+        }
+        if has_mid {
+            let rem = r2 - dy * dy;
+            if rem > 0.0 {
+                let dx = rem.sqrt();
+                let px0 = clamp_x::<UNCLIPPED>(tcx_m - dx, bx0_f, bx1_f);
+                let px1 = clamp_x::<UNCLIPPED>(tcx_m + dx, bx0_f, bx1_f);
+                if px0 < px1 {
+                    unsafe {
+                        painter.paint_span(row_top.add((px0 as usize) * 4), (px1 - px0) as usize);
+                    }
+                    touched = true;
+                }
+            }
+        }
+        return touched;
+    }
+
     let mut row_ptr = unsafe { base_ptr.add((py0 as usize) * stride) };
     let (mut touched, mut py, mut dy) = (false, py0, dy0);
     #[cfg(target_arch = "aarch64")]
@@ -172,13 +231,15 @@ fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
                 vdupq_n_f64(0.0),
                 vdupq_n_f64(2.0),
             );
-            let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
+            let (v_bx0, v_bx1) = if !UNCLIPPED {
+                (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f))
+            } else {
+                (v_zero, v_zero)
+            };
             let dy_pair = [dy, dy + 1.0];
             let mut v_dy = vld1q_f64(dy_pair.as_ptr());
-            while py < py1 {
-                let v_rem = vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy));
-                v_dy = vaddq_f64(v_dy, v_two);
-                let v_dx = vsqrtq_f64(vmaxq_f64(v_rem, v_zero));
+            let mut v_dx = vsqrtq_f64(vmaxq_f64(vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy)), v_zero));
+            let paint_pair = |rp: *mut u8, v_dx: float64x2_t, touched: &mut bool| {
                 let v_lo = vsubq_f64(v_tcx_m, v_dx);
                 let v_hi = vaddq_f64(v_tcx_m, v_dx);
                 let (i0, i1) = if UNCLIPPED {
@@ -197,20 +258,27 @@ fn fill_circle_rows_band<const UNCLIPPED: bool, P: CircleSpanPainter>(
                 let (px0a, px0b) = (lo_pair as i32, (lo_pair >> 32) as i32);
                 let (px1a, px1b) = (hi_pair as i32, (hi_pair >> 32) as i32);
                 if px0a < px1a {
-                    painter.paint_span(row_ptr.add((px0a as usize) * 4), (px1a - px0a) as usize);
-                    touched = true;
+                    painter.paint_span(rp.add((px0a as usize) * 4), (px1a - px0a) as usize);
+                    *touched = true;
                 }
                 if px0b < px1b {
-                    painter.paint_span(
-                        row_ptr.add(stride + (px0b as usize) * 4),
-                        (px1b - px0b) as usize,
-                    );
-                    touched = true;
+                    painter
+                        .paint_span(rp.add(stride + (px0b as usize) * 4), (px1b - px0b) as usize);
+                    *touched = true;
                 }
+            };
+            while py + 2 < py1 {
+                v_dy = vaddq_f64(v_dy, v_two);
+                let next_dx = vsqrtq_f64(vmaxq_f64(vsubq_f64(v_r2, vmulq_f64(v_dy, v_dy)), v_zero));
+                paint_pair(row_ptr, v_dx, &mut touched);
                 row_ptr = row_ptr.add(stride * 2);
                 py += 2;
+                v_dx = next_dx;
             }
-            dy = vgetq_lane_f64::<0>(v_dy);
+            paint_pair(row_ptr, v_dx, &mut touched);
+            row_ptr = row_ptr.add(stride * 2);
+            py += 2;
+            dy = vgetq_lane_f64::<0>(v_dy) + 2.0;
         }
     }
     while py <= py1 {
@@ -247,11 +315,7 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
             base_ptr, g, g.py0, g.py1, g.dy, r_outer2, painter,
         );
     }
-    // Split into top solid cap (`dy <= -r_inner`), middle ring band (`|dy| < r_inner`),
-    // and bottom solid cap (`dy >= r_inner`). Caps reuse the 2-row solid-span loop;
-    // middle band knows `r_outer2 > dy^2` and `r_inner2 > dy^2` strictly so every row
-    // splits into `[px_lo, px_li)` and `[px_ri, px_ro)` with `px_lo <= px_li <= px_ri <= px_ro`.
-    let tcy = (g.py0 as f64 + 0.5) - g.dy;
+    let tcy = g.tcy;
     let mut mid0 = ((tcy - r_inner - 0.5).ceil() as i32).max(g.py0);
     let mut mid1 = ((tcy + r_inner - 0.5).floor() as i32).min(g.py1);
     while mid0 <= mid1 {
@@ -273,7 +337,173 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
             base_ptr, g, g.py0, g.py1, g.dy, r_outer2, painter,
         );
     }
+    let (stride, tcx_m, bx0_f, bx1_f) = (g.stride, g.tcx_m, g.bx0_f, g.bx1_f);
     let mut touched = false;
+
+    // Exact vertical mirror symmetry when `2 * tcy` is an integer and both outer/inner
+    // bands are symmetric: mirrors top cap -> bottom cap and top half of ring -> bottom half!
+    if let Some(sym_sum) = g.sym_sum
+        && g.py0 + g.py1 == sym_sum
+        && mid0 + mid1 == sym_sum
+    {
+        // 1. Mirror top cap `[g.py0..mid0)` onto bottom cap `(mid1..=g.py1]` in one pass.
+        if g.py0 < mid0 {
+            let mut rt = unsafe { base_ptr.add((g.py0 as usize) * stride) };
+            let mut rb = unsafe { base_ptr.add((g.py1 as usize) * stride) };
+            let mut dy = g.dy;
+            for _ in g.py0..mid0 {
+                let rem = r_outer2 - dy * dy;
+                dy += 1.0;
+                if rem > 0.0 {
+                    let dx = rem.sqrt();
+                    let px0 = clamp_x::<UNCLIPPED>(tcx_m - dx, bx0_f, bx1_f);
+                    let px1 = clamp_x::<UNCLIPPED>(tcx_m + dx, bx0_f, bx1_f);
+                    if px0 < px1 {
+                        let off = (px0 as usize) * 4;
+                        let n = (px1 - px0) as usize;
+                        unsafe {
+                            painter.paint_span(rt.add(off), n);
+                            painter.paint_span(rb.add(off), n);
+                        }
+                        touched = true;
+                    }
+                }
+                rt = unsafe { rt.add(stride) };
+                rb = unsafe { rb.sub(stride) };
+            }
+        }
+        // 2. Mirror top half of ring `[mid0..=half_end]` onto bottom half.
+        let half_end = (mid0 + mid1 - 1) >> 1;
+        let has_mid = ((mid1 - mid0) & 1) == 0;
+        let mut rt = unsafe { base_ptr.add((mid0 as usize) * stride) };
+        let mut rb = unsafe { base_ptr.add((mid1 as usize) * stride) };
+        let mut py = mid0;
+        let mut dy = g.dy + (mid0 - g.py0) as f64;
+        #[cfg(target_arch = "aarch64")]
+        if py < half_end {
+            unsafe {
+                use std::arch::aarch64::*;
+                let r2_pair = [r_outer2, r_inner2];
+                let (v_r2, v_tcx_m, v_two) = (
+                    vld1q_f64(r2_pair.as_ptr()),
+                    vdupq_n_f64(tcx_m),
+                    vdupq_n_f64(2.0),
+                );
+                let (v_bx0, v_bx1) = if !UNCLIPPED {
+                    (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f))
+                } else {
+                    (v_two, v_two)
+                };
+                let dy_init = [dy, dy + 1.0];
+                let mut v_dy = vld1q_f64(dy_init.as_ptr());
+                let v_dy2 = vmulq_f64(v_dy, v_dy);
+                let mut v_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2)));
+                let mut v_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2)));
+                let to_i64 = |v: float64x2_t| -> int64x2_t {
+                    if UNCLIPPED {
+                        vcvtpq_s64_f64(v)
+                    } else {
+                        vcvtq_s64_f64(vminq_f64(vmaxq_f64(vrndpq_f64(v), v_bx0), v_bx1))
+                    }
+                };
+                let paint_mirror =
+                    |r_top: *mut u8, r_bot: *mut u8, v_dx: float64x2_t, touched: &mut bool| {
+                        let il = to_i64(vsubq_f64(v_tcx_m, v_dx));
+                        let ir = to_i64(vaddq_f64(v_tcx_m, v_dx));
+                        let p = vreinterpretq_u64_s32(vuzp1q_s32(
+                            vreinterpretq_s32_s64(il),
+                            vreinterpretq_s32_s64(ir),
+                        ));
+                        let (lp, rp) = (vgetq_lane_u64::<0>(p), vgetq_lane_u64::<1>(p));
+                        let (lo, li, ro, ri) =
+                            (lp as i32, (lp >> 32) as i32, rp as i32, (rp >> 32) as i32);
+                        if lo < li {
+                            let off = (lo as usize) * 4;
+                            let n = (li - lo) as usize;
+                            painter.paint_ring_span(r_top.add(off), n);
+                            painter.paint_ring_span(r_bot.add(off), n);
+                            *touched = true;
+                        }
+                        if ri < ro {
+                            let off = (ri as usize) * 4;
+                            let n = (ro - ri) as usize;
+                            painter.paint_ring_span(r_top.add(off), n);
+                            painter.paint_ring_span(r_bot.add(off), n);
+                            *touched = true;
+                        }
+                    };
+                while py + 2 < half_end {
+                    v_dy = vaddq_f64(v_dy, v_two);
+                    let v_dy2 = vmulq_f64(v_dy, v_dy);
+                    let next_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2)));
+                    let next_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2)));
+                    paint_mirror(rt, rb, v_dx0, &mut touched);
+                    paint_mirror(rt.add(stride), rb.sub(stride), v_dx1, &mut touched);
+                    rt = rt.add(stride * 2);
+                    rb = rb.sub(stride * 2);
+                    py += 2;
+                    v_dx0 = next_dx0;
+                    v_dx1 = next_dx1;
+                }
+                paint_mirror(rt, rb, v_dx0, &mut touched);
+                paint_mirror(rt.add(stride), rb.sub(stride), v_dx1, &mut touched);
+                rt = rt.add(stride * 2);
+                rb = rb.sub(stride * 2);
+                py += 2;
+                dy = vgetq_lane_f64::<0>(v_dy) + 2.0;
+            }
+        }
+        while py <= half_end {
+            let dy2 = dy * dy;
+            dy += 1.0;
+            let dx_out = (r_outer2 - dy2).sqrt();
+            let dx_in = (r_inner2 - dy2).sqrt();
+            let lo = clamp_x::<UNCLIPPED>(tcx_m - dx_out, bx0_f, bx1_f);
+            let li = clamp_x::<UNCLIPPED>(tcx_m - dx_in, bx0_f, bx1_f);
+            let ri = clamp_x::<UNCLIPPED>(tcx_m + dx_in, bx0_f, bx1_f);
+            let ro = clamp_x::<UNCLIPPED>(tcx_m + dx_out, bx0_f, bx1_f);
+            if lo < li {
+                let off = (lo as usize) * 4;
+                let n = (li - lo) as usize;
+                unsafe {
+                    painter.paint_ring_span(rt.add(off), n);
+                    painter.paint_ring_span(rb.add(off), n);
+                }
+                touched = true;
+            }
+            if ri < ro {
+                let off = (ri as usize) * 4;
+                let n = (ro - ri) as usize;
+                unsafe {
+                    painter.paint_ring_span(rt.add(off), n);
+                    painter.paint_ring_span(rb.add(off), n);
+                }
+                touched = true;
+            }
+            rt = unsafe { rt.add(stride) };
+            rb = unsafe { rb.sub(stride) };
+            py += 1;
+        }
+        if has_mid {
+            let dy2 = dy * dy;
+            let dx_out = (r_outer2 - dy2).sqrt();
+            let dx_in = (r_inner2 - dy2).sqrt();
+            let lo = clamp_x::<UNCLIPPED>(tcx_m - dx_out, bx0_f, bx1_f);
+            let li = clamp_x::<UNCLIPPED>(tcx_m - dx_in, bx0_f, bx1_f);
+            let ri = clamp_x::<UNCLIPPED>(tcx_m + dx_in, bx0_f, bx1_f);
+            let ro = clamp_x::<UNCLIPPED>(tcx_m + dx_out, bx0_f, bx1_f);
+            if lo < li {
+                unsafe { painter.paint_ring_span(rt.add((lo as usize) * 4), (li - lo) as usize) };
+                touched = true;
+            }
+            if ri < ro {
+                unsafe { painter.paint_ring_span(rt.add((ri as usize) * 4), (ro - ri) as usize) };
+                touched = true;
+            }
+        }
+        return touched;
+    }
+
     if g.py0 < mid0 {
         touched |= fill_circle_rows_band::<UNCLIPPED, P>(
             base_ptr,
@@ -285,7 +515,6 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
             painter,
         );
     }
-    let (stride, tcx_m, bx0_f, bx1_f) = (g.stride, g.tcx_m, g.bx0_f, g.bx1_f);
     let mut row_ptr = unsafe { base_ptr.add((mid0 as usize) * stride) };
     let mut py = mid0;
     let mut dy = g.dy + (mid0 - g.py0) as f64;
@@ -299,10 +528,14 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
                 vdupq_n_f64(tcx_m),
                 vdupq_n_f64(2.0),
             );
-            let (v_bx0, v_bx1) = (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f));
+            let (v_bx0, v_bx1) = if !UNCLIPPED {
+                (vdupq_n_f64(bx0_f), vdupq_n_f64(bx1_f))
+            } else {
+                (v_two, v_two)
+            };
             let dy_init = [dy, dy + 1.0];
             let mut v_dy = vld1q_f64(dy_init.as_ptr());
-            let mut v_dy2 = vmulq_f64(v_dy, v_dy);
+            let v_dy2 = vmulq_f64(v_dy, v_dy);
             let mut v_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2)));
             let mut v_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2)));
             let to_i64 = |v: float64x2_t| -> int64x2_t {
@@ -322,37 +555,31 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
                 let (lp, rp) = (vgetq_lane_u64::<0>(p), vgetq_lane_u64::<1>(p));
                 let (lo, li, ro, ri) = (lp as i32, (lp >> 32) as i32, rp as i32, (rp >> 32) as i32);
                 if lo < li {
-                    painter.paint_span(row.add((lo as usize) * 4), (li - lo) as usize);
+                    painter.paint_ring_span(row.add((lo as usize) * 4), (li - lo) as usize);
                     *touched = true;
                 }
                 if ri < ro {
-                    painter.paint_span(row.add((ri as usize) * 4), (ro - ri) as usize);
+                    painter.paint_ring_span(row.add((ri as usize) * 4), (ro - ri) as usize);
                     *touched = true;
                 }
             };
-            loop {
+            while py + 2 < mid1 {
                 v_dy = vaddq_f64(v_dy, v_two);
-                let has_next = py + 2 < mid1;
-                let (next_dx0, next_dx1) = if has_next {
-                    v_dy2 = vmulq_f64(v_dy, v_dy);
-                    (
-                        vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2))),
-                        vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2))),
-                    )
-                } else {
-                    (v_dx0, v_dx1)
-                };
+                let v_dy2 = vmulq_f64(v_dy, v_dy);
+                let next_dx0 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<0>(v_dy2)));
+                let next_dx1 = vsqrtq_f64(vsubq_f64(v_r2, vdupq_laneq_f64::<1>(v_dy2)));
                 paint_row(row_ptr, v_dx0, &mut touched);
                 paint_row(row_ptr.add(stride), v_dx1, &mut touched);
                 row_ptr = row_ptr.add(stride * 2);
                 py += 2;
-                if !has_next {
-                    break;
-                }
                 v_dx0 = next_dx0;
                 v_dx1 = next_dx1;
             }
-            dy = vgetq_lane_f64::<0>(v_dy);
+            paint_row(row_ptr, v_dx0, &mut touched);
+            paint_row(row_ptr.add(stride), v_dx1, &mut touched);
+            row_ptr = row_ptr.add(stride * 2);
+            py += 2;
+            dy = vgetq_lane_f64::<0>(v_dy) + 2.0;
         }
     }
     while py <= mid1 {
@@ -365,11 +592,11 @@ fn stroke_circle_rows_32<const UNCLIPPED: bool, P: CircleSpanPainter>(
         let ri = clamp_x::<UNCLIPPED>(tcx_m + dx_in, bx0_f, bx1_f);
         let ro = clamp_x::<UNCLIPPED>(tcx_m + dx_out, bx0_f, bx1_f);
         if lo < li {
-            unsafe { painter.paint_span(row_ptr.add((lo as usize) * 4), (li - lo) as usize) };
+            unsafe { painter.paint_ring_span(row_ptr.add((lo as usize) * 4), (li - lo) as usize) };
             touched = true;
         }
         if ri < ro {
-            unsafe { painter.paint_span(row_ptr.add((ri as usize) * 4), (ro - ri) as usize) };
+            unsafe { painter.paint_ring_span(row_ptr.add((ri as usize) * 4), (ro - ri) as usize) };
             touched = true;
         }
         row_ptr = unsafe { row_ptr.add(stride) };
@@ -423,15 +650,19 @@ fn prep_circle_geom(
     if py0 > py1 {
         return None;
     }
+    let two_tcy = 2.0 * tcy;
+    let sym_sum = (two_tcy.abs() < 1e7 && two_tcy.fract() == 0.0).then_some((two_tcy as i32) - 1);
     Some(CircleGeom {
         py0,
         py1,
         stride: (w as usize).saturating_mul(4),
         tcx_m: tcx - 0.5,
+        tcy,
         dy: (py0 as f64 + 0.5) - tcy,
         bx0_f,
         bx1_f,
         unclipped_x: tcx - r_outer >= bx0_f + 1.0 && tcx + r_outer <= bx1_f - 1.0,
+        sym_sum,
         tr,
         r_outer,
     })
@@ -603,365 +834,6 @@ fn dispatch_fast_circle_rows(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn write_span_fast(
-    buf: &[Cell<u8>],
-    cm: Option<&[u8]>,
-    w: i32,
-    h: i32,
-    stride: usize,
-    full_buf: bool,
-    py: i32,
-    sx0: i32,
-    sx1_incl: i32,
-    style: BlendStyleRef<'_>,
-) {
-    if let Some(mask) = cm {
-        for px in sx0..=sx1_incl {
-            style.set_pixel_mask(buf, mask, w, h, px, py);
-        }
-    } else if full_buf {
-        let row = (py as usize) * stride;
-        if let BlendStyleRef::Opaque(rgba) = style
-            && ((buf.as_ptr() as usize) & 3) == 0
-        {
-            fill_cells32_opaque(buf, row, sx0, sx1_incl + 1, u32::from_ne_bytes(rgba));
-        } else {
-            style.fill_slice_unchecked(
-                &buf[row + (sx0 as usize) * 4..row + ((sx1_incl + 1) as usize) * 4],
-            );
-        }
-    } else {
-        style.fill_span_unclipped(buf, w, h, py, sx0, sx1_incl + 1);
-    }
-}
-
-/// Core exact single-pass scanline segment rasterizer parameterized over span
-/// emission so opaque 64-bit, translucent `Lut32`, and masked/unaligned styles
-/// share one closed-form geometry implementation.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn stamp_seg_spans(
-    cx0: i32,
-    cy0: i32,
-    cx1: i32,
-    cy1: i32,
-    p: [f64; 2],
-    q: [f64; 2],
-    rad: i32,
-    mut emit_span: impl FnMut(i32, i32, i32),
-) {
-    if !p[0].is_finite() || !p[1].is_finite() || !q[0].is_finite() || !q[1].is_finite() {
-        return;
-    }
-    let rad_f = rad as f64;
-    let (min_x, max_x) = (p[0].min(q[0]) - rad_f, p[0].max(q[0]) + rad_f);
-    let (min_y, max_y) = (p[1].min(q[1]) - rad_f, p[1].max(q[1]) + rad_f);
-    if max_x <= (cx0 - 1) as f64
-        || min_x >= cx1 as f64
-        || max_y <= (cy0 - 1) as f64
-        || min_y >= cy1 as f64
-    {
-        return;
-    }
-    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-    let reach = rad_f + 0.5;
-    let (bx0, bx1) = (
-        (min_x.floor() as i32).max(cx0),
-        (max_x.ceil() as i32).min(cx1 - 1),
-    );
-    let (by0, by1) = (
-        (min_y.floor() as i32).max(cy0),
-        (max_y.ceil() as i32).min(cy1 - 1),
-    );
-    if bx0 > bx1 || by0 > by1 {
-        return;
-    }
-    if dy == 0.0 || dx == 0.0 {
-        let (x_lo_f, x_hi_f) = (p[0].min(q[0]), p[0].max(q[0]));
-        let (y_lo_f, y_hi_f) = (p[1].min(q[1]), p[1].max(q[1]));
-        let mut rx0 = ((x_lo_f - reach).ceil() as i32).max(bx0);
-        let mut rx1 = ((x_hi_f + reach).floor() as i32).min(bx1);
-        let mut ry0 = ((y_lo_f - reach).ceil() as i32).max(by0);
-        let mut ry1 = ((y_hi_f + reach).floor() as i32).min(by1);
-        while rx0 <= rx1 && (x_lo_f - rx0 as f64) > reach {
-            rx0 += 1;
-        }
-        while rx1 >= rx0 && (rx1 as f64 - x_hi_f) > reach {
-            rx1 -= 1;
-        }
-        while ry0 <= ry1 && (y_lo_f - ry0 as f64) > reach {
-            ry0 += 1;
-        }
-        while ry1 >= ry0 && (ry1 as f64 - y_hi_f) > reach {
-            ry1 -= 1;
-        }
-        if rx0 <= rx1 && ry0 <= ry1 {
-            for py in ry0..=ry1 {
-                emit_span(py, rx0, rx1);
-            }
-        }
-        return;
-    }
-    let len2 = dx * dx + dy * dy;
-    let inv_len2 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 };
-    let (adx, ady) = (dx.abs(), dy.abs());
-    if adx > 1e-3 && ady > 1e-3 && adx < 1e7 && ady < 1e7 {
-        let (inv_dx, inv_dy) = (1.0 / dx, 1.0 / dy);
-        let slope_x = dx * inv_dy;
-        let half_w = reach * len2 / (ady * adx.max(ady));
-        let perp_slope = -dy * inv_dx;
-        let u1_const = len2 * inv_dx;
-        let dx_pos = dx > 0.0;
-        let eps = 1e-6 * (1.0 + p[0].abs().max(q[0].abs()).max(reach).max(half_w.min(1e9)));
-        let (bx0_f, bx1_f) = (bx0 as f64, bx1 as f64);
-        for py in by0..=by1 {
-            let fy = py as f64;
-            let v = fy - p[1];
-            let u0 = v * perp_slope;
-            let u1 = u1_const + u0;
-            let (seg_lo, seg_hi) = if dx_pos { (u0, u1) } else { (u1, u0) };
-            let u_mid = v * slope_x;
-            let (m_lo, m_hi) = ((u_mid - half_w).max(seg_lo), (u_mid + half_w).min(seg_hi));
-            let (mut u_lo, mut u_hi) = if m_lo <= m_hi + 1e-12 {
-                (m_lo, m_hi)
-            } else {
-                (f64::INFINITY, f64::NEG_INFINITY)
-            };
-            if v.abs() <= reach {
-                let (a, b) = if dx_pos {
-                    (-reach, reach.min(u0))
-                } else {
-                    ((-reach).max(u0), reach)
-                };
-                if a <= b + 1e-12 {
-                    u_lo = u_lo.min(a);
-                    u_hi = u_hi.max(b);
-                }
-            }
-            if (fy - (p[1] + dy)).abs() <= reach {
-                let (a, b) = if dx_pos {
-                    ((dx - reach).max(u1), dx + reach)
-                } else {
-                    (dx - reach, (dx + reach).min(u1))
-                };
-                if a <= b + 1e-12 {
-                    u_lo = u_lo.min(a);
-                    u_hi = u_hi.max(b);
-                }
-            }
-            if u_lo > u_hi + 1e-9 {
-                continue;
-            }
-            let (lo_f, hi_f) = (p[0] + u_lo, p[0] + u_hi);
-            if hi_f < bx0_f - eps || lo_f > bx1_f + eps {
-                continue;
-            }
-            let mut sx0 = (lo_f.ceil() as i32).max(bx0);
-            let mut sx1 = (hi_f.floor() as i32).min(bx1);
-            let need_l = lo_f < bx0_f + eps || {
-                let frac = sx0 as f64 - lo_f;
-                frac <= eps || frac >= 1.0 - eps
-            };
-            let need_r = hi_f > bx1_f - eps || {
-                let frac = hi_f - sx1 as f64;
-                frac <= eps || frac >= 1.0 - eps
-            };
-            if sx0 > sx1 || need_l || need_r {
-                let dy_term = v * dy;
-                let in_seg = |px: i32| -> bool {
-                    let fx = px as f64;
-                    let t = (((fx - p[0]) * dx + dy_term) / len2).clamp(0.0, 1.0);
-                    (fx - (p[0] + dx * t)).abs() <= reach && (fy - (p[1] + dy * t)).abs() <= reach
-                };
-                if sx0 > sx1 {
-                    if sx0 > bx0 && sx0 - 1 <= bx1 && in_seg(sx0 - 1) {
-                        sx0 -= 1;
-                        sx1 = sx0;
-                    } else if sx1 + 1 >= bx0 && sx1 < bx1 && in_seg(sx1 + 1) {
-                        sx1 += 1;
-                        sx0 = sx1;
-                    } else {
-                        continue;
-                    }
-                } else {
-                    if need_l {
-                        while sx0 > bx0 && in_seg(sx0 - 1) {
-                            sx0 -= 1;
-                        }
-                        while sx0 <= sx1 && !in_seg(sx0) {
-                            sx0 += 1;
-                        }
-                    }
-                    if need_r {
-                        while sx1 < bx1 && in_seg(sx1 + 1) {
-                            sx1 += 1;
-                        }
-                        while sx1 >= sx0 && !in_seg(sx1) {
-                            sx1 -= 1;
-                        }
-                    }
-                    if sx0 > sx1 {
-                        continue;
-                    }
-                }
-            }
-            emit_span(py, sx0, sx1);
-        }
-        return;
-    }
-    for py in by0..=by1 {
-        let fy = py as f64;
-        let (row_x0, row_x1) = if ady > 1e-9 && adx < 1e12 {
-            let (ta, tb) = ((fy - reach - p[1]) / dy, (fy + reach - p[1]) / dy);
-            let (t_min_raw, t_max_raw) = (ta.min(tb), ta.max(tb));
-            if t_max_raw < -1e-6 || t_min_raw > 1.0 + 1e-6 {
-                continue;
-            }
-            let cx_a = p[0] + dx * t_min_raw.clamp(0.0, 1.0);
-            let cx_b = p[0] + dx * t_max_raw.clamp(0.0, 1.0);
-            let rx0 = ((cx_a.min(cx_b) - reach - 1.0).floor() as i32).max(bx0);
-            let rx1 = ((cx_a.max(cx_b) + reach + 1.0).ceil() as i32).min(bx1);
-            if rx0 > rx1 {
-                continue;
-            }
-            (rx0, rx1)
-        } else {
-            (bx0, bx1)
-        };
-        let dy_term = (fy - p[1]) * dy;
-        let mut run_start: Option<i32> = None;
-        for px in row_x0..=row_x1 {
-            let fx = px as f64;
-            let t = (((fx - p[0]) * dx + dy_term) * inv_len2).clamp(0.0, 1.0);
-            if (fx - (p[0] + dx * t)).abs() <= reach && (fy - (p[1] + dy * t)).abs() <= reach {
-                if run_start.is_none() {
-                    run_start = Some(px);
-                }
-            } else if let Some(s) = run_start.take() {
-                emit_span(py, s, px - 1);
-            }
-        }
-        if let Some(s) = run_start {
-            emit_span(py, s, row_x1);
-        }
-    }
-}
-
-/// Exact single-pass scanline segment rasterizer using closed-form per-row span
-/// bounds (with O(1) boundary verification for IEEE-754 ULP exactness), hoisting
-/// clip bounds and buffer metadata across polyline segments.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn stamp_seg_prepared(
-    buf: &[Cell<u8>],
-    cm: Option<&[u8]>,
-    w: i32,
-    h: i32,
-    stride: usize,
-    full_buf: bool,
-    cx0: i32,
-    cy0: i32,
-    cx1: i32,
-    cy1: i32,
-    p: [f64; 2],
-    q: [f64; 2],
-    rad: i32,
-    style: BlendStyleRef<'_>,
-) {
-    if cm.is_none()
-        && full_buf
-        && ((buf.as_ptr() as usize) & 3) == 0
-        && let BlendStyleRef::Opaque(rgba) = style
-    {
-        let px32 = u32::from_ne_bytes(rgba);
-        stamp_seg_spans(cx0, cy0, cx1, cy1, p, q, rad, |py, sx0, sx1| {
-            fill_cells32_opaque(buf, (py as usize) * stride, sx0, sx1 + 1, px32);
-        });
-    } else {
-        stamp_seg_spans(cx0, cy0, cx1, cy1, p, q, rad, |py, sx0, sx1| {
-            write_span_fast(buf, cm, w, h, stride, full_buf, py, sx0, sx1, style);
-        });
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn stroke_subs_with(
-    clip: &C2dClip,
-    w: i32,
-    h: i32,
-    m: [f64; 6],
-    subs: &[SubPath],
-    rad: i32,
-    mut emit_span: impl FnMut(i32, i32, i32),
-) -> bool {
-    let Some((cx0, cy0, cx1, cy1)) = clip.rect_bounds(w, h) else {
-        return false;
-    };
-    let rad = rad.clamp(1, w.max(h).max(1));
-    let axis_aligned = m[1] == 0.0 && m[2] == 0.0;
-    let mut touched = false;
-    let xform = |pt: [f64; 2]| {
-        if axis_aligned {
-            [m[0] * pt[0] + m[4], m[3] * pt[1] + m[5]]
-        } else {
-            tp_pt(m, pt[0], pt[1])
-        }
-    };
-    for s in subs {
-        if s.pts.len() < 2 {
-            continue;
-        }
-        touched = true;
-        let mut p = xform(s.pts[0]);
-        let p0 = p;
-        for &pt in &s.pts[1..] {
-            let q = xform(pt);
-            stamp_seg_spans(cx0, cy0, cx1, cy1, p, q, rad, &mut emit_span);
-            p = q;
-        }
-        if s.closed {
-            stamp_seg_spans(cx0, cy0, cx1, cy1, p, p0, rad, &mut emit_span);
-        }
-    }
-    touched
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn stroke_subs_ref(
-    store: &[Cell<u8>],
-    clip: &C2dClip,
-    w: i32,
-    h: i32,
-    m: [f64; 6],
-    subs: &[SubPath],
-    rad: i32,
-    style: BlendStyleRef<'_>,
-) -> bool {
-    if style.is_transparent() {
-        return false;
-    }
-    let stride = (w as usize).saturating_mul(4);
-    let full_buf = stride > 0 && store.len() >= (h as usize).saturating_mul(stride);
-    let cm = clip.mask_slice();
-    if cm.is_none()
-        && full_buf
-        && ((store.as_ptr() as usize) & 3) == 0
-        && let BlendStyleRef::Opaque(rgba) = style
-    {
-        let px32 = u32::from_ne_bytes(rgba);
-        stroke_subs_with(clip, w, h, m, subs, rad, |py, sx0, sx1| {
-            fill_cells32_opaque(store, (py as usize) * stride, sx0, sx1 + 1, px32);
-        })
-    } else {
-        stroke_subs_with(clip, w, h, m, subs, rad, |py, sx0, sx1| {
-            write_span_fast(store, cm, w, h, stride, full_buf, py, sx0, sx1, style);
-        })
-    }
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fill_native_path_into(
     ns: &mut NativeC2dState,
     store: &[Cell<u8>],
@@ -1002,6 +874,47 @@ pub(super) fn fill_native_path_into(
         }
         return false;
     }
+    if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(store, w, h) {
+        let rows = if rgba[3] == 255 && ga >= 1.0 {
+            let painter = OpaqueSpanPainter::new(rgba);
+            fill_subs_aligned_painter(store, &ns.clip, w, h, &ns.path.subs, m, evenodd, &painter)
+        } else if ga >= 1.0 {
+            let painter = FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
+            fill_subs_aligned_painter(store, &ns.clip, w, h, &ns.path.subs, m, evenodd, &painter)
+        } else {
+            let entry = resolve_cached_blend_entry(&mut ns.cached_fill_lut, rgba, ga);
+            if let Some(fb) = &entry.fast255 {
+                let painter = FastBlend255SpanPainter::from_fb(fb);
+                fill_subs_aligned_painter(
+                    store,
+                    &ns.clip,
+                    w,
+                    h,
+                    &ns.path.subs,
+                    m,
+                    evenodd,
+                    &painter,
+                )
+            } else {
+                let painter = BlendLutSpanPainter(&entry.lut);
+                fill_subs_aligned_painter(
+                    store,
+                    &ns.clip,
+                    w,
+                    h,
+                    &ns.path.subs,
+                    m,
+                    evenodd,
+                    &painter,
+                )
+            }
+        };
+        if let Some((y0, y1)) = rows {
+            ns.bump_dirty_rows(y0, y1);
+            return true;
+        }
+        return false;
+    }
     let style = resolve_cached_blend(&mut ns.cached_fill_lut, rgba, ga);
     if style.is_transparent() {
         return false;
@@ -1022,58 +935,6 @@ pub(super) fn fill_native_path_into(
         ns.bump_dirty();
     }
     hit
-}
-
-macro_rules! dispatch_aligned_stroke {
-    ($store:expr, $stride:expr, $rgba:expr, $ga:expr, $cache:expr, |$paint:ident| $body:expr) => {{
-        let (store, stride) = ($store, $stride);
-        if $rgba[3] == 255 && $ga >= 1.0 {
-            let px32 = u32::from_ne_bytes($rgba);
-            let $paint = |py: i32, sx0: i32, sx1: i32| {
-                fill_cells32_opaque(store, (py as usize) * stride, sx0, sx1 + 1, px32);
-            };
-            $body
-        } else if $ga >= 1.0 {
-            let painter = FastBlend255SpanPainter::from_rgba_opaque_ga($rgba);
-            let base_ptr = store.as_ptr() as *mut u8;
-            let $paint = |py: i32, sx0: i32, sx1: i32| {
-                let n = (sx1 + 1 - sx0) as usize;
-                if n > 0 {
-                    unsafe {
-                        painter.paint_span(
-                            base_ptr.add((py as usize) * stride + (sx0 as usize) * 4),
-                            n,
-                        );
-                    }
-                }
-            };
-            $body
-        } else {
-            let entry = resolve_cached_blend_entry($cache, $rgba, $ga);
-            if let Some(fb) = &entry.fast255 {
-                let painter = FastBlend255SpanPainter::from_fb(fb);
-                let base_ptr = store.as_ptr() as *mut u8;
-                let $paint = |py: i32, sx0: i32, sx1: i32| {
-                    let n = (sx1 + 1 - sx0) as usize;
-                    if n > 0 {
-                        unsafe {
-                            painter.paint_span(
-                                base_ptr.add((py as usize) * stride + (sx0 as usize) * 4),
-                                n,
-                            );
-                        }
-                    }
-                };
-                $body
-            } else {
-                let lut = &entry.lut;
-                let $paint = |py: i32, sx0: i32, sx1: i32| {
-                    blend_cells32_blend_lut(store, (py as usize) * stride, sx0, sx1 + 1, lut);
-                };
-                $body
-            }
-        }
-    }};
 }
 
 #[inline]
@@ -1120,21 +981,78 @@ pub(super) fn stroke_native_path_into(
         return false;
     }
     let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-    let hit = if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(store, w, h) {
+    if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(store, w, h) {
+        let base_ptr = store.as_ptr() as *mut u8;
         let stride = (w as usize).saturating_mul(4);
-        dispatch_aligned_stroke!(
-            store,
-            stride,
-            rgba,
-            ga,
-            &mut ns.cached_stroke_lut,
-            |paint| stroke_subs_with(&ns.clip, w, h, m, &ns.path.subs, rad, paint)
-        )
-    } else {
-        let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
-        !style.is_transparent()
-            && stroke_subs_ref(store, &ns.clip, w, h, m, &ns.path.subs, rad, style)
-    };
+        let rows = if rgba[3] == 255 && ga >= 1.0 {
+            let painter = OpaqueSpanPainter::new(rgba);
+            stroke_subs_painter(
+                base_ptr,
+                stride,
+                &ns.clip,
+                w,
+                h,
+                m,
+                &ns.path.subs,
+                rad,
+                &painter,
+            )
+        } else if ga >= 1.0 {
+            let painter = FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
+            stroke_subs_painter(
+                base_ptr,
+                stride,
+                &ns.clip,
+                w,
+                h,
+                m,
+                &ns.path.subs,
+                rad,
+                &painter,
+            )
+        } else {
+            let entry = resolve_cached_blend_entry(&mut ns.cached_stroke_lut, rgba, ga);
+            if let Some(fb) = &entry.fast255 {
+                let painter = FastBlend255SpanPainter::from_fb(fb);
+                stroke_subs_painter(
+                    base_ptr,
+                    stride,
+                    &ns.clip,
+                    w,
+                    h,
+                    m,
+                    &ns.path.subs,
+                    rad,
+                    &painter,
+                )
+            } else {
+                let painter = BlendLutSpanPainter(&entry.lut);
+                stroke_subs_painter(
+                    base_ptr,
+                    stride,
+                    &ns.clip,
+                    w,
+                    h,
+                    m,
+                    &ns.path.subs,
+                    rad,
+                    &painter,
+                )
+            }
+        };
+        if let Some((y0, y1)) = rows {
+            if y0 < y1 {
+                ns.bump_dirty_rows(y0, y1);
+            } else {
+                ns.bump_dirty();
+            }
+            return true;
+        }
+        return false;
+    }
+    let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
+    let hit = !style.is_transparent()
+        && stroke_subs_ref(store, &ns.clip, w, h, m, &ns.path.subs, rad, style);
     if hit {
         ns.bump_dirty();
     }
@@ -1354,17 +1272,35 @@ pub(super) fn try_fast_fill_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, rh
 }
 
 #[inline(always)]
-fn stamp_rect_edges(
+#[allow(clippy::too_many_arguments)]
+fn stamp_rect_edges_painter<P: CircleSpanPainter>(
+    base_ptr: *mut u8,
+    stride: usize,
     cx0: i32,
     cy0: i32,
     cx1: i32,
     cy1: i32,
     pts: [[f64; 2]; 4],
     rad: i32,
-    mut emit: impl FnMut(i32, i32, i32),
+    painter: &P,
+    dirty_y0: &mut i32,
+    dirty_y1: &mut i32,
 ) {
     for i in 0..4 {
-        stamp_seg_spans(cx0, cy0, cx1, cy1, pts[i], pts[(i + 1) & 3], rad, &mut emit);
+        stamp_seg_painter(
+            base_ptr,
+            stride,
+            cx0,
+            cy0,
+            cx1,
+            cy1,
+            pts[i],
+            pts[(i + 1) & 3],
+            rad,
+            painter,
+            dirty_y0,
+            dirty_y1,
+        );
     }
 }
 
@@ -1397,15 +1333,35 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
             tp_pt(m, x, y + rh),
         ];
         let stride = (w as usize).saturating_mul(4);
+        let (mut dy0, mut dy1) = (h, 0);
         if !matches!(ns.clip, C2dClip::Mask(_)) && is_aligned_full_buf(&store, w, h) {
-            dispatch_aligned_stroke!(
-                &store,
-                stride,
-                rgba,
-                ga,
-                &mut ns.cached_stroke_lut,
-                |paint| stamp_rect_edges(cx0, cy0, cx1, cy1, pts, rad, paint)
-            );
+            let base_ptr = store.as_ptr() as *mut u8;
+            if rgba[3] == 255 && ga >= 1.0 {
+                let painter = OpaqueSpanPainter::new(rgba);
+                stamp_rect_edges_painter(
+                    base_ptr, stride, cx0, cy0, cx1, cy1, pts, rad, &painter, &mut dy0, &mut dy1,
+                );
+            } else if ga >= 1.0 {
+                let painter = FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
+                stamp_rect_edges_painter(
+                    base_ptr, stride, cx0, cy0, cx1, cy1, pts, rad, &painter, &mut dy0, &mut dy1,
+                );
+            } else {
+                let entry = resolve_cached_blend_entry(&mut ns.cached_stroke_lut, rgba, ga);
+                if let Some(fb) = &entry.fast255 {
+                    let painter = FastBlend255SpanPainter::from_fb(fb);
+                    stamp_rect_edges_painter(
+                        base_ptr, stride, cx0, cy0, cx1, cy1, pts, rad, &painter, &mut dy0,
+                        &mut dy1,
+                    );
+                } else {
+                    let painter = BlendLutSpanPainter(&entry.lut);
+                    stamp_rect_edges_painter(
+                        base_ptr, stride, cx0, cy0, cx1, cy1, pts, rad, &painter, &mut dy0,
+                        &mut dy1,
+                    );
+                }
+            }
         } else {
             let full_buf = stride > 0 && store.len() >= (h as usize).saturating_mul(stride);
             let style = resolve_cached_blend(&mut ns.cached_stroke_lut, rgba, ga);
@@ -1428,9 +1384,15 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
                     style,
                 );
             }
+            dy0 = 0;
+            dy1 = h;
         }
         ns.backing_store = Some(store);
-        ns.bump_dirty();
+        if dy0 < dy1 {
+            ns.bump_dirty_rows(dy0, dy1);
+        } else {
+            ns.bump_dirty();
+        }
         true
     })
     .unwrap_or(false)
@@ -2354,7 +2316,7 @@ mod tests {
                 } else if let Some(fb) = &entry.fast255 {
                     blend_cells32_fast255(&b_fast, 0, x0, x1, fb);
                 } else {
-                    blend_cells32_blend_lut(&b_fast, 0, x0, x1, &entry.lut);
+                    blend::blend_cells32_blend_lut(&b_fast, 0, x0, x1, &entry.lut);
                 }
                 style.fill_span_unclipped(&b_ref, w, 1, 0, x0, x1);
                 assert_eq!(
@@ -2690,5 +2652,193 @@ mod tests {
             .unwrap();
             assert!(all_zero, "reused backing store must be fully zeroed");
         });
+    }
+
+    #[test]
+    fn wave21c_fast_canvas_color_parser_exact_parity() {
+        use super::super::canvas2d_elem::parse_css_color;
+        let samples = [
+            "",
+            "   ",
+            "none",
+            "NONE",
+            "black",
+            "WHITE",
+            "transparent",
+            "#000",
+            "#fff",
+            "#f0a",
+            "#f0a8",
+            "#123456",
+            "#abcdef",
+            "#ABCDEF",
+            "#12345678",
+            "rgb(0, 0, 0)",
+            "rgb(255, 99, 132)",
+            "RGB( 10 , 200 , 300 )",
+            "rgba(54, 162, 235, 0)",
+            "rgba(54, 162, 235, 1)",
+            "rgba(54, 162, 235, 0.5)",
+            "rgba(54, 162, 235, .25)",
+            "rgba(54, 162, 235, 0.1234567890123456)",
+            "rgba(255, 159, 64, 0.431298743912874934)",
+            "rgba(0,0,0,0.1)",
+            "rgba(12, 34, 56, 1.5)",
+        ];
+        for s in samples {
+            let fast = blend::try_parse_fast_canvas_color(s)
+                .unwrap_or_else(|| panic!("expected fast parse hit for {s:?}"));
+            let slow = parse_css_color(s);
+            assert_eq!(fast, slow, "mismatch for {s:?}");
+        }
+        for i in 0..=1000 {
+            let s = format!("rgba(123, 45, 67, {:.3})", f64::from(i) / 1000.0);
+            let fast = blend::try_parse_fast_canvas_color(&s).unwrap();
+            let slow = parse_css_color(&s);
+            assert_eq!(fast, slow, "alpha step mismatch for {s}");
+        }
+        // Exotic forms must decline fast path and fall back to full CSS parser.
+        for exotic in [
+            "hsl(120, 50%, 50%)",
+            "rgb(50%, 50%, 50%)",
+            "rgba(10, 20, 30, 50%)",
+            "rgb(10 20 30 / 0.5)",
+            "rgb(-5, 10, 20)",
+            "rgb(12.5, 10, 20)",
+            "rgb(10,,20,30)",
+            "rgba(10, 20, 30, )",
+            "#12345",
+            "rebeccapurple",
+        ] {
+            assert!(
+                blend::try_parse_fast_canvas_color(exotic).is_none(),
+                "expected fallback for {exotic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave21c_painter_fill_stroke_and_scan_stack_exact_parity() {
+        use super::super::canvas2d_clip::fill_subs_aligned_painter;
+        use super::super::canvas2d_raster::each_span;
+        use super::super::canvas2d_stroke::{stroke_subs_painter, stroke_subs_ref};
+        use super::super::path2d::SubPath;
+        let (w, h) = (96, 80);
+        let snap = |b: &[Cell<u8>]| -> Vec<u8> { b.iter().map(Cell::get).collect() };
+        let mk = || -> Vec<Cell<u8>> {
+            (0..(w * h * 4) as usize)
+                .map(|i| Cell::new(((i * 53 + 17) & 255) as u8))
+                .collect()
+        };
+        let mk_sub = |pts: Vec<[f64; 2]>, closed: bool| SubPath { pts, closed };
+        let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let scale_mat = [1.5, 0.0, 0.0, 1.25, 3.0, 2.0];
+        let clip_none = C2dClip::None;
+        let mut star = Vec::new();
+        for i in 0..40 {
+            let ang = f64::from(i) * std::f64::consts::TAU / 40.0;
+            let rad = if i % 2 == 0 { 30.0 } else { 14.0 };
+            star.push([48.0 + rad * ang.cos(), 40.0 + rad * ang.sin()]);
+        }
+        let shapes: Vec<Vec<SubPath>> = vec![
+            vec![mk_sub(
+                vec![[10.0, 12.0], [50.0, 12.0], [50.0, 44.0], [10.0, 44.0]],
+                true,
+            )],
+            vec![mk_sub(vec![[12.0, 10.0], [74.0, 28.0], [26.0, 68.0]], true)],
+            vec![mk_sub(
+                vec![[14.2, 8.3], [70.7, 15.1], [62.4, 66.9], [18.9, 54.6]],
+                true,
+            )],
+            vec![mk_sub(star, true)],
+        ];
+        for (rgba, ga) in [
+            ([210u8, 60, 40, 255], 1.0f64),
+            ([54, 162, 235, 128], 1.0),
+            ([255, 159, 64, 180], 0.55),
+        ] {
+            let style = BlendStyle::new(rgba, ga);
+            let mut lut_slot = None;
+            let entry = resolve_cached_blend(&mut lut_slot, rgba, ga);
+            for mat in [id_mat, scale_mat] {
+                for subs in &shapes {
+                    let b_fast = mk();
+                    let b_ref = mk();
+                    let _ = if ga >= 1.0 && rgba[3] == 255 {
+                        let p = blend::OpaqueSpanPainter::new(rgba);
+                        fill_subs_aligned_painter(&b_fast, &clip_none, w, h, subs, mat, false, &p)
+                    } else if ga >= 1.0 && (1..=254).contains(&rgba[3]) {
+                        let p = blend::FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
+                        fill_subs_aligned_painter(&b_fast, &clip_none, w, h, subs, mat, false, &p)
+                    } else if let blend::BlendStyleRef::Lut(lut) = entry {
+                        let p = blend::BlendLutSpanPainter(lut);
+                        fill_subs_aligned_painter(&b_fast, &clip_none, w, h, subs, mat, false, &p)
+                    } else {
+                        None
+                    };
+                    let polys: Vec<Vec<[f64; 2]>> = subs
+                        .iter()
+                        .map(|sub| {
+                            sub.pts
+                                .iter()
+                                .map(|&[x, y]| [mat[0] * x + mat[4], mat[3] * y + mat[5]])
+                                .collect()
+                        })
+                        .collect();
+                    each_span(&polys, false, w, h, |py, x0, x1| {
+                        style.fill_span_unclipped(&b_ref, w, h, py, x0, x1);
+                    });
+                    assert_eq!(
+                        snap(&b_fast),
+                        snap(&b_ref),
+                        "fill parity rgba={rgba:?} ga={ga}"
+                    );
+                }
+            }
+        }
+
+        // Stroke painter parity: axis-aligned + all 4 diagonal quadrants + steep/shallow slopes.
+        let stroke_shapes: Vec<Vec<SubPath>> = vec![
+            vec![mk_sub(
+                vec![[8.0, 10.0], [82.0, 10.0], [82.0, 62.0], [8.0, 62.0]],
+                true,
+            )],
+            vec![mk_sub(
+                vec![[10.0, 12.0], [78.0, 64.0], [16.0, 60.0], [70.0, 14.0]],
+                false,
+            )],
+            vec![mk_sub(
+                vec![[5.5, 18.25], [88.5, 21.75], [30.25, 75.5], [27.0, 4.5]],
+                false,
+            )],
+        ];
+        let stride = (w as usize) * 4;
+        for rad in [1i32, 2, 4] {
+            for (rgba, ga) in [([30u8, 120, 220, 255], 1.0f64), ([220, 40, 90, 160], 1.0)] {
+                let style = BlendStyle::new(rgba, ga);
+                for subs in &stroke_shapes {
+                    let b_fast = mk();
+                    let b_ref = mk();
+                    let base_ptr = b_fast.as_ptr() as *mut u8;
+                    if rgba[3] == 255 {
+                        let p = blend::OpaqueSpanPainter::new(rgba);
+                        stroke_subs_painter(
+                            base_ptr, stride, &clip_none, w, h, id_mat, subs, rad, &p,
+                        );
+                    } else {
+                        let p = blend::FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
+                        stroke_subs_painter(
+                            base_ptr, stride, &clip_none, w, h, id_mat, subs, rad, &p,
+                        );
+                    }
+                    stroke_subs_ref(&b_ref, &clip_none, w, h, id_mat, subs, rad, style.as_ref());
+                    assert_eq!(
+                        snap(&b_fast),
+                        snap(&b_ref),
+                        "stroke parity rad={rad} rgba={rgba:?}"
+                    );
+                }
+            }
+        }
     }
 }

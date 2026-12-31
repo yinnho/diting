@@ -39,25 +39,26 @@ pub enum HanSlot {
 /// default — this engine's home turf). Anything else is `None`: no slot
 /// preference, the plain per-char cascade, exactly the pre-#139 order.
 pub fn han_slot_for_lang(lang: &str) -> Option<HanSlot> {
-    let subs: Vec<String> = lang
-        .split('-')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    match subs.first().map(String::as_str) {
-        Some("ja") => Some(HanSlot::Japanese),
-        Some("ko") => Some(HanSlot::Korean),
-        Some("zh") => {
-            let trad = subs[1..]
-                .iter()
-                .any(|s| matches!(s.as_str(), "tw" | "hk" | "mo") || s.starts_with("hant"));
-            if trad {
-                Some(HanSlot::Traditional)
-            } else {
-                Some(HanSlot::Simplified)
-            }
+    let mut subs = lang.split('-').map(str::trim).filter(|s| !s.is_empty());
+    let first = subs.next()?;
+    if first.eq_ignore_ascii_case("ja") {
+        Some(HanSlot::Japanese)
+    } else if first.eq_ignore_ascii_case("ko") {
+        Some(HanSlot::Korean)
+    } else if first.eq_ignore_ascii_case("zh") {
+        let trad = subs.any(|s| {
+            s.eq_ignore_ascii_case("tw")
+                || s.eq_ignore_ascii_case("hk")
+                || s.eq_ignore_ascii_case("mo")
+                || (s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"hant"))
+        });
+        if trad {
+            Some(HanSlot::Traditional)
+        } else {
+            Some(HanSlot::Simplified)
         }
-        _ => None,
+    } else {
+        None
     }
 }
 

@@ -62,11 +62,96 @@ fn scroll_max<'s>(
     Some((ext - cli).max(0.0))
 }
 
+#[inline]
+fn stack_style_only_arg<'a>(buf: &'a mut [u8; 40], prop: &str) -> Option<&'a str> {
+    const SUFFIX: &[u8] = b"|style_only";
+    let n = prop.len();
+    if n + SUFFIX.len() > buf.len() {
+        return None;
+    }
+    buf[..n].copy_from_slice(prop.as_bytes());
+    buf[n..n + SUFFIX.len()].copy_from_slice(SUFFIX);
+    // SAFETY: `prop` is valid UTF-8 and `SUFFIX` is ASCII.
+    Some(unsafe { std::str::from_utf8_unchecked(&buf[..n + SUFFIX.len()]) })
+}
+
+#[inline]
+fn stack_iframe_style_only_arg<'a>(
+    buf: &'a mut [u8; 96],
+    prop: &str,
+    w: f32,
+    h: f32,
+    no_scroll: bool,
+) -> Option<&'a str> {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let res = if no_scroll {
+        write!(cur, "{prop}|vp={w},{h},noscroll|style_only")
+    } else {
+        write!(cur, "{prop}|vp={w},{h}|style_only")
+    };
+    if res.is_err() {
+        return None;
+    }
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
+#[derive(Clone, Copy)]
+enum ScrollStyleTarget {
+    Main(i32),
+    Iframe(i32, f32, f32, bool),
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_scroll_style_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<ScrollStyleTarget> {
+    let nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)?;
+    if crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid)) == Some(true) {
+        return Some(ScrollStyleTarget::Main(nid));
+    }
+    let (w, h, no_scroll) = super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el)?;
+    Some(ScrollStyleTarget::Iframe(nid, w, h, no_scroll))
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn query_scroll_style_prop(
+    scope: &v8::PinScope<'_, '_>,
+    target: ScrollStyleTarget,
+    prop: &str,
+) -> Option<String> {
+    let val = match target {
+        ScrollStyleTarget::Main(nid) => {
+            let mut buf = [0u8; 40];
+            let arg = stack_style_only_arg(&mut buf, prop)?;
+            crate::layout_host::with_layout_host_ref(scope, |h| h.computed_style_prop(nid, arg))?
+        }
+        ScrollStyleTarget::Iframe(nid, w, h, no_scroll) => {
+            let mut buf = [0u8; 96];
+            let arg = stack_iframe_style_only_arg(&mut buf, prop, w, h, no_scroll)?;
+            crate::layout_host::with_layout_host_ref(scope, |lh| lh.computed_style_prop(nid, arg))?
+        }
+    };
+    (!val.is_empty()).then_some(val)
+}
+
 fn writing_mode_and_rtl(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> (String, bool) {
+    if let Some(target) = resolve_scroll_style_target(scope, global, el)
+        && let Some(wm) = query_scroll_style_prop(scope, target, "writing-mode")
+        && let Some(dir) = query_scroll_style_prop(scope, target, "direction")
+    {
+        return (wm, dir == "rtl");
+    }
     let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -102,12 +187,34 @@ pub(super) fn negative_axes_from_wm(wm: &str, is_rtl: bool) -> (bool, bool) {
 /// True iff the CSSOM scroll coordinate on `axis_x` runs in `[-max, 0]` rather
 /// than `[0, max]` (RTL horizontal-tb, vertical-rl/sideways-rl X, sideways-lr Y,
 /// or vertical/sideways-rl RTL Y).
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn is_negative_scroll_axis(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     axis_x: bool,
 ) -> bool {
+    // Pure-Rust `LayoutStyleHost` path: avoids allocating a JS `CSSStyleDeclaration`
+    // via `getComputedStyle(el)` on every scrollTop/scrollLeft read/write.
+    if let Some(target) = resolve_scroll_style_target(scope, global, el)
+        && let Some(wm) = query_scroll_style_prop(scope, target, "writing-mode")
+    {
+        if !axis_x && wm == "horizontal-tb" {
+            return false;
+        }
+        if axis_x {
+            if matches!(wm.as_str(), "vertical-rl" | "sideways-rl") {
+                return true;
+            }
+            if matches!(wm.as_str(), "vertical-lr" | "sideways-lr") {
+                return false;
+            }
+        }
+        if let Some(dir) = query_scroll_style_prop(scope, target, "direction") {
+            let (nx, ny) = negative_axes_from_wm(&wm, dir == "rtl");
+            return if axis_x { nx } else { ny };
+        }
+    }
     let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     else {
@@ -136,11 +243,22 @@ fn has_no_layout_box(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if !cross_frame::is_el_connected_any_frame(scope, global, el) {
+    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el));
+    let main_connected = nid_opt.is_some_and(|nid| {
+        nid >= 0
+            && crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
+    });
+    if !main_connected && !cross_frame::is_el_connected_any_frame(scope, global, el) {
         return true;
     }
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
-        let ivp = super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el);
+    if let Some(nid) = nid_opt {
+        let ivp = if main_connected {
+            None
+        } else {
+            super::domcore_elem_box::resolve_iframe_vp_cached(scope, global, el)
+        };
         if let Some(hidden) = crate::layout_host::with_layout_host_ref(scope, |h| {
             h.has_display_none_chain_in(nid, ivp)
         })
@@ -150,6 +268,15 @@ fn has_no_layout_box(
         }
     }
     has_display_none_in_chain(scope, global, el)
+}
+
+#[inline]
+fn is_scroll_suppressed(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let k = crate::webidl::core::v8_util::istr(scope, b"_scrollSuppress");
+    el.has_own_property(scope, k.into()) == Some(true)
+        && el
+            .get(scope, k.into())
+            .is_some_and(|x| x.boolean_value(scope))
 }
 
 fn is_explicitly_unscrollable_box(
@@ -472,8 +599,7 @@ pub(crate) fn el_scroll_pos_set_f64(
     {
         return;
     }
-    let pre_suppress =
-        get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
+    let pre_suppress = is_scroll_suppressed(scope, this);
     if !pre_suppress && should_smooth_scroll(scope, global, this, "auto") {
         let _ = perform_scroll_to_coords_inner(
             scope,
@@ -501,11 +627,9 @@ pub(crate) fn el_scroll_pos_set_f64(
             .filter(|n| n.is_finite())
             .unwrap_or(0.0);
         let _ = this.set_private(scope, pk, v8::Number::new(scope, nv).into());
-        let suppress =
-            get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
         if (nv - prev).abs() > 1e-9 {
             crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
-            if !suppress {
+            if !pre_suppress {
                 fire_scroll(scope, global, this);
             }
         }
@@ -538,11 +662,10 @@ pub(crate) fn el_scroll_pos_set_f64(
     if nv > 0.0 {
         cross_frame::track_scrolled_el(scope, global, this);
     }
-    let suppress = get_prop(scope, this, "_scrollSuppress").is_some_and(|x| x.boolean_value(scope));
-    if !suppress {
+    if !pre_suppress {
         cancel_smooth_scroll(scope, this);
     }
-    if changed && !suppress {
+    if changed && !pre_suppress {
         fire_scroll(scope, global, this);
     }
 }
@@ -1286,3 +1409,236 @@ webidl_cb!(pub(crate) fn cb_el_scroll_by(scope, args, mut rv) {
     let top_num = dt.map(|d| bt + d);
     rv_opt(&mut rv, perform_scroll_to_coords(scope, global, this, left_num, top_num, &behavior));
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout_host::{
+        AnimCustomOverrides, DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle,
+        DomIoStyleProps, DomSyncedFontFace, LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+    use diting_runtime::vm::Vm;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct ScrollAxisMockHost {
+        wm: &'static str,
+        dir: &'static str,
+        dir_queries: Cell<u32>,
+        wm_queries: Cell<u32>,
+    }
+
+    impl LayoutStyleHost for ScrollAxisMockHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            String::new()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, arg2: &str) -> String {
+            let prop = arg2.split('|').next().unwrap_or("");
+            match prop {
+                "writing-mode" => {
+                    self.wm_queries.set(self.wm_queries.get() + 1);
+                    self.wm.to_string()
+                }
+                "direction" => {
+                    self.dir_queries.set(self.dir_queries.get() + 1);
+                    self.dir.to_string()
+                }
+                _ => String::new(),
+            }
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Info(None)
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn set_anim_custom_overrides(&self, _: AnimCustomOverrides) -> bool {
+            false
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            None
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            String::new()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn wave21a_negative_scroll_axis_direct_layout_host_rtl_and_vertical_rl() {
+        for &(wm, dir, exp_x, exp_y, exp_dir_on_y) in &[
+            ("horizontal-tb", "ltr", false, false, false),
+            ("horizontal-tb", "rtl", true, false, false),
+            ("vertical-rl", "ltr", true, false, true),
+            ("vertical-rl", "rtl", true, true, true),
+            ("vertical-lr", "ltr", false, false, true),
+            ("vertical-lr", "rtl", false, true, true),
+            ("sideways-rl", "ltr", true, false, true),
+            ("sideways-rl", "rtl", true, true, true),
+            ("sideways-lr", "ltr", false, true, true),
+            ("sideways-lr", "rtl", false, false, true),
+        ] {
+            let mut vm = Vm::new();
+            let realm = crate::attach_realm_state(&mut vm);
+            let dom = diting_dom::DomTree::new();
+            let doc = dom.document();
+            let div = dom.new_node(diting_dom::NodeData::Element {
+                name: diting_dom::diting_html5ever::QualName::new(
+                    None,
+                    diting_dom::diting_html5ever::ns!(html),
+                    diting_dom::diting_html5ever::LocalName::from("div"),
+                ),
+                attrs: Vec::new(),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            dom.append_child(doc, div);
+            let div_nid = div.raw() as i32;
+            crate::set_dom_tree(&mut vm, Some(dom));
+            let host = Rc::new(ScrollAxisMockHost {
+                wm,
+                dir,
+                dir_queries: Cell::new(0),
+                wm_queries: Cell::new(0),
+            });
+            realm.set_layout_host(host.clone());
+
+            vm.with_scope(|scope| {
+                crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+                let global = scope.get_current_context().global(scope);
+                // Poison JS `getComputedStyle` so any fallback call panics via JS throw.
+                let src = v8::String::new(
+                    scope,
+                    "globalThis.getComputedStyle = () => { throw new Error('must not call JS getComputedStyle'); };",
+                )
+                .unwrap();
+                let sc = v8::Script::compile(scope, src, None).unwrap();
+                let _ = sc.run(scope).unwrap();
+
+                let proto = v8::Object::new(scope);
+                let el = crate::dom_wrapper::alloc_dom_node_packed(
+                    scope,
+                    proto,
+                    div_nid,
+                    crate::dom_wrapper::DOM_BRAND_ELEMENT | crate::dom_wrapper::DOM_BRAND_HTML,
+                )
+                .unwrap();
+
+                // Verify Y-axis (scrollTop) never queries `direction` under `horizontal-tb`.
+                host.dir_queries.set(0);
+                assert_eq!(
+                    is_negative_scroll_axis(scope, global, el, false),
+                    exp_y,
+                    "Y axis mismatch for wm={wm} dir={dir}"
+                );
+                assert_eq!(
+                    host.dir_queries.get() > 0,
+                    exp_dir_on_y,
+                    "unexpected direction query count for Y axis wm={wm} dir={dir}"
+                );
+
+                // Verify X-axis (scrollLeft) matches spec for all writing modes & RTL.
+                assert_eq!(
+                    is_negative_scroll_axis(scope, global, el, true),
+                    exp_x,
+                    "X axis mismatch for wm={wm} dir={dir}"
+                );
+
+                // Verify writing_mode_and_rtl also avoids JS getComputedStyle.
+                let (got_wm, got_rtl) = writing_mode_and_rtl(scope, global, el);
+                assert_eq!(got_wm, wm);
+                assert_eq!(got_rtl, dir == "rtl");
+                assert!(host.wm_queries.get() >= 3);
+            });
+        }
+    }
+}

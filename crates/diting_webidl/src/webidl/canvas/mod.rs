@@ -10,6 +10,7 @@ pub(crate) mod canvas2d_fast_api;
 pub(crate) mod canvas2d_gpu;
 pub(crate) mod canvas2d_path_fast;
 pub(crate) mod canvas2d_raster;
+pub(crate) mod canvas2d_stroke;
 pub(crate) mod canvas2d_text;
 pub(crate) mod canvas_api;
 pub(crate) mod canvas_font;

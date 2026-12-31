@@ -2,6 +2,63 @@
 
 use std::borrow::Cow;
 
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_byte(haystack: &[u8], needle: u8, from: usize) -> Option<usize> {
+    use std::arch::aarch64::{
+        vceqq_u8, vdupq_n_u8, vget_high_u8, vget_lane_u64, vget_low_u8, vld1q_u8, vmaxvq_u8,
+        vreinterpret_u64_u8,
+    };
+    let len = haystack.len();
+    let mut i = from;
+    unsafe {
+        let ptr = haystack.as_ptr();
+        let target = vdupq_n_u8(needle);
+        while i + 16 <= len {
+            let eq = vceqq_u8(vld1q_u8(ptr.add(i)), target);
+            if vmaxvq_u8(eq) != 0 {
+                let lo = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(eq)), 0);
+                if lo != 0 {
+                    return Some(i + (lo.trailing_zeros() as usize >> 3));
+                }
+                let hi = vget_lane_u64(vreinterpret_u64_u8(vget_high_u8(eq)), 0);
+                return Some(i + 8 + (hi.trailing_zeros() as usize >> 3));
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_byte(haystack: &[u8], needle: u8, from: usize) -> Option<usize> {
+    let len = haystack.len();
+    let mut i = from;
+    let rep = u64::from(needle) * 0x0101_0101_0101_0101;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap()) ^ rep;
+        let zero = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if zero != 0 {
+            return Some(i + (zero.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 pub(super) fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -12,13 +69,15 @@ pub(super) fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
     if !first.is_ascii_alphabetic() {
         let mut pos = from;
         let limit = h.len() - n.len();
+        let second = n.get(1).copied();
         while pos <= limit {
-            let rel = haystack[pos..].find(first as char)?;
-            let i = pos + rel;
+            let i = find_byte(h, first, pos)?;
             if i > limit {
                 return None;
             }
-            if h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            if second.is_none_or(|b1| (h[i + 1] | 0x20) == (b1 | 0x20))
+                && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
+            {
                 return Some(i);
             }
             pos = i + 1;
@@ -158,6 +217,7 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
 /// element bodies (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`)
 /// so string literals like `'data:text/html,<body ...>'` inside `<script>` are
 /// never mistaken for structural `<body>`/`<head>` tags.
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -165,42 +225,49 @@ fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
         return None;
     }
     let limit = h.len() - n.len();
+    let n1_opt = n.get(1).copied().map(|b| b | 0x20);
     let mut i = 0usize;
     while i <= limit {
-        let rel = haystack[i..].find('<')?;
-        i += rel;
+        i = find_byte(h, b'<', i)?;
         if i > limit {
             return None;
         }
-        if haystack[i..].starts_with("<!--") {
+        let b1 = h[i + 1];
+        if b1 == b'!' && h.get(i + 2..i + 4) == Some(b"--") {
             let end = haystack[i + 4..].find("-->")?;
             i = i + 4 + end + 3;
             continue;
         }
-        if i >= from && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+        if i >= from
+            && n1_opt.is_none_or(|n1| (b1 | 0x20) == n1)
+            && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
+        {
             return Some(i);
         }
-        // Skip bodies of raw-text / escapable-raw-text elements when opening them.
-        let rem = &haystack[i + 1..];
-        let name_len = rem.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
-        if name_len > 0 {
-            let tag = &rem[..name_len];
-            let after_name = i + 1 + name_len;
-            if is_tag_delim(h.get(after_name).copied(), true)
-                && let Some(close_pat) = raw_text_close_pat(tag)
-                && let Some(gt_rel) = haystack[after_name..].find('>')
+        // Skip bodies of raw-text / escapable-raw-text elements (`<script>`,
+        // `<style>`, `<textarea>`, `<title>`, `<xmp>`). Fast-reject the ~90% of
+        // tags whose first character isn't `s`/`t`/`x` (including all `</...>`).
+        let b1_lc = b1 | 0x20;
+        if matches!(b1_lc, b's' | b't' | b'x') {
+            let mut name_end = i + 2;
+            while name_end < h.len() && h[name_end].is_ascii_alphabetic() {
+                name_end += 1;
+            }
+            if is_tag_delim(h.get(name_end).copied(), true)
+                && let Some(close_pat) = raw_text_close_pat(&haystack[i + 1..name_end])
+                && let Some(gt) = find_byte(h, b'>', name_end)
             {
-                let body_start = after_name + gt_rel + 1;
-                let mut cp = body_start;
+                let mut cp = gt + 1;
                 let mut found_close = None;
                 while let Some(cidx) = find_tag_ci(haystack, close_pat, cp) {
-                    if is_tag_delim(h.get(cidx + close_pat.len()).copied(), false)
-                        && let Some(cgt) = haystack[cidx + close_pat.len()..].find('>')
+                    let after_c = cidx + close_pat.len();
+                    if is_tag_delim(h.get(after_c).copied(), false)
+                        && let Some(cgt) = find_byte(h, b'>', after_c)
                     {
-                        found_close = Some(cidx + close_pat.len() + cgt + 1);
+                        found_close = Some(cgt + 1);
                         break;
                     }
-                    cp = cidx + close_pat.len();
+                    cp = after_c;
                 }
                 i = found_close?;
                 continue;
@@ -212,21 +279,25 @@ fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
 }
 
 fn find_next_body_or_frameset(html: &str, from: usize) -> Option<usize> {
-    let find_opt_open = |tag: &str| {
+    let find_opt_open = |slice: &str, tag: &str| {
         let mut p = from;
-        while let Some(idx) = find_structural_tag_ci(html, tag, p) {
-            if is_tag_delim(html.as_bytes().get(idx + tag.len()).copied(), true) {
+        while let Some(idx) = find_structural_tag_ci(slice, tag, p) {
+            if is_tag_delim(slice.as_bytes().get(idx + tag.len()).copied(), true) {
                 return Some(idx);
             }
             p = idx + tag.len();
         }
         None
     };
-    match (find_opt_open("<body"), find_opt_open("<frameset")) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+    if let Some(body_pos) = find_opt_open(html, "<body") {
+        // Only scan the prefix before `<body>` for `<frameset>`, avoiding a full
+        // scan to EOF across large document bodies when no `<frameset>` exists.
+        if let Some(fs_pos) = find_opt_open(&html[..body_pos], "<frameset") {
+            return Some(fs_pos);
+        }
+        return Some(body_pos);
     }
+    find_opt_open(html, "<frameset")
 }
 
 pub(super) fn extract_head_inner(html: &str) -> Option<String> {
@@ -427,10 +498,9 @@ fn strip_tags_ci<'a>(input: &'a str, tags_lower: &[&str]) -> Cow<'a, str> {
     let mut copy_start = 0usize;
     let mut out: Option<String> = None;
     while scan < bytes.len() {
-        let Some(rel) = input[scan..].find('<') else {
+        let Some(tag_start) = find_byte(bytes, b'<', scan) else {
             break;
         };
-        let tag_start = scan + rel;
         let after_lt = tag_start + 1;
         if after_lt >= bytes.len() {
             break;
@@ -585,6 +655,207 @@ pub(super) fn extract_body_content(html: &str) -> String {
     strip_tags_ci(&s, &["body"]).trim_start().to_string()
 }
 
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{
+        vcgeq_u8, vdupq_n_u8, vget_high_u8, vget_lane_u64, vget_low_u8, vld1q_u8, vmaxvq_u8,
+        vreinterpret_u64_u8,
+    };
+    let len = bytes.len();
+    let mut i = 0usize;
+    unsafe {
+        let ptr = bytes.as_ptr();
+        while i + 16 <= len {
+            let v = vld1q_u8(ptr.add(i));
+            if vmaxvq_u8(v) >= 0x80 {
+                let hi = vcgeq_u8(v, vdupq_n_u8(0x80));
+                let lo = vget_lane_u64(vreinterpret_u64_u8(vget_low_u8(hi)), 0);
+                if lo != 0 {
+                    return Some(i + (lo.trailing_zeros() as usize >> 3));
+                }
+                let hi64 = vget_lane_u64(vreinterpret_u64_u8(vget_high_u8(hi)), 0);
+                return Some(i + 8 + (hi64.trailing_zeros() as usize >> 3));
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        if bytes[i] >= 0x80 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    const HI_MASK: u64 = 0x8080_8080_8080_8080;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let hi = w & HI_MASK;
+        if hi != 0 {
+            return Some(i + (hi.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] >= 0x80 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn widen_ascii_into(src: &[u8], out: &mut Vec<u16>) {
+    use std::arch::aarch64::{vget_high_u8, vget_low_u8, vld1q_u8, vmovl_u8, vst1q_u16};
+    let n = src.len();
+    let base = out.len();
+    out.reserve(n);
+    let mut i = 0usize;
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = out.as_mut_ptr().add(base);
+        while i + 16 <= n {
+            let v = vld1q_u8(sp.add(i));
+            vst1q_u16(dp.add(i), vmovl_u8(vget_low_u8(v)));
+            vst1q_u16(dp.add(i + 8), vmovl_u8(vget_high_u8(v)));
+            i += 16;
+        }
+        while i < n {
+            *dp.add(i) = u16::from(*sp.add(i));
+            i += 1;
+        }
+        out.set_len(base + n);
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn widen_ascii_into(src: &[u8], out: &mut Vec<u16>) {
+    out.extend(src.iter().map(|&b| u16::from(b)));
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn transcode_utf8_to_utf16(val: &str, ascii_prefix: usize, out: &mut Vec<u16>) {
+    out.clear();
+    let bytes = val.as_bytes();
+    out.reserve(bytes.len());
+    if ascii_prefix > 0 {
+        widen_ascii_into(&bytes[..ascii_prefix], out);
+    }
+    let mut i = ascii_prefix;
+    let len = bytes.len();
+    while i < len {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            let rem = &bytes[i..];
+            let run = find_first_non_ascii(rem).unwrap_or(rem.len());
+            widen_ascii_into(&rem[..run], out);
+            i += run;
+            continue;
+        }
+        if b0 < 0xE0 {
+            let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(bytes[i + 1] & 0x3F);
+            out.push(cp as u16);
+            i += 2;
+        } else if b0 < 0xF0 {
+            let cp = ((u32::from(b0 & 0x0F)) << 12)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 6)
+                | u32::from(bytes[i + 2] & 0x3F);
+            out.push(cp as u16);
+            i += 3;
+        } else {
+            let cp = ((u32::from(b0 & 0x07)) << 18)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 12)
+                | ((u32::from(bytes[i + 2] & 0x3F)) << 6)
+                | u32::from(bytes[i + 3] & 0x3F);
+            let adj = cp - 0x1_0000;
+            out.push((0xD800 + (adj >> 10)) as u16);
+            out.push((0xDC00 + (adj & 0x3FF)) as u16);
+            i += 4;
+        }
+    }
+}
+
+thread_local! {
+    static SCRIPT_UTF16_SCRATCH: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Fast UTF-8 `&str` -> `v8::String` conversion bypassing V8's 2-pass `simdutf`
+/// UTF-8 validator: uses `new_from_one_byte` for ASCII and Latin-1, and a
+/// single-pass NEON/SWAR UTF-16 expander + `new_from_two_byte` for non-Latin-1.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn v8_str_fast_utf8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: &str,
+) -> Option<v8::Local<'s, v8::String>> {
+    if val.is_empty() {
+        return Some(v8::String::empty(scope));
+    }
+    let bytes = val.as_bytes();
+    let Some(first_non_ascii) = find_first_non_ascii(bytes) else {
+        return v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal);
+    };
+    if bytes[first_non_ascii..].iter().all(|&b| b < 0xC4) {
+        if bytes.len() <= 4096 {
+            let mut stack = [0u8; 4096];
+            stack[..first_non_ascii].copy_from_slice(&bytes[..first_non_ascii]);
+            let mut out = first_non_ascii;
+            let mut i = first_non_ascii;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 0x80 {
+                    stack[out] = b;
+                    out += 1;
+                    i += 1;
+                } else {
+                    stack[out] = ((b & 0x03) << 6) | (bytes[i + 1] & 0x3F);
+                    out += 1;
+                    i += 2;
+                }
+            }
+            return v8::String::new_from_one_byte(scope, &stack[..out], v8::NewStringType::Normal);
+        }
+        let mut latin1 = Vec::with_capacity(bytes.len());
+        latin1.extend_from_slice(&bytes[..first_non_ascii]);
+        let mut i = first_non_ascii;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                latin1.push(b);
+                i += 1;
+            } else {
+                latin1.push(((b & 0x03) << 6) | (bytes[i + 1] & 0x3F));
+                i += 2;
+            }
+        }
+        return v8::String::new_from_one_byte(scope, &latin1, v8::NewStringType::Normal);
+    }
+    SCRIPT_UTF16_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            transcode_utf8_to_utf16(val, first_non_ascii, &mut buf);
+            let res = v8::String::new_from_two_byte(scope, &buf, v8::NewStringType::Normal);
+            if buf.capacity() > 262_144 {
+                buf.clear();
+                buf.shrink_to(65_536);
+            }
+            res
+        } else {
+            let mut tmp = Vec::with_capacity(bytes.len());
+            transcode_utf8_to_utf16(val, first_non_ascii, &mut tmp);
+            v8::String::new_from_two_byte(scope, &tmp, v8::NewStringType::Normal)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +901,45 @@ mod tests {
             parse_open_tag_attrs(html, "body"),
             vec![("class".to_string(), "main".to_string())]
         );
+    }
+
+    #[test]
+    fn wave21a_find_byte_structural_and_v8_str_fast_utf8_parity() {
+        for off in 0..=40 {
+            let mut s = "x".repeat(off);
+            s.push('<');
+            s.push_str("body>ok</body>");
+            assert_eq!(find_byte(s.as_bytes(), b'<', 0), Some(off));
+            assert_eq!(find_structural_tag_ci(&s, "<body", 0), Some(off));
+        }
+        // Frameset before body vs body before huge content.
+        let fs_first = "<head></head><frameset><frame></frameset><body></body>";
+        assert_eq!(find_next_body_or_frameset(fs_first, 13), Some(13));
+        let huge_body = format!(
+            "<head><title>x</title></head><body>{}</body>",
+            "<div><span>item</span></div>".repeat(2000)
+        );
+        assert_eq!(find_next_body_or_frameset(&huge_body, 29), Some(29));
+
+        let mut vm = diting_runtime::vm::Vm::new();
+        vm.with_scope(|scope| {
+            let ascii = "const x = 1 + 2; // pure ascii script";
+            let sa = v8_str_fast_utf8(scope, ascii).unwrap();
+            assert!(sa.is_onebyte());
+            assert_eq!(sa.to_rust_string_lossy(scope), ascii);
+
+            let l1 = "const s = 'Caf\u{00E9} \u{00A9} na\u{00EF}ve';".repeat(200);
+            let sl = v8_str_fast_utf8(scope, &l1).unwrap();
+            assert!(sl.is_onebyte());
+            assert_eq!(sl.to_rust_string_lossy(scope), l1);
+
+            let mixed = format!(
+                "const a = '{}'; const b = '\u{2019}\u{2014}\u{4E2D}\u{1F680}';",
+                "z".repeat(8192)
+            );
+            let sm = v8_str_fast_utf8(scope, &mixed).unwrap();
+            assert!(!sm.is_onebyte());
+            assert_eq!(sm.to_rust_string_lossy(scope), mixed);
+        });
     }
 }

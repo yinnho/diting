@@ -5,9 +5,90 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use v8::Local;
 
 use super::super::html_input_sanitize::clear_user_edit;
-use super::normalize_valid_input_type_static;
-use crate::webidl::core::v8_util::priv_key_bytes;
+use crate::webidl::core::v8_util::{istr, priv_key_bytes};
+use crate::webidl::dom::dom_wrap_sel::{PRIV_SEL_DIR, PRIV_SEL_END, PRIV_SEL_START};
+use crate::webidl::fetch::blob_form::v8_str;
 use crate::webidl::finalize::finalize_window::{SyncCFunction, SyncCFunctionInfo};
+
+#[inline(always)]
+const fn tag4(b: &[u8; 4]) -> u32 {
+    u32::from_ne_bytes(*b)
+}
+#[inline(always)]
+const fn tag2(b: &[u8; 2]) -> u16 {
+    u16::from_ne_bytes(*b)
+}
+#[inline(always)]
+const fn tag8(b: &[u8; 8]) -> u64 {
+    u64::from_ne_bytes(*b)
+}
+
+/// Exact ASCII case-insensitive `<input type>` normalization via SWAR
+/// length-switched word compares. For pure `a..=z` targets, `(x | 0x20) == c`
+/// has zero false positives across all `u8` values; `datetime-local` checks
+/// `b[8] == b'-'` explicitly so `\r` (`0x0D | 0x20 == 0x2D`) is rejected.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) fn normalize_valid_input_type_static(raw: &str) -> &'static str {
+    const LO4: u32 = 0x2020_2020;
+    const LO2: u16 = 0x2020;
+    const LO8: u64 = 0x2020_2020_2020_2020;
+    let b = raw.as_bytes();
+    match b.len() {
+        0 => "text",
+        3 => match (b[0] | 0x20, b[1] | 0x20, b[2] | 0x20) {
+            (b't', b'e', b'l') => "tel",
+            (b'u', b'r', b'l') => "url",
+            _ => "text",
+        },
+        4 => match u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) | LO4 {
+            x if x == tag4(b"text") => "text",
+            x if x == tag4(b"date") => "date",
+            x if x == tag4(b"week") => "week",
+            x if x == tag4(b"time") => "time",
+            x if x == tag4(b"file") => "file",
+            _ => "text",
+        },
+        5 => {
+            let w = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) | LO4;
+            match (w, b[4] | 0x20) {
+                (x, b'l') if x == tag4(b"emai") => "email",
+                (x, b'h') if x == tag4(b"mont") => "month",
+                (x, b'e') if x == tag4(b"rang") => "range",
+                (x, b'r') if x == tag4(b"colo") => "color",
+                (x, b'o') if x == tag4(b"radi") => "radio",
+                (x, b'e') if x == tag4(b"imag") => "image",
+                (x, b't') if x == tag4(b"rese") => "reset",
+                _ => "text",
+            }
+        }
+        6 => {
+            let w = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) | LO4;
+            let t = u16::from_ne_bytes([b[4], b[5]]) | LO2;
+            match (w, t) {
+                (x, y) if x == tag4(b"hidd") && y == tag2(b"en") => "hidden",
+                (x, y) if x == tag4(b"sear") && y == tag2(b"ch") => "search",
+                (x, y) if x == tag4(b"numb") && y == tag2(b"er") => "number",
+                (x, y) if x == tag4(b"subm") && y == tag2(b"it") => "submit",
+                (x, y) if x == tag4(b"butt") && y == tag2(b"on") => "button",
+                _ => "text",
+            }
+        }
+        8 => match u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | LO8 {
+            x if x == tag8(b"password") => "password",
+            x if x == tag8(b"checkbox") => "checkbox",
+            _ => "text",
+        },
+        14 if b[8] == b'-'
+            && (u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) | LO8)
+                == tag8(b"datetime")
+            && (b[9] | 0x20) == b'l'
+            && (u32::from_ne_bytes([b[10], b[11], b[12], b[13]]) | LO4) == tag4(b"ocal") =>
+        {
+            "datetime-local"
+        }
+        _ => "text",
+    }
+}
 
 static ANY_RAW_LIVE_SURR: AtomicBool = AtomicBool::new(false);
 
@@ -54,9 +135,17 @@ pub(super) fn clear_user_edit_if_present(
     }
 }
 
+#[inline]
+fn clear_user_edit_if_present_lazy(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    let pk = priv_key_bytes(scope, b"diting#user_edited");
+    if el.has_private(scope, pk) == Some(true) {
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        clear_user_edit(scope, global, el);
+    }
+}
+
 pub(super) fn try_set_input_value_ascii_fast(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
     v: Local<'_, v8::Value>,
 ) -> bool {
@@ -71,21 +160,26 @@ pub(super) fn try_set_input_value_ascii_fast(
     let val_str: &str = if v.is_null() {
         ""
     } else if let Ok(s) = Local::<v8::String>::try_from(v) {
-        let len = s.length();
+        let s_ref: &v8::String = &s;
+        let len = s_ref.length();
         if len == 0 {
             ""
-        } else if !s.is_onebyte() {
+        } else if !s_ref.is_onebyte() {
             return false;
         } else if len <= small.len() {
-            let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut small) else {
+            s_ref.write_one_byte_v2(scope, 0, &mut small[..len], v8::WriteFlags::empty());
+            if !small[..len].is_ascii() {
                 return false;
-            };
-            a
+            }
+            // SAFETY: verified ASCII above.
+            unsafe { std::str::from_utf8_unchecked(&small[..len]) }
         } else if len <= med.len() {
-            let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut med) else {
+            s_ref.write_one_byte_v2(scope, 0, &mut med[..len], v8::WriteFlags::empty());
+            if !med[..len].is_ascii() {
                 return false;
-            };
-            a
+            }
+            // SAFETY: verified ASCII above.
+            unsafe { std::str::from_utf8_unchecked(&med[..len]) }
         } else {
             return false;
         }
@@ -135,7 +229,7 @@ pub(super) fn try_set_input_value_ascii_fast(
     let Some((changed, len)) = res else {
         return false;
     };
-    clear_user_edit_if_present(scope, global, this);
+    clear_user_edit_if_present_lazy(scope, this);
     if any_raw_live_surr() {
         let pk = priv_key_bytes(scope, b"diting#rawLiveVal");
         if this.has_private(scope, pk) == Some(true) {
@@ -144,23 +238,83 @@ pub(super) fn try_set_input_value_ascii_fast(
         }
     }
     if changed {
-        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
-        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
-        crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
+        let len_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, len).into();
+        let pk_s = priv_key_bytes(scope, PRIV_SEL_START);
+        let pk_e = priv_key_bytes(scope, PRIV_SEL_END);
+        let _ = this.set_private(scope, pk_s, len_v);
+        let _ = this.set_private(scope, pk_e, len_v);
+        // All `PRIV_SEL_DIR` readers treat absent as `"none"`; skip SetPrivate
+        // and string lookup unless a non-default direction was previously set.
+        let pk_d = priv_key_bytes(scope, PRIV_SEL_DIR);
+        if this.has_private(scope, pk_d) == Some(true) {
+            let none_v: Local<v8::Value> = istr(scope, b"none").into();
+            let _ = this.set_private(scope, pk_d, none_v);
+        }
     }
     true
 }
 
-pub(super) fn try_get_input_value_fast(
-    scope: &mut v8::PinScope<'_, '_>,
+// Stack-only short-lived return value avoiding heap allocation on hot `<input>.value` reads.
+#[allow(clippy::large_enum_variant)]
+enum SmallInputVal {
+    Empty,
+    On,
+    Inline([u8; 256], u16),
+    Heap(String),
+}
+
+impl SmallInputVal {
+    #[inline]
+    fn from_clean_str(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.is_empty() {
+            Self::Empty
+        } else if b == b"on" {
+            Self::On
+        } else if b.len() <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..b.len()].copy_from_slice(b);
+            Self::Inline(buf, b.len() as u16)
+        } else {
+            Self::Heap(s.to_string())
+        }
+    }
+
+    #[inline]
+    fn from_strip_crlf(s: &str) -> Self {
+        if !s.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Self::from_clean_str(s);
+        }
+        if s.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let mut n = 0usize;
+            for &b in s.as_bytes() {
+                if b != b'\r' && b != b'\n' {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                Self::Empty
+            } else {
+                Self::Inline(buf, n as u16)
+            }
+        } else {
+            Self::Heap(s.chars().filter(|&c| c != '\r' && c != '\n').collect())
+        }
+    }
+}
+
+pub(super) fn try_get_input_value_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     nid_opt: Option<i32>,
     no_surr: bool,
-) -> Option<String> {
+) -> Option<Local<'s, v8::String>> {
     if !no_surr || any_raw_live_surr() {
         return None;
     }
     let nid_i = nid_opt?;
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+    let val = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let rv = h.0.read_view();
         let n = rv.get(diting_dom::NodeId::new(nid_i as u32))?;
         let diting_dom::NodeData::Element { name, .. } = &n.data else {
@@ -176,20 +330,28 @@ pub(super) fn try_get_input_value_fast(
                     .live_value()
                     .or_else(|| n.get_attribute("value"))
                     .unwrap_or("");
-                if !raw.bytes().any(|b| b == b'\r' || b == b'\n') {
-                    Some(raw.to_string())
-                } else {
-                    Some(raw.chars().filter(|&c| c != '\r' && c != '\n').collect())
-                }
+                Some(SmallInputVal::from_strip_crlf(raw))
             }
-            "checkbox" | "radio" => Some(n.get_attribute("value").unwrap_or("on").to_string()),
-            "hidden" | "submit" | "image" | "reset" | "button" => {
-                Some(n.get_attribute("value").unwrap_or("").to_string())
-            }
+            "checkbox" | "radio" => Some(SmallInputVal::from_clean_str(
+                n.get_attribute("value").unwrap_or("on"),
+            )),
+            "hidden" | "submit" | "image" | "reset" | "button" => Some(
+                SmallInputVal::from_clean_str(n.get_attribute("value").unwrap_or("")),
+            ),
             _ => None,
         }
     })
-    .flatten()
+    .flatten()?;
+    Some(match &val {
+        SmallInputVal::Empty => v8::String::empty(scope),
+        SmallInputVal::On => istr(scope, b"on"),
+        SmallInputVal::Inline(buf, len) => {
+            // SAFETY: copied from valid UTF-8 `&str` (with only ASCII `\r`/`\n` stripped).
+            let s = unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) };
+            v8_str(scope, s)
+        }
+        SmallInputVal::Heap(s) => v8_str(scope, s),
+    })
 }
 
 pub(super) fn try_set_input_checked_fast(
@@ -320,3 +482,106 @@ pub(crate) static FAST_INPUT_CHECKED_GET: SyncCFunction = SyncCFunction::new(
     fast_input_checked_get as *const std::ffi::c_void,
     &FAST_INPUT_CHECKED_GET_INFO,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_valid_input_type_static;
+
+    fn reference_normalize(raw: &str) -> &'static str {
+        match raw.to_ascii_lowercase().as_str() {
+            "hidden" => "hidden",
+            "text" => "text",
+            "search" => "search",
+            "tel" => "tel",
+            "url" => "url",
+            "email" => "email",
+            "password" => "password",
+            "date" => "date",
+            "month" => "month",
+            "week" => "week",
+            "time" => "time",
+            "datetime-local" => "datetime-local",
+            "number" => "number",
+            "range" => "range",
+            "color" => "color",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "file" => "file",
+            "submit" => "submit",
+            "image" => "image",
+            "reset" => "reset",
+            "button" => "button",
+            _ => "text",
+        }
+    }
+
+    #[test]
+    fn wave21c_normalize_input_type_exhaustive_parity() {
+        let valid = [
+            "hidden",
+            "text",
+            "search",
+            "tel",
+            "url",
+            "email",
+            "password",
+            "date",
+            "month",
+            "week",
+            "time",
+            "datetime-local",
+            "number",
+            "range",
+            "color",
+            "checkbox",
+            "radio",
+            "file",
+            "submit",
+            "image",
+            "reset",
+            "button",
+        ];
+        for t in valid {
+            assert_eq!(normalize_valid_input_type_static(t), t);
+            let up = t.to_ascii_uppercase();
+            assert_eq!(normalize_valid_input_type_static(&up), t);
+            let mixed: String = t
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            assert_eq!(normalize_valid_input_type_static(&mixed), t);
+        }
+        let invalid = [
+            "",
+            " ",
+            "text ",
+            " text",
+            "datetime\rlocal",
+            "datetime_local",
+            "datetime-local!",
+            "datetime-loca",
+            "CHECKBOZ",
+            "radio1",
+            "t3l",
+            "ur1",
+            "hidden0",
+            "butt\0n",
+            "тест",
+            "checkboxcheckbox",
+        ];
+        for s in invalid {
+            assert_eq!(
+                normalize_valid_input_type_static(s),
+                reference_normalize(s),
+                "mismatch for {s:?}"
+            );
+        }
+    }
+}

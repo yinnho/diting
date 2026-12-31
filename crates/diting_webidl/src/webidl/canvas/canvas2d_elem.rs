@@ -166,7 +166,8 @@ webidl_cb!(fn cb_c2d_parse_color(scope, args, mut rv) {
     } else {
         args.get(0).to_rust_string_lossy(scope)
     };
-    let [r, g, b, a] = parse_css_color(&raw);
+    let [r, g, b, a] = super::canvas2d_circle::blend::try_parse_fast_canvas_color(&raw)
+        .unwrap_or_else(|| parse_css_color(&raw));
     let arr = v8::Array::new(scope, 4);
     arr.set_index(scope, 0, v8::Integer::new(scope, i32::from(r)).into());
     arr.set_index(scope, 1, v8::Integer::new(scope, i32::from(g)).into());
@@ -186,7 +187,7 @@ pub(super) fn set_c2d_font_val(
         return;
     }
     let raw_opt = if let Ok(vs) = Local::<v8::String>::try_from(v) {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 160];
         if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, vs, &mut buf) {
             if let Some(id) = c2d_id
                 && super::canvas2d_raster::try_fast_set_font_from_lru(id, ascii)
@@ -232,7 +233,13 @@ pub(super) fn set_c2d_font_val(
     }
 }
 
-webidl_cb!(pub(super) fn cb_c2d_font_acc(scope, global, args, mut rv) {
+#[inline(never)]
+fn cb_c2d_font_acc_slow(info: &v8::FunctionCallbackInfo) {
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
     let this = args.this();
     if args.data().int32_value(scope).unwrap_or(0) == 0 {
         // get font
@@ -256,8 +263,31 @@ webidl_cb!(pub(super) fn cb_c2d_font_acc(scope, global, args, mut rv) {
             .unwrap_or_else(|| v8_str(scope, "10px sans-serif").into());
         rv.set(s);
     } else {
+        let global = scope.get_current_context().global(scope);
         set_c2d_font_val(scope, global, this, args.get(0));
     }
+}
+
+webidl_cb!(@entry pub(super) fn cb_c2d_font_acc(info) {
+    let parts = info.get_parts();
+    if let Ok(op_i) = Local::<v8::Int32>::try_from(parts.data)
+        && op_i.value() == 1
+    {
+        let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+        if let Some(id) = super::canvas2d_raster::c2d_id_fast(args.this())
+            && let Ok(s) = Local::<v8::String>::try_from(args.get(0))
+        {
+            // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+            let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+            let mut buf = [0u8; 160];
+            if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                && super::canvas2d_raster::try_fast_set_font_from_lru(id, ascii)
+            {
+                return;
+            }
+        }
+    }
+    cb_c2d_font_acc_slow(info);
 });
 
 webidl_cb!(fn cb_gl_proxy_get(scope, args, mut rv) {
@@ -917,7 +947,7 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         if let Some(f) = make_native_fn_fast(
             scope,
             cb_c2d_fill_text,
-            super::canvas2d_fast_api::FAST_C2D_FILL_TEXT.as_slice(),
+            &super::canvas2d_path_fast::FAST_C2D_FILL_TEXT_OVERLOADS.0,
             "fillText",
             3,
             None,

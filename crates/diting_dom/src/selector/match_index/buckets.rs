@@ -243,7 +243,8 @@ pub(in crate::selector) struct RuleBuckets {
     by_class_len_mask: u64,
     by_id_len_mask: u64,
     /// 128-bit ASCII-case-folded first-byte filter (`b | 0x20` for ASCII, bit 127
-    /// for non-ASCII) for `by_class` / `by_id`, rejecting misses in 2 cycles.
+    /// for non-ASCII) for `by_attr` / `by_class` / `by_id`, rejecting misses in 2 cycles.
+    by_attr_first_mask: [u64; 2],
     by_class_first_mask: [u64; 2],
     by_id_first_mask: [u64; 2],
     by_attr_has_class: bool,
@@ -339,6 +340,7 @@ impl RuleBuckets {
         self.unkeyed_gated.shrink_to_fit();
 
         let mut attr_mask = 0u64;
+        let mut attr_first = [0u64; 2];
         let mut attr_local = if self.by_attr.len() > 4 {
             FxHashMap::with_capacity_and_hasher(self.by_attr.len(), Default::default())
         } else {
@@ -346,12 +348,14 @@ impl RuleBuckets {
         };
         for (k, v) in &self.by_attr {
             attr_mask |= 1u64 << k.len().min(63);
+            first_byte_mask_insert(&mut attr_first, k);
             if self.by_attr.len() > 4 {
                 attr_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
             }
         }
         attr_local.shrink_to_fit();
         self.by_attr_len_mask = attr_mask;
+        self.by_attr_first_mask = attr_first;
         self.by_attr_has_class = self.by_attr.contains_key("class");
         self.by_attr_has_id = self.by_attr.contains_key("id");
         self.by_attr_small = if !self.by_attr.is_empty() && self.by_attr.len() <= 4 {
@@ -439,12 +443,14 @@ impl RuleBuckets {
         self.unkeyed.dedup();
 
         let mut attr_mask = 0u64;
+        let mut attr_first = [0u64; 2];
         self.by_attr_has_class = self.by_attr.contains_key("class");
         self.by_attr_has_id = self.by_attr.contains_key("id");
         if !self.by_attr.is_empty() && self.by_attr.len() <= 4 {
             let mut small = Vec::with_capacity(self.by_attr.len());
             for (k, v) in self.by_attr.drain() {
                 attr_mask |= 1u64 << k.len().min(63);
+                first_byte_mask_insert(&mut attr_first, &k);
                 small.push((LocalName::from(k.as_str()), v.into_boxed_slice()));
             }
             self.by_attr_small = small.into_boxed_slice();
@@ -453,11 +459,13 @@ impl RuleBuckets {
                 FxHashMap::with_capacity_and_hasher(self.by_attr.len(), Default::default());
             for (k, v) in &self.by_attr {
                 attr_mask |= 1u64 << k.len().min(63);
+                first_byte_mask_insert(&mut attr_first, k);
                 attr_local.insert(LocalName::from(k.as_str()), v.as_slice().into());
             }
             self.by_attr_local = attr_local;
         }
         self.by_attr_len_mask = attr_mask;
+        self.by_attr_first_mask = attr_first;
 
         let mut tag_mask = 0u64;
         if !self.by_tag.is_empty() && self.by_tag.len() <= 4 {
@@ -558,14 +566,29 @@ impl RuleBuckets {
             NodeData::Element { name, .. } if name.local.as_str() == local => name.local.clone(),
             _ => LocalName::from(local),
         };
-        self.probe_element_with_attrs(
-            &local_name,
-            node.attrs().unwrap_or(&[]),
-            quirks,
-            is_root,
-            candidates,
-        )
-        .0
+        let mut buf: Vec<u32> = Vec::with_capacity(16);
+        let need_sort = self
+            .probe_element_with_attrs(
+                &local_name,
+                node.attrs().unwrap_or(&[]),
+                quirks,
+                is_root,
+                &mut buf,
+            )
+            .0;
+        let prev_last = candidates.last().copied();
+        candidates.reserve(buf.len());
+        let mut out_unsorted = need_sort;
+        if let Some(last) = prev_last
+            && let Some(&first) = buf.first()
+            && (first as usize) <= last
+        {
+            out_unsorted = true;
+        }
+        for r in buf {
+            candidates.push(r as usize);
+        }
+        out_unsorted
     }
 
     pub(in crate::selector::match_index) fn probe_element_with_attrs<'n>(
@@ -574,36 +597,32 @@ impl RuleBuckets {
         attrs: &'n [crate::tree::Attribute],
         quirks: bool,
         is_root: bool,
-        candidates: &mut Vec<usize>,
+        candidates: &mut Vec<u32>,
     ) -> (bool, Option<&'n str>, Option<&'n str>) {
         let mut need_sort = false;
         let mut class_val: Option<&'n str> = None;
         let mut id_val: Option<&'n str> = None;
         #[inline(always)]
-        fn push_slice(rules: &[u32], candidates: &mut Vec<usize>, need_sort: &mut bool) {
+        fn push_slice(rules: &[u32], candidates: &mut Vec<u32>, need_sort: &mut bool) {
             match rules {
                 [] => {}
                 &[r] => {
-                    let ru = r as usize;
                     if !*need_sort
                         && let Some(&last) = candidates.last()
-                        && ru <= last
+                        && r <= last
                     {
                         *need_sort = true;
                     }
-                    candidates.push(ru);
+                    candidates.push(r);
                 }
                 _ => {
                     if !*need_sort
                         && let Some(&last) = candidates.last()
-                        && (rules[0] as usize) <= last
+                        && rules[0] <= last
                     {
                         *need_sort = true;
                     }
-                    candidates.reserve(rules.len());
-                    for &r in rules {
-                        candidates.push(r as usize);
-                    }
+                    candidates.extend_from_slice(rules);
                 }
             }
         }
@@ -646,20 +665,22 @@ impl RuleBuckets {
         let check_id = !self.by_id.is_empty();
         if !attrs.is_empty() && (!candidates.is_empty() || check_attr || check_class || check_id) {
             let attr_len_mask = self.by_attr_len_mask;
+            let attr_first_mask = self.by_attr_first_mask;
             for attr in attrs {
                 let al = &attr.name.local;
-                let is_class = class_val.is_none()
-                    && *al == local_name!("class")
-                    && attr.name.prefix.as_deref().is_none_or(str::is_empty);
-                let is_id = !is_class
-                    && id_val.is_none()
-                    && *al == local_name!("id")
-                    && attr.name.prefix.as_deref().is_none_or(str::is_empty);
+                let no_prefix =
+                    attr.name.prefix.is_none() || attr.name.prefix.as_deref() == Some("");
+                let is_class = class_val.is_none() && *al == local_name!("class") && no_prefix;
+                let is_id = !is_class && id_val.is_none() && *al == local_name!("id") && no_prefix;
                 if check_attr {
                     let skip_class_id = (is_class && !self.by_attr_has_class && attr_len_mask != 0)
                         || (is_id && !self.by_attr_has_id && attr_len_mask != 0);
+                    let ab = al.as_bytes();
                     if !skip_class_id
-                        && (attr_len_mask == 0 || (attr_len_mask & (1u64 << al.len().min(63))) != 0)
+                        && (attr_len_mask == 0
+                            || ((attr_len_mask & (1u64 << ab.len().min(63))) != 0
+                                && !ab.is_empty()
+                                && first_byte_mask_hit(attr_first_mask, ab[0])))
                     {
                         if !self.by_attr_small.is_empty() {
                             let astr = al.as_str();
@@ -675,7 +696,7 @@ impl RuleBuckets {
                         } else if let Some(rules) = self.by_attr_local.get(al) {
                             push_slice(rules, candidates, &mut need_sort);
                         } else if self.by_attr_local.is_empty()
-                            || al.as_str().as_bytes().iter().any(u8::is_ascii_uppercase)
+                            || ab.iter().any(u8::is_ascii_uppercase)
                         {
                             let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
                                 if let Some(rules) = bucket.get(key) {
@@ -755,13 +776,16 @@ impl RuleBuckets {
                                 }
                             }
                         } else {
-                            let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
-                                if let Some(rules) = bucket.get(key) {
-                                    push_slice(rules, candidates, &mut need_sort);
-                                }
-                            };
-                            probe(&self.by_class, c);
+                            if let Some(rules) = self.by_class.get(c) {
+                                push_slice(rules, candidates, &mut need_sort);
+                            }
                             if quirks && cb[start..i].iter().any(u8::is_ascii_uppercase) {
+                                let mut probe =
+                                    |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
+                                        if let Some(rules) = bucket.get(key) {
+                                            push_slice(rules, candidates, &mut need_sort);
+                                        }
+                                    };
                                 probe_ascii_lower(&self.by_class, c, &mut probe);
                             }
                         }

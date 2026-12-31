@@ -258,6 +258,72 @@ pub(super) fn maybe_invalidate_exact_attr_on_flat_nodes(
     }
 }
 
+/// Remove `root` and any descendants whose `id` attribute currently maps to
+/// them in `inner.id_index` without allocating `descendants()` or cloning `id`
+/// strings.
+pub(super) fn remove_subtree_ids_from_index(inner: &mut DomTreeInner, root: NodeId) {
+    if inner.id_index.is_empty() {
+        return;
+    }
+    let d = &mut *inner;
+    let nodes = d.nodes.as_slice();
+    let id_index = &mut d.id_index;
+    let fast_aux = &mut d.fast_aux;
+    let cap = nodes.len().saturating_add(16);
+    let mut stack = [NodeId::new(0); 32];
+    let mut sp = 0usize;
+    let mut overflow: Vec<NodeId> = Vec::new();
+    let mut cur = root;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        if let Some(Some(node)) = nodes.get(cur.index()) {
+            if let Some(id_val) = node.get_attribute_ns("", "id")
+                && id_index.get(id_val) == Some(&cur)
+            {
+                id_index.remove(id_val);
+                fast_aux.bump_id_index_gen();
+                if id_index.is_empty() {
+                    return;
+                }
+            }
+            let fc = node.first_child.filter(|&c| c != cur);
+            let ns = if cur == root {
+                None
+            } else {
+                node.next_sibling.filter(|&s| s != cur)
+            };
+            if let Some(ch) = fc {
+                if let Some(sib) = ns {
+                    if sp < stack.len() {
+                        stack[sp] = sib;
+                        sp += 1;
+                    } else {
+                        overflow.push(sib);
+                    }
+                }
+                cur = ch;
+                continue;
+            }
+            if let Some(sib) = ns {
+                cur = sib;
+                continue;
+            }
+        }
+        if let Some(next) = overflow.pop() {
+            cur = next;
+        } else if sp > 0 {
+            sp -= 1;
+            cur = stack[sp];
+        } else {
+            break;
+        }
+    }
+}
+
 #[inline]
 fn is_strict_descendant_of(inner: &DomTreeInner, node: NodeId, ancestor: NodeId) -> bool {
     if node == ancestor {
@@ -1704,7 +1770,7 @@ mod tests {
 
     #[test]
     fn within_id_cache_inplace_update_subroot_main_delegation_and_duplicate_fallback() {
-        use crate::tree::{BATCH_NONE, BatchNode};
+        use crate::tree::{BATCH_NONE, BatchNode, BatchNodeData};
 
         let tree = parse_html(
             "<html><body><div id='main-only'><span id='dup-main'>1</span></div><span id='dup-main'>2</span></body></html>",
@@ -1787,14 +1853,9 @@ mod tests {
                 });
             }
             BatchNode {
-                data: NodeData::Element {
-                    name: QualName::new(None, ns!(html), LocalName::from(tag)),
+                data: BatchNodeData::HtmlElement {
+                    local: LocalName::from(tag),
                     attrs,
-                    template_contents: None,
-                    mathml_annotation_xml_integration_point: false,
-                    live_value: None,
-                    live_checked: None,
-                    live_indeterminate: false,
                 },
                 parent: BATCH_NONE,
                 first_child: BATCH_NONE,

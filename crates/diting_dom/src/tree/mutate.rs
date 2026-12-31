@@ -82,7 +82,7 @@ impl DomTree {
         // watchdog can interrupt it. A ShadowRoot is also never itself an
         // ordinary child. Leaf appends (the common case) skip the ancestor
         // walk inside the helper, keeping the hot path O(1).
-        {
+        let child_had_parent = {
             let inner = self.inner.borrow();
             let parent_exists = super::dirty_bits::is_live_slot(&inner, parent_id);
             let child_exists = super::dirty_bits::is_live_slot(&inner, child_id);
@@ -94,8 +94,15 @@ impl DomTree {
             {
                 return;
             }
+            inner
+                .nodes
+                .get(child_id.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|n| n.parent.is_some())
+        };
+        if child_had_parent {
+            self.detach(child_id);
         }
-        self.detach(child_id);
 
         let mut inner = self.inner.borrow_mut();
 
@@ -158,7 +165,13 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        bf::on_node_attached(&mut inner, parent_id, child_id, anc.connected);
+        bf::on_node_attached_with_root(
+            &mut inner,
+            parent_id,
+            child_id,
+            anc.connected,
+            Some(anc.root),
+        );
         super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, child_id);
     }
 
@@ -172,59 +185,52 @@ impl DomTree {
         if existing_id == new_sibling_id {
             return;
         }
-        let parent_id = {
+        let (parent_id, child_had_parent) = {
             let inner = self.inner.borrow();
-            if !super::dirty_bits::is_live_slot(&inner, existing_id) {
+            if !super::dirty_bits::is_live_slot(&inner, existing_id)
+                || !super::dirty_bits::is_live_slot(&inner, new_sibling_id)
+            {
                 return;
             }
-            match inner
+            let Some(p) = inner
                 .nodes
                 .get(existing_id.index())
                 .and_then(|n| n.as_ref())
                 .and_then(|n| n.parent)
-            {
-                Some(p) => p,
-                None => return,
-            }
-        };
-
-        // Inserting the parent itself, or any ancestor of the parent, as a child
-        // of that parent would create a cycle (same non-terminating-walk hang as
-        // append_child). Reject it, matching the self-insert guard above —
-        // across root→host edges too, because a ShadowRoot's null parent must
-        // not hide the host below it. Leaf inserts skip the walk inside the
-        // helper, so the common case stays O(1). A registered shadow root can
-        // never become an ordinary child either.
-        {
-            let inner = self.inner.borrow();
-            let new_exists = super::dirty_bits::is_live_slot(&inner, new_sibling_id);
-            if !new_exists
-                || inner.shadow_roots.contains_key(&new_sibling_id)
+            else {
+                return;
+            };
+            if inner.shadow_roots.contains_key(&new_sibling_id)
                 || inner
                     .template_hosts_by_contents
                     .contains_key(&new_sibling_id)
-                || Self::would_create_host_including_cycle(&inner, parent_id, new_sibling_id)
+                || Self::would_create_host_including_cycle(&inner, p, new_sibling_id)
             {
                 return;
             }
+            let had_p = inner
+                .nodes
+                .get(new_sibling_id.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|n| n.parent.is_some());
+            (p, had_p)
+        };
+
+        if child_had_parent {
+            self.detach(new_sibling_id);
         }
 
-        self.detach(new_sibling_id);
+        let mut inner = self.inner.borrow_mut();
 
         // Read existing's prev AFTER detaching new. If new was existing's
         // immediate previous sibling, detach moved that pointer; using the
         // pre-detach value would splice new.next_sibling = new (a self-cycle)
         // and hang every later sibling walk. This is what hung ebay.com.
-        let prev_id = {
-            let inner = self.inner.borrow();
-            inner
-                .nodes
-                .get(existing_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.prev_sibling)
-        };
-
-        let mut inner = self.inner.borrow_mut();
+        let prev_id = inner
+            .nodes
+            .get(existing_id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.prev_sibling);
 
         if let Some(Some(node)) = inner.nodes.get_mut(new_sibling_id.index()) {
             node.parent = Some(parent_id);
@@ -298,7 +304,13 @@ impl DomTree {
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        bf::on_node_attached(&mut inner, parent_id, new_sibling_id, anc.connected);
+        bf::on_node_attached_with_root(
+            &mut inner,
+            parent_id,
+            new_sibling_id,
+            anc.connected,
+            Some(anc.root),
+        );
         super::id_index::maybe_invalidate_exact_attr_on_insert(&mut inner, new_sibling_id);
     }
 
@@ -465,35 +477,10 @@ impl DomTree {
     /// Unlike `remove()`, this does NOT free the nodes — the JS side may
     /// still hold references to the wrappers.
     pub fn remove_child(&self, node_id: NodeId) {
-        // Collect all `(NodeId, id)` pairs in the subtree. We snapshot them
-        // before detaching so `get_attribute` can still see the tree.
-        let ids_to_remove: Vec<(NodeId, String)> = {
-            let descendants = self.descendants(node_id);
-            let inner = self.inner.borrow();
-            let mut ids: Vec<(NodeId, String)> = Vec::new();
-            if let Some(Some(node)) = inner.nodes.get(node_id.index())
-                && let Some(id_val) = node.get_attribute_ns("", "id")
-            {
-                ids.push((node_id, id_val.to_string()));
-            }
-            for desc_id in &descendants {
-                if let Some(Some(node)) = inner.nodes.get(desc_id.index())
-                    && let Some(id_val) = node.get_attribute_ns("", "id")
-                {
-                    ids.push((*desc_id, id_val.to_string()));
-                }
-            }
-            ids
-        };
-
         self.detach(node_id);
-
         let mut inner = self.inner.borrow_mut();
-        for (nid, id_str) in &ids_to_remove {
-            if inner.id_index.get(id_str.as_str()) == Some(nid) {
-                inner.id_index.remove(id_str.as_str());
-                inner.fast_aux.bump_id_index_gen();
-            }
+        if !inner.id_index.is_empty() {
+            super::id_index::remove_subtree_ids_from_index(&mut inner, node_id);
         }
     }
 

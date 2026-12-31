@@ -22,13 +22,13 @@ use crate::style_tree_full::CompactRuleMap;
 use crate::style_tree_hash::{
     inherited_fields_eq, inherited_non_custom_fields_eq, style_inherited_hash,
 };
+use crate::style_tree_meta::StyleMetaTable;
 
 pub(crate) fn new_style_tree(within_root: Option<NodeId>) -> StyleTree {
     StyleTree {
         within_root,
         styles: FxHashMap::default(),
-        meta: FxHashMap::default(),
-        slot_to_node: FxHashMap::default(),
+        meta: StyleMetaTable::new(),
         buckets: None,
         rules_len: 0,
         css_key: None,
@@ -83,14 +83,7 @@ pub(crate) fn clear_style_tree(st: &mut StyleTree) {
     if st.styles.capacity() > MAP_CAP {
         st.styles.shrink_to(1024);
     }
-    st.meta.clear();
-    if st.meta.capacity() > MAP_CAP {
-        st.meta.shrink_to(1024);
-    }
-    st.slot_to_node.clear();
-    if st.slot_to_node.capacity() > MAP_CAP {
-        st.slot_to_node.shrink_to(1024);
-    }
+    st.meta.clear_and_shrink();
     st.buckets = None;
     st.rules_len = 0;
     st.css_key = None;
@@ -136,8 +129,7 @@ pub(crate) fn mark_patch_touched_slots(
     tree: &DomTree,
     patch_touched_slots: &mut Vec<usize>,
     removed_nodes: &[NodeId],
-    slot_to_node: &FxHashMap<u32, NodeId>,
-    styles: &SharedStyleMap,
+    meta: &StyleMetaTable,
 ) -> bool {
     if patch_touched_slots.is_empty() {
         return false;
@@ -156,12 +148,10 @@ pub(crate) fn mark_patch_touched_slots(
         let view = tree.read_view();
         let slot_count = view.node_slot_count();
         for &slot in patch_touched_slots.iter() {
-            if let Some(&known_nid) = slot_to_node.get(&(slot as u32))
+            if let Some(known_nid) = meta.node_at_slot(slot)
                 && view.get(known_nid).is_some()
             {
-                if styles.contains_key(&known_nid) {
-                    patch_touched_in_scope = true;
-                }
+                patch_touched_in_scope = true;
                 to_mark.push(known_nid);
             } else if slot < slot_count && !removed_slots.contains(&slot) {
                 fallback_slots.push(slot);
@@ -173,7 +163,7 @@ pub(crate) fn mark_patch_touched_slots(
     }
     for slot in fallback_slots {
         if let Some(nid) = tree.live_node_id_at_slot(slot) {
-            if styles.contains_key(&nid) {
+            if meta.contains(nid) {
                 patch_touched_in_scope = true;
             }
             tree.mark_style_dirty(nid, false);
@@ -369,7 +359,7 @@ pub(crate) fn try_independent_custom_prop_update(
         }
     };
 
-    let mut new_meta = old_meta.clone();
+    let mut new_meta = *old_meta;
     new_meta.inherited_hash = new_inh;
     new_meta.last_seen = run_gen;
     new_meta.share_id = 0;
@@ -383,8 +373,7 @@ pub(crate) fn try_independent_custom_prop_update(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_staged_updates(
     styles: &mut SharedStyleMap,
-    meta_map: &mut FxHashMap<NodeId, StyleNodeMeta>,
-    slot_to_node: &mut FxHashMap<u32, NodeId>,
+    meta_map: &mut StyleMetaTable,
     pseudo_nodes: &mut FxHashSet<NodeId>,
     animated_nodes: &mut FxHashSet<NodeId>,
     always_check_nodes: &mut Vec<NodeId>,
@@ -398,12 +387,9 @@ pub(crate) fn commit_staged_updates(
 ) {
     for rm in staged_removed {
         if styles.remove(&rm).is_some() {
-            meta_map.remove(&rm);
+            meta_map.remove(rm);
             pseudo_nodes.remove(&rm);
             animated_nodes.remove(&rm);
-            if slot_to_node.get(&(rm.index() as u32)) == Some(&rm) {
-                slot_to_node.remove(&(rm.index() as u32));
-            }
             removed_nodes.push(rm);
         }
     }
@@ -424,7 +410,6 @@ pub(crate) fn commit_staged_updates(
             animated_nodes.remove(&nid);
         }
         styles.insert(nid, cs);
-        slot_to_node.insert(nid.index() as u32, nid);
         meta_map.insert(nid, meta);
     }
 }

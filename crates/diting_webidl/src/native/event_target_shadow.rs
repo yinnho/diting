@@ -242,75 +242,33 @@ pub(crate) fn materialize_active_path<'s>(
     Some(v8::Array::new_with_elements(scope, &elems))
 }
 
-#[inline]
-fn same_http_origin_fast(a: &str, b: &str) -> bool {
-    fn split_origin(u: &str) -> Option<(&str, &str)> {
-        let (scheme, rest) = u.split_once("://")?;
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return None;
-        }
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let auth = &rest[..end];
-        if auth.is_empty() || auth.contains('@') {
-            return None;
-        }
-        Some((scheme, auth))
-    }
-    let (Some((sa, aa)), Some((sb, ab))) = (split_origin(a), split_origin(b)) else {
-        return false;
-    };
-    sa.eq_ignore_ascii_case(sb) && aa.eq_ignore_ascii_case(ab)
-}
-
-/// Fast pure-Rust same-origin `WindowProxy` resolution for direct child
-/// iframes in the main document, skipping `is_same_origin_with_host` /
-/// `location` / `URL` parsing on every same-origin iframe event dispatch.
+/// Fast zero-allocation same-origin `WindowProxy` resolution for direct child
+/// iframes in the main document, skipping `document_url` heap allocation,
+/// `is_same_origin_with_host`, and URL parsing on every iframe event dispatch.
 fn fast_iframe_event_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    od: Local<'_, v8::Object>,
+    _od: Local<'_, v8::Object>,
     w: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let fast_same_origin = (|| -> bool {
-        let Some((el_nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el) else {
-            return false;
-        };
-        if el_nid < 0 || crate::webidl::core::v8_util::owner_doc_get(scope, el.into()).is_some() {
-            return false;
-        }
-        let ok_dom = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-            h.is_connected(el_nid) && !h.has_attribute_ns(el_nid, "", "sandbox")
+    let fast_same_origin = crate::dom_wrapper::iframe_fast_is_win_xo_or_sb(scope, w) == Some(false)
+        && !crate::webidl::core::v8_util::priv_get_bool(scope, el, b"diting#iframeBlocked")
+        && !crate::webidl::iframe::iframe_context::any_iframe_domain_set(scope)
+        && crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWin")
+            .is_some_and(|ew| ew.strict_equals(w.into()))
+        // fast-path: non-packed/detached/foreign iframes fall back to `event_target_for_iframe_win`.
+        && crate::dom_wrapper::dom_node_nid_and_brand_fast(el).is_some_and(|(el_nid, _)| {
+            el_nid >= 0
+                && crate::webidl::core::v8_util::owner_doc_get(scope, el.into()).is_none()
+                && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    h.is_connected(el_nid) && !h.has_attribute_ns(el_nid, "", "sandbox")
+                }) == Some(true)
+        })
+        && crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| {
+            let dk = crate::webidl::core::v8_util::istr(scope, b"_domainSet");
+            md.has_own_property(scope, dk.into()) != Some(true)
         });
-        if ok_dom != Some(true) {
-            return false;
-        }
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-        let url_v =
-            crate::webidl::core::v8_util::priv_get(scope, od, b"diting#iframeUrl").or_else(|| {
-                let uk = crate::webidl::core::v8_util::istr(scope, b"_url");
-                od.get(scope, uk.into())
-            });
-        let frame_url_cow = match url_v.and_then(|v| Local::<v8::String>::try_from(v).ok()) {
-            Some(s) if s.length() > 0 => Some(s.to_rust_cow_lossy(scope, &mut buf)),
-            _ => None,
-        };
-        let Some(fu) = frame_url_cow.as_deref() else {
-            return false;
-        };
-        let fu_t = fu.trim();
-        if fu_t.is_empty()
-            || fu_t.eq_ignore_ascii_case("about:blank")
-            || fu_t.eq_ignore_ascii_case("about:srcdoc")
-            || (fu_t.len() >= 11 && fu_t[..11].eq_ignore_ascii_case("javascript:"))
-        {
-            return true;
-        }
-        let Some(host_url) = crate::document::document_url(scope) else {
-            return false;
-        };
-        same_http_origin_fast(fu_t, &host_url)
-    })();
     if fast_same_origin
         && let Some(p) =
             crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWinProxy")

@@ -730,10 +730,14 @@ impl DomTree {
     /// walk (only when `need_root_info_if_new && !existed`), in-place mutation,
     /// and `stamp_attr_dirty_direct` into ONE `DomTree` borrow.
     ///
-    /// Returns `(changed, existed, mutated, connected, root_info)`.
+    /// Returns `(changed, existed, mutated, connected, root_info, dom_realms)`.
+    /// `dom_realms` carries `(node_dom_rid, root_dom_rid)` when
+    /// `need_root_info_if_new && !existed` so callers skip a second `DomTree`
+    /// read borrow in `same_realm_as_root_iso`.
     /// When `mutate_if_connected` is `false` and the element is connected to
     /// the main document with a changed value, returns `mutated = false` so the
     /// caller can invoke pre-mutation layout-observer triage before writing.
+    #[allow(clippy::type_complexity)]
     pub fn set_plain_attr_fast(
         &self,
         id: NodeId,
@@ -742,14 +746,14 @@ impl DomTree {
         check_conn: bool,
         need_root_info_if_new: bool,
         mutate_if_connected: bool,
-    ) -> (bool, bool, bool, bool, Option<i32>) {
+    ) -> (bool, bool, bool, bool, Option<i32>, (u32, u32)) {
         let mut inner = self.inner.borrow_mut();
         if inner.generations.get(id.index()).copied() != Some(id.generation()) {
-            return (false, true, false, false, None);
+            return (false, true, false, false, None, (0, 0));
         }
         let (found_idx, parent, is_ss_elem, is_svg_desc) = {
             let Some(Some(node)) = inner.nodes.get(id.index()) else {
-                return (false, true, false, false, None);
+                return (false, true, false, false, None, (0, 0));
             };
             let NodeData::Element {
                 name: el_name,
@@ -757,7 +761,7 @@ impl DomTree {
                 ..
             } = &node.data
             else {
-                return (false, true, false, false, None);
+                return (false, true, false, false, None, (0, 0));
             };
             let found_idx = if !name.as_bytes().contains(&b':') {
                 attrs.iter().position(|a| {
@@ -770,7 +774,7 @@ impl DomTree {
             if let Some(idx) = found_idx
                 && attrs[idx].value == value
             {
-                return (false, true, false, false, None);
+                return (false, true, false, false, None, (0, 0));
             }
             let el_local = el_name.local.as_str();
             let ss_el = el_name.local == local_name!("style")
@@ -796,9 +800,10 @@ impl DomTree {
             || is_ss_elem
             || need_within_check
             || has_match_cache;
-        // O(1) topology-cached parent-root lookup computing both `conn` and `root_info`
-        // (avoids walking 10+ SVG/iframe ancestors on every `setAttribute` under shared `<g>`).
-        let (conn, root_info) = if need_conn || need_root_info {
+        // O(1) topology-cached parent-root lookup computing `conn`, `root_info`,
+        // and `(node_dom_rid, root_dom_rid)` in one borrow (avoids walking 10+
+        // SVG/iframe ancestors or re-borrowing `DomTree` on `setAttribute`).
+        let (conn, root_info, dom_realms) = if need_conn || need_root_info {
             let doc = inner.document;
             let cur = match parent {
                 Some(p) => super::alloc_pool::root_of_parent_cached(&inner, p),
@@ -810,21 +815,34 @@ impl DomTree {
                 None => id,
             };
             let c = cur == doc;
-            let ri = if need_root_info {
-                if c {
+            if need_root_info {
+                let ri = if c {
                     Some(0)
                 } else {
                     (cur != id).then_some(cur.raw() as i32)
-                }
+                };
+                let root_def = inner.fast_aux.root_default_realm_fast(cur);
+                let node_rid = inner
+                    .fast_aux
+                    .get_node_override_slot(id.index())
+                    .unwrap_or(root_def);
+                let root_rid = if c {
+                    0
+                } else {
+                    inner
+                        .fast_aux
+                        .get_node_override_slot(cur.index())
+                        .unwrap_or(root_def)
+                };
+                (c, ri, (node_rid, root_rid))
             } else {
-                None
-            };
-            (c, ri)
+                (c, None, (0, 0))
+            }
         } else {
-            (false, None)
+            (false, None, (0, 0))
         };
         if conn && !mutate_if_connected {
-            return (true, existed, false, true, root_info);
+            return (true, existed, false, true, root_info, dom_realms);
         }
         let has_real_match_cache =
             inner.match_cache.is_some() || inner.within_match_cache.is_some();
@@ -836,10 +854,10 @@ impl DomTree {
         let old_for_class = {
             let d = &mut *inner;
             let Some(Some(node)) = d.nodes.get_mut(id.index()) else {
-                return (false, existed, false, conn, root_info);
+                return (false, existed, false, conn, root_info, dom_realms);
             };
             let NodeData::Element { attrs, .. } = &mut node.data else {
-                return (false, existed, false, conn, root_info);
+                return (false, existed, false, conn, root_info, dom_realms);
             };
             let old = if need_old_for_match {
                 found_idx.map(|i| attrs[i].value.clone())
@@ -891,7 +909,7 @@ impl DomTree {
                 is_svg_desc,
             );
         }
-        (true, existed, true, conn, root_info)
+        (true, existed, true, conn, root_info, dom_realms)
     }
 
     /// Write an attribute and stamp exactly what changed; returns the old

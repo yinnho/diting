@@ -4,21 +4,26 @@
 
 use v8::Local;
 
+use super::canvas_api::{
+    COMPOSITE_OPS, HOT_STYLE_ATTRS, LINE_CAP_VALS, LINE_JOIN_VALS, TEXT_ALIGN_VALS,
+    TEXT_BASELINE_VALS,
+};
 use super::canvas2d_circle::{
     try_fast_clear_rect_native, try_fast_fill_native, try_fast_fill_native_rule,
     try_fast_fill_rect_native, try_fast_stroke_native, try_fast_stroke_rect_native,
 };
 use super::canvas2d_clip::{C2dClip, c2d_clip_native};
 use super::canvas2d_fast_api::{
-    INFO_0F64, INFO_1VAL, c2d_clip_impl, c2d_fill_impl, exec_fast_mat, exec_fast_path_cmd,
-    fast_c2d_clip, fast_c2d_fill, fast_c2d_set_transform, read_color_prop_cached, read_f64_istr,
+    INFO_0F64, INFO_1VAL, INFO_1VAL_2F64, c2d_clip_impl, c2d_fill_impl, c2d_stroke_impl,
+    exec_fast_mat, exec_fast_path_cmd, fast_c2d_clip, fast_c2d_fill, fast_c2d_fill_text,
+    fast_c2d_set_transform, fast_c2d_stroke, read_color_prop_cached, read_f64_istr,
 };
 use super::canvas2d_gpu::{
     ensure_cpu_synced, materialize_deferred_p2d_native, try_gpu_stroke_rect,
 };
 use super::canvas2d_raster::{
     BlendStyle, c2d_ab_of, c2d_id_fast, c2d_id_of, c2d_state, js_round, mark_c2d_dirty_native,
-    mul_mat, stamp_seg, tp_pt, with_c2d_native, with_c2d_native_mut,
+    mul_mat, set_c2d_paint_str_by_id, stamp_seg, tp_pt, with_c2d_native, with_c2d_native_mut,
 };
 use super::path2d::{C2dPathCmd, is_path2d_like};
 use crate::webidl::core::convert::throw_dom_exception;
@@ -586,41 +591,185 @@ pub(super) fn try_draw_op_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> 
         }
         19 => super::canvas2d_fast_api::try_fast_save_native(c2d_id),
         20 => {
-            // Only complete with zero-CallbackScope when paint slots 3/4 don't need invalidating.
-            let peek = with_c2d_native(c2d_id, |ns| {
-                let d = ns.mat_stack.len();
-                if d == 0 {
-                    return 0u8;
+            // Single-borrow zero-`CallbackScope` restore: invalidate cached paint string
+            // slots 3/4 using `args.data()` (a non-string Smi) when style changed.
+            if let Some((fill_ch, stroke_ch)) =
+                super::canvas2d_fast_api::try_fast_restore_native(c2d_id)
+            {
+                if fill_ch || stroke_ch {
+                    let this = args.this();
+                    let sentinel = args.data();
+                    if fill_ch {
+                        this.set_internal_field(3, sentinel.into());
+                    }
+                    if stroke_ch {
+                        this.set_internal_field(4, sentinel.into());
+                    }
                 }
-                let ok_ver = ns
-                    .attr_ver_stack
-                    .last()
-                    .is_some_and(|&v| v == 0 && v == ns.attr_ver);
-                if !ok_ver {
-                    return 2u8;
-                }
-                let Some(ss) = ns.style_stack.last().filter(|e| e.depth == d) else {
-                    return 2u8;
-                };
-                if ss.fill_is_obj
-                    || ss.stroke_is_obj
-                    || ns.fill_is_obj
-                    || ns.stroke_is_obj
-                    || ns.last_fill_str.as_str() != ss.fill_str.as_str()
-                    || ns.last_stroke_str.as_str() != ss.stroke_str.as_str()
-                {
-                    return 2u8;
-                }
-                1u8
-            });
-            match peek {
-                Some(0) => true,
-                Some(1) => super::canvas2d_fast_api::try_fast_restore_native(c2d_id).is_some(),
-                _ => false,
+                true
+            } else {
+                false
             }
         }
         _ => false,
     }
+}
+
+/// Zero-`CallbackScope` fast path for `cb_ctx_hot_style_set` during Ignition/Sparkplug/Maglev:
+/// skips `CallbackScope::init` and `scope_owner::OWNER` TLS on all 9 hot Canvas2D style setters.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(super) fn try_hot_style_set_no_scope(
+    parts: &v8::FunctionCallbackInfoParts<'_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+) -> bool {
+    let Ok(idx_i) = Local::<v8::Int32>::try_from(parts.data) else {
+        return false;
+    };
+    let idx = idx_i.value() as u32;
+    if idx >= HOT_STYLE_ATTRS.len() as u32 {
+        return false;
+    }
+    let this = args.this();
+    let Some(id) = c2d_id_fast(this) else {
+        return false;
+    };
+    let v = args.get(0);
+    match idx {
+        0 | 1 => {
+            let Ok(s) = Local::<v8::String>::try_from(v) else {
+                return false;
+            };
+            // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+            let isolate =
+                unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+            let mut buf = [0u8; 64];
+            let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) else {
+                return false;
+            };
+            if set_c2d_paint_str_by_id(id, idx == 0, ascii) {
+                this.set_internal_field((3 + idx) as usize, v.into());
+            }
+            true
+        }
+        2 => {
+            let Ok(n) = Local::<v8::Number>::try_from(v) else {
+                return false;
+            };
+            let x = n.value();
+            if x.is_finite() && (0.0..=1.0).contains(&x) {
+                let _ = with_c2d_native_mut(id, |ns| ns.global_alpha = x);
+            }
+            true
+        }
+        3 => {
+            let Ok(n) = Local::<v8::Number>::try_from(v) else {
+                return false;
+            };
+            let x = n.value();
+            if x.is_finite() && x > 0.0 {
+                let _ = with_c2d_native_mut(id, |ns| ns.line_width = x);
+            }
+            true
+        }
+        4..=8 => {
+            let Ok(s) = Local::<v8::String>::try_from(v) else {
+                return false;
+            };
+            // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+            let isolate =
+                unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+            let mut buf = [0u8; 32];
+            let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) else {
+                return false;
+            };
+            let allowed = match idx {
+                4 => COMPOSITE_OPS,
+                5 => TEXT_ALIGN_VALS,
+                6 => TEXT_BASELINE_VALS,
+                7 => LINE_CAP_VALS,
+                _ => LINE_JOIN_VALS,
+            };
+            if let Some(matched) = allowed.iter().copied().find(|&op| op == ascii) {
+                let _ = with_c2d_native_mut(id, |ns| match idx {
+                    4 => {
+                        ns.global_composite_op = matched;
+                        ns.global_composite_default = matched == "source-over";
+                    }
+                    5 => ns.text_align = matched,
+                    6 => ns.text_baseline = matched,
+                    7 => ns.line_cap = matched,
+                    _ => ns.line_join = matched,
+                });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+unsafe extern "C" fn fast_c2d_stroke1(
+    recv: Local<v8::Object>,
+    arg0: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    #[cfg(test)]
+    super::canvas2d_fast_api::C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        if arg0.is_undefined()
+            && let Some(c2d_id) = c2d_id_fast(recv)
+            && try_fast_stroke_native(c2d_id)
+        {
+            return;
+        }
+        let opts = unsafe { &*options };
+        v8::callback_scope!(unsafe scope, opts);
+        let global = scope.get_current_context().global(scope);
+        let Some(st) = c2d_state(scope, global, recv) else {
+            return;
+        };
+        let c2d_id = c2d_id_of(scope, recv).unwrap_or(0);
+        let (w, h, m) = with_c2d_native(c2d_id, |ns| (ns.w, ns.h, ns.mat)).unwrap_or_else(|| {
+            (
+                prop_i32(scope, st, "w").unwrap_or(300),
+                prop_i32(scope, st, "h").unwrap_or(150),
+                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            )
+        });
+        let path_opt = Local::<v8::Object>::try_from(arg0)
+            .ok()
+            .filter(|&o| is_path2d_like(scope, o));
+        c2d_stroke_impl(scope, recv, st, c2d_id, w, h, m, path_opt);
+    });
+}
+
+unsafe extern "C" fn fast_c2d_fill_text4(
+    recv: Local<v8::Object>,
+    text: Local<v8::Value>,
+    x: f64,
+    y: f64,
+    _max_width: Local<v8::Value>,
+    options: *mut v8::fast_api::FastApiCallbackOptions,
+) {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let opts = unsafe { &*options };
+        if let Some(c2d_id) = c2d_id_fast(recv)
+            && let Ok(s) = Local::<v8::String>::try_from(text)
+        {
+            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+            let isolate = unsafe { opts.isolate_unchecked() };
+            let mut buf = [0u8; 128];
+            if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                && super::canvas2d_text::try_fast_fill_text_native(c2d_id, ascii, x, y)
+            {
+                return;
+            }
+        }
+        v8::callback_scope!(unsafe scope, opts);
+        super::canvas2d_text::fill_text_core(scope, recv, text, x, y);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -832,6 +981,19 @@ static INFO_7F64_VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunct
     v8::fast_api::Int64Representation::Number,
 ));
 
+static INFO_1VAL_2F64_VAL: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+    v8::fast_api::Type::Void.as_info(),
+    &[
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::Float64.as_info(),
+        v8::fast_api::Type::Float64.as_info(),
+        v8::fast_api::Type::V8Value.as_info(),
+        v8::fast_api::Type::CallbackOptions.as_info(),
+    ],
+    v8::fast_api::Int64Representation::Number,
+));
+
 #[repr(transparent)]
 pub(super) struct SyncCFunctionPair(pub(super) [v8::fast_api::CFunction; 2]);
 // SAFETY: `CFunction` holds immutable static code & metadata pointers.
@@ -853,6 +1015,20 @@ pub(super) static FAST_C2D_ELLIPSE_OVERLOADS: SyncCFunctionPair = SyncCFunctionP
 pub(super) static FAST_C2D_FILL_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
     v8::fast_api::CFunction::new(fast_c2d_fill as *const std::ffi::c_void, &INFO_0F64.0),
     v8::fast_api::CFunction::new(fast_c2d_fill1 as *const std::ffi::c_void, &INFO_1VAL.0),
+]);
+pub(super) static FAST_C2D_STROKE_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
+    v8::fast_api::CFunction::new(fast_c2d_stroke as *const std::ffi::c_void, &INFO_0F64.0),
+    v8::fast_api::CFunction::new(fast_c2d_stroke1 as *const std::ffi::c_void, &INFO_1VAL.0),
+]);
+pub(super) static FAST_C2D_FILL_TEXT_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
+    v8::fast_api::CFunction::new(
+        fast_c2d_fill_text as *const std::ffi::c_void,
+        &INFO_1VAL_2F64.0,
+    ),
+    v8::fast_api::CFunction::new(
+        fast_c2d_fill_text4 as *const std::ffi::c_void,
+        &INFO_1VAL_2F64_VAL.0,
+    ),
 ]);
 pub(super) static FAST_C2D_CLIP_OVERLOADS: SyncCFunctionPair = SyncCFunctionPair([
     v8::fast_api::CFunction::new(fast_c2d_clip as *const std::ffi::c_void, &INFO_0F64.0),
@@ -883,6 +1059,10 @@ pub(super) fn push_wave15b_fast_api_refs(refs: &mut Vec<RawCb>) {
         &FAST_C2D_ELLIPSE_OVERLOADS.0[1],
         &FAST_C2D_FILL_OVERLOADS.0[0],
         &FAST_C2D_FILL_OVERLOADS.0[1],
+        &FAST_C2D_STROKE_OVERLOADS.0[0],
+        &FAST_C2D_STROKE_OVERLOADS.0[1],
+        &FAST_C2D_FILL_TEXT_OVERLOADS.0[0],
+        &FAST_C2D_FILL_TEXT_OVERLOADS.0[1],
         &FAST_C2D_CLIP_OVERLOADS.0[0],
         &FAST_C2D_CLIP_OVERLOADS.0[1],
         &FAST_C2D_SET_TRANSFORM_OVERLOADS.0[0],
@@ -1189,7 +1369,7 @@ pub(super) fn ensure_child_c2d_fast_apis(
         "fillText",
         3,
         super::canvas2d_text::cb_c2d_fill_text,
-        super::canvas2d_fast_api::FAST_C2D_FILL_TEXT.as_slice(),
+        &FAST_C2D_FILL_TEXT_OVERLOADS.0,
         None,
     );
     replace_method_if_unpatched(
@@ -1768,6 +1948,121 @@ mod wave16b_tests {
             )
             .unwrap();
         eprintln!("[W16B ES5 DOMParser + replaceChildren] {res}");
+        assert!(res.starts_with("ok:"), "unexpected result: {res}");
+    }
+
+    #[test]
+    fn wave21c_c2d_hot_style_restore_css_decl_iframes_and_html_controls() {
+        let mut vm = boot_full_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // 1. Canvas2D @entry hot styles, restore() slot invalidation, long font LRU,
+                    //    4-arg fillText, and 1-arg stroke(Path2D).
+                    const cv = document.createElement('canvas');
+                    cv.width = 120;
+                    cv.height = 60;
+                    const ctx = cv.getContext('2d');
+                    const longFont = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+                    ctx.font = longFont;
+                    ctx.font = longFont;
+                    ctx.fillStyle = 'rgba(54, 162, 235, 0.5)';
+                    ctx.strokeStyle = '#ff6384';
+                    ctx.save();
+                    ctx.fillStyle = '#00ff00';
+                    ctx.strokeStyle = 'rgb(10, 20, 30)';
+                    ctx.lineWidth = 3;
+                    ctx.globalAlpha = 0.75;
+                    ctx.restore();
+                    if (ctx.fillStyle !== 'rgba(54, 162, 235, 0.5)' && ctx.fillStyle !== 'rgba(54, 162, 235, 0.50)') {
+                        throw new Error('restore fillStyle mismatch: ' + ctx.fillStyle);
+                    }
+                    if (ctx.strokeStyle !== '#ff6384') {
+                        throw new Error('restore strokeStyle mismatch: ' + ctx.strokeStyle);
+                    }
+                    const p2d = new Path2D();
+                    p2d.moveTo(5, 5);
+                    p2d.lineTo(100, 45);
+                    for (let i = 0; i < 40; i++) {
+                        ctx.fillStyle = 'rgba(255, 99, 132, ' + ((i + 1) / 40).toFixed(4) + ')';
+                        ctx.stroke(p2d);
+                        ctx.fillText('Tick ' + i, 10, 30, 80);
+                    }
+                    const px = ctx.getImageData(0, 0, 120, 60).data;
+                    let nonZero = 0;
+                    for (let i = 3; i < px.length; i += 4) if (px[i] > 0) nonZero++;
+                    if (nonZero === 0) throw new Error('expected painted pixels from stroke(Path2D) + fillText4');
+
+                    // 2. Shared CSSStyleDeclaration ObjectTemplate across top + sequential iframes,
+                    //    plus overflow/flex shorthand canonicalization parity.
+                    const d0 = document.createElement('div');
+                    d0.style.color = 'red';
+                    d0.style.overflow = 'hidden auto';
+                    d0.style.flex = '1 0 auto';
+                    if (!(d0.style instanceof CSSStyleDeclaration)) throw new Error('top CSSStyleDeclaration instanceof');
+                    if (d0.style.overflowX !== 'hidden' || d0.style.overflowY !== 'auto') {
+                        throw new Error('overflow shorthand mismatch: ' + d0.style.overflowX + '/' + d0.style.overflowY);
+                    }
+                    d0.style.overflow = 'overlay';
+                    if (d0.style.overflowX !== 'hidden') throw new Error('invalid overflow overlay must be ignored');
+                    if (d0.style.flexGrow !== '1' || d0.style.flexShrink !== '0' || d0.style.flexBasis !== 'auto') {
+                        throw new Error('flex shorthand mismatch: ' + d0.style.flex);
+                    }
+                    for (let k = 0; k < 3; k++) {
+                        const fr = document.createElement('iframe');
+                        document.body.appendChild(fr);
+                        const ok = fr.contentWindow.eval(`
+                            (() => {
+                                const el = document.createElement('div');
+                                el.style.opacity = '0.5';
+                                el.style['background-color'] = 'rgb(1, 2, 3)';
+                                if (!(el.style instanceof CSSStyleDeclaration)) throw new Error('iframe CSSStyleDeclaration instanceof');
+                                if (Object.getPrototypeOf(el.style) !== CSSStyleDeclaration.prototype) throw new Error('iframe proto mismatch');
+                                if (el.style.opacity !== '0.5' || el.style.backgroundColor !== 'rgb(1, 2, 3)') throw new Error('iframe style write mismatch');
+                                return true;
+                            })()
+                        `);
+                        if (!ok) throw new Error('iframe style check failed');
+                        fr.remove();
+                    }
+
+                    // 3. HTMLInputElement value/selectionDirection + reflect plain-attr writes.
+                    const inp = document.createElement('input');
+                    inp.type = 'TEXT';
+                    if (inp.type !== 'text') throw new Error('inp.type mismatch: ' + inp.type);
+                    inp.value = 'hello world';
+                    if (inp.value !== 'hello world') throw new Error('inp.value mismatch');
+                    if (inp.selectionStart !== 11 || inp.selectionEnd !== 11 || inp.selectionDirection !== 'none') {
+                        throw new Error('selection mismatch: ' + inp.selectionStart + '/' + inp.selectionEnd + '/' + inp.selectionDirection);
+                    }
+                    inp.setSelectionRange(2, 7, 'backward');
+                    if (inp.selectionStart !== 2 || inp.selectionEnd !== 7 || inp.selectionDirection !== 'backward') {
+                        throw new Error('setSelectionRange mismatch');
+                    }
+                    inp.value = 'reset';
+                    if (inp.selectionDirection !== 'none' || inp.selectionStart !== 5) {
+                        throw new Error('value reset did not reset selectionDirection to none');
+                    }
+                    inp.title = 'Todo title';
+                    inp.placeholder = 'What needs to be done?';
+                    inp.tabIndex = 3;
+                    if (inp.getAttribute('title') !== 'Todo title' || inp.title !== 'Todo title'
+                        || inp.getAttribute('placeholder') !== 'What needs to be done?'
+                        || inp.tabIndex !== 3) {
+                        throw new Error('reflect plain attr write/read mismatch');
+                    }
+                    const btn = document.createElement('button');
+                    btn.setAttribute('type', 'RESET');
+                    if (btn.type !== 'reset') throw new Error('button.type enum mismatch: ' + btn.type);
+                    const im = document.createElement('img');
+                    im.setAttribute('crossorigin', 'USE-CREDENTIALS');
+                    if (im.crossOrigin !== 'use-credentials') throw new Error('img.crossOrigin mismatch');
+                    return 'ok:' + nonZero;
+                })()
+                "#,
+            )
+            .unwrap();
         assert!(res.starts_with("ok:"), "unexpected result: {res}");
     }
 }

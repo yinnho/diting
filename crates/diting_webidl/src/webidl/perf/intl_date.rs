@@ -10,15 +10,18 @@
 //! - Native-alias registration via `globalThis.__diting_markNative(wrapped, orig)`
 
 use super::intl_date_helpers::{
-    cache_store_host_matches_tz, call_method, cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get,
-    civil_from_ms, ecmascript_time_clip, fast_cached_default_locale_v8,
+    PRIV_INTL_STATE, cache_store_host_matches_tz, call_method, cb_date_get_date, cb_date_get_day,
+    cb_date_get_full_year, cb_date_get_hours, cb_date_get_milliseconds, cb_date_get_minutes,
+    cb_date_get_month, cb_date_get_seconds, cb_date_get_tz_offset, cb_date_get_year,
+    cb_loc_snoop_get, cb_loc_snoop_has, cb_tz_opts_get, civil_from_ms, ecmascript_time_clip,
+    eval_local_getter_from_ms, fast_cached_default_locale_v8, fast_cached_format_zoned,
     fast_cached_host_matches_tz, fast_cached_tz_state, fix_intl_resolved_locale,
     format_zoned_fast_parts, format_zoned_with, is_explicit_tz_date_str,
     locales_fell_back_to_default, make_wall_utc, note_intl_persona_installed, now_epoch_ms,
     parse_dtf_us_datetime, persona_priv_get, reflect_apply, reflect_construct,
     resolve_tz_long_name, set_proto_ctor, stamp_intl_default_locale, to_primitive_default,
-    tz_day_bucket, tz_day_offset_lookup_id, tz_day_offset_store_id, tz_name_cache_lookup,
-    with_cached_persona, with_fast_cached_entry, wrap_locale_snooper, wrap_tz_options_proxy,
+    tz_day_bucket, tz_day_offset_lookup_id, tz_day_offset_store_scope, with_cached_persona,
+    wrap_fast_date_getter, wrap_locale_snooper, wrap_tz_options_proxy,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
@@ -86,7 +89,9 @@ const ST_ORIG_PARSE: u32 = 8;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_lang_list, cb_locale_arg, cb_proxy_trap, cb_method_direct, cb_tz_opts_get, cb_loc_snoop_get,
-    cb_loc_snoop_has,
+    cb_loc_snoop_has, cb_date_get_tz_offset, cb_date_get_full_year, cb_date_get_month,
+    cb_date_get_date, cb_date_get_day, cb_date_get_hours, cb_date_get_minutes, cb_date_get_seconds,
+    cb_date_get_milliseconds, cb_date_get_year,
 );
 
 fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Vec<String> {
@@ -221,7 +226,7 @@ fn get_state_arr<'s>(
     get_slot(scope, global, slot).and_then(as_arr)
 }
 
-fn date_get_time(scope: &mut v8::PinScope<'_, '_>, date: Local<v8::Object>) -> f64 {
+pub(super) fn date_get_time(scope: &mut v8::PinScope<'_, '_>, date: Local<v8::Object>) -> f64 {
     if let Ok(d) = Local::<v8::Date>::try_from(Local::<v8::Value>::from(date)) {
         return d.value_of();
     }
@@ -309,7 +314,7 @@ fn offset_minutes_dtf_raw(
     Some(if m == 0.0 { 0.0 } else { m })
 }
 
-fn offset_minutes_ms(
+pub(super) fn offset_minutes_ms(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     st: Local<v8::Array>,
@@ -320,6 +325,11 @@ fn offset_minutes_ms(
     }
     let (tz, tz_id) = resolve_tz_and_id(scope, global);
     if let Some(cached) = tz_day_offset_lookup_id(tz_id, t) {
+        if let Some(day) = tz_day_bucket(t) {
+            let _ = crate::dom_wrapper::with_intl_fast_iso_mut(scope, |s| {
+                s.store_day_offset(tz_id, day, cached);
+            });
+        }
         return Some(cached);
     }
     let dtf_obj = ensure_off_dtf(scope, st, &tz)?;
@@ -332,7 +342,7 @@ fn offset_minutes_ms(
         ) && o_start.is_finite()
             && o_start == o_end
         {
-            tz_day_offset_store_id(tz_id, day, o_start);
+            tz_day_offset_store_scope(scope, tz_id, day, o_start);
             return Some(o_start);
         }
     }
@@ -347,26 +357,6 @@ fn offset_minutes(
 ) -> Option<f64> {
     let t = date_get_time(scope, date);
     offset_minutes_ms(scope, global, st, t)
-}
-
-#[inline]
-fn eval_local_getter_from_ms(op: i32, local_ms: f64) -> f64 {
-    if !local_ms.is_finite() {
-        return f64::NAN;
-    }
-    let (yr, mo, dy, wd, hr, mi, se, ms) = civil_from_ms(local_ms);
-    match op {
-        8 => yr as f64,
-        9 => mo as f64,
-        10 => dy as f64,
-        11 => wd as f64,
-        12 => hr as f64,
-        13 => mi as f64,
-        14 => se as f64,
-        15 => ms as f64,
-        16 => (yr - 1900) as f64,
-        _ => f64::NAN,
-    }
 }
 
 fn format_zoned(
@@ -401,7 +391,7 @@ fn format_zoned(
     format_zoned_with(scope, orig_dtf, date, &tz, &ui_lang, kind)
 }
 
-fn host_matches_tz(
+pub(super) fn host_matches_tz(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     st: Local<v8::Array>,
@@ -596,68 +586,17 @@ webidl_cb!(fn cb_locale_arg(scope, global, args, mut rv) {
     rv.set(out);
 });
 
-// Direct native `v8::Function` dispatcher for all wrapped prototype methods &
-// `Date.parse`, bypassing V8's `CallProxy` trap and per-call `argumentsList`
-// JS Array allocation. `args.data()` = `[Int32(pack_data(slot, op)), orig_fn]`.
+// Direct native `v8::Function` dispatcher for remaining wrapped prototype
+// methods & `Date.parse`, bypassing V8's `CallProxy` trap and per-call
+// `argumentsList` JS Array allocation. `args.data()` = `[Int32(pack_data(slot, op)), orig_fn]`.
 webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
     let meta = as_arr(args.data())?;
     let packed = idx_i32(scope, meta, 0)?;
-    let orig_fn = idx_fn(scope, meta, 1)?;
     let op = unpack_op(packed);
     let this_v: Local<v8::Value> = args.this().into();
 
-    // Zero-`global`, zero-`st` hot paths (direct `args.this()` / `args.get(i)`):
+    // Zero-`global`, zero-`st`, lazy-`orig_fn` hot paths:
     match op {
-        3 => {
-            if let Ok(d) = Local::<v8::Date>::try_from(this_v) {
-                let t = d.value_of();
-                if t.is_nan() {
-                    rv.set_double(f64::NAN);
-                    return None;
-                }
-                if let Some(res) = fast_cached_tz_state(scope, |hm, tz_id| {
-                    if hm {
-                        Some(None)
-                    } else {
-                        tz_day_offset_lookup_id(tz_id, t).map(Some)
-                    }
-                })
-                .flatten()
-                {
-                    match res {
-                        None => rv_opt(&mut rv, orig_fn.call(scope, this_v, &[])),
-                        Some(off) => rv.set_double(off),
-                    }
-                    return None;
-                }
-            }
-        }
-        8..=16 => {
-            if let Ok(d) = Local::<v8::Date>::try_from(this_v) {
-                let t = d.value_of();
-                if t.is_nan() {
-                    rv.set_double(f64::NAN);
-                    return None;
-                }
-                if let Some(res) = fast_cached_tz_state(scope, |hm, tz_id| {
-                    if hm {
-                        Some(None)
-                    } else {
-                        tz_day_offset_lookup_id(tz_id, t).map(Some)
-                    }
-                })
-                .flatten()
-                {
-                    match res {
-                        None => rv_opt(&mut rv, orig_fn.call(scope, this_v, &[])),
-                        Some(off) => {
-                            rv.set_double(eval_local_getter_from_ms(op, t - off * 60000.0))
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
         4..=6 => {
             if let Ok(d) = Local::<v8::Date>::try_from(this_v) {
                 let t = d.value_of();
@@ -670,19 +609,8 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
                     6 => "time",
                     _ => "all",
                 };
-                if let Some(hit) = with_fast_cached_entry(scope, |e| {
-                    let off = tz_day_offset_lookup_id(e.tz_id, t)?;
-                    let local_ms = t - off * 60_000.0;
-                    if op == 5 {
-                        format_zoned_fast_parts(local_ms, off, kind, None)
-                    } else {
-                        let tz_nm = tz_name_cache_lookup(e.tz_id, e.ui_lang_id, off)?;
-                        format_zoned_fast_parts(local_ms, off, kind, Some(&tz_nm))
-                    }
-                })
-                .flatten()
-                {
-                    rv.set(v8_str(scope, &hit).into());
+                if let Some(sv) = fast_cached_format_zoned(scope, t, kind, op != 5) {
+                    rv.set(sv.into());
                     return None;
                 }
             }
@@ -692,6 +620,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
                 && fast_cached_host_matches_tz(scope) == Some(true)
                 && args.length() <= 4
             {
+                let orig_fn = idx_fn(scope, meta, 1)?;
                 let n = args.length().max(0) as usize;
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let mut stack = [undef; 4];
@@ -707,6 +636,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
             let alen = args.length();
             let a0 = args.get(0);
             if a0.is_string() {
+                let orig_fn = idx_fn(scope, meta, 1)?;
                 let fwd = [a0, args.get(1)];
                 let slice = if alen >= 2 { &fwd[..] } else { &fwd[..1] };
                 rv_opt(&mut rv, orig_fn.call(scope, this_v, slice));
@@ -715,6 +645,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
             if a0.is_undefined()
                 && let Some(loc_v) = fast_cached_default_locale_v8(scope)
             {
+                let orig_fn = idx_fn(scope, meta, 1)?;
                 let fwd = [loc_v.into(), args.get(1)];
                 let slice = if alen >= 2 { &fwd[..] } else { &fwd[..1] };
                 rv_opt(&mut rv, orig_fn.call(scope, this_v, slice));
@@ -727,6 +658,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
             let a0 = args.get(0);
             let a1 = args.get(1);
             if a1.is_string() {
+                let orig_fn = idx_fn(scope, meta, 1)?;
                 let fwd = [a0, a1, args.get(2)];
                 let slice = if alen >= 3 { &fwd[..] } else { &fwd[..2] };
                 rv_opt(&mut rv, orig_fn.call(scope, this_v, slice));
@@ -735,6 +667,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
             if a1.is_undefined()
                 && let Some(loc_v) = fast_cached_default_locale_v8(scope)
             {
+                let orig_fn = idx_fn(scope, meta, 1)?;
                 let fwd = [a0, loc_v.into(), args.get(2)];
                 let slice = if alen >= 3 { &fwd[..] } else { &fwd[..2] };
                 rv_opt(&mut rv, orig_fn.call(scope, this_v, slice));
@@ -746,6 +679,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
             if args.length() >= 1 {
                 let a0 = args.get(0);
                 if fast_cached_host_matches_tz(scope) == Some(true) {
+                    let orig_fn = idx_fn(scope, meta, 1)?;
                     rv_opt(&mut rv, orig_fn.call(scope, this_v, &[a0]));
                     return None;
                 }
@@ -754,6 +688,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
                     if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(scope, s0, &mut buf)
                         && is_explicit_tz_date_str(ascii)
                     {
+                        let orig_fn = idx_fn(scope, meta, 1)?;
                         rv_opt(&mut rv, orig_fn.call(scope, this_v, &[a0]));
                         return None;
                     }
@@ -762,6 +697,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
         }
         32 => {
             // Intl.*.prototype.resolvedOptions()
+            let orig_fn = idx_fn(scope, meta, 1)?;
             if let Some(res) = orig_fn.call(scope, this_v, &[]) {
                 fix_intl_resolved_locale(scope, this_v, res);
                 rv.set(res);
@@ -771,6 +707,7 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
         _ => {}
     }
 
+    let orig_fn = idx_fn(scope, meta, 1)?;
     let slot = unpack_slot(packed);
     let global = scope.get_current_context().global(scope);
     let st = get_state_arr(scope, global, slot)?;
@@ -920,7 +857,9 @@ webidl_cb!(fn cb_method_direct(scope, args, mut rv) -> Option<()> {
 // 27: Intl.* construct(target, args, newTarget)
 // 28: Intl.* apply(target, thisArg, args)
 webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let packed = Local::<v8::Int32>::try_from(args.data())
+        .map(|i| i.value())
+        .unwrap_or(0);
     let op = unpack_op(packed);
 
     if op == 25 {
@@ -972,7 +911,7 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                 for (i, s) in stack.iter_mut().take(len as usize).enumerate() {
                     *s = arr.get_index(scope, i as u32)?;
                 }
-                if let Some(hm) = fast_cached_host_matches_tz(scope) {
+                if let Some((hm, tz_id)) = fast_cached_tz_state(scope, |hm, id| (hm, id)) {
                     if hm {
                         rv_opt(
                             &mut rv,
@@ -998,13 +937,22 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                         let w = make_wall_utc(
                             nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6],
                         );
-                        let fast_t = fast_cached_tz_state(scope, |_, tz_id| {
-                            let off1 = tz_day_offset_lookup_id(tz_id, w)?;
-                            let t1 = w + off1 * 60000.0;
-                            let off2 = tz_day_offset_lookup_id(tz_id, t1)?;
-                            (off2 == off1).then_some(t1)
-                        })
-                        .flatten();
+                        let fast_t = tz_day_bucket(w).and_then(|d1| {
+                            crate::dom_wrapper::with_intl_fast_iso(scope, |st| {
+                                let off1 = st.lookup_day_offset(tz_id, d1)?;
+                                let t1 = w + off1 * 60000.0;
+                                let d2 = tz_day_bucket(t1)?;
+                                let off2 = st.lookup_day_offset(tz_id, d2)?;
+                                (off2 == off1).then_some(t1)
+                            })
+                            .flatten()
+                            .or_else(|| {
+                                let off1 = tz_day_offset_lookup_id(tz_id, w)?;
+                                let t1 = w + off1 * 60000.0;
+                                let off2 = tz_day_offset_lookup_id(tz_id, t1)?;
+                                (off2 == off1).then_some(t1)
+                            })
+                        });
                         if let Some(t) = fast_t
                             && let Some(d) = v8::Date::new(scope, ecmascript_time_clip(t))
                         {
@@ -1017,14 +965,8 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
         }
     } else if op == 26 {
         let now_ms = now_epoch_ms();
-        if let Some(hit) = with_fast_cached_entry(scope, |e| {
-            let off = tz_day_offset_lookup_id(e.tz_id, now_ms)?;
-            let tz_nm = tz_name_cache_lookup(e.tz_id, e.ui_lang_id, off)?;
-            format_zoned_fast_parts(now_ms - off * 60_000.0, off, "all", Some(&tz_nm))
-        })
-        .flatten()
-        {
-            rv.set(v8_str(scope, &hit).into());
+        if let Some(sv) = fast_cached_format_zoned(scope, now_ms, "all", true) {
+            rv.set(sv.into());
             return None;
         }
     }
@@ -1332,6 +1274,7 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     st.set_index(scope, ST_OFF_TZ, empty_s.into());
     st.set_index(scope, ST_HOST_OK, false_v.into());
     st.set_index(scope, ST_HOST_OK_TZ, nul_s.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, PRIV_INTL_STATE, st.into());
     let slot = alloc_slot(scope, global, st.into());
 
     // 1. Intl.DateTimeFormat Proxy + resolvedOptions Proxy
@@ -1351,18 +1294,34 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         let _ = wrap_method(scope, global, dtf_proto, "resolvedOptions", slot, 2);
     }
 
-    // 2. Date.prototype wraps
-    let _ = wrap_method(scope, global, date_proto, "getTimezoneOffset", slot, 3);
+    // 2. Date.prototype wraps (zero-CallbackScope / zero-Array fast getters)
+    let _ = wrap_fast_date_getter(
+        scope,
+        global,
+        date_proto,
+        "getTimezoneOffset",
+        cb_date_get_tz_offset,
+    );
     let _ = wrap_method(scope, global, date_proto, "toString", slot, 4);
     let _ = wrap_method(scope, global, date_proto, "toDateString", slot, 5);
     let _ = wrap_method(scope, global, date_proto, "toTimeString", slot, 6);
     let _ = wrap_method(scope, global, date_proto, "toLocaleString", slot, 7);
     let _ = wrap_method(scope, global, date_proto, "toLocaleDateString", slot, 7);
     let _ = wrap_method(scope, global, date_proto, "toLocaleTimeString", slot, 7);
+    let local_cbs: [v8::FunctionCallback; 8] = [
+        cb_date_get_full_year,
+        cb_date_get_month,
+        cb_date_get_date,
+        cb_date_get_day,
+        cb_date_get_hours,
+        cb_date_get_minutes,
+        cb_date_get_seconds,
+        cb_date_get_milliseconds,
+    ];
     for (idx, &(local_name, _)) in LOCAL_GETTERS.iter().enumerate() {
-        let _ = wrap_method(scope, global, date_proto, local_name, slot, 8 + idx as i32);
+        let _ = wrap_fast_date_getter(scope, global, date_proto, local_name, local_cbs[idx]);
     }
-    let _ = wrap_method(scope, global, date_proto, "getYear", slot, 16);
+    let _ = wrap_fast_date_getter(scope, global, date_proto, "getYear", cb_date_get_year);
     for (idx, &(set_name, _)) in SET_SPECS.iter().enumerate() {
         let _ = wrap_method(scope, global, date_proto, set_name, slot, 17 + idx as i32);
     }

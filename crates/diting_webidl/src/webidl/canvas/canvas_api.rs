@@ -643,8 +643,7 @@ pub(super) fn cb_ctx_set_line_dash_impl(
     this: Local<'_, v8::Object>,
     arg: Local<'_, v8::Value>,
 ) -> Option<()> {
-    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
-        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    let id_opt = super::canvas2d_raster::c2d_id_of(scope, this);
     if id_opt.is_none() && !check_ctx_receiver(scope, this) {
         return None;
     }
@@ -689,8 +688,7 @@ pub(super) fn cb_ctx_set_line_dash_impl(
 
 webidl_cb!(pub(super) fn cb_ctx_set_line_dash(scope, args) -> Option<()> {
     let this = args.this();
-    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
-        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    let id_opt = super::canvas2d_raster::c2d_id_of(scope, this);
     if id_opt.is_none() && !check_ctx_receiver(scope, this) {
         return None;
     }
@@ -762,9 +760,10 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let this = args.this();
+    let is_packed = this.internal_field_count() == super::canvas2d_raster::C2D_PACKED_FIELD_COUNT;
     // Zero-TLS fast path: cached `fillStyle`/`strokeStyle` V8 string in packed slots 3/4.
     if idx <= 1
-        && this.internal_field_count() == super::canvas2d_raster::C2D_PACKED_FIELD_COUNT
+        && is_packed
         && let Some(raw) = this.get_internal_field(scope, (3 + idx) as usize)
         && let Ok(val) = Local::<v8::Value>::try_from(raw)
         && val.is_string()
@@ -772,8 +771,11 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
         rv.set(val);
         return None;
     }
-    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
-        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    let id_opt = if is_packed {
+        super::canvas2d_raster::c2d_id_fast_packed(this)
+    } else {
+        super::canvas2d_raster::c2d_id_of(scope, this)
+    };
     if let Some(id) = id_opt {
         match idx {
             0 | 1 => {
@@ -799,9 +801,7 @@ webidl_cb!(fn cb_ctx_hot_style_get(scope, args, mut rv) -> Option<()> {
                             v8::String::new(scope, raw).map(Into::into)
                         };
                         if let Some(vs) = val {
-                            if this.internal_field_count()
-                                == super::canvas2d_raster::C2D_PACKED_FIELD_COUNT
-                            {
+                            if is_packed {
                                 this.set_internal_field((3 + idx) as usize, vs.into());
                             }
                             rv.set(vs);
@@ -904,8 +904,11 @@ pub(super) fn set_hot_style_val(
     {
         return;
     }
-    let id_opt = super::canvas2d_raster::c2d_id_fast(this)
-        .or_else(|| super::canvas2d_raster::c2d_id_of(scope, this));
+    let id_opt = if is_packed {
+        super::canvas2d_raster::c2d_id_fast_packed(this)
+    } else {
+        super::canvas2d_raster::c2d_id_of(scope, this)
+    };
     if let Some(id) = id_opt {
         match idx {
             0 | 1 => {
@@ -1015,13 +1018,27 @@ pub(super) fn set_hot_style_val(
     set_istr(scope, slot, name.as_bytes(), v);
 }
 
-webidl_cb!(pub(super) fn cb_ctx_hot_style_set(scope, args) -> Option<()> {
+#[inline(never)]
+fn cb_ctx_hot_style_set_slow(info: &v8::FunctionCallbackInfo) {
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
     let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
     if idx >= HOT_STYLE_ATTRS.len() as u32 {
         illegal_invocation(scope);
-        return None;
+        return;
     }
     set_hot_style_val(scope, args.this(), idx, args.get(0));
+}
+
+webidl_cb!(@entry pub(super) fn cb_ctx_hot_style_set(info) {
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    if super::canvas2d_path_fast::try_hot_style_set_no_scope(&parts, &args) {
+        return;
+    }
+    cb_ctx_hot_style_set_slow(info);
 });
 
 webidl_cb!(fn cb_ctx_is_lost(scope, args, mut rv) {

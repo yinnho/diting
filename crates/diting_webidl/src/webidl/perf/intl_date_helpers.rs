@@ -2,6 +2,10 @@
 //! ECMA-262 `ToPrimitive`, explicit-vs-local date string classification, and
 //! timezone-adjusted `Date.parse` / single-arg `new Date(value)`.
 
+#[path = "intl_date_fast.rs"]
+pub(super) mod fast;
+pub(crate) use fast::*;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,6 +234,10 @@ pub(crate) fn note_intl_persona_installed(scope: &mut v8::PinScope<'_, '_>, is_c
             iso_addr,
         });
     }
+    let _ = crate::dom_wrapper::with_intl_fast_iso_mut(scope, |st| {
+        st.epoch = 0;
+        st.host_matches_tz = None;
+    });
     evict_iso_from_tls(iso_addr);
 }
 
@@ -244,6 +252,68 @@ fn fast_single_realm_key(scope: &v8::PinScope<'_, '_>) -> Option<(usize, usize)>
         return None;
     }
     Some((diting_runtime::isolate_identity(scope), st_ptr))
+}
+
+fn has_any_child_persona_override(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let has_own_override = |sc: &mut v8::PinScope<'_, '_>, g: Local<'_, v8::Object>| -> bool {
+        priv_get(sc, g, b"diting#g:tz").is_some()
+            || priv_get(sc, g, b"diting#g:lang").is_some()
+            || priv_get(sc, g, b"diting#g:locale").is_some()
+    };
+    if crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global).is_some()
+        && has_own_override(scope, global)
+    {
+        return true;
+    }
+    let ctx_globals: Vec<v8::Global<v8::Context>> =
+        crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.iframe_contexts
+                .borrow()
+                .as_ref()
+                .map(|r| r.borrow().contexts.values().cloned().collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    for cg in ctx_globals {
+        let ctx_l = Local::new(scope, &cg);
+        let g = ctx_l.global(scope);
+        if has_own_override(scope, g) {
+            return true;
+        }
+    }
+    false
+}
+
+fn sync_intl_fast_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    entry: &IntlPersonaEntry,
+) {
+    let child_ovr = has_any_child_persona_override(scope, global);
+    let _ = crate::dom_wrapper::with_intl_fast_iso_mut(scope, |st| {
+        st.epoch = entry.epoch;
+        st.child_override = child_ovr;
+        if !child_ovr {
+            st.host_matches_tz = entry.host_matches_tz;
+            st.tz_id = entry.tz_id;
+            st.ui_lang_id = entry.ui_lang_id;
+            if st.tz != entry.tz {
+                st.tz.clear();
+                st.tz.push_str(&entry.tz);
+            }
+            if st.default_locale != entry.default_locale {
+                st.default_locale.clear();
+                st.default_locale.push_str(&entry.default_locale);
+            }
+            if st.ui_lang != entry.ui_lang {
+                st.ui_lang.clear();
+                st.ui_lang.push_str(&entry.ui_lang);
+            }
+        }
+    });
 }
 
 #[inline]
@@ -294,11 +364,38 @@ fn resolve_cache_key(
     (iso_addr, 0, ctx_tag)
 }
 
-/// Zero-alloc fast lookup of cached `(host_matches_tz, tz_id, ui_lang_id)` BEFORE
-/// `get_current_context` / `global` / `get_state_arr` in `cb_method_direct` / `cb_proxy_trap`.
-#[inline]
+/// Zero-alloc, zero-TLS fast lookup of cached `(host_matches_tz, tz_id)` via
+/// `Isolate::GetData(0)` (`IframeFastCache::intl_fast`), working across both
+/// main window and child iframes without `Context::GetAlignedPointerFromEmbedderData`.
+#[inline(always)]
 pub(crate) fn fast_cached_host_matches_tz(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
     fast_cached_tz_state(scope, |hm, _| hm)
+}
+
+#[inline(always)]
+pub(crate) fn fast_cached_tz_state<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: impl FnOnce(bool, u32) -> R,
+) -> Option<R> {
+    let epoch = intl_persona_gen();
+    let mut f_opt = Some(f);
+    if let Some(hit) = crate::dom_wrapper::with_intl_fast_iso(scope, |st| {
+        if st.epoch == epoch && !st.child_override {
+            st.host_matches_tz
+                .and_then(|hm| f_opt.take().map(|cb| cb(hm, st.tz_id)))
+        } else {
+            None
+        }
+    })
+    .flatten()
+    {
+        return Some(hit);
+    }
+    with_fast_cached_entry(scope, |e| {
+        e.host_matches_tz
+            .and_then(|hm| f_opt.take().map(|cb| cb(hm, e.tz_id)))
+    })
+    .flatten()
 }
 
 #[inline]
@@ -346,34 +443,79 @@ pub(crate) fn with_fast_cached_entry<R>(
 }
 
 #[inline]
-pub(crate) fn fast_cached_tz_state<R>(
-    scope: &mut v8::PinScope<'_, '_>,
-    f: impl FnOnce(bool, u32) -> R,
-) -> Option<R> {
-    let mut f_opt = Some(f);
-    with_fast_cached_entry(scope, |e| {
-        e.host_matches_tz
-            .and_then(|hm| f_opt.take().map(|cb| cb(hm, e.tz_id)))
+pub(crate) fn fast_cached_format_zoned<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    t: f64,
+    kind: &str,
+    need_tz_name: bool,
+) -> Option<Local<'s, v8::String>> {
+    let epoch = intl_persona_gen();
+    let day = tz_day_bucket(t)?;
+    if let Some(hit) = crate::dom_wrapper::with_intl_fast_iso(scope, |st| {
+        if st.epoch != epoch || st.child_override {
+            return None;
+        }
+        let off = st.lookup_day_offset(st.tz_id, day)?;
+        let local_ms = t - off * 60_000.0;
+        if !need_tz_name {
+            format_zoned_fast_parts(local_ms, off, kind, None)
+        } else {
+            let tz_nm = st.lookup_tz_name(st.tz_id, st.ui_lang_id, off.round() as i32)?;
+            format_zoned_fast_parts(local_ms, off, kind, Some(tz_nm))
+        }
     })
     .flatten()
+    {
+        return Some(v8_str(scope, &hit));
+    }
+    with_fast_cached_entry(scope, |e| {
+        let off = tz_day_offset_lookup_id(e.tz_id, t)?;
+        let local_ms = t - off * 60_000.0;
+        if !need_tz_name {
+            format_zoned_fast_parts(local_ms, off, kind, None)
+        } else {
+            let tz_nm = tz_name_cache_lookup(e.tz_id, e.ui_lang_id, off)?;
+            format_zoned_fast_parts(local_ms, off, kind, Some(&tz_nm))
+        }
+    })
+    .flatten()
+    .map(|hit| v8_str(scope, &hit))
 }
 
 #[inline]
 pub(crate) fn fast_cached_default_locale_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::String>> {
+    let epoch = intl_persona_gen();
     let mut buf = [0u8; 64];
     let mut heap: Option<String> = None;
-    let len = with_fast_cached_entry(scope, |e| {
-        let b = e.default_locale.as_bytes();
+    let fast_len = crate::dom_wrapper::with_intl_fast_iso(scope, |st| {
+        if st.epoch != epoch || st.child_override {
+            return None;
+        }
+        let b = st.default_locale.as_bytes();
         if b.len() <= buf.len() {
             buf[..b.len()].copy_from_slice(b);
-            b.len()
+            Some(b.len())
         } else {
-            heap = Some(e.default_locale.clone());
-            usize::MAX
+            heap = Some(st.default_locale.clone());
+            Some(usize::MAX)
         }
-    })?;
+    })
+    .flatten();
+    let len = match fast_len {
+        Some(l) => l,
+        None => with_fast_cached_entry(scope, |e| {
+            let b = e.default_locale.as_bytes();
+            if b.len() <= buf.len() {
+                buf[..b.len()].copy_from_slice(b);
+                b.len()
+            } else {
+                heap = Some(e.default_locale.clone());
+                usize::MAX
+            }
+        })?,
+    };
     if len == usize::MAX {
         heap.as_deref().map(|s| v8_str(scope, s))
     } else {
@@ -383,310 +525,11 @@ pub(crate) fn fast_cached_default_locale_v8<'s>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pure-Rust ECMA-262 Date math & interval-verified per-day TZ offset cache
-// ---------------------------------------------------------------------------
-
-#[inline]
-pub(crate) fn now_epoch_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_millis() as f64)
-}
-
-#[inline]
-pub(crate) fn ecmascript_time_clip(t: f64) -> f64 {
-    if !t.is_finite() || t.abs() > 8.64e15 {
-        return f64::NAN;
-    }
-    let tr = t.trunc();
-    if tr == 0.0 { 0.0 } else { tr }
-}
-
-#[inline]
-fn days_from_civil(y: i64, m_1_12: i64, d: i64) -> i64 {
-    let y = y - i64::from(m_1_12 <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m_1_12 + if m_1_12 > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Unclipped ECMA-262 `MakeDate(MakeDay(yr, mo_0, dy), MakeTime(hr, mi, se, ms))`.
-#[inline]
-pub(crate) fn make_wall_utc(
-    yr: f64,
-    mo_0: f64,
-    dy: f64,
-    hr: f64,
-    mi: f64,
-    se: f64,
-    ms: f64,
-) -> f64 {
-    if !(yr.is_finite()
-        && mo_0.is_finite()
-        && dy.is_finite()
-        && hr.is_finite()
-        && mi.is_finite()
-        && se.is_finite()
-        && ms.is_finite())
-    {
-        return f64::NAN;
-    }
-    if yr.abs() > 1e8 || mo_0.abs() > 1e9 || dy.abs() > 1e10 {
-        return f64::NAN;
-    }
-    let y = yr.trunc() as i64;
-    let m = mo_0.trunc() as i64;
-    let y_adj = y + m.div_euclid(12);
-    let m_1_12 = m.rem_euclid(12) + 1;
-    let day = days_from_civil(y_adj, m_1_12, 1) + (dy.trunc() as i64) - 1;
-    (day as f64) * 86_400_000.0
-        + hr.trunc() * 3_600_000.0
-        + mi.trunc() * 60_000.0
-        + se.trunc() * 1_000.0
-        + ms.trunc()
-}
-
-/// Decompose finite epoch ms into `(year, month_0_11, day_1_31, weekday_0_6, hour, min, sec, ms)`.
-#[inline]
-pub(crate) fn civil_from_ms(ms: f64) -> (i64, i64, i64, i64, i64, i64, i64, i64) {
-    let t = ms.trunc() as i64;
-    let days = t.div_euclid(86_400_000);
-    let rem = t.rem_euclid(86_400_000);
-    let hour = rem / 3_600_000;
-    let min = (rem / 60_000) % 60;
-    let sec = (rem / 1_000) % 60;
-    let milli = rem % 1_000;
-    let weekday = (days + 4).rem_euclid(7);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m_1_12 = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + i64::from(m_1_12 <= 2);
-    (year, m_1_12 - 1, d, weekday, hour, min, sec, milli)
-}
-
-const TZ_DAY_SLOTS: usize = 512;
-
-#[derive(Clone, Copy)]
-struct TzDayEntry {
-    tz_id: u32,
-    day: i64,
-    offset_min: f64,
-}
-
-const EMPTY_TZ_DAY: TzDayEntry = TzDayEntry {
-    tz_id: 0,
-    day: i64::MIN,
-    offset_min: 0.0,
-};
-
-#[derive(Default)]
-struct TzNameEntry {
-    tz_id: u32,
-    ui_lang_id: u32,
-    offset_min_i32: i32,
-    name: String,
-    valid: bool,
-}
-
-#[derive(Default)]
-struct TzNameCache {
-    slots: [TzNameEntry; 8],
-    next: usize,
-}
-
-thread_local! {
-    static TZ_ID_INTERN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static TZ_DAY_CACHE: RefCell<Box<[TzDayEntry; TZ_DAY_SLOTS]>> =
-        RefCell::new(Box::new([EMPTY_TZ_DAY; TZ_DAY_SLOTS]));
-    static TZ_NAME_CACHE: RefCell<TzNameCache> = RefCell::new(TzNameCache::default());
-}
-
-/// Intern a timezone or UI-language string into a non-zero `u32` ID for O(1)
-/// zero-allocation direct-mapped cache keys.
-pub(crate) fn intern_str_id(s: &str) -> u32 {
-    TZ_ID_INTERN.with(|cell| {
-        let mut list = cell.borrow_mut();
-        if let Some(pos) = list.iter().position(|x| x == s) {
-            return (pos + 1) as u32;
-        }
-        if list.len() >= 1024 {
-            list.clear();
-        }
-        list.push(s.to_string());
-        list.len() as u32
-    })
-}
-
-#[inline]
-pub(crate) fn tz_day_bucket(ms: f64) -> Option<i64> {
-    if !ms.is_finite() || ms.abs() > 8.64e15 {
-        return None;
-    }
-    Some((ms.trunc() as i64).div_euclid(86_400_000))
-}
-
-#[inline]
-pub(crate) fn tz_day_offset_lookup_id(tz_id: u32, ms: f64) -> Option<f64> {
-    if tz_id == 0 {
-        return None;
-    }
-    let day = tz_day_bucket(ms)?;
-    let idx = (day as usize) & (TZ_DAY_SLOTS - 1);
-    TZ_DAY_CACHE.with(|c| {
-        let e = c.borrow()[idx];
-        (e.tz_id == tz_id && e.day == day).then_some(e.offset_min)
-    })
-}
-
-#[inline]
-pub(crate) fn tz_day_offset_store_id(tz_id: u32, day: i64, offset_min: f64) {
-    if tz_id == 0 {
-        return;
-    }
-    let idx = (day as usize) & (TZ_DAY_SLOTS - 1);
-    TZ_DAY_CACHE.with(|c| {
-        c.borrow_mut()[idx] = TzDayEntry {
-            tz_id,
-            day,
-            offset_min,
-        };
-    });
-}
-
-#[inline]
-pub(crate) fn tz_name_cache_lookup(tz_id: u32, ui_lang_id: u32, offset_min: f64) -> Option<String> {
-    let off_i = offset_min.round() as i32;
-    TZ_NAME_CACHE.with(|cell| {
-        let c = cell.borrow();
-        for e in &c.slots {
-            if e.valid
-                && e.tz_id == tz_id
-                && e.ui_lang_id == ui_lang_id
-                && e.offset_min_i32 == off_i
-            {
-                return Some(e.name.clone());
-            }
-        }
-        None
-    })
-}
-
-pub(crate) fn tz_name_cache_store(tz_id: u32, ui_lang_id: u32, offset_min: f64, name: &str) {
-    let off_i = offset_min.round() as i32;
-    TZ_NAME_CACHE.with(|cell| {
-        let mut c = cell.borrow_mut();
-        for e in &mut c.slots {
-            if e.valid
-                && e.tz_id == tz_id
-                && e.ui_lang_id == ui_lang_id
-                && e.offset_min_i32 == off_i
-            {
-                e.name.clear();
-                e.name.push_str(name);
-                return;
-            }
-        }
-        let idx = c.next & 7;
-        c.next = c.next.wrapping_add(1);
-        c.slots[idx] = TzNameEntry {
-            tz_id,
-            ui_lang_id,
-            offset_min_i32: off_i,
-            name: name.to_string(),
-            valid: true,
-        };
-    });
-}
-
-/// Fast ASCII parser for `en-US` `hourCycle: "h23"` formatted datetime
-/// `"MM/DD/YYYY, HH:MM:SS"` (exact 20 bytes), returning `(yr, mo, dy, hr, mi, se)`.
-#[inline]
-pub(crate) fn parse_dtf_us_datetime(s: &str) -> Option<(f64, f64, f64, f64, f64, f64)> {
-    let b = s.as_bytes();
-    if b.len() != 20
-        || b[2] != b'/'
-        || b[5] != b'/'
-        || b[10] != b','
-        || b[11] != b' '
-        || b[14] != b':'
-        || b[17] != b':'
-    {
-        return None;
-    }
-    let d2 = |i: usize| -> Option<u32> {
-        let (a, c) = (b[i], b[i + 1]);
-        (a.is_ascii_digit() && c.is_ascii_digit())
-            .then(|| ((a - b'0') as u32) * 10 + (c - b'0') as u32)
-    };
-    let mo = d2(0)? as f64;
-    let dy = d2(3)? as f64;
-    let yr = (d2(6)? * 100 + d2(8)?) as f64;
-    let mut hr = d2(12)? as f64;
-    if hr == 24.0 {
-        hr = 0.0;
-    }
-    let mi = d2(15)? as f64;
-    let se = d2(18)? as f64;
-    Some((yr, mo, dy, hr, mi, se))
-}
-
-/// Pure-Rust `Date.prototype.{toString,toDateString,toTimeString}` formatter
-/// for 4-digit years (`1000..=9999`), avoiding 2× `Intl.DateTimeFormat` +
-/// `formatToParts` allocations on every call.
-pub(crate) fn format_zoned_fast_parts(
-    local_ms: f64,
-    off_min: f64,
-    kind: &str,
-    tz_name: Option<&str>,
-) -> Option<String> {
-    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (yr, mo, dy, wd, hr, mi, se, _) = civil_from_ms(local_ms);
-    if !(1000..=9999).contains(&yr) {
-        return None;
-    }
-    let wday = WDAYS[wd as usize];
-    let mon = MONTHS[mo as usize];
-    if kind == "date" {
-        return Some(format!("{wday} {mon} {dy:02} {yr}"));
-    }
-    let tz_nm = tz_name?;
-    let gmt_min = -(off_min.round() as i64);
-    let mut off_buf = *b"GMT+0000";
-    let off_s: &str = if gmt_min == 0 {
-        "GMT+0000"
-    } else {
-        let (abs, sign) = (
-            gmt_min.unsigned_abs(),
-            if gmt_min > 0 { b'+' } else { b'-' },
-        );
-        let (hh, mm) = ((abs / 60) as u8, (abs % 60) as u8);
-        off_buf[3] = sign;
-        off_buf[4] = b'0' + hh / 10;
-        off_buf[5] = b'0' + hh % 10;
-        off_buf[6] = b'0' + mm / 10;
-        off_buf[7] = b'0' + mm % 10;
-        // SAFETY: All 8 bytes are ASCII.
-        unsafe { std::str::from_utf8_unchecked(&off_buf) }
-    };
-    if kind == "time" {
-        Some(format!("{hr:02}:{mi:02}:{se:02} {off_s} ({tz_nm})"))
-    } else {
-        Some(format!(
-            "{wday} {mon} {dy:02} {yr} {hr:02}:{mi:02}:{se:02} {off_s} ({tz_nm})"
-        ))
-    }
+pub(super) fn resolve_tz_and_id_from_cache(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> u32 {
+    with_cached_persona(scope, global, |e| e.tz_id)
 }
 
 fn first_lang_tag(raw: &str) -> &str {
@@ -804,6 +647,7 @@ pub(crate) fn with_cached_persona<R>(
     let entry = make_persona_entry(scope, global, key, epoch, None);
     let res = f_opt.take().unwrap()(&entry);
     if intl_persona_gen() == epoch {
+        sync_intl_fast_state(scope, global, &entry);
         store_persona_entry(entry);
     }
     res
@@ -828,9 +672,20 @@ pub(crate) fn cache_store_host_matches_tz(
             false
         }
     });
-    if !updated {
+    if updated {
+        let child_ovr = has_any_child_persona_override(scope, global);
+        let _ = crate::dom_wrapper::with_intl_fast_iso_mut(scope, |st| {
+            if st.epoch == epoch && !child_ovr {
+                st.host_matches_tz = Some(ok);
+                st.child_override = false;
+            } else if child_ovr {
+                st.child_override = true;
+            }
+        });
+    } else {
         let entry = make_persona_entry(scope, global, key, epoch, Some(ok));
         if intl_persona_gen() == epoch {
+            sync_intl_fast_state(scope, global, &entry);
             store_persona_entry(entry);
         }
     }
@@ -1223,6 +1078,9 @@ pub(crate) fn resolve_tz_long_name(
         }
     }
     tz_name_cache_store(tz_id, ui_lang_id, off_min, &tz_name);
+    let _ = crate::dom_wrapper::with_intl_fast_iso_mut(scope, |st| {
+        st.store_tz_name(tz_id, ui_lang_id, off_min.round() as i32, &tz_name);
+    });
     tz_name
 }
 

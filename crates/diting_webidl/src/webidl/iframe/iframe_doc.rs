@@ -37,11 +37,12 @@ pub(crate) fn def_own_val(
     if name == "_customElementRegistry" {
         crate::webidl::core::v8_util::priv_set(scope, obj, iframe_doc_fast::PRIV_IFRAME_CER, val);
     }
-    let k = v8_str(scope, name);
-    let mut d = v8::PropertyDescriptor::new_from_value_writable(val, true);
-    d.set_enumerable(false);
-    d.set_configurable(true);
-    let _ = obj.define_property(scope, k.into(), &d);
+    let k = if name.is_ascii() {
+        istr(scope, name.as_bytes())
+    } else {
+        v8_str(scope, name)
+    };
+    let _ = obj.define_own_property(scope, k.into(), val, PropertyAttribute::DONT_ENUM);
 }
 
 fn extract_doctype_name(html: &str) -> Option<String> {
@@ -65,9 +66,19 @@ fn populate_iframe_doc_html(
     if let Some(old_root) = prop_obj(scope, this, "_root") {
         crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
     }
-    let doctype_val: Local<v8::Value> = if let Some(dt_name) = extract_doctype_name(html) {
-        let nv = v8_str(scope, &dt_name);
-        let emp = v8_str(scope, "");
+    let is_std_blank = html == "<!DOCTYPE html><html><head></head><body></body></html>";
+    let dt_name_opt = if is_std_blank {
+        Some("html".to_string())
+    } else {
+        extract_doctype_name(html)
+    };
+    let doctype_val: Local<v8::Value> = if let Some(dt_name) = dt_name_opt {
+        let nv = if dt_name == "html" {
+            istr(scope, b"html")
+        } else {
+            v8_str(scope, &dt_name)
+        };
+        let emp = v8::String::empty(scope);
         if let Some(nid_i) =
             crate::dom_direct::with_dom_tree_ref(scope, |d| d.create_doctype(&dt_name, "", ""))
         {
@@ -92,12 +103,12 @@ fn populate_iframe_doc_html(
         v8::null(scope).into()
     };
     def_own_val(scope, global, this, "_doctype", doctype_val);
-    let cm_v = v8_str(
+    let cm_v = istr(
         scope,
         if doctype_val.is_null() {
-            "BackCompat"
+            b"BackCompat"
         } else {
-            "CSS1Compat"
+            b"CSS1Compat"
         },
     );
     def_own_val(scope, global, this, "_compatMode", cm_v.into());
@@ -105,7 +116,6 @@ fn populate_iframe_doc_html(
     let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };
-    let is_std_blank = html == "<!DOCTYPE html><html><head></head><body></body></html>";
     let body_content = if is_std_blank {
         String::new()
     } else {
@@ -225,19 +235,23 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
     super::iframe_origin::inherit_creator_domain(scope, global, this, iframe_el, &url_s);
 
     let v9 = v8::Integer::new(scope, 9);
-    let complete = v8_str(scope, "complete");
-    let ctype = v8_str(scope, &ct_s);
+    let complete = istr(scope, b"complete");
+    let ctype = if ct_s == "text/html" {
+        istr(scope, b"text/html")
+    } else {
+        v8_str(scope, &ct_s)
+    };
     let fls = v8::Boolean::new(scope, false);
     let null_v = v8::null(scope);
     def_own_val(scope, global, this, "nodeType", v9.into());
     for (k, val) in [
-        ("nodeName", "#document"),
-        ("characterSet", "UTF-8"),
-        ("inputEncoding", "UTF-8"),
-        ("charset", "UTF-8"),
-        ("visibilityState", "visible"),
+        ("nodeName", b"#document" as &[u8]),
+        ("characterSet", b"UTF-8"),
+        ("inputEncoding", b"UTF-8"),
+        ("charset", b"UTF-8"),
+        ("visibilityState", b"visible"),
     ] {
-        let vs = v8_str(scope, val);
+        let vs = istr(scope, val);
         def_own_val(scope, global, this, k, vs.into());
     }
     def_own_val(scope, global, this, "_readyState", complete.into());

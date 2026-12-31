@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::canvas2d_raster::{
     BlendStyle, BlendStyleRef, NativeC2dState, c2d_clear_rect_unclipped, c2d_fill_rect_unclipped,
-    each_span, each_span_subs, tp_pt,
+    tp_pt,
 };
 use super::path2d::SubPath;
 
@@ -491,6 +491,70 @@ pub(crate) fn clear_polys_clipped(
     touched
 }
 
+/// Painter-direct aligned subpath fill (zero per-row dispatch, zero LUT rebuild
+/// on `ga >= 1.0`, NEON-hoisted rect & scanline spans). Returns painted `(y0, y1)`
+/// row range or `None` when nothing was drawn.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_subs_aligned_painter<P: super::canvas2d_circle::blend::CircleSpanPainter>(
+    store: &[Cell<u8>],
+    clip: &C2dClip,
+    w: i32,
+    h: i32,
+    subs: &[SubPath],
+    m: [f64; 6],
+    evenodd: bool,
+    painter: &P,
+) -> Option<(i32, i32)> {
+    let (cx0, cy0, cx1, cy1) = clip.rect_bounds(w, h)?;
+    if subs.is_empty() {
+        return None;
+    }
+    let stride = (w as usize).saturating_mul(4);
+    let base_ptr = store.as_ptr() as *mut u8;
+    if let Some(rect) = detect_clip_rect(subs, m, w, h) {
+        let C2dClip::Rect { x0, y0, x1, y1 } = rect else {
+            return None;
+        };
+        let bx0 = x0.max(cx0);
+        let by0 = y0.max(cy0);
+        let bx1 = x1.min(cx1);
+        let by1 = y1.min(cy1);
+        if bx0 < bx1 && by0 < by1 {
+            // SAFETY: Caller verified 4-byte aligned full buffer and `[bx0..bx1, by0..by1]` in bounds.
+            unsafe { painter.paint_rect(base_ptr, stride, by0, by1 - 1, bx0, bx1 - 1) };
+            return Some((by0, by1));
+        }
+        return None;
+    }
+    let (mut dirty_y0, mut dirty_y1) = (h, 0);
+    let clip_y = if cy0 == 0 && cy1 == h {
+        None
+    } else {
+        Some((cy0, cy1))
+    };
+    each_span_subs(subs, m, evenodd, w, h, clip_y, |py, px0, px1| {
+        let sx0 = px0.max(cx0);
+        let sx1 = px1.min(cx1);
+        if sx0 < sx1 {
+            // SAFETY: Caller verified 4-byte aligned full buffer and `[sx0..sx1)` in bounds.
+            unsafe {
+                painter.paint_span(
+                    base_ptr.add((py as usize) * stride + (sx0 as usize) * 4),
+                    (sx1 - sx0) as usize,
+                );
+            }
+            if py < dirty_y0 {
+                dirty_y0 = py;
+            }
+            if py + 1 > dirty_y1 {
+                dirty_y1 = py + 1;
+            }
+        }
+    });
+    (dirty_y0 < dirty_y1).then_some((dirty_y0, dirty_y1))
+}
+
 /// Fill subpaths transformed by `m` directly without allocating polygon `Vec`s,
 /// accelerating both single-rectangle paths and clipped span fills.
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +679,522 @@ pub(crate) fn fill_subs_clipped(
         ga,
         style.as_ref(),
     )
+}
+
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    y_min: f64,
+    y_max: f64,
+    x1: f64,
+    y1: f64,
+    dx_per_y: f64,
+    dir: i32,
+}
+
+impl ScanEdge {
+    const ZERO: Self = Self {
+        y_min: 0.0,
+        y_max: 0.0,
+        x1: 0.0,
+        y1: 0.0,
+        dx_per_y: 0.0,
+        dir: 0,
+    };
+}
+
+#[derive(Default)]
+struct ScanScratch {
+    edges: Vec<ScanEdge>,
+    active: Vec<ScanEdge>,
+    evs: Vec<(f64, i32)>,
+}
+
+thread_local! {
+    static SCAN_SCRATCH: Cell<ScanScratch> = const {
+        Cell::new(ScanScratch {
+            edges: Vec::new(),
+            active: Vec::new(),
+            evs: Vec::new(),
+        })
+    };
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn make_scan_edge(
+    ylo: &mut f64,
+    yhi: &mut f64,
+    min_yc: f64,
+    max_yc: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) -> Option<ScanEdge> {
+    if y1 == y2 || !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return None;
+    }
+    let (y_min, y_max, dir) = if y2 > y1 { (y1, y2, 1) } else { (y2, y1, -1) };
+    if y_max <= min_yc || y_min > max_yc {
+        return None;
+    }
+    let dx_per_y = (x2 - x1) / (y2 - y1);
+    if !dx_per_y.is_finite() {
+        return None;
+    }
+    *ylo = (*ylo).min(y_min);
+    *yhi = (*yhi).max(y_max);
+    Some(ScanEdge {
+        y_min,
+        y_max,
+        x1,
+        y1,
+        dx_per_y,
+        dir,
+    })
+}
+
+#[inline]
+fn sort_edges_by_ymin(edges: &mut [ScanEdge]) {
+    if edges.len() <= 16 {
+        for i in 1..edges.len() {
+            let key = edges[i];
+            let mut j = i;
+            while j > 0 && edges[j - 1].y_min > key.y_min {
+                edges[j] = edges[j - 1];
+                j -= 1;
+            }
+            edges[j] = key;
+        }
+    } else {
+        edges.sort_by(|a, b| a.y_min.total_cmp(&b.y_min));
+    }
+}
+
+#[inline]
+fn sort_evs_small(evs: &mut [(f64, i32)]) {
+    if evs.len() <= 16 {
+        for i in 1..evs.len() {
+            let key = evs[i];
+            let mut j = i;
+            while j > 0 && evs[j - 1].0.total_cmp(&key.0) == std::cmp::Ordering::Greater {
+                evs[j] = evs[j - 1];
+                j -= 1;
+            }
+            evs[j] = key;
+        }
+    } else {
+        evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+}
+
+#[inline]
+fn emit_row_evs(
+    evs: &mut [(f64, i32)],
+    py: i32,
+    evenodd: bool,
+    w: i32,
+    f: &mut impl FnMut(i32, i32, i32),
+) {
+    if evs.len() == 2 && evs[0].1 + evs[1].1 == 0 {
+        let (a, b) = (evs[0].0, evs[1].0);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let px0 = ((lo - 0.5).ceil() as i32).max(0);
+        let px1 = ((hi - 0.5).ceil() as i32).min(w);
+        if px0 < px1 {
+            f(py, px0, px1);
+        }
+        return;
+    }
+    sort_evs_small(evs);
+    let mut wind = 0i32;
+    let mut span = 0.0;
+    let mut open = false;
+    for &(ex, dw) in evs.iter() {
+        wind += dw;
+        let inside = if evenodd { wind % 2 != 0 } else { wind != 0 };
+        if inside && !open {
+            span = ex;
+            open = true;
+        } else if !inside && open {
+            let px0 = ((span - 0.5).ceil() as i32).max(0);
+            let px1 = ((ex - 0.5).ceil() as i32).min(w);
+            if px0 < px1 {
+                f(py, px0, px1);
+            }
+            open = false;
+        }
+    }
+}
+
+#[inline]
+fn band_end_for_y_limit(py: i32, py1: i32, y_lim: f64) -> i32 {
+    let mut end = ((y_lim - 0.5).ceil() as i32).saturating_sub(1).min(py1);
+    while end >= py && (end as f64 + 0.5) >= y_lim {
+        end -= 1;
+    }
+    end.max(py)
+}
+
+#[inline]
+fn emit_two_edge_band(
+    e0: ScanEdge,
+    e1: ScanEdge,
+    py: i32,
+    band_end: i32,
+    w: i32,
+    f: &mut impl FnMut(i32, i32, i32),
+) {
+    if e0.dx_per_y == 0.0 && e1.dx_per_y == 0.0 {
+        let (lo, hi) = if e0.x1 <= e1.x1 {
+            (e0.x1, e1.x1)
+        } else {
+            (e1.x1, e0.x1)
+        };
+        let px0 = ((lo - 0.5).ceil() as i32).max(0);
+        let px1 = ((hi - 0.5).ceil() as i32).min(w);
+        if px0 < px1 {
+            for r in py..=band_end {
+                f(r, px0, px1);
+            }
+        }
+    } else {
+        for r in py..=band_end {
+            let ry = r as f64 + 0.5;
+            let x0 = e0.x1 + (ry - e0.y1) * e0.dx_per_y;
+            let x1 = e1.x1 + (ry - e1.y1) * e1.dx_per_y;
+            let (lo, hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+            let px0 = ((lo - 0.5).ceil() as i32).max(0);
+            let px1 = ((hi - 0.5).ceil() as i32).min(w);
+            if px0 < px1 {
+                f(r, px0, px1);
+            }
+        }
+    }
+}
+
+/// Zero-TLS stack-buffered event-band scanline rasterizer for `<= 32` edges
+/// (triangles, diamonds, rotated rects, rounded bars, small pie slices).
+#[allow(clippy::too_many_arguments)]
+fn run_scan_edges_stack(
+    edges: &mut [ScanEdge],
+    ylo: f64,
+    yhi: f64,
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    cy0: i32,
+    cy1: i32,
+    mut f: impl FnMut(i32, i32, i32),
+) {
+    if edges.is_empty() || !ylo.is_finite() || !yhi.is_finite() {
+        return;
+    }
+    let py0 = (ylo.floor() as i32).max(0).max(cy0);
+    let py1 = (yhi.ceil() as i32).min(h - 1).min(cy1 - 1);
+    if py0 > py1 {
+        return;
+    }
+    sort_edges_by_ymin(edges);
+    let mut active = [ScanEdge::ZERO; 32];
+    let mut active_len = 0usize;
+    let mut evs = [(0.0f64, 0i32); 32];
+    let mut next_edge = 0usize;
+    let mut py = py0;
+    while py <= py1 {
+        let yc = py as f64 + 0.5;
+        let mut keep = 0usize;
+        for i in 0..active_len {
+            if yc < active[i].y_max {
+                active[keep] = active[i];
+                keep += 1;
+            }
+        }
+        active_len = keep;
+        while next_edge < edges.len() && edges[next_edge].y_min <= yc {
+            let e = edges[next_edge];
+            next_edge += 1;
+            if yc < e.y_max {
+                active[active_len] = e;
+                active_len += 1;
+            }
+        }
+        if active_len == 0 {
+            if next_edge >= edges.len() {
+                break;
+            }
+            py = ((edges[next_edge].y_min - 0.5).ceil() as i32).max(py + 1);
+            continue;
+        }
+        let mut y_lim = if next_edge < edges.len() {
+            edges[next_edge].y_min
+        } else {
+            f64::INFINITY
+        };
+        for e in &active[..active_len] {
+            if e.y_max < y_lim {
+                y_lim = e.y_max;
+            }
+        }
+        let band_end = if y_lim.is_finite() {
+            band_end_for_y_limit(py, py1, y_lim)
+        } else {
+            py1
+        };
+        if active_len == 2 && active[0].dir + active[1].dir == 0 {
+            emit_two_edge_band(active[0], active[1], py, band_end, w, &mut f);
+        } else {
+            for r in py..=band_end {
+                let ry = r as f64 + 0.5;
+                for (dst, e) in evs[..active_len].iter_mut().zip(&active[..active_len]) {
+                    *dst = (e.x1 + (ry - e.y1) * e.dx_per_y, e.dir);
+                }
+                emit_row_evs(&mut evs[..active_len], r, evenodd, w, &mut f);
+            }
+        }
+        py = band_end + 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan_edges(
+    scratch: &mut ScanScratch,
+    ylo: f64,
+    yhi: f64,
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    clip_y: Option<(i32, i32)>,
+    mut f: impl FnMut(i32, i32, i32),
+) {
+    if scratch.edges.is_empty() || !ylo.is_finite() || !yhi.is_finite() {
+        return;
+    }
+    let (cy0, cy1) = clip_y.unwrap_or((0, h));
+    if cy0 >= cy1 {
+        return;
+    }
+    let py0 = (ylo.floor() as i32).max(0).max(cy0);
+    let py1 = (yhi.ceil() as i32).min(h - 1).min(cy1 - 1);
+    if py0 > py1 {
+        return;
+    }
+    sort_edges_by_ymin(&mut scratch.edges);
+    scratch.active.clear();
+    let mut next_edge = 0usize;
+    let mut py = py0;
+    while py <= py1 {
+        let yc = py as f64 + 0.5;
+        while next_edge < scratch.edges.len() && scratch.edges[next_edge].y_min <= yc {
+            let e = scratch.edges[next_edge];
+            next_edge += 1;
+            if yc < e.y_max {
+                scratch.active.push(e);
+            }
+        }
+        scratch.active.retain(|e| yc < e.y_max);
+        if scratch.active.is_empty() {
+            if next_edge >= scratch.edges.len() {
+                break;
+            }
+            py = ((scratch.edges[next_edge].y_min - 0.5).ceil() as i32).max(py + 1);
+            continue;
+        }
+        let mut y_lim = if next_edge < scratch.edges.len() {
+            scratch.edges[next_edge].y_min
+        } else {
+            f64::INFINITY
+        };
+        for e in &scratch.active {
+            if e.y_max < y_lim {
+                y_lim = e.y_max;
+            }
+        }
+        let band_end = if y_lim.is_finite() {
+            band_end_for_y_limit(py, py1, y_lim)
+        } else {
+            py1
+        };
+        if scratch.active.len() == 2 && scratch.active[0].dir + scratch.active[1].dir == 0 {
+            emit_two_edge_band(
+                scratch.active[0],
+                scratch.active[1],
+                py,
+                band_end,
+                w,
+                &mut f,
+            );
+        } else {
+            for r in py..=band_end {
+                let ry = r as f64 + 0.5;
+                scratch.evs.clear();
+                for e in &scratch.active {
+                    scratch.evs.push((e.x1 + (ry - e.y1) * e.dx_per_y, e.dir));
+                }
+                emit_row_evs(&mut scratch.evs, r, evenodd, w, &mut f);
+            }
+        }
+        py = band_end + 1;
+    }
+}
+
+#[inline]
+fn return_scan_scratch(scratch: ScanScratch) {
+    if scratch.edges.capacity() <= 4096
+        && scratch.active.capacity() <= 4096
+        && scratch.evs.capacity() <= 4096
+    {
+        SCAN_SCRATCH.with(|c| c.set(scratch));
+    }
+}
+
+pub(crate) fn each_span(
+    polys: &[Vec<[f64; 2]>],
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    f: impl FnMut(i32, i32, i32),
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut scratch = SCAN_SCRATCH.with(Cell::take);
+    scratch.edges.clear();
+    let mut ylo = f64::INFINITY;
+    let mut yhi = f64::NEG_INFINITY;
+    let max_yc = (h - 1) as f64 + 0.5;
+    for pts in polys {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut p = pts[0];
+        for &pt in &pts[1..] {
+            if let Some(e) =
+                make_scan_edge(&mut ylo, &mut yhi, 0.5, max_yc, p[0], p[1], pt[0], pt[1])
+            {
+                scratch.edges.push(e);
+            }
+            p = pt;
+        }
+        if let Some(e) = make_scan_edge(
+            &mut ylo, &mut yhi, 0.5, max_yc, p[0], p[1], pts[0][0], pts[0][1],
+        ) {
+            scratch.edges.push(e);
+        }
+    }
+    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, None, f);
+    return_scan_scratch(scratch);
+}
+
+/// Zero-allocation scanline rasterizer transforming `SubPath` vertices on the fly
+/// with optional vertical clip band `clip_y = Some((y0, y1))`. Uses a zero-TLS
+/// stack edge buffer when total vertices `<= 32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn each_span_subs(
+    subs: &[SubPath],
+    m: [f64; 6],
+    evenodd: bool,
+    w: i32,
+    h: i32,
+    clip_y: Option<(i32, i32)>,
+    f: impl FnMut(i32, i32, i32),
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (cy0, cy1) = match clip_y {
+        Some((y0, y1)) if y0 < y1 => (y0.max(0), y1.min(h)),
+        Some(_) => return,
+        None => (0, h),
+    };
+    if cy0 >= cy1 {
+        return;
+    }
+    let mut max_edges = 0usize;
+    for s in subs {
+        if s.pts.len() >= 2 {
+            max_edges = max_edges.saturating_add(s.pts.len());
+        }
+    }
+    if max_edges == 0 {
+        return;
+    }
+    let mut ylo = f64::INFINITY;
+    let mut yhi = f64::NEG_INFINITY;
+    let min_yc = cy0 as f64 + 0.5;
+    let max_yc = (cy1 - 1) as f64 + 0.5;
+    let axis_aligned = m[1] == 0.0 && m[2] == 0.0;
+    let xform = |pt: [f64; 2]| -> [f64; 2] {
+        if axis_aligned {
+            [m[0] * pt[0] + m[4], m[3] * pt[1] + m[5]]
+        } else {
+            tp_pt(m, pt[0], pt[1])
+        }
+    };
+    if max_edges <= 32 {
+        let mut stack_edges = [ScanEdge::ZERO; 32];
+        let mut n_edges = 0usize;
+        for s in subs {
+            if s.pts.len() < 2 {
+                continue;
+            }
+            let first = xform(s.pts[0]);
+            let mut p = first;
+            for &raw in &s.pts[1..] {
+                let pt = xform(raw);
+                if let Some(e) =
+                    make_scan_edge(&mut ylo, &mut yhi, min_yc, max_yc, p[0], p[1], pt[0], pt[1])
+                {
+                    stack_edges[n_edges] = e;
+                    n_edges += 1;
+                }
+                p = pt;
+            }
+            if let Some(e) = make_scan_edge(
+                &mut ylo, &mut yhi, min_yc, max_yc, p[0], p[1], first[0], first[1],
+            ) {
+                stack_edges[n_edges] = e;
+                n_edges += 1;
+            }
+        }
+        run_scan_edges_stack(
+            &mut stack_edges[..n_edges],
+            ylo,
+            yhi,
+            evenodd,
+            w,
+            h,
+            cy0,
+            cy1,
+            f,
+        );
+        return;
+    }
+    let mut scratch = SCAN_SCRATCH.with(Cell::take);
+    scratch.edges.clear();
+    for s in subs {
+        if s.pts.len() < 2 {
+            continue;
+        }
+        let first = xform(s.pts[0]);
+        let mut p = first;
+        for &raw in &s.pts[1..] {
+            let pt = xform(raw);
+            if let Some(e) =
+                make_scan_edge(&mut ylo, &mut yhi, min_yc, max_yc, p[0], p[1], pt[0], pt[1])
+            {
+                scratch.edges.push(e);
+            }
+            p = pt;
+        }
+        if let Some(e) = make_scan_edge(
+            &mut ylo, &mut yhi, min_yc, max_yc, p[0], p[1], first[0], first[1],
+        ) {
+            scratch.edges.push(e);
+        }
+    }
+    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, Some((cy0, cy1)), f);
+    return_scan_scratch(scratch);
 }
 
 #[cfg(test)]

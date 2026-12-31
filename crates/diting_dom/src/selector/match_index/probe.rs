@@ -809,7 +809,7 @@ impl DomTree {
             gated_hits.clear();
             for g in &index.buckets.unkeyed_gated {
                 if recording || (!g.subj_focus_only && (g.req_state & !active_state) == 0) {
-                    gated_hits.push(g.ri as usize);
+                    gated_hits.push(g.ri);
                 }
             }
         }
@@ -917,7 +917,7 @@ impl DomTree {
                                 || (!g.subj_focus_only && (g.req_state & !active_state) == 0))
                                 && fa.matches(g.cum, g.parent, g.gp)
                             {
-                                gated_hits.push(g.ri as usize);
+                                gated_hits.push(g.ri);
                             }
                         }
                         last_gated_parent = Some(parent_elem);
@@ -931,7 +931,7 @@ impl DomTree {
                                 && (g.req_state & !active_state) == 0
                                 && fa.matches(g.cum, g.parent, g.gp)
                             {
-                                candidates.push(g.ri as usize);
+                                candidates.push(g.ri);
                             }
                         }
                     }
@@ -942,7 +942,7 @@ impl DomTree {
                     if any_subj_focus_gated && focused_node == Some(desc_id) {
                         for g in &index.buckets.unkeyed_gated {
                             if g.subj_focus_only && (g.req_state & !active_state) == 0 {
-                                candidates.push(g.ri as usize);
+                                candidates.push(g.ri);
                             }
                         }
                     }
@@ -972,6 +972,8 @@ impl DomTree {
                 }
                 continue;
             }
+            let record_exemplar = share_ctx.is_some();
+            let mut entry_haz = 0u8;
             if need_sort {
                 *seen_epoch = seen_epoch.wrapping_add(1);
                 if *seen_epoch == 0 {
@@ -980,35 +982,60 @@ impl DomTree {
                 }
                 let epoch = *seen_epoch;
                 let mut write = 0usize;
-                for read in 0..candidates.len() {
-                    let ri = candidates[read];
-                    if seen_gen[ri] != epoch {
-                        seen_gen[ri] = epoch;
-                        candidates[write] = ri;
-                        write += 1;
+                if record_exemplar {
+                    for read in 0..candidates.len() {
+                        let ri_u32 = candidates[read];
+                        let ri = ri_u32 as usize;
+                        if seen_gen[ri] != epoch {
+                            seen_gen[ri] = epoch;
+                            candidates[write] = ri_u32;
+                            write += 1;
+                            entry_haz |= index.rule_hazards[ri];
+                        }
+                    }
+                } else {
+                    for read in 0..candidates.len() {
+                        let ri_u32 = candidates[read];
+                        let ri = ri_u32 as usize;
+                        if seen_gen[ri] != epoch {
+                            seen_gen[ri] = epoch;
+                            candidates[write] = ri_u32;
+                            write += 1;
+                        }
                     }
                 }
                 candidates.truncate(write);
+            } else if record_exemplar {
+                for &ri_u32 in candidates.iter() {
+                    entry_haz |= index.rule_hazards[ri_u32 as usize];
+                    if (entry_haz & share_block_mask) != 0 {
+                        break;
+                    }
+                }
             }
             if let Some(allowed) = allowed_rules {
                 match index.dup_expansion {
                     DupExpansion::None => {
-                        candidates.retain(|ri| allowed.binary_search(ri).is_ok());
+                        candidates.retain(|&ri| allowed.binary_search(&(ri as usize)).is_ok());
                     }
                     DupExpansion::LeadersPlusFollowers(map) => {
-                        candidates.retain(|ri| {
-                            allowed.binary_search(ri).is_ok()
-                                || map.get(ri).is_some_and(|fs| {
+                        candidates.retain(|&ri| {
+                            let riu = ri as usize;
+                            allowed.binary_search(&riu).is_ok()
+                                || map.get(&riu).is_some_and(|fs| {
                                     fs.iter().any(|f| allowed.binary_search(f).is_ok())
                                 })
                         });
                     }
                     DupExpansion::SubTargets(map) => {
-                        candidates.retain(|ri| match map.get(ri) {
-                            Some(targets) => {
-                                targets.iter().any(|t| allowed.binary_search(t).is_ok())
+                        candidates.retain(|&ri| {
+                            let riu = ri as usize;
+                            match map.get(&riu) {
+                                Some(targets) => {
+                                    targets.iter().any(|t| allowed.binary_search(t).is_ok())
+                                }
+                                None => allowed.binary_search(&riu).is_ok(),
                             }
-                            None => allowed.binary_search(ri).is_ok(),
                         });
                     }
                 }
@@ -1029,6 +1056,7 @@ impl DomTree {
             };
             let mut servo_synced_for_elem = false;
             let mut elem_static_candidate = false;
+            let mut always_static_candidate = false;
 
             let mut eval_plan = |plan: &FastListPlan,
                                  common_mask: Bloom128,
@@ -1094,38 +1122,51 @@ impl DomTree {
                 }
             };
 
-            let mut entry_haz = 0u8;
-            let record_exemplar = share_ctx.is_some();
-            if record_exemplar {
-                for &ri in candidates.iter() {
-                    entry_haz |= index.rule_hazards[ri];
-                    if (entry_haz & share_block_mask) != 0 {
-                        break;
-                    }
-                }
-            }
             let cache_exemplar = record_exemplar && (entry_haz & share_block_mask) == 0;
             if cache_exemplar {
                 sibling_share.cur_plain.clear();
                 sibling_share.cur_before.clear();
                 sibling_share.cur_after.clear();
             }
-            for &ri in candidates.iter() {
+            for &ri_u32 in candidates.iter() {
+                let ri = ri_u32 as usize;
                 let rh = &index.rule_hashes[ri];
-                if !matches!(rh.plain_plan, FastListPlan::Never)
-                    && let Some(spec) = eval_plan(
-                        &rh.plain_plan,
-                        rh.plain_common_mask,
-                        rh.plain_parent_mask,
-                        rh.plain_gp_mask,
-                        &rh.plain,
-                        ri,
-                        0,
-                    )
-                {
-                    record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, spec);
-                    if cache_exemplar {
-                        sibling_share.cur_plain.push((ri as u32, spec));
+                match &rh.plain_plan {
+                    FastListPlan::Never => {}
+                    FastListPlan::SingleSimple(
+                        super::fast_match::FastCompoundRule::Always,
+                        spec,
+                    ) if !in_shadow_from_outer_doc => {
+                        if recording {
+                            always_static_candidate = true;
+                        }
+                        record_dense_hit(hits_by_rule, hits_unsorted, touched_hits, ri, idx, *spec);
+                        if cache_exemplar {
+                            sibling_share.cur_plain.push((ri_u32, *spec));
+                        }
+                    }
+                    _ => {
+                        if let Some(spec) = eval_plan(
+                            &rh.plain_plan,
+                            rh.plain_common_mask,
+                            rh.plain_parent_mask,
+                            rh.plain_gp_mask,
+                            &rh.plain,
+                            ri,
+                            0,
+                        ) {
+                            record_dense_hit(
+                                hits_by_rule,
+                                hits_unsorted,
+                                touched_hits,
+                                ri,
+                                idx,
+                                spec,
+                            );
+                            if cache_exemplar {
+                                sibling_share.cur_plain.push((ri_u32, spec));
+                            }
+                        }
                     }
                 }
                 if let Some(pp) = rh.pseudo_plans.as_deref() {
@@ -1150,7 +1191,7 @@ impl DomTree {
                             spec,
                         );
                         if cache_exemplar {
-                            sibling_share.cur_before.push((ri as u32, spec));
+                            sibling_share.cur_before.push((ri_u32, spec));
                         }
                     }
                     if !matches!(pp.after_plan, FastListPlan::Never)
@@ -1174,7 +1215,7 @@ impl DomTree {
                             spec,
                         );
                         if cache_exemplar {
-                            sibling_share.cur_after.push((ri as u32, spec));
+                            sibling_share.cur_after.push((ri_u32, spec));
                         }
                     }
                 }
@@ -1190,7 +1231,9 @@ impl DomTree {
                     in_shadow_from_outer_doc,
                 );
             }
-            if elem_static_candidate && let Some(out) = static_candidates_out.as_deref_mut() {
+            if (elem_static_candidate || always_static_candidate)
+                && let Some(out) = static_candidates_out.as_deref_mut()
+            {
                 out.push(desc_id);
             }
         }

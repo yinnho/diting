@@ -10,6 +10,7 @@ static NEXT_DOM_TREE_ID: AtomicU64 = AtomicU64::new(1);
 
 use super::selector::{MatchCacheBox, MatchDirty};
 
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
@@ -633,7 +634,7 @@ pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
     DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
 };
-pub use fragment::{BATCH_NONE, BatchNode};
+pub use fragment::{BATCH_NONE, BatchNode, BatchNodeData};
 pub use read_view::DomReadView;
 pub use shadow::{
     AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
@@ -1487,8 +1488,8 @@ mod tests {
 
     #[test]
     fn trailing_none_compaction_shrinks_arena_and_preserves_aba_generations() {
-        use super::{BATCH_NONE, BatchNode, DomTree, NodeData};
-        use diting_html5ever::{LocalName, QualName, ns};
+        use super::{BATCH_NONE, BatchNode, BatchNodeData, DomTree};
+        use diting_html5ever::LocalName;
 
         let tree = DomTree::new();
         let doc = tree.document();
@@ -1533,14 +1534,9 @@ mod tests {
                 prev_sibling: if i == 0 { BATCH_NONE } else { (i - 1) as u32 },
                 next_sibling: if i == 599 { BATCH_NONE } else { (i + 1) as u32 },
                 child_count: 0,
-                data: NodeData::Element {
-                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                data: BatchNodeData::HtmlElement {
+                    local: LocalName::from("li"),
                     attrs: Vec::new(),
-                    template_contents: None,
-                    mathml_annotation_xml_integration_point: false,
-                    live_value: None,
-                    live_checked: None,
-                    live_indeterminate: false,
                 },
             })
             .collect();

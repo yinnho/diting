@@ -68,7 +68,7 @@ impl HoistedByteScanner {
     pub(super) fn find_lt(self, bytes: &[u8], start: usize) -> usize {
         #[cfg(target_arch = "aarch64")]
         {
-            find_byte_neon_hoisted(bytes, start, b'<', self.v_lt)
+            find_lt_swar_then_neon_hoisted(bytes, start, self.v_lt)
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -125,6 +125,33 @@ impl HoistedByteScanner {
             super::super::fast_html_tables::find_text_or_attr_special(bytes, start, b'"')
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn find_lt_swar_then_neon_hoisted(
+    bytes: &[u8],
+    start: usize,
+    v_lt: std::arch::aarch64::uint8x16_t,
+) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const S_LT: u64 = (b'<' as u64) * LO;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    if start + 8 <= len {
+        // Fast 8-byte GPR SWAR probe for short indentation whitespace (`\n    `)
+        // and short text nodes, avoiding NEON->GPR cross-domain transfer latency
+        // on Apple Silicon.
+        let w = unsafe { (ptr.add(start) as *const u64).read_unaligned().to_le() };
+        let x = w ^ S_LT;
+        let m = (x.wrapping_sub(LO) & !x) & HI;
+        if m != 0 {
+            return start + (m.trailing_zeros() >> 3) as usize;
+        }
+        return find_byte_neon_hoisted(bytes, start + 8, b'<', v_lt);
+    }
+    find_byte_neon_hoisted(bytes, start, b'<', v_lt)
 }
 
 #[cfg(target_arch = "aarch64")]

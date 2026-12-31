@@ -206,6 +206,74 @@ pub(crate) fn body_overflow_propagates_view<S: StyleMapView + ?Sized>(
 }
 
 #[cfg(feature = "screenshot")]
+pub(crate) fn body_overflow_propagates_in_view<S: StyleMapView + ?Sized>(
+    view: &diting_dom::DomReadView<'_>,
+    styles: &S,
+    body: NodeId,
+    has_box: impl Fn(NodeId) -> bool,
+) -> bool {
+    let Some(html) = view.get(body).and_then(|n| n.parent) else {
+        return false;
+    };
+    let html_ov = styles
+        .get_style(&html)
+        .map(|s| s.effective_overflow())
+        .unwrap_or(diting_css::Overflow::Visible);
+    if html_ov != diting_css::Overflow::Visible {
+        return false;
+    }
+    let mut first_body = None;
+    let mut c = view.get(html).and_then(|n| n.first_child);
+    while let Some(cid) = c {
+        let Some(cn) = view.get(cid) else { break };
+        if cn
+            .as_element()
+            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
+        {
+            first_body = Some(cid);
+            break;
+        }
+        c = cn.next_sibling;
+    }
+    first_body == Some(body)
+        && has_box(body)
+        && styles
+            .get_style(&body)
+            .map(|s| s.effective_overflow())
+            .unwrap_or(diting_css::Overflow::Visible)
+            != diting_css::Overflow::Visible
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_viewport_fixed_in_view<S: StyleMapView + ?Sized>(
+    view: &diting_dom::DomReadView<'_>,
+    styles: &S,
+    node: NodeId,
+    root: NodeId,
+) -> bool {
+    if !styles
+        .get_style(&node)
+        .is_some_and(|st| st.position == Some(diting_css::PositionMode::Fixed))
+    {
+        return false;
+    }
+    let mut cur = view.flat_parent(node);
+    while let Some(id) = cur {
+        if id == root {
+            return true;
+        }
+        if styles
+            .get_style(&id)
+            .is_some_and(|st| st.creates_fixed_containing_block())
+        {
+            return false;
+        }
+        cur = view.flat_parent(id);
+    }
+    true
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn is_viewport_fixed_view<S: StyleMapView + ?Sized>(
     dom: &DomTree,
     styles: &S,

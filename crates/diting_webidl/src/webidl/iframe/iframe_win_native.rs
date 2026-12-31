@@ -758,20 +758,16 @@ webidl_cb!(fn cb_child_dom_ex_ctor(scope, global, args, mut rv) -> Option<()> {
     rv.set(inst.into());
 });
 
-fn install_child_subproto_ctor(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(super) fn build_child_subproto_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     host_global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     iface_name: &str,
     arity: i32,
-) {
-    let Some(host_ctor) = prop_fn(scope, host_global, iface_name) else {
-        return;
-    };
+) -> Option<Local<'s, v8::Value>> {
+    let host_ctor = prop_fn(scope, host_global, iface_name)?;
     let host_ctor_obj: Local<v8::Object> = host_ctor.into();
-    let Some(host_proto) = get_prop(scope, host_ctor_obj, "prototype").and_then(as_obj) else {
-        return;
-    };
+    let host_proto = get_prop(scope, host_ctor_obj, "prototype").and_then(as_obj)?;
     let child_proto = super::iframe_proto::win_child_proto(scope, host_global, win, host_proto);
     let pack = v8::Array::new(scope, 4);
     let _ = pack.set_index(scope, 0, host_ctor.into());
@@ -782,7 +778,7 @@ fn install_child_subproto_ctor(
     let _ = pack.set_index(scope, 2, child_ctor.into());
     let tr = v8::Boolean::new(scope, true);
     v8::tc_scope!(let tc, scope);
-    let ik = v8_str(tc, "_isChildRealmCtor");
+    let ik = istr(tc, b"_isChildRealmCtor");
     let _ = child_ctor.define_own_property(
         tc,
         ik.into(),
@@ -793,7 +789,7 @@ fn install_child_subproto_ctor(
     );
     super::iframe_proto::set_child_proto_ctor_if_not_busy(tc, child_proto, child_ctor.into());
     super::iframe_proto::mark_win_free_ctor(tc, child_ctor.into(), child_proto);
-    let pk = v8_str(tc, "prototype");
+    let pk = istr(tc, b"prototype");
     let _ = child_ctor.define_own_property(
         tc,
         pk.into(),
@@ -802,15 +798,234 @@ fn install_child_subproto_ctor(
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
-    let wk = v8_str(tc, iface_name);
-    let _ = win.define_own_property(
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+    }
+    Some(child_ctor.into())
+}
+
+pub(super) fn build_child_dom_ex_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let obj_ctor = prop_obj(scope, host_global, "Object")?;
+    let reflect = prop_obj(scope, host_global, "Reflect")?;
+    let host_de = prop_fn(scope, host_global, "DOMException")?;
+    let host_de_obj: Local<v8::Object> = host_de.into();
+    let host_de_proto = get_prop(scope, host_de_obj, "prototype").and_then(as_obj)?;
+    let child_de_proto =
+        super::iframe_proto::win_child_proto(scope, host_global, win, host_de_proto);
+    let pack = v8::Array::new(scope, 3);
+    let _ = pack.set_index(scope, 0, host_de.into());
+    let _ = pack.set_index(scope, 1, child_de_proto.into());
+    let child_de_ctor = mk_ctor(scope, cb_child_dom_ex_ctor, "DOMException", 0, pack.into());
+    let _ = pack.set_index(scope, 2, child_de_ctor.into());
+    if let Some(ckeys) =
+        call_method(scope, reflect, "ownKeys", &[host_de_obj.into()]).and_then(as_arr)
+    {
+        for i in 0..ckeys.length() {
+            let Some(ck) = ckeys.get_index(scope, i) else {
+                continue;
+            };
+            if ck.is_string() {
+                let s = ck.to_rust_string_lossy(scope);
+                if matches!(
+                    s.as_str(),
+                    "prototype" | "name" | "length" | "arguments" | "caller"
+                ) {
+                    continue;
+                }
+            }
+            if let Some(cd) = call_method(
+                scope,
+                obj_ctor,
+                "getOwnPropertyDescriptor",
+                &[host_de_obj.into(), ck],
+            )
+            .filter(|v| v.is_object())
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(
+                    tc,
+                    obj_ctor,
+                    "defineProperty",
+                    &[child_de_ctor.into(), ck, cd],
+                );
+                if tc.has_caught() {
+                    diting_runtime::tc_reset_safe!(tc);
+                }
+            }
+        }
+    }
+    let tr = v8::Boolean::new(scope, true);
+    v8::tc_scope!(let tc, scope);
+    let lk = istr(tc, b"length");
+    let z = v8::Integer::new(tc, 0);
+    let _ = child_de_ctor.define_own_property(
         tc,
-        wk.into(),
-        child_ctor.into(),
-        PropertyAttribute::DONT_ENUM,
+        lk.into(),
+        z.into(),
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+    );
+    let nk = istr(tc, b"name");
+    let nv = istr(tc, b"DOMException");
+    let _ = child_de_ctor.define_own_property(
+        tc,
+        nk.into(),
+        nv.into(),
+        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+    );
+    let ik = istr(tc, b"_isChildRealmCtor");
+    let _ = child_de_ctor.define_own_property(
+        tc,
+        ik.into(),
+        tr.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    super::iframe_proto::set_child_proto_ctor_if_not_busy(tc, child_de_proto, child_de_ctor.into());
+    super::iframe_proto::mark_win_free_ctor(tc, child_de_ctor.into(), child_de_proto);
+    let pk = istr(tc, b"prototype");
+    let _ = child_de_ctor.define_own_property(
+        tc,
+        pk.into(),
+        child_de_proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
     );
     if tc.has_caught() {
         diting_runtime::tc_reset_safe!(tc);
+    }
+    Some(child_de_ctor.into())
+}
+
+pub(super) fn build_child_trusted_types<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let tt_proto = prop_obj(scope, host_global, "TrustedTypePolicyFactory")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)?;
+    let child_tt_proto = super::iframe_proto::win_child_proto(scope, host_global, win, tt_proto);
+    Some(v8::Object::with_prototype_and_properties(scope, child_tt_proto.into(), &[], &[]).into())
+}
+
+pub(super) fn build_child_img_audio_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    ctor_name: &str,
+    proto_ctor: &str,
+    cb: v8::FunctionCallback,
+) -> Option<Local<'s, v8::Value>> {
+    let win_l = Local::new(scope, win);
+    let c = v8::Function::builder_raw(cb)
+        .data(win_l.into())
+        .length(0)
+        .build(scope)?;
+    let nm = v8_str(scope, ctor_name);
+    c.set_name(nm);
+    if let Some(hp) = prop_obj(scope, host_global, proto_ctor)
+        .and_then(|pc| get_prop(scope, pc, "prototype"))
+        .and_then(as_obj)
+    {
+        let cp = super::iframe_proto::win_child_proto(scope, host_global, win, hp);
+        let co: Local<v8::Object> = c.into();
+        set_prop(scope, co, "prototype", cp.into());
+    }
+    Some(c.into())
+}
+
+pub(super) fn build_child_css_stylesheet_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let dobj = prop_obj(scope, win, "document")?;
+    let wm_v = crate::webidl::core::v8_util::priv_get(scope, host_global, b"diting#g:ssWmSlot")
+        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+    let pair = v8::Array::new(scope, 2);
+    let _ = pair.set_index(scope, 0, wm_v);
+    let _ = pair.set_index(scope, 1, dobj.into());
+    let css_ctor = crate::webidl::dom::dom_wrap_sel::mk_ctor(
+        scope,
+        crate::webidl::cssom::cssom_sheets::cb_css_stylesheet_ctor,
+        "CSSStyleSheet",
+        0,
+        pair.into(),
+    );
+    if let Some(main_proto) = prop_obj(scope, host_global, "CSSStyleSheet")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)
+    {
+        let sub_proto = super::iframe_proto::win_child_proto(scope, host_global, win, main_proto);
+        super::iframe_proto::set_child_proto_ctor_if_not_busy(scope, sub_proto, css_ctor.into());
+        let pk = istr(scope, b"prototype");
+        let _ = css_ctor.set(scope, pk.into(), sub_proto.into());
+    }
+    Some(css_ctor.into())
+}
+
+pub(super) fn build_child_css_illegal_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    css_iface: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let main_proto = prop_obj(scope, host_global, css_iface)
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj)?;
+    let sub_ctor = crate::webidl::finalize::finalize_window::make_native_fn(
+        scope,
+        super::iframe_win::cb_iframe_css_illegal_ctor,
+        css_iface,
+        0,
+        None,
+    )?;
+    let sub_proto = super::iframe_proto::win_child_proto(scope, host_global, win, main_proto);
+    let tr = v8::Boolean::new(scope, true);
+    let ik = istr(scope, b"_isChildRealmCtor");
+    let _ = sub_ctor.define_own_property(
+        scope,
+        ik.into(),
+        tr.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    super::iframe_proto::set_child_proto_ctor_if_not_busy(scope, sub_proto, sub_ctor.into());
+    super::iframe_proto::mark_win_free_ctor(scope, sub_ctor.into(), sub_proto);
+    let pk = istr(scope, b"prototype");
+    let _ = sub_ctor.define_own_property(
+        scope,
+        pk.into(),
+        sub_proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    Some(sub_ctor.into())
+}
+
+fn install_child_subproto_ctor(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    iface_name: &str,
+    arity: i32,
+) {
+    if let Some(child_ctor) = build_child_subproto_ctor(scope, host_global, win, iface_name, arity)
+    {
+        v8::tc_scope!(let tc, scope);
+        let wk = v8_str(tc, iface_name);
+        let _ = win.define_own_property(tc, wk.into(), child_ctor, PropertyAttribute::DONT_ENUM);
+        if tc.has_caught() {
+            diting_runtime::tc_reset_safe!(tc);
+        }
     }
 }
 

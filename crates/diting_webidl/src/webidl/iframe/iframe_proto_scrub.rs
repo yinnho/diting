@@ -327,9 +327,38 @@ fn clear_child_proto_map_in_top(
             // Scrub BEFORE deleting `"constructor"` so `cp` stays in V8 fast mode
             // across `get_own_property_names` and descriptor restores (avoiding
             // `NameDictionary::IterationIndices` + `MigrateSlowToFast` thrashing).
-            let keep_ctor = iframe_fast_has_win_free_ctor_proto(tc, cp).unwrap_or_else(|| {
+            // If this `cp` is a live-used mirror of one of the 6 `win`-free
+            // lazy constructors and `win.<Name>` wasn't read yet, trigger its
+            // lazy getter now so `PRIV_WIN_FREE_CTOR` is stamped before scrub.
+            let mut keep_ctor = iframe_fast_has_win_free_ctor_proto(tc, cp).unwrap_or_else(|| {
                 priv_get(tc, cp, PRIV_PROTO_HAS_WIN_FREE_CTOR).is_some_and(|v| v.boolean_value(tc))
-            }) && {
+            });
+            if !keep_ctor && let Some(hp) = host_proto_opt {
+                for cname in [
+                    b"DOMException" as &[u8],
+                    b"MessageEvent",
+                    b"Blob",
+                    b"CSSStyleDeclaration",
+                    b"CSSRule",
+                    b"CSSStyleRule",
+                ] {
+                    let ck_n = istr(tc, cname);
+                    if top_global
+                        .get(tc, ck_n.into())
+                        .and_then(as_obj)
+                        .and_then(|c| c.get(tc, istr(tc, b"prototype").into()))
+                        .is_some_and(|p| p.strict_equals(hp.into()))
+                    {
+                        let _ = win.get(tc, ck_n.into());
+                        if tc.has_caught() {
+                            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        }
+                        keep_ctor = iframe_fast_has_win_free_ctor_proto(tc, cp).unwrap_or(false);
+                        break;
+                    }
+                }
+            }
+            let keep_ctor = keep_ctor && {
                 let ok = cp
                     .get(tc, ck.into())
                     .and_then(as_obj)

@@ -2,14 +2,99 @@
 //! indexed fast path for native live `HTMLCollection` wrappers.
 //! Split out of `live_collections_native.rs` to keep both files well under the 1,500-line cap.
 
+use std::cell::Cell;
+use std::ffi::CStr;
+
+use diting_runtime::vm::cppgc_bridge;
 use v8::Local;
 
-use crate::dom_wrapper::DOM_PTR_TAG;
 use crate::webidl::core::v8_util::as_arr;
 use crate::webidl::dom::collections_api::{lookup_single, supported_names};
 use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
 
-use super::{hc_fast_nid, hc_slot_val, pack_cache_ceil, pack_cache_ep};
+use super::fast_cache::{HcFastEntry, hc_fast_cache_slot};
+use super::{HC_KIND_TAG_NAME, hc_fast_nid, hc_kind, hc_slot_val};
+
+/// Unique CppHeap tag for native live `HTMLCollection` metadata (`TAG_EVENT = 1`,
+/// `TAG_EVENT_TARGET_LISTENERS = 2`).
+pub(super) const TAG_HC_META: u16 = 3;
+
+/// Zero-handle Oilpan backing for native live `HTMLCollection` instances.
+///
+/// Storing `packed` + precomputed `(owner_key, fast_slot)` + epoch cache stamps
+/// in a CppHeap object replaces V8's out-of-line
+/// `SlowGetAlignedPointerFromInternalField` (`Isolate::Current()` TLS lookup!)
+/// and `SetAlignedPointerInInternalField` with a single inline
+/// `v8::Object::unwrap::<TAG_HC_META, HcMetaCppObj>` (taking `&mut Isolate`
+/// directly, zero TLS).
+pub(super) struct HcMetaCppObj {
+    pub(super) packed: usize,
+    pub(super) owner_key: u64,
+    pub(super) fast_slot: u8,
+    pub(super) cache_valid: Cell<bool>,
+    pub(super) cache_dom_ep: Cell<u64>,
+    pub(super) cache_js_ep: Cell<u64>,
+    pub(super) cache_ceil: Cell<i32>,
+}
+
+// SAFETY: `HcMetaCppObj` holds only plain primitive scalars (zero V8/Oilpan handles).
+unsafe impl v8::cppgc::GarbageCollected for HcMetaCppObj {
+    fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static CStr {
+        c"DitingLiveHtmlCollection"
+    }
+}
+
+#[inline]
+pub(super) fn wrap_hc_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    hc: Local<'_, v8::Object>,
+    packed: usize,
+) -> bool {
+    let owner_nid = ((packed as u32) >> 1) as i32;
+    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
+    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
+    let fast_slot = hc_fast_cache_slot(owner_nid, kind_tag) as u8;
+    let meta = HcMetaCppObj {
+        packed,
+        owner_key,
+        fast_slot,
+        cache_valid: Cell::new(false),
+        cache_dom_ep: Cell::new(0),
+        cache_js_ep: Cell::new(0),
+        cache_ceil: Cell::new(0),
+    };
+    cppgc_bridge::alloc_and_wrap::<TAG_HC_META, HcMetaCppObj>(scope, hc, meta).is_some()
+}
+
+/// Fast direct unwrap for V8 property interceptor callbacks (`args.holder()`)
+/// where V8 guarantees `holder` is an API wrapper built by `live_hc_template`.
+#[inline(always)]
+pub(super) fn unwrap_hc_holder_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+) -> Option<v8::cppgc::UnsafePtr<HcMetaCppObj>> {
+    debug_assert!(holder.is_api_wrapper());
+    // SAFETY: `holder` is an instance of `live_hc_template` wrapped with `TAG_HC_META`.
+    unsafe { v8::Object::unwrap::<TAG_HC_META, HcMetaCppObj>(scope, holder) }
+}
+
+/// Safe unwrap for arbitrary JS objects (`this` on `HTMLCollection.prototype`).
+#[inline(always)]
+pub(super) fn read_hc_packed_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<(usize, u64, u8)> {
+    // SAFETY: `cppgc_bridge::with_unwrapped` checks `is_api_wrapper()` and tag equality.
+    unsafe {
+        cppgc_bridge::with_unwrapped::<TAG_HC_META, HcMetaCppObj, (usize, u64, u8)>(
+            scope,
+            obj,
+            |m| (m.packed, m.owner_key, m.fast_slot),
+        )
+    }
+}
 
 /// Cached backing for a native `HTMLCollection`: either an eagerly wrapped
 /// `v8::Array` (fallback/parser-ceiling paths) or a GC-managed `v8::ArrayBuffer`
@@ -267,18 +352,14 @@ pub(super) fn read_hc_cached<'s>(
     holder: Local<'_, v8::Object>,
     stamp: (u64, u64, i32),
 ) -> Option<HcCached<'s>> {
-    // SAFETY: `holder` has verified `HC_PACKED_FIELD_COUNT` (8); slots 5..=7
-    // hold either `0` (initial uncached nullptr) or aligned-pointer stamps.
-    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
-    if s_dom != pack_cache_ep(stamp.0) {
-        return None;
-    }
-    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
-    if s_js != pack_cache_ep(stamp.1) {
-        return None;
-    }
-    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(7, DOM_PTR_TAG) } as usize;
-    if s_ceil != pack_cache_ceil(stamp.2) {
+    let ptr = unwrap_hc_holder_meta(scope, holder)?;
+    // SAFETY: `ptr` is stack-pinned and `holder` is rooted for this call.
+    let m = unsafe { ptr.as_ref() };
+    if !m.cache_valid.get()
+        || m.cache_dom_ep.get() != stamp.0
+        || m.cache_js_ep.get() != stamp.1
+        || m.cache_ceil.get() != stamp.2
+    {
         return None;
     }
     let val = hc_slot_val(scope, holder, 4)?;
@@ -290,6 +371,7 @@ pub(super) fn read_hc_cached<'s>(
 
 #[inline]
 pub(super) fn store_hc_cached(
+    scope: &mut v8::PinScope<'_, '_>,
     holder: Local<'_, v8::Object>,
     stamp: (u64, u64, i32),
     cached: &HcCached<'_>,
@@ -299,21 +381,14 @@ pub(super) fn store_hc_cached(
         HcCached::LazyNids(ab) => (*ab).into(),
     };
     holder.set_internal_field(4, val.into());
-    holder.set_aligned_pointer_in_internal_field(
-        5,
-        pack_cache_ep(stamp.0) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
-    holder.set_aligned_pointer_in_internal_field(
-        6,
-        pack_cache_ep(stamp.1) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
-    holder.set_aligned_pointer_in_internal_field(
-        7,
-        pack_cache_ceil(stamp.2) as *const std::ffi::c_void,
-        DOM_PTR_TAG,
-    );
+    if let Some(ptr) = unwrap_hc_holder_meta(scope, holder) {
+        // SAFETY: `ptr` is stack-pinned and `holder` is rooted for this call.
+        let m = unsafe { ptr.as_ref() };
+        m.cache_dom_ep.set(stamp.0);
+        m.cache_js_ep.set(stamp.1);
+        m.cache_ceil.set(stamp.2);
+        m.cache_valid.set(true);
+    }
 }
 
 #[inline]

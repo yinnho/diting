@@ -314,9 +314,76 @@ webidl_cb!(pub(crate) fn cb_nl_child_nodes_get(scope, args, mut rv) {
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
-webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
-    let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+#[inline]
+fn try_is_connected_iso_fast(iso: &v8::Isolate, nid: i32) -> Option<bool> {
+    let fp = crate::dom_wrapper::fast_ptrs_from_iso(iso)?;
+    let rp = fp.realm_state.get();
+    if rp.is_null() {
+        return None;
+    }
+    // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+    let st = unsafe { &*rp };
+    let dom_g = st.dom_tree.try_borrow().ok()?;
+    let dom = dom_g.as_ref()?;
+    if fp.foreign_doc_state.get() == 0 {
+        let h = crate::dom_direct::DirectDom(dom);
+        if h.is_connected(nid) {
+            return Some(true);
+        }
+        return (h.parent_node(nid) < 0).then_some(false);
+    }
+    let (top_nid, top_needs_js) = {
+        let view = dom.read_view();
+        let doc_nid = view.document().raw() as i32;
+        let has_shadow = view.has_shadow_roots();
+        let mut cur = diting_dom::NodeId::new(nid as u32);
+        let mut top_needs_js = false;
+        for _ in 0..256 {
+            let raw = cur.raw() as i32;
+            if raw == doc_nid {
+                return Some(true);
+            }
+            let Some(node) = view.get(cur) else {
+                return Some(false);
+            };
+            if matches!(node.data, diting_dom::NodeData::Document) {
+                return Some(true);
+            }
+            if let Some(p) = node.parent {
+                cur = p;
+                continue;
+            }
+            if has_shadow && let Some(host) = view.shadow_host(cur) {
+                cur = host;
+                continue;
+            }
+            top_needs_js = matches!(
+                node.data,
+                diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Doctype { .. }
+            );
+            break;
+        }
+        (cur.raw() as i32, top_needs_js)
+    };
+    let t = st.dom_wrappers.try_borrow().ok()?;
+    if t.is_iframe_root(top_nid) {
+        return Some(true);
+    }
+    if !top_needs_js && !t.is_doc_root_nid(top_nid) {
+        return Some(false);
+    }
+    None
+}
+
+/// Zero-`CallbackScope`, zero-`OWNER`-TLS fast path for `Node.prototype.isConnected`:
+/// returns `bool` directly via `parts.isolate` + `IsolateFastPtrs`.
+pub(crate) unsafe extern "C" fn cb_nl_is_connected_get(info: *const v8::FunctionCallbackInfo) {
+    // SAFETY: V8 invokes `FunctionCallback` entries with a valid non-null `info`.
+    let info_ref = unsafe { &*info };
+    let mut parts = info_ref.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+    // fast-path: non-packed/proxy/ambiguous receivers fall back via `cb_nl_resolve_slow`.
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(args.this())
         && (b
             & (crate::dom_wrapper::DOM_BRAND_ELEMENT
                 | crate::dom_wrapper::DOM_BRAND_TEXT
@@ -324,31 +391,15 @@ webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
             != 0
         && nid >= 0
     {
-        if matches!(
-            crate::dom_wrapper::cached_realm_doc_flags(scope),
-            Some((0, _))
-        ) {
-            if let Some(res) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                if h.is_connected(nid) {
-                    Some(true)
-                } else if h.parent_node(nid) < 0 {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
-            .flatten()
-            {
-                rv.set_bool(res);
-                return;
-            }
-        } else if let Some(res) = crate::dom_wrapper::iframe_fast_node_is_connected(scope, nid) {
-            rv.set_bool(res);
+        // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+        let iso = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+        if let Some(res) = try_is_connected_iso_fast(iso, nid) {
+            parts.return_value.set_bool(res);
             return;
         }
     }
-    nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-});
+    diting_runtime::op_reg::guard_ffi_fn(info, cb_nl_resolve_slow);
+}
 
 #[inline]
 fn node_text_v8_zero_alloc<'s>(

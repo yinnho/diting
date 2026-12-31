@@ -9,8 +9,7 @@ use super::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, idx_u32,
-    prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str,
-    webidl_cb,
+    prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
@@ -383,95 +382,166 @@ webidl_cb!(fn cb_race_abort_signal(scope, global, args, mut rv) -> Option<()> {
     rv.set(prom.into());
 });
 
+#[inline]
+fn decoded_base64_len_fast(raw: &str) -> usize {
+    let mut valid = 0usize;
+    let mut pad = 0usize;
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'-' || b == b'_' {
+            valid += 1;
+        } else if b == b'=' {
+            pad += 1;
+        }
+    }
+    let total = valid + pad;
+    if total == 0 {
+        return 0;
+    }
+    let groups = valid / 4;
+    let rem = valid & 3;
+    let tail = match rem {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    groups * 3 + tail
+}
+
 webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
-    let perf = prop_obj(scope, global, "performance")?;
-    if !get_prop(scope, perf, "_recordResource").is_some_and(|v| v.is_function()) {
-        return None;
-    }
-    let t0 = args.get(0).number_value(scope).unwrap_or(0.0);
-    let url_v = args.get(1);
-    let url_s = if url_v.boolean_value(scope) {
-        url_v.to_rust_string_lossy(scope)
-    } else {
-        String::new()
-    };
     let init_v = args.get(2);
-    let init_s = if init_v.boolean_value(scope) {
-        init_v.to_rust_string_lossy(scope)
-    } else {
-        "fetch".to_string()
-    };
-    if init_s == "__skip__" {
-        return None;
+    if let Ok(init_s) = Local::<v8::String>::try_from(init_v)
+        && init_s.length() == 8
+    {
+        let mut buf = [0u8; 8];
+        if crate::dom_wrapper::v8_str_ascii_fast(scope, init_s, &mut buf) == Some("__skip__") {
+            return None;
+        }
     }
-    if let Some(ex_fn) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:recordFetchTimingEx") {
+    // Delegate immediately to `recordFetchTimingEx` BEFORE touching `performance`,
+    // `url`, or `init_s`, avoiding 5 redundant V8 property lookups and 2 String allocs.
+    if let Some(ex_fn) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:recordFetchTimingEx")
+    {
         let _ = ex_fn.call(
             scope,
             global.into(),
             &[
                 args.get(0),
                 args.get(1),
-                args.get(2),
+                init_v,
                 args.get(3),
                 args.get(4),
             ],
         );
         return None;
     }
+    let pk_perf = crate::webidl::core::v8_util::istr(scope, b"performance");
+    let perf = global.get(scope, pk_perf.into()).and_then(as_obj)?;
+    let pk_rec = crate::webidl::core::v8_util::istr(scope, b"_recordResource");
+    let rec_fn = perf.get(scope, pk_rec.into()).and_then(as_fn)?;
+    let t0 = args.get(0).number_value(scope).unwrap_or(0.0);
+    let url_v = args.get(1);
+    let nv: Local<v8::Value> = if url_v.is_string() {
+        url_v
+    } else if url_v.boolean_value(scope) {
+        url_v
+            .to_string(scope)
+            .map(Into::into)
+            .unwrap_or_else(|| v8::String::empty(scope).into())
+    } else {
+        v8::String::empty(scope).into()
+    };
+    let iv: Local<v8::Value> = if init_v.is_string() {
+        if Local::<v8::String>::try_from(init_v).is_ok_and(|s| s.length() > 0) {
+            init_v
+        } else {
+            crate::webidl::core::v8_util::istr(scope, b"fetch").into()
+        }
+    } else if init_v.boolean_value(scope) {
+        let s = init_v.to_rust_string_lossy(scope);
+        if s == "__skip__" {
+            return None;
+        }
+        v8_str(scope, &s).into()
+    } else {
+        crate::webidl::core::v8_util::istr(scope, b"fetch").into()
+    };
     let parsed = as_obj(args.get(3));
     let opts = as_obj(args.get(4));
-    let now = call_method(scope, perf, "now", &[])
+    let pk_now = crate::webidl::core::v8_util::istr(scope, b"now");
+    let now = perf
+        .get(scope, pk_now.into())
+        .and_then(as_fn)
+        .and_then(|nf| nf.call(scope, perf.into(), &[]))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(t0);
     let dur = (now - t0).max(0.0);
+    let pk_status = crate::webidl::core::v8_util::istr(scope, b"status");
     let status = parsed
-        .and_then(|p| get_prop(scope, p, "status"))
+        .and_then(|p| p.get(scope, pk_status.into()))
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
 
     let o = v8::Object::new(scope);
-    let nv = v8_str(scope, &url_s);
+    let k_name = crate::webidl::core::v8_util::istr(scope, b"name");
+    let k_st = crate::webidl::core::v8_util::istr(scope, b"startTime");
+    let k_dur = crate::webidl::core::v8_util::istr(scope, b"duration");
+    let k_init = crate::webidl::core::v8_util::istr(scope, b"initiatorType");
+    let k_rs = crate::webidl::core::v8_util::istr(scope, b"responseStatus");
     let stv = v8::Number::new(scope, t0);
     let duv = v8::Number::new(scope, dur);
-    let iv = v8_str(scope, &init_s);
     let rsv = v8::Number::new(scope, status);
-    set_prop(scope, o, "name", nv.into());
-    set_prop(scope, o, "startTime", stv.into());
-    set_prop(scope, o, "duration", duv.into());
-    set_prop(scope, o, "initiatorType", iv.into());
-    set_prop(scope, o, "responseStatus", rsv.into());
+    let _ = o.set(scope, k_name.into(), nv);
+    let _ = o.set(scope, k_st.into(), stv.into());
+    let _ = o.set(scope, k_dur.into(), duv.into());
+    let _ = o.set(scope, k_init.into(), iv);
+    let _ = o.set(scope, k_rs.into(), rsv.into());
 
+    let k_hdrs = crate::webidl::core::v8_util::istr(scope, b"headers");
     let headers = parsed
-        .and_then(|p| get_prop(scope, p, "headers"))
+        .and_then(|p| p.get(scope, k_hdrs.into()))
         .and_then(as_obj);
-    if let Some(h) = headers
-        && let Some(ct) = get_prop(scope, h, "content-type")
+    if let Some(h) = headers {
+        let k_ct_lo = crate::webidl::core::v8_util::istr(scope, b"content-type");
+        let k_ct_hi = crate::webidl::core::v8_util::istr(scope, b"Content-Type");
+        if let Some(ct) = h
+            .get(scope, k_ct_lo.into())
             .filter(|v| v.boolean_value(scope))
-            .or_else(|| get_prop(scope, h, "Content-Type").filter(|v| v.boolean_value(scope)))
+            .or_else(|| {
+                h.get(scope, k_ct_hi.into())
+                    .filter(|v| v.boolean_value(scope))
+            })
         {
             let cts = ct.to_rust_string_lossy(scope);
             let first = cts.split(';').next().unwrap_or("").trim();
-            set_prop_str(scope, o, "contentType", first);
+            let k_ct = crate::webidl::core::v8_util::istr(scope, b"contentType");
+            let fv = v8_str(scope, first);
+            let _ = o.set(scope, k_ct.into(), fv.into());
         }
+    }
 
     let mut body_size = 0usize;
     if let Some(p) = parsed {
-        if let Some(ds) = get_prop(scope, p, "decodedBodySize")
+        let k_dbs = crate::webidl::core::v8_util::istr(scope, b"decodedBodySize");
+        let k_b64 = crate::webidl::core::v8_util::istr(scope, b"bodyBase64");
+        let k_body = crate::webidl::core::v8_util::istr(scope, b"body");
+        if let Some(ds) = p
+            .get(scope, k_dbs.into())
             .filter(|v| v.is_number())
             .and_then(|v| v.number_value(scope))
             .filter(|n| n.is_finite() && *n >= 0.0)
         {
             body_size = ds as usize;
-        } else if let Some(b64) =
-            get_prop(scope, p, "bodyBase64").filter(|v| v.boolean_value(scope))
-        {
+        } else if let Some(b64) = p.get(scope, k_b64.into()).filter(|v| v.boolean_value(scope)) {
             let s = b64.to_rust_string_lossy(scope);
             if !s.is_empty() {
-                body_size = decode_base64_clean(&s).len();
+                body_size = decoded_base64_len_fast(&s);
             }
-        } else if let Some(b) = get_prop(scope, p, "body").filter(|v| v.is_string()) {
-            body_size = b.to_rust_string_lossy(scope).len();
+        } else if let Some(b) = p.get(scope, k_body.into()).filter(|v| v.is_string())
+            && let Ok(bs) = Local::<v8::String>::try_from(b)
+        {
+            body_size = bs.utf8_length(scope);
         }
     }
     let mut xfer = 0usize;
@@ -480,36 +550,49 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
         if let Some(h) = headers
             && let Some(names) =
                 h.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-            {
-                for i in 0..names.length() {
-                    if let Some(k) = names.get_index(scope, i) {
-                        let ks = k.to_rust_string_lossy(scope);
-                        let vs = h
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        hb += ks.encode_utf16().count() + vs.encode_utf16().count() + 4;
-                    }
+        {
+            for i in 0..names.length() {
+                if let Some(k) = names.get_index(scope, i) {
+                    let k_len = Local::<v8::String>::try_from(k)
+                        .map(|s| s.length())
+                        .unwrap_or_else(|_| k.to_rust_string_lossy(scope).encode_utf16().count());
+                    let v_len = h
+                        .get(scope, k)
+                        .map(|v| {
+                            Local::<v8::String>::try_from(v)
+                                .map(|s| s.length())
+                                .unwrap_or_else(|_| {
+                                    v.to_rust_string_lossy(scope).encode_utf16().count()
+                                })
+                        })
+                        .unwrap_or(0);
+                    hb += k_len + v_len + 4;
                 }
             }
+        }
         xfer = body_size + hb;
     }
     let bsv = v8::Number::new(scope, body_size as f64);
     let xv = v8::Number::new(scope, xfer as f64);
-    set_prop(scope, o, "encodedBodySize", bsv.into());
-    set_prop(scope, o, "decodedBodySize", bsv.into());
-    set_prop(scope, o, "transferSize", xv.into());
+    let k_ebs = crate::webidl::core::v8_util::istr(scope, b"encodedBodySize");
+    let k_dbs = crate::webidl::core::v8_util::istr(scope, b"decodedBodySize");
+    let k_xs = crate::webidl::core::v8_util::istr(scope, b"transferSize");
+    let _ = o.set(scope, k_ebs.into(), bsv.into());
+    let _ = o.set(scope, k_dbs.into(), bsv.into());
+    let _ = o.set(scope, k_xs.into(), xv.into());
 
     if let Some(op) = opts
-        && let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
-            for i in 0..names.length() {
-                if let Some(k) = names.get_index(scope, i)
-                    && let Some(v) = op.get(scope, k) {
-                        o.set(scope, k, v);
-                    }
+        && let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+    {
+        for i in 0..names.length() {
+            if let Some(k) = names.get_index(scope, i)
+                && let Some(v) = op.get(scope, k)
+            {
+                o.set(scope, k, v);
             }
         }
-    let _ = call_method(scope, perf, "_recordResource", &[o.into()]);
+    }
+    let _ = rec_fn.call(scope, perf.into(), &[o.into()]);
 });
 
 pub(crate) fn http_reason_phrase(status: i32) -> &'static str {

@@ -24,6 +24,7 @@ use crate::style_tree_full::{
 };
 pub use crate::style_tree_hash::style_inherited_hash;
 use crate::style_tree_hash::{CLEAN_PARENT_TAG, inspect_style_node_flags, sample_inc_animation};
+use crate::style_tree_meta::StyleMetaTable;
 use crate::style_tree_shadow::{
     prepare_shadow_host_for_walk, prune_purged_slots, prune_slot_fallbacks_if_present,
     recover_buckets_diff,
@@ -39,7 +40,7 @@ use crate::style_tree_var::{
 pub type SharedStyleMap = FxHashMap<NodeId, Arc<ComputedStyle>>;
 
 /// Per-element incremental metadata maintained alongside [`SharedStyleMap`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct StyleNodeMeta {
     pub layout_hash: u64,
     pub inherited_hash: u64,
@@ -62,8 +63,7 @@ pub struct StyleNodeMeta {
 pub struct StyleTree {
     pub(super) within_root: Option<NodeId>,
     pub(super) styles: SharedStyleMap,
-    pub(super) meta: FxHashMap<NodeId, StyleNodeMeta>,
-    pub(super) slot_to_node: FxHashMap<u32, NodeId>,
+    pub(super) meta: StyleMetaTable,
     pub(super) buckets: Option<CachedNodeBuckets>,
     pub(super) rules_len: usize,
     pub(super) css_key: Option<u64>,
@@ -157,7 +157,7 @@ impl StyleTree {
 
     #[inline]
     pub fn meta(&self, id: NodeId) -> Option<&StyleNodeMeta> {
-        self.meta.get(&id)
+        self.meta.get(id)
     }
 
     #[inline]
@@ -375,7 +375,6 @@ impl StyleTree {
             &mut purged_slots,
             &mut self.styles,
             &mut self.meta,
-            &mut self.slot_to_node,
             &mut self.pseudo_nodes,
             &mut self.removed_nodes,
         ) {
@@ -387,15 +386,14 @@ impl StyleTree {
             tree,
             &mut patch_touched_slots,
             &self.removed_nodes,
-            &self.slot_to_node,
-            &self.styles,
+            &self.meta,
         );
 
         // Mark uncacheable (`dir="auto"`, `<dialog>`, `[popover]`) nodes so
         // they always re-evaluate when mutations occurred.
         if !self.always_check_nodes.is_empty() {
-            self.always_check_nodes
-                .retain(|&nid| self.styles.contains_key(&nid));
+            let meta = &self.meta;
+            self.always_check_nodes.retain(|&nid| meta.contains(nid));
             for &nid in &self.always_check_nodes {
                 tree.mark_style_dirty(nid, false);
             }
@@ -404,8 +402,8 @@ impl StyleTree {
         // When CSS animation time advances, dirty only elements carrying active
         // CSS animations instead of rebuilding the entire style tree.
         if self.last_has_animation && self.last_css_time != css_time {
-            self.animated_nodes
-                .retain(|nid| self.styles.contains_key(nid));
+            let meta = &self.meta;
+            self.animated_nodes.retain(|&nid| meta.contains(nid));
             for &nid in &self.animated_nodes {
                 tree.mark_style_dirty(nid, false);
             }
@@ -615,6 +613,7 @@ impl StyleTree {
         // borrows `tag_str` + `inline_opt` directly with zero `LocalName::clone`
         // or `String` heap allocation per dirty element.
         let view = tree.read_view();
+        let node_cap = view.node_slot_count().saturating_add(16);
 
         while let Some(frame) = stack.pop() {
             if frame.depth > MAX_DEPTH {
@@ -638,9 +637,9 @@ impl StyleTree {
                 };
             let bits = view.dirty_bits(frame.nid);
             let force_here = has_shadows && force_descend.contains(&frame.nid);
-            let existing_meta = self.meta.get(&frame.nid);
-            // O(1) clean subtree skip with a single map lookup (`self.meta` and
-            // `self.styles` are strictly 1:1).
+            let existing_meta = self.meta.get(frame.nid);
+            // O(1) clean subtree skip via dense generation-checked `StyleMetaTable`
+            // (zero HashMap probe on clean siblings; `self.meta` and `self.styles` are 1:1).
             if existing_meta.is_some()
                 && !parent_inherited_changed
                 && !frame.force_subtree
@@ -1172,7 +1171,6 @@ impl StyleTree {
                 } else {
                     frame.nid
                 };
-                let cap = view.node_slot_count().saturating_add(16);
                 let mut cur = view.get(container).and_then(|n| n.last_child);
                 let mut steps = 0usize;
                 let filter_clean = !child_inherited_changed && !child_force_subtree;
@@ -1212,14 +1210,14 @@ impl StyleTree {
                 if !check_slots && !has_force_descend && filter_clean && !child_non_inh_changed {
                     while let Some(cid) = cur {
                         steps += 1;
-                        if steps > cap {
+                        if steps > node_cap {
                             break;
                         }
                         let Some(cn) = view.get(cid) else { break };
                         cur = cn.prev_sibling;
                         if !cn.is_element()
                             || ((view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
-                                && (fast_clean || self.styles.contains_key(&cid)))
+                                && (fast_clean || self.meta.contains(cid)))
                         {
                             continue;
                         }
@@ -1237,7 +1235,7 @@ impl StyleTree {
                 } else {
                     while let Some(cid) = cur {
                         steps += 1;
-                        if steps > cap {
+                        if steps > node_cap {
                             break;
                         }
                         let Some(cn) = view.get(cid) else { break };
@@ -1253,7 +1251,7 @@ impl StyleTree {
                                 && !child_non_inh_changed
                                 && (view.dirty_bits(cid) & DIRTY_STYLE_MASK) == 0
                                 && !(has_force_descend && force_descend.contains(&cid))
-                                && self.styles.contains_key(&cid);
+                                && self.meta.contains(cid);
                             let inh = child_inherited_changed || child_non_inh_changed;
                             if let Some(assigned) = view.assigned_nodes(cid) {
                                 for a in assigned.into_iter().rev() {
@@ -1261,7 +1259,7 @@ impl StyleTree {
                                         || (slot_clean
                                             && (view.dirty_bits(a) & DIRTY_STYLE_MASK) == 0
                                             && !(has_force_descend && force_descend.contains(&a))
-                                            && self.styles.contains_key(&a))
+                                            && self.meta.contains(a))
                                     {
                                         continue;
                                     }
@@ -1299,11 +1297,10 @@ impl StyleTree {
                         if filter_clean && !(has_force_descend && force_descend.contains(&cid)) {
                             let dirty_bits = view.dirty_bits(cid) & DIRTY_STYLE_MASK;
                             if !child_non_inh_changed {
-                                if dirty_bits == 0 && (fast_clean || self.styles.contains_key(&cid))
-                                {
+                                if dirty_bits == 0 && (fast_clean || self.meta.contains(cid)) {
                                     continue;
                                 }
-                            } else if let Some(cm) = self.meta.get(&cid) {
+                            } else if let Some(cm) = self.meta.get(cid) {
                                 let uses_non_inh = cm.has_inline_inherit
                                     || !share_cache.can_use_inherit_face(
                                         rules,
@@ -1361,7 +1358,6 @@ impl StyleTree {
         commit_staged_updates(
             &mut self.styles,
             &mut self.meta,
-            &mut self.slot_to_node,
             &mut self.pseudo_nodes,
             &mut self.animated_nodes,
             &mut self.always_check_nodes,

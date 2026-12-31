@@ -96,13 +96,14 @@ pub(crate) fn try_fast_plain_attr_write_iso(
         if can_noop && !is_core_special {
             let has_obs = h.has_layout_observers();
             let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
-            let (changed, existed, mutated, conn, root_info) =
+            let (changed, existed, mutated, conn, root_info, dom_realms) =
                 dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, has_cr, !has_obs);
             if !changed {
                 return (false, None, DomAttrWrite::default());
             }
-            let need_cr_cold =
-                has_cr && !existed && !same_realm_as_root_iso(isolate, dom, node_id, root_info);
+            let need_cr_cold = has_cr
+                && !existed
+                && !same_realm_as_root_iso_known(isolate, node_id, root_info, dom_realms);
             if mutated {
                 c.bump_mutation_epoch();
                 if has_obs {
@@ -153,6 +154,46 @@ pub(crate) fn try_fast_plain_attr_write_iso(
             c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
         )
     })
+}
+
+#[inline]
+fn same_realm_as_root_iso_known(
+    isolate: &v8::Isolate,
+    node_id: diting_dom::NodeId,
+    root_info: Option<i32>,
+    dom_realms: (u32, u32),
+) -> bool {
+    let Some(rnid) = root_info else {
+        return false;
+    };
+    let (node_dom_rid, root_dom_rid) = dom_realms;
+    if rnid == 0 {
+        let tbl_rid = fast_ptrs_from_iso(isolate)
+            .filter(|fp| !fp.wrappers.get().is_null())
+            .map_or(0, |fp| {
+                // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+                unsafe { &*fp.wrappers.get() }
+                    .borrow()
+                    .node_creation_realm_override(node_id.raw() as i32)
+            });
+        return tbl_rid == 0 && node_dom_rid == 0;
+    }
+    if rnid > 0
+        && let Some(fp) = fast_ptrs_from_iso(isolate)
+        && !fp.wrappers.get().is_null()
+    {
+        // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+        let tbl = unsafe { &*fp.wrappers.get() }.borrow();
+        if tbl.is_iframe_root(rnid) {
+            let root_rid = tbl.iframe_root_realm_cached(rnid).unwrap_or(root_dom_rid);
+            if root_rid != 0 {
+                let tbl_rid = tbl.node_creation_realm_override(node_id.raw() as i32);
+                let node_rid = if tbl_rid != 0 { tbl_rid } else { node_dom_rid };
+                return node_rid == root_rid;
+            }
+        }
+    }
+    false
 }
 
 #[inline]
@@ -366,13 +407,14 @@ pub(super) fn write_plain_attr_str_with_realm(
             let is_class = n_s == "class" || n_s.eq_ignore_ascii_case("class");
             let has_obs = h.is_some_and(|host| host.has_layout_observers());
             let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
-            let (changed, existed, mutated, conn, root_info) =
+            let (changed, existed, mutated, conn, root_info, dom_realms) =
                 dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, check_realm, !has_obs);
             if !changed {
                 return (false, None, DomAttrWrite::default());
             }
-            let need_cr =
-                check_realm && !existed && !same_realm_as_root_iso(scope, dom, node_id, root_info);
+            let need_cr = check_realm
+                && !existed
+                && !same_realm_as_root_iso_known(scope, node_id, root_info, dom_realms);
             if mutated {
                 c.bump_mutation_epoch();
                 if has_obs && let Some(host) = h {
@@ -905,3 +947,151 @@ pub(crate) static FAST_EL_SET_ATTR: SyncCFunction = SyncCFunction::new(
     fast_el_set_attr as *const std::ffi::c_void,
     &FAST_EL_SET_ATTR_INFO,
 );
+
+#[cold]
+#[inline(never)]
+fn cb_el_set_attr_slow(info: *const v8::FunctionCallbackInfo) {
+    // SAFETY: V8 invokes `FunctionCallback` entries with a valid non-null `info`.
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+    if !check_min_args(scope, args.length(), 2, "Element", "setAttribute") {
+        return;
+    }
+    set_element_attr_impl(scope, None, args.this(), args.get(0), args.get(1), true);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_cb_el_set_attr_cold(
+    info: &v8::FunctionCallbackInfo,
+    recv: Local<v8::Object>,
+    nid: i32,
+    n_s: &str,
+    is_class: bool,
+    need_cr_cold: bool,
+    root_info: Option<i32>,
+    w: &DomAttrWrite,
+) {
+    // SAFETY: `info` originates from this active `FunctionCallback` call.
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+    if need_cr_cold {
+        record_attr_realm_from_root_info(scope, recv, nid, n_s, root_info);
+    }
+    if is_class {
+        if w.has_reactions() || w.conn || w.sh {
+            finish_class_name_write(scope, recv, w);
+        }
+    } else if w.has_reactions() || w.sh {
+        if let Some(ce) = &w.ce
+            && w.nd.is_none()
+            && !w.mo
+            && w.sc.is_empty()
+            && !w.sh
+        {
+            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct(
+                scope,
+                None,
+                recv,
+                &ce.local,
+                ce.old.as_deref(),
+                ce.new.as_deref(),
+                ce.ns.as_deref(),
+                true,
+            );
+            return;
+        }
+        let global = resolve_elem_global_opt(scope, None, recv);
+        finish_attr_write_and_sheet(scope, global, recv, w);
+    }
+}
+
+/// Zero-`CallbackScope`, zero-`OWNER`-TLS fast entry for megamorphic
+/// `Element.prototype.setAttribute(name, value)` calls (e.g. React SVG updates
+/// across `<rect>`/`<path>`/`<line>`/`<text>`/`<g>` that bypass TurboFan's
+/// monomorphic Fast API IC).
+#[inline]
+pub(super) fn cb_el_set_attr_fast_entry(info: *const v8::FunctionCallbackInfo) {
+    let handled = diting_runtime::op_reg::guard_v8_boundary(true, || {
+        // SAFETY: V8 invokes `FunctionCallback` entries with a valid non-null `info`.
+        let info_ref = unsafe { &*info };
+        let parts = info_ref.get_parts();
+        if parts.length < 2 {
+            return false;
+        }
+        let args =
+            v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+        let recv = args.this();
+        // fast-path: non-packed/proxy/special calls fall back via `cb_el_set_attr_slow`.
+        let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv) else {
+            return false;
+        };
+        if (brand & DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+            return false;
+        }
+        let Ok(name_s) = Local::<v8::String>::try_from(args.get(0)) else {
+            return false;
+        };
+        let n_ref: &v8::String = &name_s;
+        let nlen = n_ref.length();
+        if nlen == 0 || nlen > 64 || !n_ref.is_onebyte() {
+            return false;
+        }
+        // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+        let mut nbuf = [0u8; 64];
+        n_ref.write_one_byte_v2(isolate, 0, &mut nbuf[..nlen], v8::WriteFlags::empty());
+        let bytes = &nbuf[..nlen];
+        let allow_upper = (brand & DOM_BRAND_SVG) != 0;
+        let mut has_upper = false;
+        for &b in bytes {
+            if !b.is_ascii() {
+                return false;
+            }
+            if b.is_ascii_uppercase() {
+                if !allow_upper {
+                    return false;
+                }
+                has_upper = true;
+            } else if matches!(
+                b,
+                b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+            ) {
+                return false;
+            }
+        }
+        // SAFETY: every byte in `bytes` verified ASCII above.
+        let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        if (is_special_set_attr_for_brand(n_s, has_upper, brand) && n_s != "class")
+            || is_aria_elem_ref_attr(n_s)
+        {
+            return false;
+        }
+        let is_class = n_s == "class";
+        let Some((need_cr_cold, root_info, w)) =
+            try_fast_set_attr_exec_v2(isolate, nid, n_s, args.get(1), is_class)
+        else {
+            return false;
+        };
+        if need_cr_cold || w.has_reactions() || w.sh || (is_class && w.conn) {
+            finish_cb_el_set_attr_cold(
+                info_ref,
+                recv,
+                nid,
+                n_s,
+                is_class,
+                need_cr_cold,
+                root_info,
+                &w,
+            );
+        }
+        true
+    });
+    if !handled {
+        diting_runtime::op_reg::guard_ffi_fn(info, cb_el_set_attr_slow);
+    }
+}

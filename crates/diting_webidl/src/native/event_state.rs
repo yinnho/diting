@@ -467,13 +467,144 @@ pub(crate) fn wrap_new_event<'a>(
     Some(EventStateHandle::from_ptr(ptr))
 }
 
+const EV_PROTO_TMPL_CACHE_CAP: usize = 32;
+
+struct EvProtoTmplEntry {
+    proto_ptr: *const v8::Object,
+    ctx_ptr: *const v8::Context,
+    _proto: v8::Global<v8::Object>,
+    _ctx: v8::Global<v8::Context>,
+    _tmpl: v8::Global<v8::ObjectTemplate>,
+    _alloc_fn: v8::Global<v8::Function>,
+    tmpl_ptr: *const v8::ObjectTemplate,
+}
+
+/// Per-realm MRU cache of `ObjectTemplate(1)` templates pre-bound to event
+/// prototypes (`Event.prototype`, `CustomEvent.prototype`, `MouseEvent.prototype`,
+/// etc.), eliminating `v8::Object::SetPrototype -> MigrateToMap` on every new
+/// event wrapper allocation. Cleared on `DomWrapperTable::clear()` and iframe
+/// unload (`remove_iframe_root`).
+#[derive(Default)]
+pub(crate) struct EvProtoTmplCache {
+    entries: Vec<EvProtoTmplEntry>,
+}
+
+impl EvProtoTmplCache {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn lookup_ptr(
+        &mut self,
+        proto: Local<'_, v8::Object>,
+        ctx: Local<'_, v8::Context>,
+    ) -> Option<*const v8::ObjectTemplate> {
+        let proto_ref: &v8::Object = &proto;
+        let ctx_ref: &v8::Context = &ctx;
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            // SAFETY: `proto_ptr` and `ctx_ptr` come from live `v8::Global`s
+            // owned by `self.entries` in the same isolate.
+            if unsafe { &*e.proto_ptr } == proto_ref && unsafe { &*e.ctx_ptr } == ctx_ref {
+                let ptr = e.tmpl_ptr;
+                if i != 0 {
+                    self.entries.swap(0, i);
+                }
+                return Some(ptr);
+            }
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        proto: Local<'_, v8::Object>,
+        ctx: Local<'_, v8::Context>,
+        tmpl: Local<'_, v8::ObjectTemplate>,
+        alloc_fn: Local<'_, v8::Function>,
+    ) -> *const v8::ObjectTemplate {
+        if self.entries.len() >= EV_PROTO_TMPL_CACHE_CAP {
+            self.entries.pop();
+        }
+        let g_proto = v8::Global::new(scope, proto);
+        let g_ctx = v8::Global::new(scope, ctx);
+        let g_tmpl = v8::Global::new(scope, tmpl);
+        // SAFETY: `GlobalHandles` slot addresses stay fixed until dropped in `clear()` / eviction.
+        let proto_ptr = unsafe { g_proto.open(scope) } as *const v8::Object;
+        let ctx_ptr = unsafe { g_ctx.open(scope) } as *const v8::Context;
+        let tmpl_ptr = unsafe { g_tmpl.open(scope) } as *const v8::ObjectTemplate;
+        self.entries.insert(
+            0,
+            EvProtoTmplEntry {
+                proto_ptr,
+                ctx_ptr,
+                _proto: g_proto,
+                _ctx: g_ctx,
+                _tmpl: g_tmpl,
+                _alloc_fn: v8::Global::new(scope, alloc_fn),
+                tmpl_ptr,
+            },
+        );
+        tmpl_ptr
+    }
+}
+
+unsafe extern "C" fn cb_ev_proto_alloc(_info: *const v8::FunctionCallbackInfo) {}
+
 /// Allocate a fresh JS API wrapper object (`is_api_wrapper() == true`) with
-/// prototype `proto`, using a cached per-realm `ObjectTemplate(1)`.
+/// prototype `proto`, using a cached per-prototype `ObjectTemplate(1)` to avoid
+/// V8 `Object::SetPrototype -> MigrateToMap` on every new event.
 #[inline]
 pub(crate) fn new_event_wrapper<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     proto: Local<'_, v8::Value>,
 ) -> Option<Local<'a, v8::Object>> {
+    if let Ok(proto_obj) = Local::<v8::Object>::try_from(proto)
+        && !proto_obj.is_proxy()
+        && let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope)
+    {
+        let w_ptr = fp.wrappers.get();
+        if !w_ptr.is_null() {
+            let cur_ctx = scope.get_current_context();
+            // SAFETY: `fp.alive` guarantees `DomWrapperTable` is live on this isolate.
+            let tbl = unsafe { &*w_ptr };
+            let hit_ptr = tbl.try_borrow().ok().and_then(|t| {
+                t.ev_proto_tmpls
+                    .try_borrow_mut()
+                    .ok()?
+                    .lookup_ptr(proto_obj, cur_ctx)
+            });
+            if let Some(tp) = hit_ptr {
+                // SAFETY: `tp` points to a live `v8::Global<ObjectTemplate>` in `ev_proto_tmpls`
+                // built with `cb_ev_proto_alloc` (no JS callbacks, cannot re-enter).
+                return unsafe { &*tp }.new_instance(scope);
+            }
+            let ft = v8::FunctionTemplate::builder_raw(cb_ev_proto_alloc).build(scope);
+            let inst = ft.instance_template(scope);
+            inst.set_internal_field_count(1);
+            if let Some(alloc_fn) = ft.get_function(scope) {
+                let pk = crate::webidl::core::v8_util::istr(scope, b"prototype");
+                if alloc_fn.set(scope, pk.into(), proto_obj.into()) == Some(true) {
+                    if let Ok(t) = tbl.try_borrow()
+                        && let Ok(mut cache) = t.ev_proto_tmpls.try_borrow_mut()
+                    {
+                        let _ = cache.insert(scope, proto_obj, cur_ctx, inst, alloc_fn);
+                    }
+                    return inst.new_instance(scope);
+                }
+            }
+        }
+    }
     let cached = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
         let rp = fp.realm_state.get();
         if !rp.is_null() {

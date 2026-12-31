@@ -14,13 +14,13 @@ mod cache;
 mod fast_cache;
 
 pub(crate) use self::fast_cache::HcFastEntry;
-use self::fast_cache::{hc_idx_simple_fast, hc_simple_len_fast};
+use self::fast_cache::{hc_idx_simple_fast_keyed, hc_simple_len_fast_keyed};
 
 use v8::Local;
 
 use self::cache::{
-    HcCached, lazy_ab_nid_at, nids_to_array_buffer, read_hc_cached, store_hc_cached,
-    try_hc_idx_fast,
+    HcCached, lazy_ab_nid_at, nids_to_array_buffer, read_hc_cached, read_hc_packed_meta,
+    store_hc_cached, try_hc_idx_fast, unwrap_hc_holder_meta, wrap_hc_meta,
 };
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
@@ -34,8 +34,7 @@ use super::live_collections_html::{
     resolve_dom_query_root, split_ascii_ws, wrap_nids_to_v8_array,
 };
 use crate::dom_wrapper::{
-    DOM_PTR_TAG, HC_PACKED_FIELD_COUNT, cached_live_hc_template, store_live_hc_template,
-    v8_str_ascii_fast,
+    HC_PACKED_FIELD_COUNT, cached_live_hc_template, store_live_hc_template, v8_str_ascii_fast,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{as_obj, istr, prop_i32, prop_obj, prop_str};
@@ -76,19 +75,6 @@ const HC_KIND_DOC_IMAGES: u8 = 5;
 const HC_KIND_DOC_LINKS: u8 = 6;
 const HC_KIND_DOC_SCRIPTS: u8 = 7;
 
-const CACHE_VALID_BIT: usize = 1usize << 47;
-const CACHE_EP_MASK: u64 = (1u64 << 46) - 1;
-
-#[inline(always)]
-fn pack_cache_ep(ep: u64) -> usize {
-    CACHE_VALID_BIT | (((ep & CACHE_EP_MASK) as usize) << 1)
-}
-
-#[inline(always)]
-fn pack_cache_ceil(ceil: i32) -> usize {
-    CACHE_VALID_BIT | (((ceil as u32) as usize) << 1)
-}
-
 #[inline(always)]
 pub(super) fn pack_hc_aligned(
     kind: u8,
@@ -117,29 +103,13 @@ pub(super) fn pack_hc_aligned(
         | nid_bits
 }
 
-/// Fast reader for interceptor callbacks (`args.holder()`) where V8 guarantees
-/// `holder` is an instance of `live_hc_template` (`HC_PACKED_FIELD_COUNT == 8`),
-/// saving `v8__Object__InternalFieldCount` FFI on every indexed/named read.
 #[inline(always)]
-fn read_hc_holder_packed_field(holder: Local<'_, v8::Object>) -> Option<usize> {
-    debug_assert_eq!(holder.internal_field_count(), HC_PACKED_FIELD_COUNT);
-    // SAFETY: `holder` is exclusively an instance created by `live_hc_template`
-    // (`HC_PACKED_FIELD_COUNT == 8`) whose slot 1 is initialized with `DOM_PTR_TAG`.
-    let packed = unsafe { holder.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
-    ((packed >> 45) == HC_PACKED_MAGIC).then_some(packed)
-}
-
-#[inline(always)]
-fn read_hc_packed_field(obj: Local<'_, v8::Object>) -> Option<usize> {
-    if obj.internal_field_count() != HC_PACKED_FIELD_COUNT {
-        return None;
-    }
-    // SAFETY: Internal-field count is verified to match the exclusive
-    // `HC_PACKED_FIELD_COUNT` (8) reserved solely for live `HTMLCollection`
-    // instances, which store an even-aligned packed integer in slot 1 via
-    // `DOM_PTR_TAG`.
-    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
-    ((packed >> 45) == HC_PACKED_MAGIC).then_some(packed)
+fn read_hc_holder_packed_field(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+) -> Option<usize> {
+    let ptr = unwrap_hc_holder_meta(scope, holder)?;
+    Some(unsafe { ptr.as_ref() }.packed)
 }
 
 #[inline(always)]
@@ -689,7 +659,7 @@ fn native_hc_cached<'s>(
     if let Some(st) = stamp
         && !scope.is_execution_terminating()
     {
-        store_hc_cached(holder, st, &cached);
+        store_hc_cached(scope, holder, st, &cached);
     }
     cached
 }
@@ -759,8 +729,8 @@ fn hc_idx_lookup_or_wrap_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     owner_nid: i32,
     nid_opt: Option<i32>,
-    s_dom: usize,
-    s_js: usize,
+    s_dom: u64,
+    s_js: u64,
 ) -> Option<Option<Local<'s, v8::Value>>> {
     let (st_ptr, w_ptr) = {
         let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
@@ -777,9 +747,7 @@ fn hc_idx_lookup_or_wrap_fast<'s>(
     let dom_g = st.dom_tree.borrow();
     let dom = dom_g.as_ref()?;
     let dom_ep = crate::dom_direct::DirectDom(dom).dom_mutation_epoch();
-    if pack_cache_ep(dom_ep) != s_dom
-        || pack_cache_ep(st.dom_core.borrow().mutation_epoch()) != s_js
-    {
+    if dom_ep != s_dom || st.dom_core.borrow().mutation_epoch() != s_js {
         return None;
     }
     let Some(nid) = nid_opt else {
@@ -861,17 +829,14 @@ fn hc_idx_fast_single_hop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: Local<'_, v8::Object>,
     packed: usize,
+    cache_stamp: Option<(u64, u64, i32)>,
     index: u32,
 ) -> Option<Option<Local<'s, v8::Value>>> {
     let fast_nid = hc_fast_nid(packed)?;
-    // SAFETY: `holder` has verified `HC_PACKED_FIELD_COUNT` (8); slots 5..=7
-    // hold either `0` (uncached) or `DOM_PTR_TAG` aligned-pointer stamps.
-    let s_ceil = unsafe { holder.get_aligned_pointer_from_internal_field(7, DOM_PTR_TAG) } as usize;
-    if s_ceil != pack_cache_ceil(-1) {
+    let (s_dom, s_js, s_ceil) = cache_stamp?;
+    if s_ceil != -1 {
         return None;
     }
-    let s_dom = unsafe { holder.get_aligned_pointer_from_internal_field(5, DOM_PTR_TAG) } as usize;
-    let s_js = unsafe { holder.get_aligned_pointer_from_internal_field(6, DOM_PTR_TAG) } as usize;
     let slot4 = hc_slot_val(scope, holder, 4)?;
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(slot4) {
         return hc_idx_lookup_or_wrap_fast(scope, fast_nid, lazy_ab_nid_at(ab, index), s_dom, s_js);
@@ -888,8 +853,8 @@ fn hc_idx_fast_single_hop<'s>(
         let st = unsafe { &*st_ptr };
         let dom_g = st.dom_tree.borrow();
         let dd = crate::dom_direct::DirectDom(dom_g.as_ref()?);
-        if pack_cache_ep(dd.dom_mutation_epoch()) != s_dom
-            || pack_cache_ep(st.dom_core.borrow().mutation_epoch()) != s_js
+        if dd.dom_mutation_epoch() != s_dom
+            || st.dom_core.borrow().mutation_epoch() != s_js
             || dd.is_connected(fast_nid)
         {
             return None;
@@ -912,13 +877,25 @@ fn hc_idx_getter(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_holder_packed_field(holder) else {
+        let Some(meta_ptr) = unwrap_hc_holder_meta(scope, holder) else {
             return v8::Intercepted::kNo;
         };
+        let (packed, owner_key, fast_slot, cache_stamp) = {
+            // SAFETY: `meta_ptr` is stack-pinned and `holder` is rooted in `args`.
+            let m = unsafe { meta_ptr.as_ref() };
+            let st = m.cache_valid.get().then(|| {
+                (
+                    m.cache_dom_ep.get(),
+                    m.cache_js_ep.get(),
+                    m.cache_ceil.get(),
+                )
+            });
+            (m.packed, m.owner_key, m.fast_slot as usize, st)
+        };
         let fast_res = if (packed & HC_SIMPLE_FAST_BIT) != 0 {
-            hc_idx_simple_fast(scope, packed, index)
+            hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, index)
         } else {
-            hc_idx_fast_single_hop(scope, holder, packed, index)
+            hc_idx_fast_single_hop(scope, holder, packed, cache_stamp, index)
         };
         if let Some(fast_res) = fast_res {
             if let Some(v) = fast_res {
@@ -960,11 +937,15 @@ fn hc_idx_query(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_holder_packed_field(holder) else {
+        let Some(meta_ptr) = unwrap_hc_holder_meta(scope, holder) else {
             return v8::Intercepted::kNo;
         };
+        let (packed, owner_key, fast_slot) = {
+            let m = unsafe { meta_ptr.as_ref() };
+            (m.packed, m.owner_key, m.fast_slot as usize)
+        };
         let len = if (packed & HC_SIMPLE_FAST_BIT) != 0
-            && let Some(l) = hc_simple_len_fast(scope, packed)
+            && let Some(l) = hc_simple_len_fast_keyed(scope, owner_key, fast_slot)
         {
             l
         } else {
@@ -989,7 +970,7 @@ fn hc_idx_descriptor(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return v8::Intercepted::kNo;
         };
         with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1010,11 +991,15 @@ fn hc_idx_enumerator(
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(meta_ptr) = unwrap_hc_holder_meta(scope, holder) else {
             return;
         };
+        let (packed, owner_key, fast_slot) = {
+            let m = unsafe { meta_ptr.as_ref() };
+            (m.packed, m.owner_key, m.fast_slot as usize)
+        };
         let len = if (packed & HC_SIMPLE_FAST_BIT) != 0
-            && let Some(l) = hc_simple_len_fast(scope, packed)
+            && let Some(l) = hc_simple_len_fast_keyed(scope, owner_key, fast_slot)
         {
             l
         } else {
@@ -1081,7 +1066,7 @@ fn hc_idx_deleter(
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return v8::Intercepted::kNo;
         };
         let len = with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1130,7 +1115,7 @@ fn hc_named_getter(
             return v8::Intercepted::kNo;
         }
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return v8::Intercepted::kNo;
         };
         with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1157,7 +1142,7 @@ fn hc_named_query(
             return v8::Intercepted::kNo;
         }
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return v8::Intercepted::kNo;
         };
         with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1188,7 +1173,7 @@ fn hc_named_descriptor(
             return v8::Intercepted::kNo;
         }
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return v8::Intercepted::kNo;
         };
         with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1209,7 +1194,7 @@ fn hc_named_enumerator(
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
         let holder = args.holder();
-        let Some(packed) = read_hc_packed_field(holder) else {
+        let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
             return;
         };
         let names = with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1244,7 +1229,7 @@ fn hc_named_reject_if_supported(
         return v8::Intercepted::kNo;
     }
     let holder = args.holder();
-    let Some(packed) = read_hc_packed_field(holder) else {
+    let Some(packed) = read_hc_holder_packed_field(scope, holder) else {
         return v8::Intercepted::kNo;
     };
     let supported = with_hc_holder_realm(scope, holder, |rscope, global| {
@@ -1391,9 +1376,11 @@ pub(crate) fn try_make_native_html_collection<'s>(
     };
     let fast_nid = direct_dom_root_nid(scope, owner);
     let hc = tmpl.new_instance(scope)?;
-    hc.set_internal_field(0, owner.into());
     let packed = pack_hc_aligned(kind_code, fast_nid, html_doc, star_tag);
-    hc.set_aligned_pointer_in_internal_field(1, packed as *const std::ffi::c_void, DOM_PTR_TAG);
+    if !wrap_hc_meta(scope, hc, packed) {
+        return None;
+    }
+    hc.set_internal_field(0, owner.into());
     if let Some(v0) = a0 {
         hc.set_internal_field(2, v0.into());
     }
@@ -1407,13 +1394,18 @@ pub(crate) fn try_make_native_html_collection<'s>(
 fn unwrap_native_hc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
-) -> Option<(Local<'s, v8::Object>, usize)> {
-    if let Some(packed) = read_hc_packed_field(this) {
-        return Some((Local::new(scope, this), packed));
+) -> Option<(Local<'s, v8::Object>, usize, u64, usize)> {
+    if let Some((packed, owner_key, fast_slot)) = read_hc_packed_meta(scope, this) {
+        return Some((
+            Local::new(scope, this),
+            packed,
+            owner_key,
+            fast_slot as usize,
+        ));
     }
     let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)?;
-    let packed = read_hc_packed_field(raw)?;
-    Some((raw, packed))
+    let (packed, owner_key, fast_slot) = read_hc_packed_meta(scope, raw)?;
+    Some((raw, packed, owner_key, fast_slot as usize))
 }
 
 #[inline]
@@ -1426,9 +1418,9 @@ pub(crate) fn native_hc_len(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<u32> {
-    let (holder, packed) = unwrap_native_hc(scope, this)?;
+    let (holder, packed, owner_key, fast_slot) = unwrap_native_hc(scope, this)?;
     if (packed & HC_SIMPLE_FAST_BIT) != 0
-        && let Some(len) = hc_simple_len_fast(scope, packed)
+        && let Some(len) = hc_simple_len_fast_keyed(scope, owner_key, fast_slot)
     {
         return Some(len);
     }
@@ -1442,9 +1434,9 @@ pub(crate) fn native_hc_item<'s>(
     this: Local<'_, v8::Object>,
     idx: u32,
 ) -> Option<Local<'s, v8::Value>> {
-    let (holder, packed) = unwrap_native_hc(scope, this)?;
+    let (holder, packed, owner_key, fast_slot) = unwrap_native_hc(scope, this)?;
     if (packed & HC_SIMPLE_FAST_BIT) != 0
-        && let Some(fast_res) = hc_idx_simple_fast(scope, packed, idx)
+        && let Some(fast_res) = hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, idx)
     {
         return Some(fast_res.unwrap_or_else(|| v8::null(scope).into()));
     }
@@ -1467,7 +1459,7 @@ pub(crate) fn native_hc_named_item<'s>(
     this: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let (holder, packed) = unwrap_native_hc(scope, this)?;
+    let (holder, packed, _, _) = unwrap_native_hc(scope, this)?;
     let global = scope.get_current_context().global(scope);
     let cached = native_hc_cached(scope, global, holder, packed);
     let hit = cached.lookup_named(scope, global, name);

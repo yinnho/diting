@@ -69,6 +69,7 @@ impl DomWrapperTable {
         if self.iframe_roots.remove(&nid) {
             self.iframe_root_realms.remove(&nid);
             self.hot_iframe_tmpls.get_mut().clear();
+            self.ev_proto_tmpls.get_mut().clear();
             self.single_iframe_root = single_id_after_remove(&self.iframe_roots);
         }
     }
@@ -909,6 +910,11 @@ fn drain_pending_gc_for_state_with_extra(
             pg.requeue_major1_roots(&requeue_major1);
         }
         pg.refresh_has_watches();
+        if pg.has_watches.get() {
+            pg.watch_bloom.sync_to_dom_view(&view);
+        } else {
+            view.clear_watched_roots();
+        }
         pg.return_drained_bufs(pending, watches, watch_nids);
         if has_cr && !cr_buf.is_empty() {
             tbl.creation_realms.purge_nids_slice(&cr_buf);

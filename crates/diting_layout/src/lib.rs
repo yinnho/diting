@@ -90,6 +90,7 @@ mod style_memo_tests;
 mod style_tree;
 mod style_tree_full;
 mod style_tree_hash;
+mod style_tree_meta;
 mod style_tree_shadow;
 mod style_tree_var;
 mod text_ctx;

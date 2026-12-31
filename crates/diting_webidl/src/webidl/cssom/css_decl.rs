@@ -57,6 +57,10 @@ pub(crate) struct CssDeclState {
     pub(crate) url_bases: std::collections::HashMap<String, String>,
     pub(super) last_attr: Option<String>,
     pub(super) last_attr_dom_synced: bool,
+    /// Populated only on the single per-realm sentinel entry holding the shared
+    /// `CSSStyleDeclaration` V8 `FunctionTemplate` / `ObjectTemplate` handles
+    /// so `Realm::clear_common()` drops them cleanly before Isolate teardown.
+    tmpl_slot: Option<Box<props_tmpl::StyleDeclTmplSlot>>,
 }
 
 pub(super) fn is_all_excluded_prop(k: &str) -> bool {
@@ -337,7 +341,7 @@ impl CssDeclState {
         if k_str == "overflow" {
             return Some(
                 canonicalize_overflow_shorthand(val_trim).is_some_and(|(ox, oy)| {
-                    clear_and_set_pairs(self, &[("overflow-x", &ox), ("overflow-y", &oy)])
+                    clear_and_set_pairs(self, &[("overflow-x", ox), ("overflow-y", oy)])
                 }),
             );
         }

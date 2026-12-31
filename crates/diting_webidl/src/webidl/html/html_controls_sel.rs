@@ -1021,18 +1021,20 @@ fn is_text_entry(
         .unwrap_or(false)
 }
 
+use super::html_selectedcontent::mirror_selection_direct_opt as mirror_sel_opt;
+
 #[inline]
-fn text_entry_len_or_none(
+fn text_entry_len_and_nid(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
-) -> Option<u32> {
-    if let Some(fast) = super::html_selectedcontent::text_entry_value_utf16_len_fast(
+) -> Option<(Option<i32>, u32)> {
+    if let Some((nid, fast)) = super::html_selectedcontent::text_entry_value_utf16_len_fast(
         scope,
         this,
         super::html_controls::any_raw_live_surr(),
     ) {
-        return fast;
+        return fast.map(|len| (Some(nid), len));
     }
     if !is_text_entry(scope, global, this) {
         return None;
@@ -1041,7 +1043,7 @@ fn text_entry_len_or_none(
         .filter(|v| !v.is_null() && !v.is_undefined())
         .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
         .unwrap_or(0);
-    Some(len)
+    Some((None, len))
 }
 
 // Text-entry selection accessors & methods:
@@ -1060,7 +1062,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
 
     match op {
         0 => {
-            let Some(len) = text_entry_len_or_none(scope, global, this) else {
+            let Some((_, len)) = text_entry_len_and_nid(scope, global, this) else {
                 rv.set_null();
                 return None;
             };
@@ -1070,16 +1072,12 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             rv.set_uint32(v);
         }
         1 => {
-            let Some(len) = text_entry_len_or_none(scope, global, this) else {
+            let Some((nid, len)) = text_entry_len_and_nid(scope, global, this) else {
                 throw_sel_type_err(scope, this, "selectionStart");
                 return None;
             };
             let v = args.get(0);
-            let n = if v.is_null() || v.is_undefined() {
-                0
-            } else {
-                v.uint32_value(scope)?
-            };
+            let n = if v.is_null_or_undefined() { 0 } else { v.uint32_value(scope)? };
             let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
             let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
             let clamped = n.min(len);
@@ -1090,14 +1088,14 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             } else {
                 old_e
             };
-            super::html_selectedcontent::mirror_selection_direct(scope, this, clamped, new_e);
+            mirror_sel_opt(scope, this, nid, clamped, new_e);
             if (clamped, new_e) != (old_s, old_e) {
                 queue_select_event(scope, global, this);
                 queue_text_control_selectionchange(scope, global, this);
             }
         }
         2 => {
-            let Some(len) = text_entry_len_or_none(scope, global, this) else {
+            let Some((_, len)) = text_entry_len_and_nid(scope, global, this) else {
                 rv.set_null();
                 return None;
             };
@@ -1107,16 +1105,12 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             rv.set_uint32(v);
         }
         3 => {
-            let Some(len) = text_entry_len_or_none(scope, global, this) else {
+            let Some((nid, len)) = text_entry_len_and_nid(scope, global, this) else {
                 throw_sel_type_err(scope, this, "selectionEnd");
                 return None;
             };
             let v = args.get(0);
-            let n = if v.is_null() || v.is_undefined() {
-                0
-            } else {
-                v.uint32_value(scope)?
-            };
+            let n = if v.is_null_or_undefined() { 0 } else { v.uint32_value(scope)? };
             let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
             let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
             let clamped = n.min(len);
@@ -1127,7 +1121,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
                 old_s
             };
             crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, clamped);
-            super::html_selectedcontent::mirror_selection_direct(scope, this, new_s, clamped);
+            mirror_sel_opt(scope, this, nid, new_s, clamped);
             if (new_s, clamped) != (old_s, old_e) {
                 queue_select_event(scope, global, this);
                 queue_text_control_selectionchange(scope, global, this);
@@ -1173,7 +1167,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             ) {
                 return None;
             }
-            let Some(cur_len) = text_entry_len_or_none(scope, global, this) else {
+            let Some((nid, cur_len)) = text_entry_len_and_nid(scope, global, this) else {
                 throw_sel_type_err(scope, this, "setSelectionRange");
                 return None;
             };
@@ -1206,8 +1200,10 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             };
             crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, s);
             crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, e);
-            crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, dir);
-            super::html_selectedcontent::mirror_selection_direct(scope, this, s, e);
+            if dir != "none" || old_d != "none" {
+                crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, dir);
+            }
+            mirror_sel_opt(scope, this, nid, s, e);
             if (s, e, dir) != (old_s, old_e, old_d.as_str()) {
                 queue_select_event(scope, global, this);
                 queue_text_control_selectionchange(scope, global, this);

@@ -970,6 +970,37 @@ pub(crate) fn wrap_single_xo_child_proto(
     wrap_xo_child_proto_in_cscope(cscope, child_proxy, cp);
 }
 
+/// Wrap `cp.constructor` inside `child_ctx` after a lazy per-iframe constructor
+/// (`DOMException`, `MessageEvent`, `Blob`, etc.) stamps an eager host-realm
+/// constructor onto an already-wrapped XO/sandboxed child prototype.
+pub(crate) fn wrap_single_xo_child_proto_ctor(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+    cp: Local<'_, v8::Object>,
+) {
+    if !is_win_xo_or_sb(scope, win) {
+        return;
+    }
+    let Some(child_ctx) = existing_child_context_for_win(scope, win) else {
+        return;
+    };
+    let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+    let child_proxy = child_ctx.global(cscope);
+    let cur_ctx = cscope.get_current_context();
+    let k_ctor = istr(cscope, b"constructor");
+    v8::tc_scope!(let tc, cscope);
+    if let Some(ctor_v) = cp.get(tc, k_ctor.into())
+        && needs_xo_fn_wrap(tc, cur_ctx, ctor_v)
+        && let Some(ctor_fn) = as_fn(ctor_v)
+    {
+        let wrapped = wrap_fn_for_xo_child(tc, child_proxy, ctor_fn);
+        let _ = cp.define_own_property(tc, k_ctor.into(), wrapped, PropertyAttribute::DONT_ENUM);
+    }
+    if tc.has_caught() {
+        diting_runtime::tc_reset_safe!(tc);
+    }
+}
+
 /// Resolve a lazy `"constructor"` property for a cross-origin/sandboxed
 /// iframe's mirror prototype directly from the child context's global object
 /// so `document.constructor` / `div.constructor` return the child-realm wrapped

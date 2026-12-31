@@ -143,24 +143,20 @@ impl InlineAttrs3 {
     }
 
     #[inline(always)]
-    fn take_one(mut self) -> Attribute {
-        debug_assert_eq!(self.len, 1);
+    fn into_vec_with_last(mut self, last: Attribute) -> Vec<Attribute> {
+        let n = self.len;
         self.len = 0;
-        // SAFETY: slot 0 is initialized and `self.len` reset to 0 before return.
-        unsafe { self.buf[0].assume_init_read() }
-    }
-
-    #[inline(always)]
-    fn take_two(mut self) -> (Attribute, Attribute) {
-        debug_assert_eq!(self.len, 2);
-        self.len = 0;
-        // SAFETY: slots 0..2 are initialized and `self.len` reset to 0 before return.
+        let mut v = Vec::with_capacity(n + 1);
+        // SAFETY: `self.buf[..n]` are initialized and `v` has capacity >= `n + 1`.
         unsafe {
-            (
-                self.buf[0].assume_init_read(),
-                self.buf[1].assume_init_read(),
-            )
+            let dst = v.as_mut_ptr();
+            if n != 0 {
+                std::ptr::copy_nonoverlapping(self.buf.as_ptr() as *const Attribute, dst, n);
+            }
+            dst.add(n).write(last);
+            v.set_len(n + 1);
         }
+        v
     }
 
     #[inline(always)]
@@ -196,33 +192,6 @@ fn attr_vec_1(a0: Attribute) -> Vec<Attribute> {
     unsafe {
         v.as_mut_ptr().write(a0);
         v.set_len(1);
-    }
-    v
-}
-
-#[inline(always)]
-fn attr_vec_2(a0: Attribute, a1: Attribute) -> Vec<Attribute> {
-    let mut v = Vec::<Attribute>::with_capacity(2);
-    // SAFETY: `v` is empty with capacity >= 2.
-    unsafe {
-        let p = v.as_mut_ptr();
-        p.write(a0);
-        p.add(1).write(a1);
-        v.set_len(2);
-    }
-    v
-}
-
-#[inline(always)]
-fn attr_vec_3(a0: Attribute, a1: Attribute, a2: Attribute) -> Vec<Attribute> {
-    let mut v = Vec::<Attribute>::with_capacity(3);
-    // SAFETY: `v` is empty with capacity >= 3.
-    unsafe {
-        let p = v.as_mut_ptr();
-        p.write(a0);
-        p.add(1).write(a1);
-        p.add(2).write(a2);
-        v.set_len(3);
     }
     v
 }
@@ -448,12 +417,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             if i < len {
                 let nb = bytes[i];
                 if nb == b'>' {
-                    return Some((attr_vec_2(acc.take_one(), attr), i + 1, false));
+                    return Some((acc.into_vec_with_last(attr), i + 1, false));
                 }
                 if nb == b' ' {
                     i += 1;
                     if i < len && bytes[i] == b'>' {
-                        return Some((attr_vec_2(acc.take_one(), attr), i + 1, false));
+                        return Some((acc.into_vec_with_last(attr), i + 1, false));
                     }
                 }
             }
@@ -473,14 +442,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             if i < len {
                 let nb = bytes[i];
                 if nb == b'>' {
-                    let (a0, a1) = acc.take_two();
-                    return Some((attr_vec_3(a0, a1, attr), i + 1, false));
+                    return Some((acc.into_vec_with_last(attr), i + 1, false));
                 }
                 if nb == b' ' {
                     i += 1;
                     if i < len && bytes[i] == b'>' {
-                        let (a0, a1) = acc.take_two();
-                        return Some((attr_vec_3(a0, a1, attr), i + 1, false));
+                        return Some((acc.into_vec_with_last(attr), i + 1, false));
                     }
                 }
             }

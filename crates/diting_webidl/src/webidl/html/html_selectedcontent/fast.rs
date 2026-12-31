@@ -378,20 +378,38 @@ pub(crate) fn option_set_selected_fast(
 }
 
 /// Single-borrow pure-Rust check for `cb_text_sel_acc`:
-/// `Some(None)` = non-text-entry, `Some(Some(u16_len))` = text-entry + length, `None` = fallback.
+/// `Some((nid, None))` = non-text-entry, `Some((nid, Some(u16_len)))` = text-entry + length,
+/// `None` = fallback. Returning `nid` avoids a second `SlowGetAlignedPointer` in
+/// `mirror_selection_direct_nid`.
 pub(crate) fn text_entry_value_utf16_len_fast(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     any_raw_live_surr: bool,
-) -> Option<Option<u32>> {
-    let nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
-        .map(|(n, _)| n)
-        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
-        .filter(|&n| n >= 0)?;
+) -> Option<(i32, Option<u32>)> {
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el).map(|n| (n, 0)))?;
+    if nid < 0 {
+        return None;
+    }
+    if brand != 0 {
+        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+            return Some((nid, None));
+        }
+        if (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+            let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+            if tid != 0
+                && let Some((lo, _)) = crate::dom_wrapper::html_tag_pair(tid)
+                && lo != "input"
+                && lo != "textarea"
+            {
+                return Some((nid, None));
+            }
+        }
+    }
     if any_raw_live_surr || crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever() {
         return None;
     }
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+    let len_opt = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let rv = h.0.read_view();
         let node = rv.get(diting_dom::NodeId::new(nid as u32))?;
         let diting_dom::NodeData::Element { name, .. } = &node.data else {
@@ -449,7 +467,37 @@ pub(crate) fn text_entry_value_utf16_len_fast(
             _ => Some(None),
         }
     })
-    .flatten()
+    .flatten()?;
+    Some((nid, len_opt))
+}
+
+#[inline]
+pub(crate) fn mirror_selection_direct_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    s: u32,
+    e: u32,
+) {
+    if nid >= 0 {
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+            d.set_selection(nid, s as usize, e as usize);
+            Some(true)
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn mirror_selection_direct_opt(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    nid: Option<i32>,
+    s: u32,
+    e: u32,
+) {
+    match nid {
+        Some(n) => mirror_selection_direct_nid(scope, n, s, e),
+        None => mirror_selection_direct(scope, el, s, e),
+    }
 }
 
 #[inline]
@@ -464,9 +512,6 @@ pub(crate) fn mirror_selection_direct(
         .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
         .filter(|&n| n >= 0)
     {
-        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-            d.set_selection(nid, s as usize, e as usize);
-            Some(true)
-        });
+        mirror_selection_direct_nid(scope, nid, s, e);
     }
 }

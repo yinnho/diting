@@ -15,6 +15,7 @@ pub(crate) use doc::*;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 use v8::Local;
 
@@ -100,6 +101,208 @@ pub(crate) enum ReprotoFastOutcome<'s> {
     Fallback,
 }
 
+pub(crate) const INTL_TZ_DAY_SLOTS: usize = 512;
+
+#[derive(Clone, Copy)]
+pub(crate) struct IntlTzDaySlot {
+    pub(crate) tz_id: u32,
+    pub(crate) day: i64,
+    pub(crate) offset_min: f64,
+}
+
+impl Default for IntlTzDaySlot {
+    fn default() -> Self {
+        Self {
+            tz_id: 0,
+            day: i64::MIN,
+            offset_min: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct IntlTzNameSlot {
+    pub(crate) tz_id: u32,
+    pub(crate) ui_lang_id: u32,
+    pub(crate) offset_min_i32: i32,
+    pub(crate) name: String,
+    pub(crate) valid: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct IntlFastState {
+    pub(crate) epoch: u64,
+    pub(crate) child_override: bool,
+    pub(crate) host_matches_tz: Option<bool>,
+    pub(crate) tz_id: u32,
+    pub(crate) ui_lang_id: u32,
+    pub(crate) tz: String,
+    pub(crate) default_locale: String,
+    pub(crate) ui_lang: String,
+    pub(crate) day_cache: Option<Box<[IntlTzDaySlot; INTL_TZ_DAY_SLOTS]>>,
+    pub(crate) name_slots: [IntlTzNameSlot; 8],
+    pub(crate) name_next: usize,
+}
+
+impl IntlFastState {
+    pub(crate) fn clear(&mut self) {
+        self.epoch = 0;
+        self.child_override = false;
+        self.host_matches_tz = None;
+        self.tz_id = 0;
+        self.ui_lang_id = 0;
+        self.tz.clear();
+        self.default_locale.clear();
+        self.ui_lang.clear();
+        self.day_cache = None;
+        for s in &mut self.name_slots {
+            s.valid = false;
+            s.name.clear();
+        }
+        self.name_next = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_day_offset(&self, tz_id: u32, day: i64) -> Option<f64> {
+        let arr = self.day_cache.as_ref()?;
+        let e = arr[(day as usize) & (INTL_TZ_DAY_SLOTS - 1)];
+        (e.tz_id == tz_id && e.day == day).then_some(e.offset_min)
+    }
+
+    #[inline]
+    pub(crate) fn store_day_offset(&mut self, tz_id: u32, day: i64, offset_min: f64) {
+        if tz_id == 0 {
+            return;
+        }
+        let arr = self
+            .day_cache
+            .get_or_insert_with(|| Box::new([IntlTzDaySlot::default(); INTL_TZ_DAY_SLOTS]));
+        arr[(day as usize) & (INTL_TZ_DAY_SLOTS - 1)] = IntlTzDaySlot {
+            tz_id,
+            day,
+            offset_min,
+        };
+    }
+
+    #[inline]
+    pub(crate) fn lookup_tz_name(&self, tz_id: u32, ui_lang_id: u32, off_i: i32) -> Option<&str> {
+        for e in &self.name_slots {
+            if e.valid
+                && e.tz_id == tz_id
+                && e.ui_lang_id == ui_lang_id
+                && e.offset_min_i32 == off_i
+            {
+                return Some(e.name.as_str());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn store_tz_name(&mut self, tz_id: u32, ui_lang_id: u32, off_i: i32, name: &str) {
+        for e in &mut self.name_slots {
+            if e.valid
+                && e.tz_id == tz_id
+                && e.ui_lang_id == ui_lang_id
+                && e.offset_min_i32 == off_i
+            {
+                e.name.clear();
+                e.name.push_str(name);
+                return;
+            }
+        }
+        let idx = self.name_next & 7;
+        self.name_next = self.name_next.wrapping_add(1);
+        self.name_slots[idx] = IntlTzNameSlot {
+            tz_id,
+            ui_lang_id,
+            offset_min_i32: off_i,
+            name: name.to_string(),
+            valid: true,
+        };
+    }
+}
+
+#[inline(always)]
+pub(crate) fn prop_attr_bits(writable: bool, enumerable: bool, configurable: bool) -> u8 {
+    let mut b = 0u8;
+    if !writable {
+        b |= 1;
+    }
+    if !enumerable {
+        b |= 2;
+    }
+    if !configurable {
+        b |= 4;
+    }
+    b
+}
+
+#[inline(always)]
+pub(crate) fn prop_attr_from_bits(bits: u8) -> v8::PropertyAttribute {
+    let mut a = v8::PropertyAttribute::NONE;
+    if (bits & 1) != 0 {
+        a = a | v8::PropertyAttribute::READ_ONLY;
+    }
+    if (bits & 2) != 0 {
+        a = a | v8::PropertyAttribute::DONT_ENUM;
+    }
+    if (bits & 4) != 0 {
+        a = a | v8::PropertyAttribute::DONT_DELETE;
+    }
+    a
+}
+
+pub(crate) enum HostProtoProp {
+    Data {
+        key: v8::Global<v8::Name>,
+        val: v8::Global<v8::Value>,
+        attrs_bits: u8,
+    },
+    Accessor {
+        key: v8::Global<v8::Name>,
+        get: v8::Global<v8::Value>,
+        set: v8::Global<v8::Value>,
+        enumerable: bool,
+        configurable: bool,
+    },
+    LazyCtor {
+        cname: v8::Global<v8::String>,
+        orig_ctor: v8::Global<v8::Function>,
+    },
+}
+
+pub(crate) type HostProtoPlan = Rc<Vec<HostProtoProp>>;
+
+pub(crate) enum IframeWinExtraKind {
+    Data {
+        val: v8::Global<v8::Value>,
+        attrs_bits: u8,
+    },
+    Accessor {
+        get: v8::Global<v8::Value>,
+        set: v8::Global<v8::Value>,
+        enumerable: bool,
+        configurable: bool,
+    },
+    LazyIdx {
+        idx: i32,
+        attrs_bits: u8,
+    },
+}
+
+pub(crate) struct IframeWinExtraProp {
+    pub(crate) key: v8::Global<v8::Name>,
+    pub(crate) kind: IframeWinExtraKind,
+}
+
+pub(crate) struct IframeWinTmplCache {
+    pub(crate) tmpl: v8::Global<v8::ObjectTemplate>,
+    pub(crate) extra_all: Rc<Vec<IframeWinExtraProp>>,
+    pub(crate) extra_xo: Rc<Vec<IframeWinExtraProp>>,
+    pub(crate) fg_len: u32,
+    pub(crate) fon_len: u32,
+}
+
 type ChildProtoHostMap = FxI32Map<Vec<(v8::Weak<v8::Object>, v8::Weak<v8::Object>, u16)>>;
 
 pub(crate) struct IframeFastCache {
@@ -115,6 +318,12 @@ pub(crate) struct IframeFastCache {
     /// Maps `host_proto.get_identity_hash().get()` -> dense 1-based `host_proto_id`s.
     host_protos_by_hash: FxI32Map<Vec<u16>>,
     host_proto_set_populated: bool,
+    /// Cached descriptor plans per canonical `host_proto_id` (host-realm handles only).
+    host_proto_plans: Vec<Option<HostProtoPlan>>,
+    /// Cached boilerplate `ObjectTemplate` + extra props for `_IframeWindow` (host-realm only).
+    win_tmpl: Option<IframeWinTmplCache>,
+    /// Zero-TLS per-realm Intl/Date persona & TZ day/name cache (zero V8 handles).
+    pub(crate) intl_fast: IntlFastState,
     /// Maps `child_proto.get_identity_hash().get()` -> `(Weak<cp>, Weak<host_proto>, host_proto_id)`.
     child_proto_to_host: ChildProtoHostMap,
     /// Child prototypes tagged with `PRIV_PROTO_HAS_WIN_FREE_CTOR`, keyed by identity hash.
@@ -144,6 +353,9 @@ impl IframeFastCache {
             host_protos: Vec::new(),
             host_protos_by_hash: FxI32Map::default(),
             host_proto_set_populated: false,
+            host_proto_plans: Vec::new(),
+            win_tmpl: None,
+            intl_fast: IntlFastState::default(),
             child_proto_to_host: FxI32Map::default(),
             win_free_ctor_protos: FxI32Map::default(),
             clean_host_fns: FxI32Map::default(),
@@ -161,6 +373,9 @@ impl IframeFastCache {
         self.host_protos.clear();
         self.host_protos_by_hash.clear();
         self.host_proto_set_populated = false;
+        self.host_proto_plans.clear();
+        self.win_tmpl = None;
+        self.intl_fast.clear();
         self.child_proto_to_host.clear();
         self.win_free_ctor_protos.clear();
         self.clean_host_fns.clear();
@@ -952,5 +1167,119 @@ pub(crate) fn iframe_fast_prune_dead(scope: &v8::PinScope<'_, '_>) {
         c.prune_dead_child_globals();
         c.prune_dead_proto_tables();
         c.prune_dead_docs();
+    });
+}
+
+// ============================================================================
+// Zero-TLS Intl/Date fast cache, HostProtoPlan cache, and _IframeWindow template
+// ============================================================================
+
+#[inline(always)]
+pub(crate) fn with_intl_fast_iso<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(&IntlFastState) -> R,
+) -> Option<R> {
+    let fp = fast_ptrs_from_iso(iso)?;
+    let tbl_ptr = fp.wrappers.get();
+    if tbl_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `tbl_ptr` is live on this thread.
+    let tbl = unsafe { &*tbl_ptr };
+    let guard = tbl.try_borrow().ok()?;
+    Some(f(&guard.iframe_fast.intl_fast))
+}
+
+#[inline(always)]
+pub(crate) fn with_intl_fast_iso_mut<R>(
+    iso: &v8::Isolate,
+    f: impl FnOnce(&mut IntlFastState) -> R,
+) -> Option<R> {
+    let fp = fast_ptrs_from_iso(iso)?;
+    let tbl_ptr = fp.wrappers.get();
+    if tbl_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `tbl_ptr` is live on this thread.
+    let tbl = unsafe { &*tbl_ptr };
+    let mut guard = tbl.try_borrow_mut().ok()?;
+    Some(f(&mut guard.iframe_fast.intl_fast))
+}
+
+#[inline]
+pub(crate) fn iframe_fast_get_host_proto_plan(
+    scope: &v8::PinScope<'_, '_>,
+    host_proto: Local<'_, v8::Object>,
+) -> Option<HostProtoPlan> {
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        let c = &t.iframe_fast;
+        let hp_id = c.host_proto_id(host_proto);
+        if hp_id == 0 {
+            return None;
+        }
+        c.host_proto_plans
+            .get((hp_id - 1) as usize)
+            .and_then(|o| o.as_ref())
+            .map(Rc::clone)
+    })
+    .flatten()
+}
+
+pub(crate) fn iframe_fast_store_host_proto_plan(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    host_proto: Local<'_, v8::Object>,
+    plan: HostProtoPlan,
+) {
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        let c = &mut t.iframe_fast;
+        c.note_top_global(scope, top_global);
+        let hp_id = c.register_host_proto(scope, host_proto);
+        if hp_id == 0 {
+            return;
+        }
+        let idx = (hp_id - 1) as usize;
+        if c.host_proto_plans.len() <= idx {
+            c.host_proto_plans.resize_with(idx + 1, || None);
+        }
+        c.host_proto_plans[idx] = Some(plan);
+    });
+}
+
+pub(crate) type IframeWinExtraList = Rc<Vec<IframeWinExtraProp>>;
+
+#[inline]
+pub(crate) fn iframe_fast_get_win_tmpl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    fg_len: u32,
+    fon_len: u32,
+) -> Option<(
+    Local<'s, v8::ObjectTemplate>,
+    IframeWinExtraList,
+    IframeWinExtraList,
+)> {
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        let wt = t.iframe_fast.win_tmpl.as_ref()?;
+        if wt.fg_len != fg_len || wt.fon_len != fon_len {
+            return None;
+        }
+        let tmpl = Local::new(scope, &wt.tmpl);
+        Some((tmpl, Rc::clone(&wt.extra_all), Rc::clone(&wt.extra_xo)))
+    })
+    .flatten()
+}
+
+pub(crate) fn iframe_fast_store_win_tmpl(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    cache: IframeWinTmplCache,
+) {
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        t.iframe_fast.note_top_global(scope, top_global);
+        t.iframe_fast.win_tmpl = Some(cache);
     });
 }

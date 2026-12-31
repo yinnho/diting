@@ -893,7 +893,7 @@ pub(super) unsafe extern "C" fn fast_c2d_fill(
     });
 }
 
-unsafe extern "C" fn fast_c2d_stroke(
+pub(super) unsafe extern "C" fn fast_c2d_stroke(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
@@ -952,23 +952,19 @@ unsafe extern "C" fn fast_c2d_restore(
     #[cfg(test)]
     C2D_DRAW_FAST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     diting_runtime::op_reg::guard_v8_boundary((), || {
+        let opts = unsafe { &*options };
         if let Some(c2d_id) = c2d_id_fast(recv)
             && let Some((fill_ch, stroke_ch)) = try_fast_restore_native(c2d_id)
         {
-            if fill_ch || stroke_ch {
-                let opts = unsafe { &*options };
-                v8::callback_scope!(unsafe scope, opts);
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                if fill_ch {
-                    recv.set_internal_field(3, undef.into());
-                }
-                if stroke_ch {
-                    recv.set_internal_field(4, undef.into());
-                }
+            if fill_ch {
+                recv.set_internal_field(3, opts.data.into());
+            }
+            if stroke_ch {
+                recv.set_internal_field(4, opts.data.into());
             }
             return;
         }
-        exec_c2d_noarg_draw_op(recv, 20, unsafe { &*options });
+        exec_c2d_noarg_draw_op(recv, 20, opts);
     });
 }
 
@@ -1159,7 +1155,7 @@ unsafe extern "C" fn fast_c2d_font_set(
         {
             // SAFETY: `opts` belongs to the currently entered isolate on this thread.
             let isolate = unsafe { opts.isolate_unchecked() };
-            let mut buf = [0u8; 64];
+            let mut buf = [0u8; 160];
             if let Some(ascii) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                 && super::canvas2d_raster::try_fast_set_font_from_lru(id, ascii)
             {
@@ -1172,7 +1168,7 @@ unsafe extern "C" fn fast_c2d_font_set(
     });
 }
 
-unsafe extern "C" fn fast_c2d_fill_text(
+pub(super) unsafe extern "C" fn fast_c2d_fill_text(
     recv: Local<v8::Object>,
     text: Local<v8::Value>,
     x: f64,
@@ -1212,17 +1208,18 @@ pub(super) static INFO_1VAL: SyncCFunctionInfo =
         v8::fast_api::Int64Representation::Number,
     ));
 
-static INFO_1VAL_2F64: SyncCFunctionInfo = SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-    v8::fast_api::Type::Void.as_info(),
-    &[
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::V8Value.as_info(),
-        v8::fast_api::Type::Float64.as_info(),
-        v8::fast_api::Type::Float64.as_info(),
-        v8::fast_api::Type::CallbackOptions.as_info(),
-    ],
-    v8::fast_api::Int64Representation::Number,
-));
+pub(super) static INFO_1VAL_2F64: SyncCFunctionInfo =
+    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
+        v8::fast_api::Type::Void.as_info(),
+        &[
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::V8Value.as_info(),
+            v8::fast_api::Type::Float64.as_info(),
+            v8::fast_api::Type::Float64.as_info(),
+            v8::fast_api::Type::CallbackOptions.as_info(),
+        ],
+        v8::fast_api::Int64Representation::Number,
+    ));
 
 // ---------------------------------------------------------------------------
 // Static CFunctionInfo / SyncCFunction descriptors (ALL Type::Void)
@@ -1438,7 +1435,7 @@ pub(super) fn draw_fast_cfuncs(op: i32) -> Option<&'static [v8::fast_api::CFunct
         11 => Some(&super::canvas2d_path_fast::FAST_C2D_SET_TRANSFORM_OVERLOADS.0),
         12 => Some(FAST_C2D_RESET_TRANSFORM.as_slice()),
         14 => Some(&super::canvas2d_path_fast::FAST_C2D_FILL_OVERLOADS.0),
-        15 => Some(FAST_C2D_STROKE.as_slice()),
+        15 => Some(&super::canvas2d_path_fast::FAST_C2D_STROKE_OVERLOADS.0),
         16 => Some(&super::canvas2d_path_fast::FAST_C2D_CLIP_OVERLOADS.0),
         19 => Some(FAST_C2D_SAVE.as_slice()),
         20 => Some(FAST_C2D_RESTORE.as_slice()),

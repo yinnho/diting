@@ -89,7 +89,6 @@ impl NodeRuleStore {
             for i in 0..span {
                 offsets[i + 1] += offsets[i];
             }
-            let mut cursor = offsets[..span].to_vec();
             let mut entries = vec![(0usize, 0u32); total_normal];
             for ri in 0..rules_len {
                 if let Some(key) = lookup_key(ri)
@@ -97,12 +96,14 @@ impl NodeRuleStore {
                 {
                     for &(slot, spec) in hits {
                         let rel = slot - min_slot;
-                        let at = cursor[rel] as usize;
+                        let at = offsets[rel] as usize;
                         entries[at] = (ri, spec);
-                        cursor[rel] = (at + 1) as u32;
+                        offsets[rel] = (at + 1) as u32;
                     }
                 }
             }
+            offsets.copy_within(0..span, 1);
+            offsets[0] = 0;
             Self::ShiftedCsr {
                 base: min_slot,
                 offsets,
@@ -342,20 +343,22 @@ impl CachedNodeBuckets {
         let mut pseudo_content_rule = Vec::new();
         let mut has_any_pseudo_hit = false;
 
-        // Iterate rules in strictly ascending index order so each slot's vec
-        // is already in exact cascade order with zero per-slot sorting.
-        for ri in 0..rules.len() {
-            let key = match rule_to_compact {
-                Some(r2c) => {
-                    let ci = r2c[ri];
-                    if ci == u32::MAX {
-                        continue;
-                    }
-                    ci as usize
-                }
-                None => ri,
-            };
-            if let Some(slots) = sets.pseudo_hits.get(&key) {
+        // Skip pseudo scan completely when no rule produced pseudo hits; when
+        // sparse and unmapped, iterate sorted keys directly instead of probing
+        // `sets.pseudo_hits` for every rule in the stylesheet.
+        if !sets.pseudo_hits.is_empty() {
+            let mut est_slots = [0usize; 2];
+            for slots in sets.pseudo_hits.values() {
+                est_slots[0] += slots[0].len();
+                est_slots[1] += slots[1].len();
+            }
+            if est_slots[0] > 0 {
+                node_pseudo[0].reserve(est_slots[0].min(2048));
+            }
+            if est_slots[1] > 0 {
+                node_pseudo[1].reserve(est_slots[1].min(2048));
+            }
+            let mut push_slots = |ri: usize, slots: &[Vec<(usize, u32)>; 2]| {
                 for (kind, hits) in slots.iter().enumerate() {
                     if !hits.is_empty() {
                         has_any_pseudo_hit = true;
@@ -363,9 +366,36 @@ impl CachedNodeBuckets {
                             pseudo_bloom[kind][(slot >> 6) & 31] |= 1u64 << (slot & 63);
                             node_pseudo[kind]
                                 .entry(slot as u32)
-                                .or_default()
+                                .or_insert_with(|| Vec::with_capacity(2))
                                 .push((ri, spec));
                         }
+                    }
+                }
+            };
+            if rule_to_compact.is_none() && sets.pseudo_hits.len().saturating_mul(4) < rules.len() {
+                let mut keys: Vec<usize> = sets.pseudo_hits.keys().copied().collect();
+                keys.sort_unstable();
+                for ri in keys {
+                    if ri < rules.len()
+                        && let Some(slots) = sets.pseudo_hits.get(&ri)
+                    {
+                        push_slots(ri, slots);
+                    }
+                }
+            } else {
+                for ri in 0..rules.len() {
+                    let key = match rule_to_compact {
+                        Some(r2c) => {
+                            let ci = r2c[ri];
+                            if ci == u32::MAX {
+                                continue;
+                            }
+                            ci as usize
+                        }
+                        None => ri,
+                    };
+                    if let Some(slots) = sets.pseudo_hits.get(&key) {
+                        push_slots(ri, slots);
                     }
                 }
             }

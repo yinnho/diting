@@ -11,9 +11,9 @@ use super::JsState;
 use super::dom::parse_nid;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::dom_style_custom::{
-    LocalGeomView, RectMapView, SharedStylesRef, StyleMapView, body_overflow_propagates_view,
+    LocalGeomView, RectMapView, SharedStylesRef, StyleMapView, body_overflow_propagates_in_view,
     collect_ancestor_cssom_slice, has_display_none_direct, is_element_scroller_view,
-    is_in_viewport_fixed_subtree_view, is_viewport_fixed_view,
+    is_in_viewport_fixed_subtree_view, is_viewport_fixed_in_view,
 };
 #[cfg(feature = "screenshot")]
 pub(super) use super::dom_style_custom::{
@@ -481,12 +481,11 @@ where
         .get_local(&nid)
         .map(|(r, _)| r)
         .or_else(|| rects.get_rect(&nid))?;
-    let is_root = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "html"))
-        })
-        .unwrap_or(false);
+    let view = dom.read_view();
+    let is_root = view
+        .get(nid)
+        .and_then(|n| n.as_element())
+        .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "html"));
     let is_table = styles
         .get_style(&nid)
         .is_some_and(|st| matches!(st.display, Some(diting_css::Display::Table)));
@@ -503,29 +502,34 @@ where
         .and_then(|st| st.used_scrollbar)
         .filter(|_| !is_root)
         .unwrap_or_default();
-    if !is_root
-        && is_text_clip_input(dom, nid)
-        && let Some(st) = styles.get_style(&nid)
-    {
-        let [pt, pr, pb, pl] = padding_sides_px(st);
-        let vertical = is_vertical_writing_mode(st);
-        let base_w = if vertical {
-            (ow - bl - br - reserved.left - reserved.right).max(0.0)
-        } else {
-            (ow - bl - br - pl - pr - reserved.left - reserved.right).max(0.0)
-        };
-        let base_h = if vertical {
-            (oh - bt - bb - pt - pb - reserved.top - reserved.bottom).max(0.0)
-        } else {
-            (oh - bt - bb - reserved.top - reserved.bottom).max(0.0)
-        };
-        let adv = input_value_advance_px(gs, dom, nid, root, st);
-        return if vertical {
-            Some((base_w, base_h.max(adv)))
-        } else {
-            Some((base_w.max(adv), base_h))
-        };
+    if !is_root {
+        drop(view);
+        if is_text_clip_input(dom, nid)
+            && let Some(st) = styles.get_style(&nid)
+        {
+            let [pt, pr, pb, pl] = padding_sides_px(st);
+            let vertical = is_vertical_writing_mode(st);
+            let base_w = if vertical {
+                (ow - bl - br - reserved.left - reserved.right).max(0.0)
+            } else {
+                (ow - bl - br - pl - pr - reserved.left - reserved.right).max(0.0)
+            };
+            let base_h = if vertical {
+                (oh - bt - bb - pt - pb - reserved.top - reserved.bottom).max(0.0)
+            } else {
+                (oh - bt - bb - reserved.top - reserved.bottom).max(0.0)
+            };
+            let adv = input_value_advance_px(gs, dom, nid, root, st);
+            return if vertical {
+                Some((base_w, base_h.max(adv)))
+            } else {
+                Some((base_w.max(adv), base_h))
+            };
+        }
+    } else {
+        drop(view);
     }
+    let view = dom.read_view();
     let origin_x = ox + bl + reserved.left;
     let origin_y = oy + bt + reserved.top;
     let base_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
@@ -533,27 +537,37 @@ where
     let mut max_w = base_w;
     let mut max_h = base_h;
     if !is_root {
-        let is_listbox_select = dom
-            .with_node(nid, |n| {
-                n.as_element()
-                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("select"))
-                    && (n.get_attribute("multiple").is_some()
-                        || n.get_attribute("size")
-                            .and_then(|v| v.trim().parse::<u32>().ok())
-                            .is_some_and(|s| s > 1))
-            })
-            .unwrap_or(false);
+        let is_listbox_select = view.get(nid).is_some_and(|n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("select"))
+                && (n.get_attribute("multiple").is_some()
+                    || n.get_attribute("size")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .is_some_and(|s| s > 1))
+        });
         if is_listbox_select {
             let mut opt_count = 0usize;
-            let mut stack: Vec<NodeId> = dom.children(nid);
+            let mut stack: Vec<NodeId> = Vec::new();
+            let mut c = view.get(nid).and_then(|n| n.first_child);
+            while let Some(cid) = c {
+                stack.push(cid);
+                c = view.get(cid).and_then(|n| n.next_sibling);
+            }
             while let Some(c) = stack.pop() {
-                let tag = dom
-                    .with_node(c, |n| n.as_element().map(|e| e.local.to_string()))
-                    .flatten();
-                match tag.as_deref() {
-                    Some("option") => opt_count += 1,
-                    Some("optgroup") => stack.extend(dom.children(c)),
-                    _ => {}
+                if let Some(cn) = view.get(c)
+                    && let Some(el) = cn.as_element()
+                {
+                    match el.local.as_str() {
+                        "option" => opt_count += 1,
+                        "optgroup" => {
+                            let mut gc = cn.first_child;
+                            while let Some(gid) = gc {
+                                stack.push(gid);
+                                gc = view.get(gid).and_then(|n| n.next_sibling);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             if opt_count > 0 {
@@ -582,10 +596,16 @@ where
     let mut child_min_t = f32::INFINITY;
     let mut child_max_r = f32::NEG_INFINITY;
     let mut child_max_b = f32::NEG_INFINITY;
-    let direct_kids: Vec<NodeId> = dom.children(nid);
-    let mut stack: Vec<(NodeId, bool)> = direct_kids.into_iter().map(|c| (c, true)).collect();
+    let mut stack: Vec<(NodeId, bool)> = Vec::with_capacity(16);
+    {
+        let mut c = view.get(nid).and_then(|n| n.first_child);
+        while let Some(cid) = c {
+            stack.push((cid, true));
+            c = view.get(cid).and_then(|n| n.next_sibling);
+        }
+    }
     while let Some((cur, is_direct)) = stack.pop() {
-        if is_viewport_fixed_view(dom, styles, cur, nid) {
+        if is_viewport_fixed_in_view(&view, styles, cur, nid) {
             continue;
         }
         let cur_st = styles.get_style(&cur);
@@ -637,20 +657,23 @@ where
                 child_max_b = child_max_b.max(b_rel + mb.min(0.0));
             }
         }
+        let cur_node = view.get(cur);
         let is_body_prop = is_root
-            && dom
-                .with_node(cur, |n| {
-                    n.as_element()
-                        .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "body"))
-                })
-                .unwrap_or(false)
-            && body_overflow_propagates_view(dom, styles, cur, |id| rects.contains_rect(&id));
+            && cur_node
+                .and_then(|n| n.as_element())
+                .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "body"))
+            && body_overflow_propagates_in_view(&view, styles, cur, |id| rects.contains_rect(&id));
         let clips_here = !is_body_prop
             && cur_st.is_some_and(|s| s.clips_descendants() || s.contain_layout || s.contain_paint);
-        if !clips_here {
-            stack.extend(dom.children(cur).into_iter().map(|c| (c, false)));
+        if !clips_here && let Some(cn) = cur_node {
+            let mut kc = cn.first_child;
+            while let Some(cid) = kc {
+                stack.push((cid, false));
+                kc = view.get(cid).and_then(|n| n.next_sibling);
+            }
         }
     }
+    drop(view);
     if !is_root && child_max_r.is_finite() {
         let rev_x = self_st.is_some_and(|s| {
             matches!(

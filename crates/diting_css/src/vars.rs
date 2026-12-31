@@ -645,34 +645,40 @@ fn push_separated(out: &mut String, piece: &str) {
     out.push_str(piece);
 }
 
-/// Replace every `var(--name[, fallback])` in `value` using `custom`.
-/// `None` when any reference is unresolvable (no such property AND no
-/// usable fallback) or has invalid `var()` syntax — the caller then drops
-/// the declaration (IACVT).
-pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Option<String> {
+/// Replace every `var(--name[, fallback])` in `value` using `custom`, borrowing
+/// directly from `custom` or `value` with zero heap allocation on single
+/// `var(--name)` and literal values.
+pub(crate) fn substitute_vars_cow<'a>(
+    value: &'a str,
+    custom: &'a CustomProps,
+    depth: usize,
+) -> Option<Cow<'a, str>> {
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return None;
     }
     let clean = strip_css_comments(value);
-    let value = clean.as_ref();
-    if !value.as_bytes().contains(&b'(') {
-        return Some(value.to_string());
+    let v_ref = clean.as_ref();
+    if !v_ref.as_bytes().contains(&b'(') {
+        return Some(clean);
     }
-    let Some(first_start) = find_var_ci(value) else {
-        return substitute_ident_fns(value, None);
+    let Some(first_start) = find_var_ci(v_ref) else {
+        if find_ident_ci(v_ref).is_none() {
+            return Some(clean);
+        }
+        return substitute_ident_fns(v_ref, None).map(Cow::Owned);
     };
-    // Exact single-`var(...)` fast path (e.g. `color: var(--fg)`): avoid
-    // allocating an intermediate `out` buffer and redundant `ident()` copy.
+    // Exact single-`var(...)` fast path (e.g. `color: var(--fg)`): return
+    // `Cow::Borrowed` directly from `custom` with zero heap allocation.
     if first_start == 0 {
-        let (name_arg, fallback, next_offset, simple_name) = parse_var_call(value, 0)?;
-        if next_offset == value.len() {
+        let (name_arg, fallback, next_offset, simple_name) = parse_var_call(v_ref, 0)?;
+        if next_offset == v_ref.len() {
             let resolved_name: Option<Cow<'_, str>> = if simple_name {
                 Some(Cow::Borrowed(name_arg))
             } else if name_arg.as_bytes().contains(&b'(')
                 && (find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some())
             {
-                substitute_vars(name_arg, custom, depth + 1)
+                substitute_vars_cow(name_arg, custom, depth + 1)
                     .map(|s| Cow::Owned(s.trim().to_string()))
                     .filter(|s| is_valid_custom_prop_name(s))
             } else {
@@ -681,31 +687,48 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
                 }
                 Some(Cow::Borrowed(name_arg))
             };
-            let resolved = match resolved_name
+            let resolved: Cow<'a, str> = match resolved_name
                 .as_deref()
                 .and_then(|n| super::props::lookup_cow(custom, n))
             {
                 Some(raw_val) => {
                     if !raw_val.as_bytes().contains(&b'(') && !raw_val.contains("/*") {
-                        Some(raw_val.into_owned())
+                        raw_val
                     } else {
-                        substitute_vars(&raw_val, custom, depth + 1)
+                        match raw_val {
+                            Cow::Borrowed(s) => substitute_vars_cow(s, custom, depth + 1)?,
+                            Cow::Owned(s) => {
+                                Cow::Owned(substitute_vars_cow(&s, custom, depth + 1)?.into_owned())
+                            }
+                        }
                     }
                 }
                 None => {
                     let f = fallback?;
                     let norm = normalize_fallback(f)?;
-                    substitute_vars(norm, custom, depth + 1)
+                    match clean {
+                        Cow::Borrowed(_) => {
+                            let off = norm.as_ptr() as usize - value.as_ptr() as usize;
+                            substitute_vars_cow(&value[off..off + norm.len()], custom, depth + 1)?
+                        }
+                        Cow::Owned(_) => {
+                            Cow::Owned(substitute_vars_cow(norm, custom, depth + 1)?.into_owned())
+                        }
+                    }
                 }
-            }?;
+            };
             if resolved.len() > MAX_SUBSTITUTED_LEN {
                 return None;
             }
-            return substitute_ident_fns_owned(resolved, None);
+            return match resolved {
+                Cow::Borrowed(s) if find_ident_ci(s).is_none() => Some(Cow::Borrowed(s)),
+                Cow::Borrowed(s) => substitute_ident_fns(s, None).map(Cow::Owned),
+                Cow::Owned(s) => substitute_ident_fns_owned(s, None).map(Cow::Owned),
+            };
         }
     }
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
+    let mut out = String::with_capacity(v_ref.len());
+    let mut rest = v_ref;
     let mut next_start = Some(first_start);
     loop {
         let Some(start) = next_start else {
@@ -718,7 +741,7 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
         } else if name_arg.as_bytes().contains(&b'(')
             && (find_var_ci(name_arg).is_some() || find_ident_ci(name_arg).is_some())
         {
-            substitute_vars(name_arg, custom, depth + 1)
+            substitute_vars_cow(name_arg, custom, depth + 1)
                 .map(|s| Cow::Owned(s.trim().to_string()))
                 .filter(|s| is_valid_custom_prop_name(s))
         } else {
@@ -735,13 +758,13 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
                 if !v.as_bytes().contains(&b'(') && !v.contains("/*") {
                     v
                 } else {
-                    Cow::Owned(substitute_vars(&v, custom, depth + 1)?)
+                    Cow::Owned(substitute_vars_cow(&v, custom, depth + 1)?.into_owned())
                 }
             }
             None => {
                 let f = fallback?;
                 let norm = normalize_fallback(f)?;
-                Cow::Owned(substitute_vars(norm, custom, depth + 1)?)
+                Cow::Owned(substitute_vars_cow(norm, custom, depth + 1)?.into_owned())
             }
         };
         push_separated(&mut out, &rest[..start]);
@@ -755,7 +778,16 @@ pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Optio
     if out.len() > MAX_SUBSTITUTED_LEN {
         return None;
     }
-    substitute_ident_fns_owned(out, None)
+    substitute_ident_fns_owned(out, None).map(Cow::Owned)
+}
+
+/// Replace every `var(--name[, fallback])` in `value` using `custom`.
+/// `None` when any reference is unresolvable (no such property AND no
+/// usable fallback) or has invalid `var()` syntax — the caller then drops
+/// the declaration (IACVT).
+#[inline]
+pub fn substitute_vars(value: &str, custom: &CustomProps, depth: usize) -> Option<String> {
+    substitute_vars_cow(value, custom, depth).map(Cow::into_owned)
 }
 
 enum RState<'a> {
@@ -803,17 +835,48 @@ fn can_reach(edges: &FxHashMap<&str, Vec<&str>>, from: &str, target: &str) -> bo
     false
 }
 
+/// Zero-clone reference to a resolved custom-property dependency returned by
+/// `resolve_one_custom` so `substitute_vars_resolving` reads owned strings
+/// directly out of `ctx.memo` without cloning (`mi_malloc`/`mi_free`).
+enum DepVal<'a> {
+    None,
+    Borrowed(&'a str),
+    MemoKey(&'a str),
+    Owned(String),
+}
+
+impl<'a> DepVal<'a> {
+    #[inline]
+    fn as_str<'b>(&'b self, memo: &'b FxHashMap<&'a str, RState<'a>>) -> Option<&'b str> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(s) => Some(*s),
+            Self::MemoKey(k) => match memo.get(k) {
+                Some(RState::Done { value: Some(v), .. }) if !v.is_empty() => Some(v.as_ref()),
+                _ => None,
+            },
+            Self::Owned(s) => Some(s.as_str()),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn substitute_vars_resolving<'a>(
     owner: &'a str,
     value: &str,
+    borrowed_value: Option<&'a str>,
     ctx: &mut ResolveCtx<'a>,
     depth: usize,
     custom_depth: usize,
     depth_truncated: &mut bool,
     max_sub_chain: &mut usize,
     hit_cycle: &mut bool,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH || custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
         if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
@@ -822,25 +885,39 @@ fn substitute_vars_resolving<'a>(
         return None;
     }
     let clean = strip_css_comments(value);
-    let value = clean.as_ref();
-    if !value.as_bytes().contains(&b'(') {
-        return Some(value.to_string());
+    let clean_is_borrowed = matches!(clean, Cow::Borrowed(_));
+    let v_ref = clean.as_ref();
+    if !v_ref.as_bytes().contains(&b'(') {
+        return Some(match borrowed_value {
+            Some(bv) if clean_is_borrowed => Cow::Borrowed(bv),
+            _ => Cow::Owned(v_ref.to_string()),
+        });
     }
-    let Some(first_start) = find_var_ci(value) else {
-        return substitute_ident_fns(value, Some(ctx.prop_ctx.fonts));
+    let Some(first_start) = find_var_ci(v_ref) else {
+        if find_ident_ci(v_ref).is_none() {
+            return Some(match borrowed_value {
+                Some(bv) if clean_is_borrowed => Cow::Borrowed(bv),
+                _ => Cow::Owned(v_ref.to_string()),
+            });
+        }
+        return substitute_ident_fns(v_ref, Some(ctx.prop_ctx.fonts)).map(Cow::Owned);
     };
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
+    let mut out = String::with_capacity(v_ref.len());
+    let mut rest = v_ref;
     let mut next_start = Some(first_start);
     let mut failed = false;
+    let mut single_borrowed: Option<&'a str> = None;
+    let mut is_first_only = false;
     loop {
         let Some(start) = next_start else {
-            if !failed {
+            if !failed && !is_first_only {
                 push_separated(&mut out, rest);
             }
             break;
         };
         let (name_arg, fallback, next_offset, simple_name) = parse_var_call(rest, start)?;
+        let exact_single =
+            start == 0 && out.is_empty() && next_offset == rest.len() && rest.len() == v_ref.len();
         let resolved_name: Option<Cow<'_, str>> = if simple_name {
             Some(Cow::Borrowed(name_arg))
         } else if name_arg.as_bytes().contains(&b'(')
@@ -849,6 +926,7 @@ fn substitute_vars_resolving<'a>(
             substitute_vars_resolving(
                 owner,
                 name_arg,
+                None,
                 ctx,
                 depth + 1,
                 custom_depth,
@@ -863,7 +941,7 @@ fn substitute_vars_resolving<'a>(
         } else {
             return None;
         };
-        let usable_dep: Option<Cow<'a, str>> = if let Some(name) = resolved_name.as_deref() {
+        let usable_dep: DepVal<'a> = if let Some(name) = resolved_name.as_deref() {
             if let Some((&target_str, _)) = ctx.raw_custom.get_key_value(name) {
                 let nbrs = ctx.active_edges.entry(owner).or_default();
                 if !nbrs.contains(&target_str) {
@@ -884,71 +962,112 @@ fn substitute_vars_resolving<'a>(
                     *depth_truncated = true;
                 }
                 *max_sub_chain = (*max_sub_chain).max(MAX_CUSTOM_CHAIN_DEPTH + 1);
-                None
+                DepVal::None
             } else {
                 *max_sub_chain = (*max_sub_chain).max(eff_dep_chain);
                 dep_val
             }
         } else {
-            None
+            DepVal::None
         };
         if ctx.cycle_members.contains(owner) {
             failed = true;
         }
         if !failed {
-            let replacement: Cow<'_, str> = match usable_dep {
-                Some(resolved) => resolved,
-                None => match fallback.and_then(normalize_fallback) {
-                    Some(norm) => match substitute_vars_resolving(
-                        owner,
-                        norm,
-                        ctx,
-                        depth + 1,
-                        custom_depth,
-                        depth_truncated,
-                        max_sub_chain,
-                        hit_cycle,
-                    ) {
-                        Some(fb_val) => Cow::Owned(fb_val),
-                        None => {
-                            failed = true;
-                            Cow::Borrowed("")
-                        }
-                    },
-                    None => {
+            if usable_dep.is_some() {
+                if exact_single && let DepVal::Borrowed(s) = usable_dep {
+                    if s.len() > MAX_SUBSTITUTED_LEN {
                         failed = true;
-                        Cow::Borrowed("")
+                    } else {
+                        single_borrowed = Some(s);
+                        is_first_only = true;
                     }
-                },
-            };
-            if !failed {
-                push_separated(&mut out, &rest[..start]);
-                push_separated(&mut out, &replacement);
-                if out.len() > MAX_SUBSTITUTED_LEN {
+                } else if let Some(rep) = usable_dep.as_str(&ctx.memo) {
+                    push_separated(&mut out, &rest[..start]);
+                    push_separated(&mut out, rep);
+                    if out.len() > MAX_SUBSTITUTED_LEN {
+                        failed = true;
+                    }
+                } else {
                     failed = true;
+                }
+            } else {
+                match fallback.and_then(normalize_fallback) {
+                    Some(norm) => {
+                        let norm_borrowed =
+                            borrowed_value.filter(|_| clean_is_borrowed).map(|bv| {
+                                let off = norm.as_ptr() as usize - value.as_ptr() as usize;
+                                &bv[off..off + norm.len()]
+                            });
+                        match substitute_vars_resolving(
+                            owner,
+                            norm,
+                            norm_borrowed,
+                            ctx,
+                            depth + 1,
+                            custom_depth,
+                            depth_truncated,
+                            max_sub_chain,
+                            hit_cycle,
+                        ) {
+                            Some(Cow::Borrowed(s)) if exact_single => {
+                                if s.len() > MAX_SUBSTITUTED_LEN {
+                                    failed = true;
+                                } else {
+                                    single_borrowed = Some(s);
+                                    is_first_only = true;
+                                }
+                            }
+                            Some(fb_val) => {
+                                push_separated(&mut out, &rest[..start]);
+                                push_separated(&mut out, &fb_val);
+                                if out.len() > MAX_SUBSTITUTED_LEN {
+                                    failed = true;
+                                }
+                            }
+                            None => failed = true,
+                        }
+                    }
+                    None => failed = true,
                 }
             }
         }
         rest = &rest[next_offset..];
         next_start = find_var_ci(rest);
     }
-    if failed || ctx.cycle_members.contains(owner) || out.len() > MAX_SUBSTITUTED_LEN {
+    if failed || ctx.cycle_members.contains(owner) {
         return None;
     }
-    substitute_ident_fns_owned(out, Some(ctx.prop_ctx.fonts))
+    if let Some(sb) = single_borrowed {
+        if find_ident_ci(sb).is_none() {
+            return Some(Cow::Borrowed(sb));
+        }
+        return substitute_ident_fns(sb, Some(ctx.prop_ctx.fonts)).map(Cow::Owned);
+    }
+    if out.len() > MAX_SUBSTITUTED_LEN {
+        return None;
+    }
+    substitute_ident_fns_owned(out, Some(ctx.prop_ctx.fonts)).map(Cow::Owned)
 }
 
 #[inline]
 fn done_val_to_var_out<'a>(
     value: &Option<Cow<'a, str>>,
-    name: &str,
+    memo_key: &'a str,
     fonts: &super::FontCtx,
-) -> Option<Cow<'a, str>> {
+) -> DepVal<'a> {
     match value {
-        Some(v) if v.is_empty() => None,
-        Some(Cow::Borrowed(s)) => Some(Cow::Borrowed(*s)),
-        Some(Cow::Owned(s)) => Some(Cow::Owned(s.clone())),
-        None => super::props::lookup_with_fonts(&CustomProps::new(), name, fonts).map(Cow::Owned),
+        Some(v) if v.is_empty() => DepVal::None,
+        Some(Cow::Borrowed(s)) => DepVal::Borrowed(s),
+        Some(Cow::Owned(_)) => DepVal::MemoKey(memo_key),
+        None => {
+            if super::props::is_registry_empty_fast() {
+                DepVal::None
+            } else {
+                super::props::lookup_with_fonts(&CustomProps::new(), memo_key, fonts)
+                    .map_or(DepVal::None, DepVal::Owned)
+            }
+        }
     }
 }
 
@@ -959,12 +1078,12 @@ fn resolve_one_custom<'a>(
     ctx: &mut ResolveCtx<'a>,
     custom_depth: usize,
     need_out: bool,
-) -> (Option<Cow<'a, str>>, usize, bool, bool) {
+) -> (DepVal<'a>, usize, bool, bool) {
     if !name_validated && !is_valid_custom_prop_name(name) {
-        return (None, 0, false, false);
+        return (DepVal::None, 0, false, false);
     }
     if custom_depth > MAX_CUSTOM_CHAIN_DEPTH {
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
+        return (DepVal::None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
     if let Some((&key, st)) = ctx.memo.get_key_value(name) {
         match st {
@@ -976,10 +1095,10 @@ fn resolve_one_custom<'a>(
                 } else {
                     ctx.cycle_members.insert(key);
                 }
-                return (None, 0, false, true);
+                return (DepVal::None, 0, false, true);
             }
             RState::TooDeepAt(prev_depth) if custom_depth >= *prev_depth => {
-                return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
+                return (DepVal::None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
             }
             RState::TooDeepAt(_) => {}
             RState::Done {
@@ -988,9 +1107,9 @@ fn resolve_one_custom<'a>(
                 in_cycle,
             } => {
                 let out = if need_out {
-                    done_val_to_var_out(value, name, ctx.prop_ctx.fonts)
+                    done_val_to_var_out(value, key, ctx.prop_ctx.fonts)
                 } else {
-                    None
+                    DepVal::None
                 };
                 return (out, *chain_depth, false, *in_cycle);
             }
@@ -1004,7 +1123,7 @@ fn resolve_one_custom<'a>(
         let var_out = if need_out {
             done_val_to_var_out(&val, fc_str, ctx.prop_ctx.fonts)
         } else {
-            None
+            DepVal::None
         };
         ctx.memo.insert(
             fc_str,
@@ -1024,9 +1143,14 @@ fn resolve_one_custom<'a>(
     }) else {
         return (
             if need_out {
-                super::props::lookup_cow_with_fonts(ctx.base_custom, name, ctx.prop_ctx.fonts)
+                match super::props::lookup_cow_with_fonts(ctx.base_custom, name, ctx.prop_ctx.fonts)
+                {
+                    Some(Cow::Borrowed(s)) => DepVal::Borrowed(s),
+                    Some(Cow::Owned(s)) => DepVal::Owned(s),
+                    None => DepVal::None,
+                }
             } else {
-                None
+                DepVal::None
             },
             0,
             false,
@@ -1034,7 +1158,7 @@ fn resolve_one_custom<'a>(
         );
     };
     if ctx.steps_left == 0 {
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, false, false);
+        return (DepVal::None, MAX_CUSTOM_CHAIN_DEPTH + 1, false, false);
     }
     ctx.steps_left -= 1;
     ctx.memo.insert(name, RState::Visiting);
@@ -1130,6 +1254,7 @@ fn resolve_one_custom<'a>(
         match substitute_vars_resolving(
             name,
             trimmed,
+            is_borrowed_raw.then(|| raw.trim()),
             ctx,
             0,
             custom_depth,
@@ -1172,10 +1297,10 @@ fn resolve_one_custom<'a>(
                     }
                 }
                 break if reg_empty {
-                    Some(Cow::Owned(sub))
+                    Some(sub)
                 } else {
                     match super::props::compute_registered_with_ctx(name, &sub, &entry_ctx) {
-                        None => Some(Cow::Owned(sub)),
+                        None => Some(sub),
                         Some(Some(computed)) => Some(Cow::Owned(computed)),
                         Some(None) => unset_val(),
                     }
@@ -1189,12 +1314,12 @@ fn resolve_one_custom<'a>(
 
     if depth_truncated && custom_depth > 0 && !in_cycle {
         ctx.memo.insert(name, RState::TooDeepAt(custom_depth));
-        return (None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
+        return (DepVal::None, MAX_CUSTOM_CHAIN_DEPTH + 1, true, false);
     }
     let var_out = if need_out {
         done_val_to_var_out(&stored, name, ctx.prop_ctx.fonts)
     } else {
-        None
+        DepVal::None
     };
     ctx.memo.insert(
         name,
@@ -1573,5 +1698,47 @@ mod tests {
         assert_eq!(child2.custom.get("--bg").map(String::as_str), Some("#000"));
         assert_eq!(child2.custom.get("--gap").map(String::as_str), Some("8px"));
         assert_eq!(child2.custom.get("--empty").map(String::as_str), Some(" "));
+    }
+
+    #[test]
+    fn wave21d_substitute_vars_cow_zero_alloc_and_parity() {
+        use super::{resolve_custom_properties, substitute_vars, substitute_vars_cow};
+        use std::borrow::Cow;
+
+        let mut custom = CustomProps::new();
+        custom.insert("--fg".into(), "rgb(1, 2, 3)".into());
+        custom.insert("--bg".into(), "var(--fg)".into());
+        custom.insert("--pad".into(), "8px".into());
+
+        // Literal and single var(--name) borrow directly without heap allocation.
+        let lit = substitute_vars_cow("12px solid red", &custom, 0).unwrap();
+        assert!(matches!(lit, Cow::Borrowed("12px solid red")));
+        let single = substitute_vars_cow("var(--fg)", &custom, 0).unwrap();
+        assert!(matches!(single, Cow::Borrowed("rgb(1, 2, 3)")));
+        let chained = substitute_vars_cow("var(--bg)", &custom, 0).unwrap();
+        assert!(matches!(chained, Cow::Borrowed("rgb(1, 2, 3)")));
+        let fallback = substitute_vars_cow("var(--missing, 4px)", &custom, 0).unwrap();
+        assert_eq!(fallback.as_ref(), "4px");
+        let compound = substitute_vars_cow("var(--pad) solid var(--fg)", &custom, 0).unwrap();
+        assert_eq!(
+            Some(compound.into_owned()),
+            substitute_vars("var(--pad) solid var(--fg)", &custom, 0)
+        );
+
+        // Chained custom-property resolution through DepVal::MemoKey.
+        let fonts = crate::FontCtx::default();
+        let mut st = crate::ComputedStyle::default();
+        let mut raw = HashMap::new();
+        raw.insert("--a".into(), "10px".into());
+        raw.insert("--b".into(), "var(--a)".into());
+        raw.insert("--c".into(), "calc(var(--b) + 2px)".into());
+        raw.insert("--d".into(), "var(--nope, var(--b))".into());
+        resolve_custom_properties(&mut st, &raw, &fonts, None);
+        assert_eq!(st.custom.get("--b").map(String::as_str), Some("10px"));
+        assert_eq!(
+            st.custom.get("--c").map(String::as_str),
+            Some("calc(10px + 2px)")
+        );
+        assert_eq!(st.custom.get("--d").map(String::as_str), Some("10px"));
     }
 }

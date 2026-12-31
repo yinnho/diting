@@ -154,12 +154,40 @@ pub fn parse_content_value(value: &str) -> Option<ContentValue> {
         return None;
     }
     let b = v.as_bytes();
-    // Zero-alloc fast path for single quoted string without escapes (e.g. `""`, `" "`, `"•"`).
+    // Zero-alloc fast path for single quoted string (unescaped or escaped, e.g. `""`, `"\00a0"`).
     if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
         let q = b[0];
         let inner = &b[1..b.len() - 1];
-        if !inner.iter().any(|&c| c == q || c == b'\\') {
-            return Some(ContentValue::Str(v[1..v.len() - 1].into()));
+        let mut saw_escape = false;
+        let mut is_single_quoted = true;
+        let mut k = 0usize;
+        while k < inner.len() {
+            let c = inner[k];
+            if c == b'\\' {
+                saw_escape = true;
+                if k + 1 >= inner.len() {
+                    is_single_quoted = false;
+                    break;
+                }
+                let next_len = v[1 + k + 1..].chars().next().map_or(1, char::len_utf8);
+                k += 1 + next_len;
+                continue;
+            }
+            if c == q {
+                is_single_quoted = false;
+                break;
+            }
+            k += 1;
+        }
+        if is_single_quoted {
+            let inner_str = &v[1..v.len() - 1];
+            return if saw_escape {
+                Some(ContentValue::Str(
+                    unescape_css_string(inner_str).into_boxed_str(),
+                ))
+            } else {
+                Some(ContentValue::Str(inner_str.into()))
+            };
         }
     }
     let parts = parse_content_list(v)?;
@@ -173,30 +201,37 @@ pub fn parse_content_value(value: &str) -> Option<ContentValue> {
 /// Decode CSS string escapes: 1-6 hex digits (optionally ONE whitespace
 /// terminator) → codepoint; any other char escapes itself (`\x` → x).
 pub(crate) fn unescape_css_string(inner: &str) -> String {
-    let mut out = String::new();
+    if !inner.as_bytes().contains(&b'\\') {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
             out.push(c);
             continue;
         }
-        let mut hex = String::new();
+        let mut hex_val: u32 = 0;
+        let mut hex_len = 0u8;
         let mut term: Option<char> = None;
         for h in chars.by_ref() {
-            if hex.len() < 6 && h.is_ascii_hexdigit() {
-                hex.push(h);
+            if hex_len < 6
+                && let Some(d) = h.to_digit(16)
+            {
+                hex_val = (hex_val << 4) | d;
+                hex_len += 1;
             } else {
                 term = Some(h);
                 break;
             }
         }
-        if hex.is_empty() {
+        if hex_len == 0 {
             if let Some(t) = term {
                 out.push(t);
             }
             continue;
         }
-        if let Some(cp) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+        if let Some(cp) = char::from_u32(hex_val) {
             out.push(cp);
         }
         if let Some(t) = term
@@ -209,92 +244,108 @@ pub(crate) fn unescape_css_string(inner: &str) -> String {
 }
 
 fn parse_content_list(v: &str) -> Option<Vec<ContentValue>> {
-    let ch: Vec<char> = v.chars().collect();
+    let b = v.as_bytes();
+    let len = b.len();
     let mut i = 0usize;
-    let mut out: Vec<ContentValue> = Vec::new();
-    while i < ch.len() {
-        let c = ch[i];
-        if c.is_whitespace() {
-            i += 1;
+    let mut out: Vec<ContentValue> = Vec::with_capacity(4);
+    while i < len {
+        let cur = v[i..].chars().next()?;
+        if cur.is_whitespace() {
+            i += cur.len_utf8();
             continue;
         }
-        if c == '"' || c == '\'' {
-            let quote = c;
-            let mut j = i + 1;
-            let mut inner = String::new();
+        if cur == '"' || cur == '\'' {
+            let quote = cur as u8;
+            let start = i + 1;
+            let mut j = start;
+            let mut saw_escape = false;
             loop {
-                let d = *ch.get(j)?;
-                if d == '\\' {
-                    inner.push('\\');
-                    inner.push(*ch.get(j + 1)?);
-                    j += 2;
+                let d = *b.get(j)?;
+                if d == b'\\' {
+                    saw_escape = true;
+                    let esc_ch = v.get(j + 1..)?.chars().next()?;
+                    j += 1 + esc_ch.len_utf8();
                     continue;
                 }
                 if d == quote {
                     break;
                 }
-                inner.push(d);
                 j += 1;
             }
-            out.push(ContentValue::Str(
-                unescape_css_string(&inner).into_boxed_str(),
-            ));
+            let inner = &v[start..j];
+            if saw_escape {
+                out.push(ContentValue::Str(
+                    unescape_css_string(inner).into_boxed_str(),
+                ));
+            } else {
+                out.push(ContentValue::Str(inner.into()));
+            }
             i = j + 1;
             continue;
         }
-        if c == '(' || c == ')' {
+        if cur == '(' || cur == ')' {
             return None;
         }
         // Identifier token: a bare keyword or the head of a function().
         let start = i;
-        while i < ch.len() && !ch[i].is_whitespace() && ch[i] != '(' && ch[i] != ')' {
-            i += 1;
+        while i < len {
+            let ch = v[i..].chars().next()?;
+            if ch.is_whitespace() || ch == '(' || ch == ')' {
+                break;
+            }
+            i += ch.len_utf8();
         }
-        let word: String = ch[start..i].iter().collect();
-        if i < ch.len() && ch[i] == '(' {
+        let word = &v[start..i];
+        if i < len && b[i] == b'(' {
             let arg_start = i + 1;
             let mut depth = 1i32;
             let mut j = arg_start;
-            while j < ch.len() {
-                if ch[j] == '(' {
-                    depth += 1;
-                } else if ch[j] == ')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
+            while j < len {
+                match b[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
                     }
+                    _ => {}
                 }
                 j += 1;
             }
             if depth != 0 {
                 return None;
             }
-            let arg: String = ch[arg_start..j].iter().collect();
-            out.push(parse_content_function(&word, &arg)?);
+            let arg = &v[arg_start..j];
+            out.push(parse_content_function(word, arg)?);
             i = j + 1;
             continue;
         }
-        match word.to_ascii_lowercase().as_str() {
-            "open-quote" => out.push(ContentValue::OpenQuote),
-            "close-quote" => out.push(ContentValue::CloseQuote),
-            "no-open-quote" => out.push(ContentValue::NoQuote { close: false }),
-            "no-close-quote" => out.push(ContentValue::NoQuote { close: true }),
-            _ => return None,
+        if word.eq_ignore_ascii_case("open-quote") {
+            out.push(ContentValue::OpenQuote);
+        } else if word.eq_ignore_ascii_case("close-quote") {
+            out.push(ContentValue::CloseQuote);
+        } else if word.eq_ignore_ascii_case("no-open-quote") {
+            out.push(ContentValue::NoQuote { close: false });
+        } else if word.eq_ignore_ascii_case("no-close-quote") {
+            out.push(ContentValue::NoQuote { close: true });
+        } else {
+            return None;
         }
     }
     Some(out)
 }
 
 fn parse_content_function(word: &str, arg: &str) -> Option<ContentValue> {
-    let lw = word.to_ascii_lowercase();
-    if lw == "attr" {
+    if word.eq_ignore_ascii_case("attr") {
         let name = arg.trim();
         if !is_valid_counter_name(name) {
             return None;
         }
         return Some(ContentValue::Attr(name.into()));
     }
-    if lw != "counter" && lw != "counters" {
+    let is_counter = word.eq_ignore_ascii_case("counter");
+    if !is_counter && !word.eq_ignore_ascii_case("counters") {
         return None;
     }
     let parts = split_top_level_commas(arg);
@@ -302,7 +353,6 @@ fn parse_content_function(word: &str, arg: &str) -> Option<ContentValue> {
     if !is_valid_counter_name(&name) {
         return None;
     }
-    let is_counter = lw == "counter";
     match parts.len() {
         1 if is_counter => Some(ContentValue::Counter {
             name,
@@ -440,4 +490,48 @@ pub fn parse_quotes(value: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave21d_parse_content_value_zero_alloc_paths_parity() {
+        assert_eq!(
+            parse_content_value(r#""\00a0""#),
+            Some(ContentValue::Str("\u{00a0}".into()))
+        );
+        assert_eq!(
+            parse_content_value(r#""\2639"" " attr(alt)"#),
+            Some(ContentValue::List(
+                vec![
+                    ContentValue::Str("\u{2639}".into()),
+                    ContentValue::Str(" ".into()),
+                    ContentValue::Attr("alt".into()),
+                ]
+                .into_boxed_slice()
+            ))
+        );
+        assert_eq!(
+            parse_content_value(r#""a\"b""#),
+            Some(ContentValue::Str(r#"a"b"#.into()))
+        );
+        assert_eq!(
+            parse_content_value("open-quote counter(item) close-quote"),
+            Some(ContentValue::List(
+                vec![
+                    ContentValue::OpenQuote,
+                    ContentValue::Counter {
+                        name: "item".into(),
+                        style: CounterStyle::Decimal,
+                    },
+                    ContentValue::CloseQuote,
+                ]
+                .into_boxed_slice()
+            ))
+        );
+        assert_eq!(parse_content_value("none"), None);
+        assert_eq!(parse_content_value("normal"), None);
+    }
 }

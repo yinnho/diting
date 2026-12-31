@@ -17,6 +17,8 @@ pub(crate) use super::canvas2d_circle::blend::{
 use super::canvas2d_circle::blend::{ColorParseCache, ColorStr, fill_opaque_slice};
 use super::canvas2d_circle::{FastCircle, NativeStyleSnap, is_full_circle_arc};
 use super::canvas2d_clip::C2dClip;
+#[cfg(test)]
+pub(crate) use super::canvas2d_clip::each_span;
 use super::canvas2d_elem::parse_css_color;
 pub(crate) use super::path2d::{
     C2dPathCmd, NativePath2D, SubPath, extract_p2d_subs as extract_subs,
@@ -259,6 +261,7 @@ struct C2dNativeTable {
     entries: Vec<(u64, NativeC2dState)>,
     index: HashMap<u64, usize>,
     color_cache: ColorParseCache,
+    font_lru: Vec<std::rc::Rc<CachedC2dFont>>,
 }
 
 impl C2dNativeTable {
@@ -325,7 +328,6 @@ thread_local! {
     static C2D_NATIVE: RefCell<C2dNativeTable> = RefCell::new(C2dNativeTable::default());
     static DEAD_C2D_IDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static C2D_HAS_DEAD: Cell<bool> = const { Cell::new(false) };
-    static C2D_FONT_LRU: RefCell<Vec<std::rc::Rc<CachedC2dFont>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -340,8 +342,9 @@ pub(crate) fn c2d_font_lru_put(cf: &std::rc::Rc<CachedC2dFont>) {
     if cf.raw_input.is_empty() || font_uses_viewport_unit(&cf.raw_input) {
         return;
     }
-    C2D_FONT_LRU.with(|c| {
-        let mut v = c.borrow_mut();
+    C2D_NATIVE.with(|map| {
+        let mut tbl = map.borrow_mut();
+        let v = &mut tbl.font_lru;
         if let Some(pos) = v.iter().position(|f| f.raw_input == cf.raw_input) {
             v[pos] = std::rc::Rc::clone(cf);
             return;
@@ -353,23 +356,38 @@ pub(crate) fn c2d_font_lru_put(cf: &std::rc::Rc<CachedC2dFont>) {
     });
 }
 
+/// Single-TLS font LRU lookup + context update (replaces 3 TLS borrows).
 #[inline]
 pub(crate) fn try_fast_set_font_from_lru(id: u64, raw: &str) -> bool {
-    if with_c2d_native(id, |ns| {
-        ns.font.as_ref().is_some_and(|f| f.raw_input == raw)
+    if raw.is_empty() {
+        return false;
+    }
+    C2D_NATIVE.with(|map| {
+        let mut tbl = map.borrow_mut();
+        let idx = if tbl.last_id.get() == id {
+            tbl.last_idx.get()
+        } else if let Some(&i) = tbl.index.get(&id) {
+            tbl.last_id.set(id);
+            tbl.last_idx.set(i);
+            i
+        } else {
+            return false;
+        };
+        let Some((_, ns)) = tbl.entries.get(idx) else {
+            return false;
+        };
+        if ns.font.as_ref().is_some_and(|f| f.raw_input == raw) {
+            return true;
+        }
+        if font_uses_viewport_unit(raw) {
+            return false;
+        }
+        let Some(rc) = tbl.font_lru.iter().find(|f| f.raw_input == raw).cloned() else {
+            return false;
+        };
+        tbl.entries[idx].1.font = Some(rc);
+        true
     })
-    .unwrap_or(false)
-    {
-        return true;
-    }
-    if raw.is_empty() || font_uses_viewport_unit(raw) {
-        return false;
-    }
-    let cached = C2D_FONT_LRU.with(|c| c.borrow().iter().find(|f| f.raw_input == raw).cloned());
-    let Some(rc) = cached else {
-        return false;
-    };
-    with_c2d_native_mut(id, |ns| ns.font = Some(rc)).is_some()
 }
 
 /// Queue a GC-collected `c2d_id` for deferred removal from `C2D_NATIVE` (safe inside V8 GC callbacks).
@@ -501,14 +519,13 @@ pub(crate) fn stamp_c2d_id_fast(obj: Local<'_, v8::Object>, id: u64) {
     }
 }
 
-/// Zero-`PinScope` fast path reading `c2d_id` from a 6-field Canvas2D wrapper.
+/// Zero-`PinScope` fast path reading `c2d_id` from an already-verified 6-field
+/// Canvas2D wrapper (skips duplicate `internal_field_count()` FFI).
 #[inline(always)]
-pub(crate) fn c2d_id_fast(obj: Local<'_, v8::Object>) -> Option<u64> {
-    if obj.internal_field_count() != C2D_PACKED_FIELD_COUNT {
-        return None;
-    }
-    // SAFETY: `C2D_PACKED_FIELD_COUNT` (6) is exclusively used by Canvas2D
-    // context wrappers stamped via `stamp_c2d_id_fast` with `DOM_PTR_TAG`.
+pub(crate) fn c2d_id_fast_packed(obj: Local<'_, v8::Object>) -> Option<u64> {
+    debug_assert_eq!(obj.internal_field_count(), C2D_PACKED_FIELD_COUNT);
+    // SAFETY: Caller verified `internal_field_count() == C2D_PACKED_FIELD_COUNT` (6),
+    // exclusively used by Canvas2D context wrappers stamped with `DOM_PTR_TAG`.
     let packed = unsafe {
         obj.get_aligned_pointer_from_internal_field(0, crate::dom_wrapper::DOM_PTR_TAG) as usize
     };
@@ -517,6 +534,15 @@ pub(crate) fn c2d_id_fast(obj: Local<'_, v8::Object>) -> Option<u64> {
     }
     let id = ((packed & ((1usize << 45) - 1)) >> 1) as u64;
     (id >= 1).then_some(id)
+}
+
+/// Zero-`PinScope` fast path reading `c2d_id` from a 6-field Canvas2D wrapper.
+#[inline(always)]
+pub(crate) fn c2d_id_fast(obj: Local<'_, v8::Object>) -> Option<u64> {
+    if obj.internal_field_count() != C2D_PACKED_FIELD_COUNT {
+        return None;
+    }
+    c2d_id_fast_packed(obj)
 }
 
 #[inline]
@@ -1140,277 +1166,6 @@ pub(crate) fn c2d_clear_rect_unclipped(
         wrote = true;
     }
     wrote
-}
-
-#[derive(Clone, Copy)]
-struct ScanEdge {
-    y_min: f64,
-    y_max: f64,
-    x1: f64,
-    y1: f64,
-    dx_per_y: f64,
-    dir: i32,
-}
-
-#[derive(Default)]
-struct ScanScratch {
-    edges: Vec<ScanEdge>,
-    active: Vec<ScanEdge>,
-    evs: Vec<(f64, i32)>,
-}
-
-thread_local! {
-    static SCAN_SCRATCH: Cell<ScanScratch> = const {
-        Cell::new(ScanScratch {
-            edges: Vec::new(),
-            active: Vec::new(),
-            evs: Vec::new(),
-        })
-    };
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn push_scan_edge(
-    edges: &mut Vec<ScanEdge>,
-    ylo: &mut f64,
-    yhi: &mut f64,
-    min_yc: f64,
-    max_yc: f64,
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-) {
-    if y1 == y2 || !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
-        return;
-    }
-    let (y_min, y_max, dir) = if y2 > y1 { (y1, y2, 1) } else { (y2, y1, -1) };
-    if y_max <= min_yc || y_min > max_yc {
-        return;
-    }
-    let dx_per_y = (x2 - x1) / (y2 - y1);
-    if !dx_per_y.is_finite() {
-        return;
-    }
-    edges.push(ScanEdge {
-        y_min,
-        y_max,
-        x1,
-        y1,
-        dx_per_y,
-        dir,
-    });
-    *ylo = (*ylo).min(y_min);
-    *yhi = (*yhi).max(y_max);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_scan_edges(
-    scratch: &mut ScanScratch,
-    ylo: f64,
-    yhi: f64,
-    evenodd: bool,
-    w: i32,
-    h: i32,
-    clip_y: Option<(i32, i32)>,
-    mut f: impl FnMut(i32, i32, i32),
-) {
-    if scratch.edges.is_empty() || !ylo.is_finite() || !yhi.is_finite() {
-        return;
-    }
-    let (cy0, cy1) = clip_y.unwrap_or((0, h));
-    if cy0 >= cy1 {
-        return;
-    }
-    let py0 = (ylo.floor() as i32).max(0).max(cy0);
-    let py1 = (yhi.ceil() as i32).min(h - 1).min(cy1 - 1);
-    if py0 > py1 {
-        return;
-    }
-    let use_active = scratch.edges.len() > 16;
-    if use_active {
-        scratch.edges.sort_by(|a, b| a.y_min.total_cmp(&b.y_min));
-    }
-    scratch.active.clear();
-    let mut next_edge = 0usize;
-    for py in py0..=py1 {
-        let yc = py as f64 + 0.5;
-        scratch.evs.clear();
-        if use_active {
-            while next_edge < scratch.edges.len() && scratch.edges[next_edge].y_min <= yc {
-                let e = scratch.edges[next_edge];
-                next_edge += 1;
-                if yc < e.y_max {
-                    scratch.active.push(e);
-                }
-            }
-            scratch.active.retain(|e| yc < e.y_max);
-            for e in &scratch.active {
-                scratch.evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
-            }
-        } else {
-            for e in &scratch.edges {
-                if e.y_min <= yc && yc < e.y_max {
-                    scratch.evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
-                }
-            }
-        }
-        if scratch.evs.is_empty() {
-            continue;
-        }
-        if scratch.evs.len() == 2 {
-            if scratch.evs[0].0.total_cmp(&scratch.evs[1].0) == std::cmp::Ordering::Greater {
-                scratch.evs.swap(0, 1);
-            }
-        } else if scratch.evs.len() > 2 {
-            scratch.evs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        }
-        let mut wind = 0i32;
-        let mut span = 0.0;
-        let mut open = false;
-        for &(ex, dw) in &scratch.evs {
-            wind += dw;
-            let inside = if evenodd { wind % 2 != 0 } else { wind != 0 };
-            if inside && !open {
-                span = ex;
-                open = true;
-            } else if !inside && open {
-                let px0 = ((span - 0.5).ceil() as i32).max(0);
-                let px1 = ((ex - 0.5).ceil() as i32).min(w);
-                if px0 < px1 {
-                    f(py, px0, px1);
-                }
-                open = false;
-            }
-        }
-    }
-}
-
-#[inline]
-fn return_scan_scratch(scratch: ScanScratch) {
-    if scratch.edges.capacity() <= 4096
-        && scratch.active.capacity() <= 4096
-        && scratch.evs.capacity() <= 4096
-    {
-        SCAN_SCRATCH.with(|c| c.set(scratch));
-    }
-}
-
-pub(crate) fn each_span(
-    polys: &[Vec<[f64; 2]>],
-    evenodd: bool,
-    w: i32,
-    h: i32,
-    f: impl FnMut(i32, i32, i32),
-) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let mut scratch = SCAN_SCRATCH.with(Cell::take);
-    scratch.edges.clear();
-    let mut ylo = f64::INFINITY;
-    let mut yhi = f64::NEG_INFINITY;
-    let max_yc = (h - 1) as f64 + 0.5;
-    for pts in polys {
-        if pts.len() < 2 {
-            continue;
-        }
-        let mut p = pts[0];
-        for &pt in &pts[1..] {
-            push_scan_edge(
-                &mut scratch.edges,
-                &mut ylo,
-                &mut yhi,
-                0.5,
-                max_yc,
-                p[0],
-                p[1],
-                pt[0],
-                pt[1],
-            );
-            p = pt;
-        }
-        push_scan_edge(
-            &mut scratch.edges,
-            &mut ylo,
-            &mut yhi,
-            0.5,
-            max_yc,
-            p[0],
-            p[1],
-            pts[0][0],
-            pts[0][1],
-        );
-    }
-    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, None, f);
-    return_scan_scratch(scratch);
-}
-
-/// Zero-allocation scanline rasterizer transforming `SubPath` vertices on the fly
-/// with optional vertical clip band `clip_y = Some((y0, y1))`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn each_span_subs(
-    subs: &[SubPath],
-    m: [f64; 6],
-    evenodd: bool,
-    w: i32,
-    h: i32,
-    clip_y: Option<(i32, i32)>,
-    f: impl FnMut(i32, i32, i32),
-) {
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let (cy0, cy1) = match clip_y {
-        Some((y0, y1)) if y0 < y1 => (y0.max(0), y1.min(h)),
-        Some(_) => return,
-        None => (0, h),
-    };
-    if cy0 >= cy1 {
-        return;
-    }
-    let mut scratch = SCAN_SCRATCH.with(Cell::take);
-    scratch.edges.clear();
-    let mut ylo = f64::INFINITY;
-    let mut yhi = f64::NEG_INFINITY;
-    let min_yc = cy0 as f64 + 0.5;
-    let max_yc = (cy1 - 1) as f64 + 0.5;
-    for s in subs {
-        if s.pts.len() < 2 {
-            continue;
-        }
-        let first = tp_pt(m, s.pts[0][0], s.pts[0][1]);
-        let mut p = first;
-        for &raw in &s.pts[1..] {
-            let pt = tp_pt(m, raw[0], raw[1]);
-            push_scan_edge(
-                &mut scratch.edges,
-                &mut ylo,
-                &mut yhi,
-                min_yc,
-                max_yc,
-                p[0],
-                p[1],
-                pt[0],
-                pt[1],
-            );
-            p = pt;
-        }
-        push_scan_edge(
-            &mut scratch.edges,
-            &mut ylo,
-            &mut yhi,
-            min_yc,
-            max_yc,
-            p[0],
-            p[1],
-            first[0],
-            first[1],
-        );
-    }
-    run_scan_edges(&mut scratch, ylo, yhi, evenodd, w, h, Some((cy0, cy1)), f);
-    return_scan_scratch(scratch);
 }
 
 #[inline]

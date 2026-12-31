@@ -60,11 +60,56 @@ fn register_batch_named_doc_items_cold(inner: &mut DomTreeInner, ids: &[NodeId])
 /// Sentinel index for absent relative links in [`BatchNode`].
 pub const BATCH_NONE: u32 = u32::MAX;
 
+/// Compact payload for [`BatchNode`], omitting `NodeData::Element`'s unused
+/// parser/live-control fields so `BatchNode` fits in 64 bytes (half the size
+/// of `NodeData`-bearing descriptors, halving L1D cache traffic during fast
+/// HTML parsing and materialization).
+pub enum BatchNodeData {
+    HtmlElement {
+        local: diting_html5ever::LocalName,
+        attrs: Vec<super::Attribute>,
+    },
+    SvgElement {
+        local: diting_html5ever::LocalName,
+        attrs: Vec<super::Attribute>,
+    },
+    Text(String),
+    Comment(String),
+}
+
+impl BatchNodeData {
+    #[inline(always)]
+    pub fn into_node_data(self) -> NodeData {
+        match self {
+            Self::HtmlElement { local, attrs } => NodeData::Element {
+                name: diting_html5ever::QualName::new(None, diting_html5ever::ns!(html), local),
+                attrs,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            },
+            Self::SvgElement { local, attrs } => NodeData::Element {
+                name: diting_html5ever::QualName::new(None, diting_html5ever::ns!(svg), local),
+                attrs,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            },
+            Self::Text(contents) => NodeData::Text { contents },
+            Self::Comment(contents) => NodeData::Comment { contents },
+        }
+    }
+}
+
 /// Descriptor for one pre-linked detached node in
 /// [`DomTree::materialize_nodes_batch`]. Relative indices (`BATCH_NONE` for
 /// none) refer to positions in the input batch slice.
 pub struct BatchNode {
-    pub data: NodeData,
+    pub data: BatchNodeData,
     pub parent: u32,
     pub first_child: u32,
     pub last_child: u32,
@@ -72,6 +117,8 @@ pub struct BatchNode {
     pub next_sibling: u32,
     pub child_count: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<BatchNode>() <= 64);
 
 impl DomTree {
     /// The node whose children are a parsed fragment's top-level nodes: the
@@ -271,11 +318,12 @@ impl DomTree {
             if take > 0 {
                 let arena_nodes = d.nodes.as_mut_slice();
                 for (&id, spec) in ids[..take].iter().zip(drain.by_ref()) {
+                    let data = spec.data.into_node_data();
                     if let NodeData::Element {
                         ref name,
                         ref attrs,
                         ..
-                    } = spec.data
+                    } = data
                     {
                         if name.local == diting_html5ever::local_name!("base") {
                             d.base_ever = true;
@@ -310,17 +358,18 @@ impl DomTree {
                         prev_sibling,
                         next_sibling,
                         child_count: spec.child_count,
-                        data: spec.data,
+                        data,
                     });
                 }
             }
             if take < n {
                 for (&id, spec) in ids[take..].iter().zip(drain) {
+                    let data = spec.data.into_node_data();
                     if let NodeData::Element {
                         ref name,
                         ref attrs,
                         ..
-                    } = spec.data
+                    } = data
                     {
                         if name.local == diting_html5ever::local_name!("base") {
                             d.base_ever = true;
@@ -355,7 +404,7 @@ impl DomTree {
                         prev_sibling,
                         next_sibling,
                         child_count: spec.child_count,
-                        data: spec.data,
+                        data,
                     }));
                 }
             }
@@ -763,23 +812,24 @@ impl DomTree {
                 d.dirty_bits.resize(d.nodes.len(), 0);
             }
             let gens = d.generations.as_slice();
-            let dirty = d.dirty_bits.as_slice();
             assert!(gens.len() >= d.nodes.len());
             let spare = ids_out.spare_capacity_mut();
-            let mut out_idx = 0usize;
-            let take = d.free_list.pop_n_with(n, |slot| {
-                let s = slot as usize;
-                debug_assert_eq!(dirty[s], 0);
-                // SAFETY: `pop_n_with(n, ..)` pops only slots `< d.nodes.len() <= gens.len()`
-                // and invokes callback at most `n` times (`spare.len() >= n`).
-                unsafe {
-                    let g = *gens.get_unchecked(s);
-                    spare
-                        .get_unchecked_mut(out_idx)
-                        .write(NodeId::from_slot(slot, g));
+            // SAFETY: every bit in `d.free_list` is `< d.nodes.len() <= gens.len()`,
+            // and `spare.len() >= n`.
+            let take = unsafe {
+                d.free_list
+                    .pop_n_into_node_ids(n, gens, spare.as_mut_ptr().cast::<NodeId>())
+            };
+            #[cfg(debug_assertions)]
+            {
+                let dirty = d.dirty_bits.as_slice();
+                for s in &spare[..take] {
+                    // SAFETY: `pop_n_into_node_ids` initialized `spare[..take]`.
+                    let nid = unsafe { s.assume_init() };
+                    debug_assert_eq!(dirty[nid.index()], 0);
                 }
-                out_idx += 1;
-            });
+            }
+            let mut out_idx = take;
             let fresh = n - take;
             if fresh > 0 {
                 let start = d.nodes.len();
@@ -905,7 +955,7 @@ impl DomTree {
                                 prev_sibling,
                                 next_sibling,
                                 child_count: spec.child_count,
-                                data: std::ptr::read(&spec.data),
+                                data: std::ptr::read(&spec.data).into_node_data(),
                             }),
                         );
                     }
@@ -964,7 +1014,7 @@ impl DomTree {
                     // SAFETY: `tail.vec` has `>= start_len + fresh` capacity; `top_roots_out.push`
                     // already ran before moving `spec.data`, so no unwind occurs after this read.
                     unsafe {
-                        let data = std::ptr::read(&spec.data);
+                        let data = std::ptr::read(&spec.data).into_node_data();
                         tail.vec
                             .as_mut_ptr()
                             .add(start_len + offset)
@@ -1030,7 +1080,7 @@ impl DomTree {
                     inner.within_stylesheet_epoch_gen.wrapping_add(1);
             }
             if n > 0 {
-                super::bulk_free::note_orphan_attach_inner(&mut inner, target);
+                super::bulk_free::note_orphan_attach_with_root(&mut inner, target, Some(anc.root));
             }
         }
         if has_match_cache {
@@ -1151,7 +1201,7 @@ mod tests {
         let tmp = make_el(&tree, "span", &[]);
         tree.free_subtree(tmp);
 
-        let mk_el_data = |tag: &str, id: Option<&str>| -> NodeData {
+        let mk_el_data = |tag: &str, id: Option<&str>| -> BatchNodeData {
             let mut attrs = Vec::new();
             if let Some(idv) = id {
                 attrs.push(crate::tree::Attribute {
@@ -1159,14 +1209,9 @@ mod tests {
                     value: idv.to_string(),
                 });
             }
-            NodeData::Element {
-                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            BatchNodeData::HtmlElement {
+                local: LocalName::from(tag),
                 attrs,
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
             }
         };
 
@@ -1192,9 +1237,7 @@ mod tests {
                 child_count: 0,
             },
             BatchNode {
-                data: NodeData::Text {
-                    contents: "hello".into(),
-                },
+                data: BatchNodeData::Text("hello".into()),
                 parent: 0,
                 first_child: BATCH_NONE,
                 last_child: BATCH_NONE,
@@ -1298,9 +1341,9 @@ mod tests {
         assert_eq!(tree.inline_style_count(), 1);
         let ss_before = tree.stylesheet_epoch();
 
-        let mk_el = |tag: &str, attrs: &[(&str, &str)]| -> NodeData {
-            NodeData::Element {
-                name: QualName::new(None, ns!(html), LocalName::from(tag)),
+        let mk_el = |tag: &str, attrs: &[(&str, &str)]| -> BatchNodeData {
+            BatchNodeData::HtmlElement {
+                local: LocalName::from(tag),
                 attrs: attrs
                     .iter()
                     .map(|&(k, v)| crate::tree::Attribute {
@@ -1308,11 +1351,6 @@ mod tests {
                         value: v.to_string(),
                     })
                     .collect(),
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
             }
         };
 
@@ -1329,9 +1367,7 @@ mod tests {
                 child_count: 1,
             },
             BatchNode {
-                data: NodeData::Text {
-                    contents: "item".into(),
-                },
+                data: BatchNodeData::Text("item".into()),
                 parent: 0,
                 first_child: BATCH_NONE,
                 last_child: BATCH_NONE,
@@ -1496,14 +1532,9 @@ mod tests {
                 });
             }
             BatchNode {
-                data: NodeData::Element {
-                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                data: BatchNodeData::HtmlElement {
+                    local: LocalName::from("li"),
                     attrs,
-                    template_contents: None,
-                    mathml_annotation_xml_integration_point: false,
-                    live_value: None,
-                    live_checked: None,
-                    live_indeterminate: false,
                 },
                 parent: BATCH_NONE,
                 first_child: BATCH_NONE,
@@ -1602,14 +1633,9 @@ mod tests {
         // Batch materialize inside `ul` and stamp O(1) — STILL zero per-node overrides!
         let mut specs = vec![
             BatchNode {
-                data: NodeData::Element {
-                    name: QualName::new(None, ns!(html), LocalName::from("li")),
+                data: BatchNodeData::HtmlElement {
+                    local: LocalName::from("li"),
                     attrs: Vec::new(),
-                    template_contents: None,
-                    mathml_annotation_xml_integration_point: false,
-                    live_value: None,
-                    live_checked: None,
-                    live_indeterminate: false,
                 },
                 parent: BATCH_NONE,
                 first_child: 1,
@@ -1619,14 +1645,9 @@ mod tests {
                 child_count: 1,
             },
             BatchNode {
-                data: NodeData::Element {
-                    name: QualName::new(None, ns!(html), LocalName::from("span")),
+                data: BatchNodeData::HtmlElement {
+                    local: LocalName::from("span"),
                     attrs: Vec::new(),
-                    template_contents: None,
-                    mathml_annotation_xml_integration_point: false,
-                    live_value: None,
-                    live_checked: None,
-                    live_indeterminate: false,
                 },
                 parent: 0,
                 first_child: BATCH_NONE,
@@ -1773,17 +1794,12 @@ mod tests {
             prev_sibling: BATCH_NONE,
             next_sibling: BATCH_NONE,
             child_count: 0,
-            data: NodeData::Element {
-                name: QualName::new(None, ns!(html), LocalName::from("span")),
+            data: BatchNodeData::HtmlElement {
+                local: LocalName::from("span"),
                 attrs: vec![crate::tree::Attribute {
                     name: QualName::new(None, ns!(), LocalName::from("class")),
                     value: "other".to_string(),
                 }],
-                template_contents: None,
-                mathml_annotation_xml_integration_point: false,
-                live_value: None,
-                live_checked: None,
-                live_indeterminate: false,
             },
         }];
         let mut ids = Vec::new();
@@ -1841,9 +1857,7 @@ mod tests {
             prev_sibling: BATCH_NONE,
             next_sibling: BATCH_NONE,
             child_count: 0,
-            data: NodeData::Text {
-                contents: "new".into(),
-            },
+            data: BatchNodeData::Text("new".into()),
         }];
         let mut ids = Vec::new();
         let mut roots = Vec::new();
@@ -1921,14 +1935,9 @@ mod tests {
                 });
                 // 0: <li>
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(None, ns!(html), diting_html5ever::local_name!("li")),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("li"),
                         attrs: li_attrs,
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: BATCH_NONE,
                     first_child: base + 1,
@@ -1939,17 +1948,12 @@ mod tests {
                 });
                 // 1: <div class="view">
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(None, ns!(html), diting_html5ever::local_name!("div")),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("div"),
                         attrs: vec![crate::tree::Attribute {
                             name: QualName::new(None, ns!(), LocalName::from("class")),
                             value: "view".to_string(),
                         }],
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: base,
                     first_child: base + 2,
@@ -1960,12 +1964,8 @@ mod tests {
                 });
                 // 2: <input class="toggle" type="checkbox">
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(
-                            None,
-                            ns!(html),
-                            diting_html5ever::local_name!("input"),
-                        ),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("input"),
                         attrs: vec![
                             crate::tree::Attribute {
                                 name: QualName::new(None, ns!(), LocalName::from("class")),
@@ -1976,11 +1976,6 @@ mod tests {
                                 value: "checkbox".to_string(),
                             },
                         ],
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: base + 1,
                     first_child: BATCH_NONE,
@@ -1991,18 +1986,9 @@ mod tests {
                 });
                 // 3: <label>
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(
-                            None,
-                            ns!(html),
-                            diting_html5ever::local_name!("label"),
-                        ),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("label"),
                         attrs: Vec::new(),
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: base + 1,
                     first_child: base + 4,
@@ -2013,9 +1999,7 @@ mod tests {
                 });
                 // 4: text
                 out.push(BatchNode {
-                    data: NodeData::Text {
-                        contents: format!("Something to do {i}"),
-                    },
+                    data: BatchNodeData::Text(format!("Something to do {i}")),
                     parent: base + 3,
                     first_child: BATCH_NONE,
                     last_child: BATCH_NONE,
@@ -2025,21 +2009,12 @@ mod tests {
                 });
                 // 5: <button class="destroy">
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(
-                            None,
-                            ns!(html),
-                            diting_html5ever::local_name!("button"),
-                        ),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("button"),
                         attrs: vec![crate::tree::Attribute {
                             name: QualName::new(None, ns!(), LocalName::from("class")),
                             value: "destroy".to_string(),
                         }],
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: base + 1,
                     first_child: BATCH_NONE,
@@ -2050,12 +2025,8 @@ mod tests {
                 });
                 // 6: <input class="edit" value="...">
                 out.push(BatchNode {
-                    data: NodeData::Element {
-                        name: QualName::new(
-                            None,
-                            ns!(html),
-                            diting_html5ever::local_name!("input"),
-                        ),
+                    data: BatchNodeData::HtmlElement {
+                        local: diting_html5ever::local_name!("input"),
                         attrs: vec![
                             crate::tree::Attribute {
                                 name: QualName::new(None, ns!(), LocalName::from("class")),
@@ -2066,11 +2037,6 @@ mod tests {
                                 value: format!("Something to do {i}"),
                             },
                         ],
-                        template_contents: None,
-                        mathml_annotation_xml_integration_point: false,
-                        live_value: None,
-                        live_checked: None,
-                        live_indeterminate: false,
                     },
                     parent: base,
                     first_child: BATCH_NONE,

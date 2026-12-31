@@ -4,9 +4,10 @@
 
 mod fast;
 pub(crate) use fast::{
-    mirror_selection_direct, option_set_selected_fast, option_value_rv,
-    select_get_selected_index_fast, select_get_value_fast, select_set_selected_index_fast,
-    select_set_value_fast, text_entry_value_utf16_len_fast,
+    mirror_selection_direct, mirror_selection_direct_nid, mirror_selection_direct_opt,
+    option_set_selected_fast, option_value_rv, select_get_selected_index_fast,
+    select_get_value_fast, select_set_selected_index_fast, select_set_value_fast,
+    text_entry_value_utf16_len_fast,
 };
 
 use std::cell::RefCell;

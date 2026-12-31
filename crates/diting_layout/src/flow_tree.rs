@@ -1148,19 +1148,20 @@ where
             (Display::Grid, _) => compute_grid_layout(self, id, inputs),
             (_, false) => {
                 let View { tree, measure } = self;
-                let n = match tree.nodes.get_mut(usize::from(id)).and_then(|n| n.as_mut()) {
-                    Some(n) => n,
-                    None => missing_live_node(),
+                let Some(n) = tree.nodes.get_mut(usize::from(id)).and_then(Option::as_mut) else {
+                    missing_live_node();
                 };
                 measure(inputs, id, n.ctx.as_mut(), &n.style, block_ctx)
             }
         };
+        let n = self.n(id);
+        let (mut idx, has_hoisted) = (n.cache_idx, !n.hoisted.is_empty());
         if inputs.run_mode == RunMode::PerformLayout
-            && (!out.oof_candidates.is_empty() || !self.n(id).hoisted.is_empty())
+            && (!out.oof_candidates.is_empty() || has_hoisted)
         {
             compute_oof_layout(self, id, &mut out);
+            idx = self.n(id).cache_idx;
         }
-        let idx = self.n(id).cache_idx;
         self.store_cache_norm(id, idx, &norm, &out);
         out
     }

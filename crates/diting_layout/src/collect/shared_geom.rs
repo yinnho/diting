@@ -11,7 +11,9 @@ use super::element_box::{
 };
 use super::{MAX_COLLECT_DEPTH, Xf};
 use crate::Rect;
-use crate::layout_collect::{SharedGeomCtx, SharedGeomOut, SharedZEscape, SubtreeCollectEntry};
+use crate::layout_collect::{
+    SharedGeomCtx, SharedGeomOut, SharedPosSlot, SharedZEscape, SubtreeCollectEntry,
+};
 use crate::sticky::{PseudoHit, establishes_stacking_context_with_xf};
 use crate::text_run::TextLeaf;
 
@@ -483,16 +485,24 @@ fn collect_geometry_shared_inner<'a>(
         if children.len() == 1 {
             let child = children[0];
             if barrier {
-                let mut below: Vec<SharedZEscape> = Vec::new();
-                visit_child_pre(out, &mut below, child, None);
-                if !below.is_empty() {
-                    let mut esc_items = std::mem::take(&mut below);
-                    if esc_items.len() > 1 {
-                        esc_items.sort_by_key(|e| e.z);
+                let below_base = escaped.len();
+                visit_child_pre(out, escaped, child, None);
+                if escaped.len() > below_base {
+                    let esc_base = out.cache.scratch_esc.len();
+                    out.cache
+                        .scratch_esc
+                        .extend_from_slice(&escaped[below_base..]);
+                    escaped.truncate(below_base);
+                    let esc_end = out.cache.scratch_esc.len();
+                    if esc_end - esc_base > 1 {
+                        out.cache.scratch_esc[esc_base..esc_end].sort_by_key(|e| e.z);
                     }
-                    for e in esc_items {
-                        visit_esc(out, &mut below, e);
+                    for k in esc_base..esc_end {
+                        let e = out.cache.scratch_esc[k];
+                        visit_esc(out, escaped, e);
                     }
+                    escaped.truncate(below_base);
+                    out.cache.scratch_esc.truncate(esc_base);
                 }
             } else if cx.taffy_tree.is_word(child)
                 || cx.dirty_taffy.is_some_and(|dirty_set| {
@@ -631,13 +641,17 @@ fn collect_geometry_shared_inner<'a>(
                 }
             };
             if let Some((split_at, prev_max)) = first_special {
-                let (mut pos, mut neg) = (Vec::new(), Vec::new());
-                let (mut pending, mut below) = (Vec::new(), Vec::new());
-                let mut mid: Vec<(i32, usize)> = Vec::with_capacity(children.len());
+                let neg_base = out.cache.scratch_neg.len();
+                let mid_base = out.cache.scratch_mid.len();
+                let pos_base = out.cache.scratch_pos.len();
                 let scan_from = if prev_max == 0 {
-                    mid.extend((0..split_at).map(|i| (0, i)));
+                    out.cache.scratch_mid.reserve(children.len());
+                    for i in 0..split_at {
+                        out.cache.scratch_mid.push((0, i));
+                    }
                     split_at
                 } else {
+                    out.cache.scratch_mid.reserve(children.len());
                     0
                 };
                 for (i, &child) in children.iter().enumerate().skip(scan_from) {
@@ -682,11 +696,11 @@ fn collect_geometry_shared_inner<'a>(
                         .unwrap_or_else(|| child_style.and_then(|s| s.z_index).unwrap_or(0));
                     if z != 0 && positioned {
                         if z < 0 {
-                            neg.push((z, i));
+                            out.cache.scratch_neg.push((z, i));
                         } else if barrier {
-                            pos.push((z, i));
+                            out.cache.scratch_pos.push((z, i));
                         } else {
-                            pending.push(SharedZEscape {
+                            escaped.push(SharedZEscape {
                                 z,
                                 child,
                                 offset: abs,
@@ -697,7 +711,7 @@ fn collect_geometry_shared_inner<'a>(
                             });
                         }
                     } else {
-                        mid.push((
+                        out.cache.scratch_mid.push((
                             if positioned {
                                 2
                             } else if floated {
@@ -709,62 +723,90 @@ fn collect_geometry_shared_inner<'a>(
                         ));
                     }
                 }
-                if neg.len() > 1 {
-                    neg.sort_by_key(|(z, _)| *z);
+                let neg_end = out.cache.scratch_neg.len();
+                let mid_end = out.cache.scratch_mid.len();
+                let pos_end = out.cache.scratch_pos.len();
+                if neg_end - neg_base > 1 {
+                    out.cache.scratch_neg[neg_base..neg_end].sort_by_key(|(z, _)| *z);
                 }
-                if mid.len() > 1 && mid.iter().any(|(lvl, _)| *lvl != mid[0].0) {
-                    mid.sort_by_key(|(lvl, _)| *lvl);
-                }
-                if pos.len() > 1 {
-                    pos.sort_by_key(|(z, _)| *z);
-                }
-                for (_, i) in neg.into_iter().chain(mid) {
-                    visit_child_pre(out, &mut below, children[i], get_pre(i));
-                }
-                if !pos.is_empty() || (barrier && !below.is_empty()) {
-                    enum PosSlot {
-                        Own(usize),
-                        Up(SharedZEscape),
+                if mid_end - mid_base > 1 {
+                    let first_lvl = out.cache.scratch_mid[mid_base].0;
+                    if out.cache.scratch_mid[mid_base + 1..mid_end]
+                        .iter()
+                        .any(|(lvl, _)| *lvl != first_lvl)
+                    {
+                        out.cache.scratch_mid[mid_base..mid_end].sort_by_key(|(lvl, _)| *lvl);
                     }
-                    let mut seq: Vec<(i32, PosSlot)> =
-                        Vec::with_capacity(pos.len() + if barrier { below.len() } else { 0 });
-                    seq.extend(pos.into_iter().map(|(z, i)| (z, PosSlot::Own(i))));
-                    if barrier {
-                        seq.extend(below.drain(..).map(|e| (e.z, PosSlot::Up(e))));
+                }
+                if pos_end - pos_base > 1 {
+                    out.cache.scratch_pos[pos_base..pos_end].sort_by_key(|(z, _)| *z);
+                }
+                let below_base = escaped.len();
+                for k in neg_base..neg_end {
+                    let i = out.cache.scratch_neg[k].1;
+                    visit_child_pre(out, escaped, children[i], get_pre(i));
+                }
+                for k in mid_base..mid_end {
+                    let i = out.cache.scratch_mid[k].1;
+                    visit_child_pre(out, escaped, children[i], get_pre(i));
+                }
+                out.cache.scratch_neg.truncate(neg_base);
+                out.cache.scratch_mid.truncate(mid_base);
+                if barrier && (pos_end > pos_base || escaped.len() > below_base) {
+                    let seq_base = out.cache.scratch_seq.len();
+                    let extra = (pos_end - pos_base) + (escaped.len() - below_base);
+                    out.cache.scratch_seq.reserve(extra);
+                    for k in pos_base..pos_end {
+                        let (z, i) = out.cache.scratch_pos[k];
+                        out.cache.scratch_seq.push((z, SharedPosSlot::Own(i)));
                     }
-                    if seq.len() > 1 {
-                        seq.sort_by_key(|(z, _)| *z);
+                    out.cache.scratch_pos.truncate(pos_base);
+                    for &e in &escaped[below_base..] {
+                        out.cache.scratch_seq.push((e.z, SharedPosSlot::Up(e)));
                     }
-                    for (_, slot) in seq {
-                        match slot {
-                            PosSlot::Own(i) => {
-                                visit_child_pre(out, &mut below, children[i], get_pre(i));
+                    escaped.truncate(below_base);
+                    let seq_end = out.cache.scratch_seq.len();
+                    if seq_end - seq_base > 1 {
+                        out.cache.scratch_seq[seq_base..seq_end].sort_by_key(|(z, _)| *z);
+                    }
+                    for k in seq_base..seq_end {
+                        match out.cache.scratch_seq[k].1 {
+                            SharedPosSlot::Own(i) => {
+                                visit_child_pre(out, escaped, children[i], get_pre(i));
                             }
-                            PosSlot::Up(e) => visit_esc(out, &mut below, e),
+                            SharedPosSlot::Up(e) => visit_esc(out, escaped, e),
                         }
                     }
-                }
-                if !barrier {
-                    escaped.append(&mut pending);
-                    escaped.append(&mut below);
+                    escaped.truncate(below_base);
+                    out.cache.scratch_seq.truncate(seq_base);
+                } else {
+                    out.cache.scratch_pos.truncate(pos_base);
                 }
             } else if !barrier {
                 for (i, &child) in children.iter().enumerate() {
                     visit_child_pre(out, escaped, child, get_pre(i));
                 }
             } else {
-                let mut below: Vec<SharedZEscape> = Vec::new();
+                let below_base = escaped.len();
                 for (i, &child) in children.iter().enumerate() {
-                    visit_child_pre(out, &mut below, child, get_pre(i));
+                    visit_child_pre(out, escaped, child, get_pre(i));
                 }
-                if !below.is_empty() {
-                    let mut esc_items = std::mem::take(&mut below);
-                    if esc_items.len() > 1 {
-                        esc_items.sort_by_key(|e| e.z);
+                if escaped.len() > below_base {
+                    let esc_base = out.cache.scratch_esc.len();
+                    out.cache
+                        .scratch_esc
+                        .extend_from_slice(&escaped[below_base..]);
+                    escaped.truncate(below_base);
+                    let esc_end = out.cache.scratch_esc.len();
+                    if esc_end - esc_base > 1 {
+                        out.cache.scratch_esc[esc_base..esc_end].sort_by_key(|e| e.z);
                     }
-                    for e in esc_items {
-                        visit_esc(out, &mut below, e);
+                    for k in esc_base..esc_end {
+                        let e = out.cache.scratch_esc[k];
+                        visit_esc(out, escaped, e);
                     }
+                    escaped.truncate(below_base);
+                    out.cache.scratch_esc.truncate(esc_base);
                 }
             }
         }

@@ -763,13 +763,11 @@ pub(crate) fn precompute_line_height_px(
             CssWideKeyword::RevertLayer => parent_lh,
         };
     }
-    let val_owned;
-    let raw = if decl.has_var {
+    let raw: std::borrow::Cow<'_, str> = if decl.has_var {
         let custom = custom_opt?;
-        val_owned = crate::vars::substitute_vars(&decl.value, custom, 0)?;
-        val_owned.as_str()
+        crate::vars::substitute_vars_cow(&decl.value, custom, 0)?
     } else {
-        decl.value.as_str()
+        std::borrow::Cow::Borrowed(decl.value.as_str())
     };
     let t = raw.trim();
     if t.eq_ignore_ascii_case("normal") {

@@ -27,8 +27,8 @@ mod simd;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 
-use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
-use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode};
+use diting_dom::diting_html5ever::{LocalName, local_name};
+use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode, BatchNodeData};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use self::attrs::{match_hot_start_tag, read_u64_le_at};
@@ -294,7 +294,7 @@ fn push_batch_sole_text_child(nodes: &mut Vec<BatchNode>, parent_idx: u32, conte
         (*pp).last_child = idx;
         (*pp).child_count = 1;
         let p = nodes.as_mut_ptr().add(idx_usize);
-        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).data).write(BatchNodeData::Text(contents));
         std::ptr::addr_of_mut!((*p).parent).write(parent_idx);
         std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
         std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
@@ -319,7 +319,7 @@ fn push_batch_first_text_child(
     // SAFETY: `idx_usize < nodes.capacity()`.
     unsafe {
         let p = nodes.as_mut_ptr().add(idx_usize);
-        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).data).write(BatchNodeData::Text(contents));
         std::ptr::addr_of_mut!((*p).parent).write(parent_idx);
         std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
         std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
@@ -346,7 +346,7 @@ fn push_batch_text(
     // SAFETY: `idx_usize < nodes.capacity()` after `push_batch_node_slot`.
     unsafe {
         let p = nodes.as_mut_ptr().add(idx_usize);
-        std::ptr::addr_of_mut!((*p).data).write(NodeData::Text { contents });
+        std::ptr::addr_of_mut!((*p).data).write(BatchNodeData::Text(contents));
         std::ptr::addr_of_mut!((*p).parent).write(cur_parent);
         std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
         std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
@@ -358,9 +358,9 @@ fn push_batch_text(
 }
 
 #[inline(always)]
-fn push_batch_elem(
+fn push_batch_html_elem(
     nodes: &mut Vec<BatchNode>,
-    name: QualName,
+    local: LocalName,
     attrs: Vec<Attribute>,
     cur_parent: u32,
     cur_first_child: &mut u32,
@@ -373,15 +373,7 @@ fn push_batch_elem(
     // SAFETY: `idx_usize < nodes.capacity()` after `push_batch_node_slot`.
     unsafe {
         let p = nodes.as_mut_ptr().add(idx_usize);
-        std::ptr::addr_of_mut!((*p).data).write(NodeData::Element {
-            name,
-            attrs,
-            template_contents: None,
-            mathml_annotation_xml_integration_point: false,
-            live_value: None,
-            live_checked: None,
-            live_indeterminate: false,
-        });
+        std::ptr::addr_of_mut!((*p).data).write(BatchNodeData::HtmlElement { local, attrs });
         std::ptr::addr_of_mut!((*p).parent).write(cur_parent);
         std::ptr::addr_of_mut!((*p).first_child).write(NONE_IDX);
         std::ptr::addr_of_mut!((*p).last_child).write(NONE_IDX);
@@ -396,7 +388,7 @@ fn push_batch_elem(
 #[inline(always)]
 fn push_batch_node(
     nodes: &mut Vec<BatchNode>,
-    data: NodeData,
+    data: BatchNodeData,
     cur_parent: u32,
     cur_first_child: &mut u32,
     cur_last_child: &mut u32,
@@ -572,7 +564,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             let contents = copy_str_fast(ascii_bounded_str(html, body_start, end));
             push_batch_node(
                 &mut scratch.nodes,
-                NodeData::Comment { contents },
+                BatchNodeData::Comment(contents),
                 cur_parent,
                 &mut cur_first_child,
                 &mut cur_last_child,
@@ -589,7 +581,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             let contents = copy_str_fast(ascii_bounded_str(html, after_lt, end));
             push_batch_node(
                 &mut scratch.nodes,
-                NodeData::Comment { contents },
+                BatchNodeData::Comment(contents),
                 cur_parent,
                 &mut cur_first_child,
                 &mut cur_last_child,
@@ -792,9 +784,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if self_closing && !is_void {
                 return None;
             }
-            let elem_idx = push_batch_elem(
+            let elem_idx = push_batch_html_elem(
                 &mut scratch.nodes,
-                QualName::new(None, ns!(html), local_name),
+                local_name,
                 attrs,
                 cur_parent,
                 &mut cur_first_child,
@@ -1052,11 +1044,20 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             return None;
         }
 
-        let elem_ns = if in_svg { ns!(svg) } else { ns!(html) };
-        let elem_idx = push_batch_elem(
+        let elem_data = if in_svg {
+            BatchNodeData::SvgElement {
+                local: local_name,
+                attrs,
+            }
+        } else {
+            BatchNodeData::HtmlElement {
+                local: local_name,
+                attrs,
+            }
+        };
+        let elem_idx = push_batch_node(
             &mut scratch.nodes,
-            QualName::new(None, elem_ns, local_name),
-            attrs,
+            elem_data,
             cur_parent,
             &mut cur_first_child,
             &mut cur_last_child,
@@ -1394,6 +1395,7 @@ pub(crate) fn try_fast_parse_detached_html(
 mod tests {
     use super::*;
     use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
+    use diting_dom::diting_html5ever::{QualName, ns};
 
     fn serialize_children(dom: &DomTree, parent: NodeId) -> String {
         let mut out = String::new();

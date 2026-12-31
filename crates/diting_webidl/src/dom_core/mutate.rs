@@ -8,7 +8,7 @@ use crate::layout_host::{DomAttrWrite, DomCeAttrRecord, DomScanPayload, LayoutSt
 
 use super::mo::{mo_emit, mo_emit_with_ns};
 use super::named_reg::NamedDelta;
-use super::scan::{scan_families, scan_insertion, scan_removal, shadow_conn};
+use super::scan::{scan_families, scan_removal, shadow_conn};
 use super::{CeNodeState, DomCore};
 
 pub fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
@@ -708,19 +708,66 @@ fn register_connected_meta_csp(
     }
 }
 
-fn subtree_has_details(dom: &DomTree, root: NodeId) -> bool {
-    for nid in std::iter::once(root).chain(dom.descendants_iter(root)) {
-        if dom
-            .with_node(nid, |n| {
-                n.as_element()
-                    .is_some_and(|el| el.local.as_str() == "details")
-            })
-            .unwrap_or(false)
+fn detached_subtree_details_and_base(dom: &DomTree, root: NodeId) -> (bool, bool) {
+    let view = dom.read_view();
+    let Some(root_node) = view.get(root) else {
+        return (false, false);
+    };
+    let (root_is_details, root_is_base) = root_node.as_element().map_or((false, false), |el| {
+        (
+            el.local == diting_dom::diting_html5ever::local_name!("details"),
+            el.local == diting_dom::diting_html5ever::local_name!("base"),
+        )
+    });
+    if root_is_details {
+        return (true, root_is_base);
+    }
+    let Some(mut cur) = root_node.first_child.filter(|&c| c != root) else {
+        return (false, root_is_base);
+    };
+    let nodes = view.raw_nodes_slice();
+    let cap = nodes.len().min(200_000);
+    let mut stack = [NodeId::new(0); 32];
+    let mut sp = 0usize;
+    let mut spill: Vec<NodeId> = Vec::new();
+    let mut steps = 1usize;
+    loop {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        let Some(Some(node)) = nodes.get(cur.index()) else {
+            break;
+        };
+        if let NodeData::Element { name, .. } = &node.data
+            && name.local == diting_dom::diting_html5ever::local_name!("details")
         {
-            return true;
+            return (true, root_is_base);
+        }
+        let fc = node.first_child.filter(|&c| c != cur);
+        let ns = node.next_sibling.filter(|&s| s != cur);
+        if let Some(ch) = fc {
+            if let Some(sib) = ns {
+                if sp < stack.len() {
+                    stack[sp] = sib;
+                    sp += 1;
+                } else {
+                    spill.push(sib);
+                }
+            }
+            cur = ch;
+        } else if let Some(sib) = ns {
+            cur = sib;
+        } else if let Some(next) = spill.pop() {
+            cur = next;
+        } else if sp > 0 {
+            sp -= 1;
+            cur = stack[sp];
+        } else {
+            break;
         }
     }
-    false
+    (false, root_is_base)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,10 +843,10 @@ fn scan_insert_impl(
                 ..DomScanPayload::default()
             }
         } else {
-            scan_insertion(
+            scan_families(
                 dom,
-                parent_id,
                 child_id,
+                parent_conn,
                 moved_conn,
                 &nd,
                 &core.ce_state.borrow(),
@@ -809,18 +856,9 @@ fn scan_insert_impl(
         detached_scan_payload(moved_conn, &nd)
     } else {
         let mut p = detached_scan_payload(moved_conn, &nd);
-        let (child_has_kids, child_is_details, child_is_base) = dom
-            .with_node(child_id, |n| {
-                let has_kids = n.first_child.is_some();
-                let (det, base) = n.as_element().map_or((false, false), |el| {
-                    let l = el.local.as_str();
-                    (l == "details", l == "base")
-                });
-                (has_kids, det, base)
-            })
-            .unwrap_or((false, false, false));
-        p.has_details = child_is_details || (child_has_kids && subtree_has_details(dom, child_id));
-        p.has_base = child_is_base;
+        let (has_details, has_base) = detached_subtree_details_and_base(dom, child_id);
+        p.has_details = has_details;
+        p.has_base = has_base;
         p
     };
     payload.mo = mo;

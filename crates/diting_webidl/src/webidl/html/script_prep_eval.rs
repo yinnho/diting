@@ -144,19 +144,31 @@ pub(super) fn global_eval_code_opts(
                 false,
                 Some(opts_v8),
             );
-            if let Some(compiled) = diting_runtime::vm::code_cache::compile_classic_v8_str_cached(
-                tc,
-                code_str,
-                Some(&origin),
-            ) {
+            let src_s = code_str.to_rust_string_lossy(tc);
+            if let Some((compiled, pending_cache)) =
+                diting_runtime::vm::code_cache::compile_classic_cached_deferred_store(
+                    tc,
+                    &src_s,
+                    code_str,
+                    Some(&origin),
+                )
+            {
                 let sid = compiled.script_id();
                 crate::document::register_script_id_options(tc, sid, host_opts.clone());
-                let src_s = code_str.to_rust_string_lossy(tc);
                 crate::document::register_script_source(tc, sid, &src_s);
                 let saved_cped = host_opts.enter_cped(tc);
-                let _ = compiled.run(tc);
+                let run_res = compiled.run(tc);
                 if let Some(prev) = saved_cped {
                     tc.set_continuation_preserved_embedder_data(prev);
+                }
+                if let Some(pending) = pending_cache
+                    && run_res.is_some()
+                    && !tc.has_caught()
+                    && !tc.is_execution_terminating()
+                {
+                    diting_runtime::vm::code_cache::store_classic_code_cache_after_run(
+                        tc, compiled, pending,
+                    );
                 }
             }
         }

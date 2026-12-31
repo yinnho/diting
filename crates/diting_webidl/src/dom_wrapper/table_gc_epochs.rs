@@ -159,6 +159,25 @@ impl WatchRootBloom {
         let (w, b) = Self::word_and_bit(root);
         ((self.unarmed[w].get() | self.old_gen[w].get() | self.queued[w].get()) & b) != 0
     }
+
+    /// Synchronize the union of all active watch roots (`unarmed | old_gen | queued`)
+    /// into [`diting_dom::DomReadView`]'s watched-root bitset so orphan attaches
+    /// inside unwatched detached fragments do not invalidate live watch epochs.
+    #[inline]
+    pub(in super::super) fn sync_to_dom_view(&self, view: &diting_dom::DomReadView<'_>) {
+        let mut combined = [0u64; WATCH_BLOOM_WORDS];
+        let mut any = 0u64;
+        for (i, dst) in combined.iter_mut().enumerate() {
+            let v = self.unarmed[i].get() | self.old_gen[i].get() | self.queued[i].get();
+            *dst = v;
+            any |= v;
+        }
+        if any == 0 {
+            view.clear_watched_roots();
+        } else {
+            view.sync_watched_roots(&combined);
+        }
+    }
 }
 
 /// Per-isolate synchronous V8 GC epoch counters updated from V8's GC epilogue.

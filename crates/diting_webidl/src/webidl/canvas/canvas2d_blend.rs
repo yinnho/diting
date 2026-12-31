@@ -4,17 +4,11 @@
 //! `save()`/`restore()`.
 
 use std::cell::Cell;
-use v8::Local;
 
-use super::super::canvas_api::PRIV_C2D_ATTR;
-use super::super::canvas_font::PRIV_C2D_FONT;
-use super::super::canvas2d_draw::clone_line_dash_arr;
-use super::super::canvas2d_fast_api::{get_istr, set_istr};
-use super::super::canvas2d_raster::{
-    C2D_PACKED_FIELD_COUNT, c2d_invalidate_font, js_round, with_c2d_native_mut,
+use super::super::canvas2d_raster::js_round;
+pub(crate) use super::super::canvas2d_stroke::{
+    c2d_restore_impl, c2d_save_impl, try_fast_restore_native, try_fast_save_native,
 };
-use super::{pop_restore_native_style_snap, push_native_style_snap};
-use crate::webidl::core::v8_util::{as_arr, priv_get, priv_get_obj, priv_set};
 
 pub(crate) struct BlendLut {
     pub(crate) r: [u8; 256],
@@ -134,14 +128,14 @@ pub(crate) fn fill_opaque_slice(slice: &[Cell<u8>], rgba: [u8; 4]) {
             std::ptr::write_bytes(slice.as_ptr() as *mut u8, r, slice.len());
         }
     } else if (slice.as_ptr() as usize) & 3 == 0 {
-        let px32 = u32::from_ne_bytes(rgba);
         let n_pixels = slice.len() / 4;
-        // SAFETY: `slice` is 4-byte aligned with `n_pixels * 4 <= slice.len()`,
-        // and writing via `Cell<u32>` preserves interior-mutability aliasing rules.
-        let cells32 =
-            unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<Cell<u32>>(), n_pixels) };
-        for px in cells32 {
-            px.set(px32);
+        if n_pixels == 0 {
+            return;
+        }
+        // SAFETY: `slice` is 4-byte aligned with `n_pixels * 4 <= slice.len()`
+        // on the single-threaded V8 isolate (`Cell<u8>` has identical layout to `u8`).
+        unsafe {
+            OpaqueSpanPainter::new(rgba).paint_span(slice.as_ptr() as *mut u8, n_pixels);
         }
     } else {
         for px in slice.as_chunks::<4>().0 {
@@ -427,12 +421,30 @@ pub(crate) fn blend_cells32_fast255(
 unsafe fn blend_span_fast255_neon(mut ptr: *mut u8, mut rem: usize, b: &FastBlend255) {
     use std::arch::aarch64::*;
     let sb1 = unsafe { vld1q_u16(b.sb1_x2.as_ptr()) };
-    let inv8 = unsafe { vdup_n_u8(b.inv) };
+    let inv16 = unsafe { vdupq_n_u8(b.inv) };
+    let inv8 = unsafe { vget_low_u8(inv16) };
 
-    while rem >= 4 {
+    while rem >= 8 {
+        unsafe {
+            let d0 = vld1q_u8(ptr);
+            let d1 = vld1q_u8(ptr.add(16));
+            let t0l = vmlal_u8(sb1, vget_low_u8(d0), inv8);
+            let t0h = vmlal_high_u8(sb1, d0, inv16);
+            let t1l = vmlal_u8(sb1, vget_low_u8(d1), inv8);
+            let t1h = vmlal_high_u8(sb1, d1, inv16);
+            let o0l = vshrn_n_u16(vsraq_n_u16(t0l, t0l, 8), 8);
+            let o0 = vshrn_high_n_u16(o0l, vsraq_n_u16(t0h, t0h, 8), 8);
+            let o1l = vshrn_n_u16(vsraq_n_u16(t1l, t1l, 8), 8);
+            let o1 = vshrn_high_n_u16(o1l, vsraq_n_u16(t1h, t1h, 8), 8);
+            vst1q_u8(ptr, o0);
+            vst1q_u8(ptr.add(16), o1);
+            ptr = ptr.add(32);
+        }
+        rem -= 8;
+    }
+    if rem >= 4 {
         unsafe {
             let d = vld1q_u8(ptr);
-            let inv16 = vcombine_u8(inv8, inv8);
             let t_lo = vmlal_u8(sb1, vget_low_u8(d), inv8);
             let t_hi = vmlal_high_u8(sb1, d, inv16);
             let o_lo = vshrn_n_u16(vsraq_n_u16(t_lo, t_lo, 8), 8);
@@ -475,12 +487,11 @@ pub(crate) fn fill_rect_aligned_fast255(
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
-    let fb = FastBlend255::from_rgba_opaque_ga(rgba);
+    let painter = FastBlend255SpanPainter::from_rgba_opaque_ga(rgba);
     let stride = (w as usize).saturating_mul(4);
-    let mut row = (y0 as usize) * stride;
-    for _ in y0..y1 {
-        blend_cells32_fast255(store, row, x0, x1, &fb);
-        row += stride;
+    // SAFETY: Caller verified 4-byte alignment and bounds `0 <= x0 < x1 <= w`, `0 <= y0 < y1 <= h`.
+    unsafe {
+        painter.paint_rect(store.as_ptr() as *mut u8, stride, y0, y1 - 1, x0, x1 - 1);
     }
     true
 }
@@ -488,6 +499,7 @@ pub(crate) fn fill_rect_aligned_fast255(
 /// Zero-TLS aligned 32-bit span blend using the 1 KB `BlendLut` cached directly
 /// on `NativeC2dState` (fallback for fractional `globalAlpha` values that do not
 /// match an exact 8-bit `/255` step).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn blend_cells32_blend_lut(
     store: &[Cell<u8>],
@@ -588,31 +600,67 @@ impl ColorStr {
 #[derive(Clone, Copy)]
 struct ColorCacheSlot {
     len: u8,
-    buf: [u8; 40],
+    buf: [u8; 56],
     rgba: [u8; 4],
 }
 
 impl ColorCacheSlot {
     const EMPTY: Self = Self {
         len: 0,
-        buf: [0; 40],
+        buf: [0; 56],
         rgba: [0; 4],
     };
 }
 
 /// Zero-closure, fully-inlined horizontal RGBA span painter monomorphized into
-/// analytic circle fill/stroke row loops so NEON constants stay live in
-/// registers across the entire circle without per-span call or spill overhead.
-pub(super) trait CircleSpanPainter {
+/// analytic circle, polygon scanline, and stroke rasterizers so NEON constants
+/// stay live in registers across the entire primitive without spill overhead.
+pub(crate) trait CircleSpanPainter {
     /// Paint `n >= 1` contiguous RGBA pixels starting at 4-byte-aligned `ptr`.
     ///
     /// # Safety
     /// Caller guarantees `n >= 1`, `ptr` is 4-byte aligned, and `[ptr..ptr + n * 4)`
     /// lies inside a live single-threaded `Cell<u8>` canvas backing store.
     unsafe fn paint_span(&self, ptr: *mut u8, n: usize);
+
+    /// Compact thin-span painter (`1..=4` px inlined, wide tail cold/outlined)
+    /// for ring/line strokes to minimize code size and NEON register pressure.
+    ///
+    /// # Safety
+    /// Same as [`Self::paint_span`].
+    #[inline(always)]
+    unsafe fn paint_ring_span(&self, ptr: *mut u8, n: usize) {
+        unsafe { self.paint_span(ptr, n) };
+    }
+
+    /// Paint a solid inclusive axis-aligned pixel rectangle `[x0..=x1_incl, y0..=y1_incl]`
+    /// with width hoisted outside the row loop.
+    ///
+    /// # Safety
+    /// Caller guarantees `0 <= x0 <= x1_incl`, `0 <= y0 <= y1_incl`, `base_ptr` is
+    /// 4-byte aligned, `stride` is a multiple of 4, and the rectangle lies in bounds.
+    #[inline]
+    unsafe fn paint_rect(
+        &self,
+        base_ptr: *mut u8,
+        stride: usize,
+        y0: i32,
+        y1_incl: i32,
+        x0: i32,
+        x1_incl: i32,
+    ) {
+        let n = (x1_incl - x0 + 1) as usize;
+        let mut ptr = unsafe { base_ptr.add((y0 as usize) * stride + (x0 as usize) * 4) };
+        for _ in y0..=y1_incl {
+            unsafe {
+                self.paint_span(ptr, n);
+                ptr = ptr.add(stride);
+            }
+        }
+    }
 }
 
-pub(super) struct OpaqueSpanPainter {
+pub(crate) struct OpaqueSpanPainter {
     px32: u32,
     px64: u64,
     #[cfg(target_arch = "aarch64")]
@@ -621,7 +669,7 @@ pub(super) struct OpaqueSpanPainter {
 
 impl OpaqueSpanPainter {
     #[inline(always)]
-    pub(super) fn new(rgba: [u8; 4]) -> Self {
+    pub(crate) fn new(rgba: [u8; 4]) -> Self {
         let px32 = u32::from_ne_bytes(rgba);
         let px64 = u64::from(px32) | (u64::from(px32) << 32);
         Self {
@@ -633,36 +681,9 @@ impl OpaqueSpanPainter {
             },
         }
     }
-}
 
-impl CircleSpanPainter for OpaqueSpanPainter {
     #[inline(always)]
-    unsafe fn paint_span(&self, mut ptr: *mut u8, n: usize) {
-        if n == 1 {
-            unsafe { ptr.cast::<u32>().write_unaligned(self.px32) };
-            return;
-        }
-        if n <= 3 {
-            unsafe {
-                ptr.cast::<u64>().write_unaligned(self.px64);
-                if n == 3 {
-                    ptr.add(8).cast::<u32>().write_unaligned(self.px32);
-                }
-            }
-            return;
-        }
-        if n == 4 {
-            #[cfg(target_arch = "aarch64")]
-            unsafe {
-                std::arch::aarch64::vst1q_u8(ptr, self.v);
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            unsafe {
-                ptr.cast::<u64>().write_unaligned(self.px64);
-                ptr.add(8).cast::<u64>().write_unaligned(self.px64);
-            }
-            return;
-        }
+    unsafe fn paint_span_wide_inline(&self, mut ptr: *mut u8, n: usize) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::vst1q_u8;
@@ -703,12 +724,150 @@ impl CircleSpanPainter for OpaqueSpanPainter {
             }
         }
     }
+
+    #[inline(never)]
+    #[cold]
+    unsafe fn paint_span_wide(&self, ptr: *mut u8, n: usize) {
+        unsafe { self.paint_span_wide_inline(ptr, n) };
+    }
+}
+
+impl CircleSpanPainter for OpaqueSpanPainter {
+    #[inline(always)]
+    unsafe fn paint_span(&self, ptr: *mut u8, n: usize) {
+        if n == 1 {
+            unsafe { ptr.cast::<u32>().write_unaligned(self.px32) };
+            return;
+        }
+        if n <= 3 {
+            unsafe {
+                ptr.cast::<u64>().write_unaligned(self.px64);
+                if n == 3 {
+                    ptr.add(8).cast::<u32>().write_unaligned(self.px32);
+                }
+            }
+            return;
+        }
+        if n == 4 {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                std::arch::aarch64::vst1q_u8(ptr, self.v);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            unsafe {
+                ptr.cast::<u64>().write_unaligned(self.px64);
+                ptr.add(8).cast::<u64>().write_unaligned(self.px64);
+            }
+            return;
+        }
+        unsafe { self.paint_span_wide_inline(ptr, n) };
+    }
+
+    #[inline(always)]
+    unsafe fn paint_ring_span(&self, ptr: *mut u8, n: usize) {
+        match n {
+            1 => unsafe { ptr.cast::<u32>().write_unaligned(self.px32) },
+            2 => unsafe { ptr.cast::<u64>().write_unaligned(self.px64) },
+            3 => unsafe {
+                ptr.cast::<u64>().write_unaligned(self.px64);
+                ptr.add(8).cast::<u32>().write_unaligned(self.px32);
+            },
+            4 => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    std::arch::aarch64::vst1q_u8(ptr, self.v);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                unsafe {
+                    ptr.cast::<u64>().write_unaligned(self.px64);
+                    ptr.add(8).cast::<u64>().write_unaligned(self.px64);
+                }
+            }
+            _ => unsafe { self.paint_span_wide(ptr, n) },
+        }
+    }
+
+    #[inline]
+    unsafe fn paint_rect(
+        &self,
+        base_ptr: *mut u8,
+        stride: usize,
+        y0: i32,
+        y1_incl: i32,
+        x0: i32,
+        x1_incl: i32,
+    ) {
+        let n = (x1_incl - x0 + 1) as usize;
+        let mut ptr = unsafe { base_ptr.add((y0 as usize) * stride + (x0 as usize) * 4) };
+        let rows = (y1_incl - y0 + 1) as usize;
+        match n {
+            1 => {
+                let px32 = self.px32;
+                for _ in 0..rows {
+                    unsafe {
+                        ptr.cast::<u32>().write_unaligned(px32);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            2 => {
+                let px64 = self.px64;
+                for _ in 0..rows {
+                    unsafe {
+                        ptr.cast::<u64>().write_unaligned(px64);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            3 => {
+                let (px64, px32) = (self.px64, self.px32);
+                for _ in 0..rows {
+                    unsafe {
+                        ptr.cast::<u64>().write_unaligned(px64);
+                        ptr.add(8).cast::<u32>().write_unaligned(px32);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            4 => {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let v = self.v;
+                    for _ in 0..rows {
+                        unsafe {
+                            std::arch::aarch64::vst1q_u8(ptr, v);
+                            ptr = ptr.add(stride);
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let px64 = self.px64;
+                    for _ in 0..rows {
+                        unsafe {
+                            ptr.cast::<u64>().write_unaligned(px64);
+                            ptr.add(8).cast::<u64>().write_unaligned(px64);
+                            ptr = ptr.add(stride);
+                        }
+                    }
+                }
+            }
+            _ => {
+                for _ in 0..rows {
+                    unsafe {
+                        self.paint_span(ptr, n);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// By-value hoisted `FastBlend255` NEON/SWAR span painter: keeps both scalar
 /// SWAR constants (for 1px caps/rings) and ARM64 NEON vectors (`sb1`, `inv16`)
-/// directly in registers across every row of a circle with zero indirection.
-pub(super) struct FastBlend255SpanPainter {
+/// directly in registers across every row of a circle/stroke/polygon with zero indirection.
+pub(crate) struct FastBlend255SpanPainter {
     sb1_02: u32,
     sb1_13: u32,
     inv32: u32,
@@ -720,7 +879,7 @@ pub(super) struct FastBlend255SpanPainter {
 
 impl FastBlend255SpanPainter {
     #[inline(always)]
-    pub(super) fn from_fb(fb: &FastBlend255) -> Self {
+    pub(crate) fn from_fb(fb: &FastBlend255) -> Self {
         Self {
             sb1_02: fb.sb1_02,
             sb1_13: fb.sb1_13,
@@ -733,7 +892,7 @@ impl FastBlend255SpanPainter {
     }
 
     #[inline(always)]
-    pub(super) fn from_rgba_opaque_ga(rgba: [u8; 4]) -> Self {
+    pub(crate) fn from_rgba_opaque_ga(rgba: [u8; 4]) -> Self {
         Self::from_fb(&FastBlend255::from_rgba_opaque_ga(rgba))
     }
 
@@ -771,37 +930,11 @@ impl FastBlend255SpanPainter {
             vst1q_u8(ptr, out);
         }
     }
-}
 
-impl CircleSpanPainter for FastBlend255SpanPainter {
     #[inline(always)]
-    unsafe fn paint_span(&self, ptr: *mut u8, n: usize) {
-        if n == 1 {
-            let cell = ptr.cast::<Cell<u32>>();
-            unsafe { (*cell).set(self.blend1_swar((*cell).get())) };
-            return;
-        }
+    unsafe fn paint_span_wide_inline(&self, mut ptr: *mut u8, mut rem: usize) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            match n {
-                2 => {
-                    self.blend2(ptr);
-                    return;
-                }
-                3 => {
-                    self.blend2(ptr);
-                    let cell = ptr.add(8).cast::<Cell<u32>>();
-                    (*cell).set(self.blend1_swar((*cell).get()));
-                    return;
-                }
-                4 => {
-                    self.blend4(ptr);
-                    return;
-                }
-                _ => {}
-            }
-            let mut ptr = ptr;
-            let mut rem = n;
             while rem >= 8 {
                 self.blend4(ptr);
                 self.blend4(ptr.add(16));
@@ -825,15 +958,138 @@ impl CircleSpanPainter for FastBlend255SpanPainter {
         }
         #[cfg(not(target_arch = "aarch64"))]
         unsafe {
-            let cells32 = std::slice::from_raw_parts(ptr.cast::<Cell<u32>>(), n);
+            let cells32 = std::slice::from_raw_parts(ptr.cast::<Cell<u32>>(), rem);
             for c in cells32 {
                 c.set(self.blend1_swar(c.get()));
             }
         }
     }
+
+    #[inline(never)]
+    #[cold]
+    unsafe fn paint_span_wide(&self, ptr: *mut u8, rem: usize) {
+        unsafe { self.paint_span_wide_inline(ptr, rem) };
+    }
 }
 
-pub(super) struct BlendLutSpanPainter<'a>(pub(super) &'a BlendLut);
+impl CircleSpanPainter for FastBlend255SpanPainter {
+    #[inline(always)]
+    unsafe fn paint_span(&self, ptr: *mut u8, n: usize) {
+        if n == 1 {
+            let cell = ptr.cast::<Cell<u32>>();
+            unsafe { (*cell).set(self.blend1_swar((*cell).get())) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            match n {
+                2 => self.blend2(ptr),
+                3 => {
+                    self.blend2(ptr);
+                    let cell = ptr.add(8).cast::<Cell<u32>>();
+                    (*cell).set(self.blend1_swar((*cell).get()));
+                }
+                4 => self.blend4(ptr),
+                _ => self.paint_span_wide_inline(ptr, n),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            self.paint_span_wide_inline(ptr, n);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn paint_ring_span(&self, ptr: *mut u8, n: usize) {
+        if n == 1 {
+            let cell = ptr.cast::<Cell<u32>>();
+            unsafe { (*cell).set(self.blend1_swar((*cell).get())) };
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            match n {
+                2 => self.blend2(ptr),
+                3 => {
+                    self.blend2(ptr);
+                    let cell = ptr.add(8).cast::<Cell<u32>>();
+                    (*cell).set(self.blend1_swar((*cell).get()));
+                }
+                4 => self.blend4(ptr),
+                _ => self.paint_span_wide(ptr, n),
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            self.paint_span_wide(ptr, n);
+        }
+    }
+
+    #[inline]
+    unsafe fn paint_rect(
+        &self,
+        base_ptr: *mut u8,
+        stride: usize,
+        y0: i32,
+        y1_incl: i32,
+        x0: i32,
+        x1_incl: i32,
+    ) {
+        let n = (x1_incl - x0 + 1) as usize;
+        let mut ptr = unsafe { base_ptr.add((y0 as usize) * stride + (x0 as usize) * 4) };
+        let rows = (y1_incl - y0 + 1) as usize;
+        match n {
+            1 => {
+                for _ in 0..rows {
+                    unsafe {
+                        let cell = ptr.cast::<Cell<u32>>();
+                        (*cell).set(self.blend1_swar((*cell).get()));
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            2 => {
+                for _ in 0..rows {
+                    unsafe {
+                        self.blend2(ptr);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            3 => {
+                for _ in 0..rows {
+                    unsafe {
+                        self.blend2(ptr);
+                        let cell = ptr.add(8).cast::<Cell<u32>>();
+                        (*cell).set(self.blend1_swar((*cell).get()));
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            4 => {
+                for _ in 0..rows {
+                    unsafe {
+                        self.blend4(ptr);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+            _ => {
+                for _ in 0..rows {
+                    unsafe {
+                        self.paint_span(ptr, n);
+                        ptr = ptr.add(stride);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct BlendLutSpanPainter<'a>(pub(crate) &'a BlendLut);
 
 impl CircleSpanPainter for BlendLutSpanPainter<'_> {
     #[inline(always)]
@@ -864,6 +1120,181 @@ impl CircleSpanPainter for BlendLutSpanPainter<'_> {
     }
 }
 
+#[inline(always)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn skip_ascii_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+#[inline(always)]
+fn parse_u8_int_chan(b: &[u8], i: &mut usize) -> Option<u8> {
+    let start = *i;
+    let mut v = 0u32;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add(u32::from(b[*i] - b'0'));
+        *i += 1;
+    }
+    if *i == start {
+        return None;
+    }
+    // Reject floats / percentages / scientific notation (fall back to full CSS parser).
+    if *i < b.len() && matches!(b[*i], b'.' | b'%' | b'e' | b'E') {
+        return None;
+    }
+    Some(v.min(255) as u8)
+}
+
+#[inline(always)]
+fn parse_alpha_01(b: &[u8], i: &mut usize) -> Option<u8> {
+    const POW10: [f64; 16] = [
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let start = *i;
+    let mut int_part = 0u32;
+    let mut had_int = false;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        int_part = int_part
+            .saturating_mul(10)
+            .saturating_add(u32::from(b[*i] - b'0'));
+        *i += 1;
+        had_int = true;
+    }
+    let mut frac_part = 0u64;
+    let mut frac_digits = 0usize;
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        let fstart = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            if frac_digits < 15 {
+                frac_part = frac_part * 10 + u64::from(b[*i] - b'0');
+                frac_digits += 1;
+            }
+            *i += 1;
+        }
+        if *i == fstart && !had_int {
+            return None;
+        }
+    } else if *i == start {
+        return None;
+    }
+    if *i < b.len() && matches!(b[*i], b'%' | b'e' | b'E') {
+        return None;
+    }
+    if int_part >= 1 {
+        return Some(255);
+    }
+    let a_f32 = (frac_part as f64 / POW10[frac_digits]) as f32;
+    Some((a_f32.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Zero-allocation, zero-`fast_float` fast path for the CSS color forms that
+/// dominate Canvas2D (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, integer
+/// `rgb(r, g, b)` / `rgba(r, g, b, a)`, and `transparent`/`black`/`white`).
+/// Returns `None` for any exotic syntax so callers fall back to `parse_css_color`.
+#[inline]
+pub(crate) fn try_parse_fast_canvas_color(raw: &str) -> Option<[u8; 4]> {
+    let b = raw.trim_ascii().as_bytes();
+    if b.is_empty() {
+        return Some([0, 0, 0, 0]);
+    }
+    if b[0] == b'#' {
+        let h = &b[1..];
+        return match h.len() {
+            3 => {
+                let (r, g, bl) = (hex_nibble(h[0])?, hex_nibble(h[1])?, hex_nibble(h[2])?);
+                Some([r * 17, g * 17, bl * 17, 255])
+            }
+            4 => {
+                let (r, g, bl, a) = (
+                    hex_nibble(h[0])?,
+                    hex_nibble(h[1])?,
+                    hex_nibble(h[2])?,
+                    hex_nibble(h[3])?,
+                );
+                Some([r * 17, g * 17, bl * 17, a * 17])
+            }
+            6 => Some([
+                (hex_nibble(h[0])? << 4) | hex_nibble(h[1])?,
+                (hex_nibble(h[2])? << 4) | hex_nibble(h[3])?,
+                (hex_nibble(h[4])? << 4) | hex_nibble(h[5])?,
+                255,
+            ]),
+            8 => Some([
+                (hex_nibble(h[0])? << 4) | hex_nibble(h[1])?,
+                (hex_nibble(h[2])? << 4) | hex_nibble(h[3])?,
+                (hex_nibble(h[4])? << 4) | hex_nibble(h[5])?,
+                (hex_nibble(h[6])? << 4) | hex_nibble(h[7])?,
+            ]),
+            _ => None,
+        };
+    }
+    let first = b[0] | 0x20;
+    if first == b'r' && b.len() >= 10 && *b.last().unwrap() == b')' {
+        let start = if (b[1] | 0x20) == b'g' && (b[2] | 0x20) == b'b' {
+            if b[3] == b'(' {
+                4
+            } else if (b[3] | 0x20) == b'a' && b[4] == b'(' {
+                5
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        let inner = &b[start..b.len() - 1];
+        let mut i = 0usize;
+        skip_ascii_ws(inner, &mut i);
+        let r = parse_u8_int_chan(inner, &mut i)?;
+        skip_ascii_ws(inner, &mut i);
+        if i >= inner.len() || inner[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ascii_ws(inner, &mut i);
+        let g = parse_u8_int_chan(inner, &mut i)?;
+        skip_ascii_ws(inner, &mut i);
+        if i >= inner.len() || inner[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ascii_ws(inner, &mut i);
+        let bl = parse_u8_int_chan(inner, &mut i)?;
+        skip_ascii_ws(inner, &mut i);
+        if i == inner.len() {
+            return Some([r, g, bl, 255]);
+        }
+        if inner[i] != b',' {
+            return None;
+        }
+        i += 1;
+        skip_ascii_ws(inner, &mut i);
+        let a = parse_alpha_01(inner, &mut i)?;
+        skip_ascii_ws(inner, &mut i);
+        if i == inner.len() {
+            return Some([r, g, bl, a]);
+        }
+        return None;
+    }
+    match b.len() {
+        4 if raw.trim_ascii().eq_ignore_ascii_case("none") => Some([0, 0, 0, 0]),
+        5 if raw.trim_ascii().eq_ignore_ascii_case("black") => Some([0, 0, 0, 255]),
+        5 if raw.trim_ascii().eq_ignore_ascii_case("white") => Some([255, 255, 255, 255]),
+        11 if raw.trim_ascii().eq_ignore_ascii_case("transparent") => Some([0, 0, 0, 0]),
+        _ => None,
+    }
+}
+
 /// 64-slot direct-mapped CSS color parse cache embedded directly inside
 /// `C2dNativeTable` so hot style setters never touch a second `thread_local!`
 /// and multi-series Chart.js palettes stay collision-free.
@@ -884,8 +1315,12 @@ impl ColorParseCache {
     pub(crate) fn parse(&mut self, raw: &str) -> [u8; 4] {
         let bytes = raw.as_bytes();
         let len = bytes.len();
-        if len == 0 || len > 40 {
-            return super::super::canvas2d_elem::parse_css_color(raw);
+        if len == 0 {
+            return [0, 0, 0, 0];
+        }
+        if len > 56 {
+            return try_parse_fast_canvas_color(raw)
+                .unwrap_or_else(|| super::super::canvas2d_elem::parse_css_color(raw));
         }
         let mut h = 0x811c_9dc5u32;
         for &b in bytes {
@@ -896,397 +1331,11 @@ impl ColorParseCache {
         if slot.len as usize == len && &slot.buf[..len] == bytes {
             return slot.rgba;
         }
-        let rgba = super::super::canvas2d_elem::parse_css_color(raw);
+        let rgba = try_parse_fast_canvas_color(raw)
+            .unwrap_or_else(|| super::super::canvas2d_elem::parse_css_color(raw));
         slot.len = len as u8;
         slot.buf[..len].copy_from_slice(bytes);
         slot.rgba = rgba;
         rgba
-    }
-}
-
-const SAVE_PROP_BYTES: [&[u8]; 9] = [
-    b"fillStyle",
-    b"strokeStyle",
-    b"globalAlpha",
-    b"globalCompositeOperation",
-    b"lineWidth",
-    b"textAlign",
-    b"textBaseline",
-    b"lineCap",
-    b"lineJoin",
-];
-
-/// Zero-`CallbackScope` pure-Rust `save()` fast path when `fillStyle`/`strokeStyle`
-/// are plain strings (not CanvasGradient/CanvasPattern) and no slow `STATE_ATTRS`
-/// (`attr_ver == 0`) have been mutated.
-#[inline]
-pub(crate) fn try_fast_save_native(c2d_id: u64) -> bool {
-    with_c2d_native_mut(c2d_id, |ns| {
-        if ns.fill_is_obj || ns.stroke_is_obj || ns.attr_ver != 0 {
-            return false;
-        }
-        ns.mat_stack.push(ns.mat);
-        ns.clip_stack.push(ns.clip.clone());
-        ns.attr_ver_stack.push(0);
-        ns.has_line_dash_stack.push(ns.has_line_dash);
-        ns.font_stack.push(ns.font.clone());
-        ns.cold_attrs_stack.push(ns.cold_attrs.clone());
-        let depth = ns.mat_stack.len();
-        push_native_style_snap(ns, depth);
-        true
-    })
-    .unwrap_or(false)
-}
-
-/// Zero-`CallbackScope` pure-Rust `restore()` fast path when the saved state has
-/// no object paint styles and no legacy V8 `STATE_ATTRS` changes (`attr_ver == saved_ver == 0`).
-/// Returns `Some((fill_changed, stroke_changed))` if handled natively (including empty stack),
-/// or `None` when the full V8 path (`c2d_restore_impl`) is required.
-#[inline]
-pub(crate) fn try_fast_restore_native(c2d_id: u64) -> Option<(bool, bool)> {
-    with_c2d_native_mut(c2d_id, |ns| {
-        let expected_depth = ns.mat_stack.len();
-        if expected_depth == 0 {
-            return Some((false, false));
-        }
-        let saved_ver = *ns.attr_ver_stack.last()?;
-        if saved_ver != 0 || saved_ver != ns.attr_ver {
-            return None;
-        }
-        let ss = ns
-            .style_stack
-            .last()
-            .filter(|e| e.depth == expected_depth)?;
-        if ss.fill_is_obj || ss.stroke_is_obj {
-            return None;
-        }
-        if let Some(saved_m) = ns.mat_stack.pop() {
-            ns.mat = saved_m;
-        }
-        if let Some(saved_clip) = ns.clip_stack.pop() {
-            ns.clip = saved_clip;
-        }
-        if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
-            ns.has_line_dash = saved_dash;
-        }
-        let _ = ns.attr_ver_stack.pop();
-        if let Some(saved_font) = ns.font_stack.pop() {
-            ns.font = saved_font;
-        }
-        if let Some(saved_cold) = ns.cold_attrs_stack.pop() {
-            ns.cold_attrs = saved_cold;
-        }
-        let (_, _, fill_ch, stroke_ch) =
-            pop_restore_native_style_snap(ns, expected_depth).unwrap_or((false, false, true, true));
-        Some((fill_ch, stroke_ch))
-    })
-    .flatten()
-}
-
-#[inline]
-fn c2d_stack_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Array>> {
-    if this.internal_field_count() == C2D_PACKED_FIELD_COUNT
-        && let Some(raw) = this.get_internal_field(scope, 5)
-        && let Ok(val) = Local::<v8::Value>::try_from(raw)
-        && let Ok(arr) = Local::<v8::Array>::try_from(val)
-    {
-        return Some(arr);
-    }
-    get_istr(scope, st, b"stack").and_then(as_arr)
-}
-
-pub(crate) fn c2d_save_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-) {
-    let Some(stack) = c2d_stack_arr(scope, this, st) else {
-        return;
-    };
-    let native_info = with_c2d_native_mut(c2d_id, |ns| {
-        ns.mat_stack.push(ns.mat);
-        ns.clip_stack.push(ns.clip.clone());
-        ns.attr_ver_stack.push(ns.attr_ver);
-        ns.has_line_dash_stack.push(ns.has_line_dash);
-        ns.font_stack.push(ns.font.clone());
-        ns.cold_attrs_stack.push(ns.cold_attrs.clone());
-        let depth = ns.mat_stack.len();
-        push_native_style_snap(ns, depth);
-        (
-            depth,
-            ns.attr_ver,
-            ns.cached_attr_snap_ver,
-            ns.fill_is_obj,
-            ns.stroke_is_obj,
-        )
-    });
-    if let Some((depth, attr_ver, cached_ver, fill_is_obj, stroke_is_obj)) = native_info {
-        // Flat stride-4 stack slots (`[fill_obj, stroke_obj, _unused, attr_snap]`):
-        // font is saved/restored natively via `ns.font_stack` (O(1) `Rc::clone`).
-        let base = ((depth - 1) * 4) as u32;
-        if fill_is_obj && let Some(v) = get_istr(scope, this, b"fillStyle") {
-            stack.set_index(scope, base, v);
-        }
-        if stroke_is_obj && let Some(v) = get_istr(scope, this, b"strokeStyle") {
-            stack.set_index(scope, base + 1, v);
-        }
-        if attr_ver != 0 {
-            let attr_v: Local<v8::Value> = if attr_ver == cached_ver
-                && let Some(cached) = get_istr(scope, st, b"attrSnap")
-            {
-                cached
-            } else if let Some(attr_st) = {
-                let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
-                priv_get_obj(scope, holder, PRIV_C2D_ATTR)
-            } {
-                let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
-                let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
-                for (i, &attr) in super::super::canvas_api::STATE_ATTRS.iter().enumerate() {
-                    if let Some(v) = get_istr(scope, attr_st, attr.as_bytes()) {
-                        attr_arr.set_index(scope, i as u32, v);
-                    }
-                }
-                if let Some(ld) = get_istr(scope, attr_st, b"lineDash").and_then(as_arr) {
-                    let copy_ld = clone_line_dash_arr(scope, ld);
-                    attr_arr.set_index(scope, n_attrs as u32, copy_ld.into());
-                }
-                let av: Local<v8::Value> = attr_arr.into();
-                set_istr(scope, st, b"attrSnap", av);
-                let _ = with_c2d_native_mut(c2d_id, |ns| ns.cached_attr_snap_ver = attr_ver);
-                av
-            } else {
-                let null_v: Local<v8::Value> = v8::null(scope).into();
-                set_istr(scope, st, b"attrSnap", null_v);
-                let _ = with_c2d_native_mut(c2d_id, |ns| ns.cached_attr_snap_ver = attr_ver);
-                null_v
-            };
-            stack.set_index(scope, base + 3, attr_v);
-        }
-        return;
-    }
-    let snap = v8::Array::new(scope, 11);
-    for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-        if let Some(v) = get_istr(scope, this, prop) {
-            snap.set_index(scope, i as u32, v);
-        }
-    }
-    let fs = priv_get(scope, this, PRIV_C2D_FONT).unwrap_or_else(|| v8::null(scope).into());
-    snap.set_index(scope, 9, fs);
-    let attr_v: Local<v8::Value> = if let Some(attr_st) = {
-        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
-        priv_get_obj(scope, holder, PRIV_C2D_ATTR)
-    } {
-        let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
-        let attr_arr = v8::Array::new(scope, (n_attrs + 1) as i32);
-        for (i, &attr) in super::super::canvas_api::STATE_ATTRS.iter().enumerate() {
-            if let Some(v) = get_istr(scope, attr_st, attr.as_bytes()) {
-                attr_arr.set_index(scope, i as u32, v);
-            }
-        }
-        if let Some(ld) = get_istr(scope, attr_st, b"lineDash").and_then(as_arr) {
-            let copy_ld = clone_line_dash_arr(scope, ld);
-            attr_arr.set_index(scope, n_attrs as u32, copy_ld.into());
-        }
-        attr_arr.into()
-    } else {
-        v8::null(scope).into()
-    };
-    snap.set_index(scope, 10, attr_v);
-    let l = stack.length();
-    stack.set_index(scope, l, snap.into());
-}
-
-pub(crate) fn c2d_restore_impl(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-) {
-    let native_pop = with_c2d_native_mut(c2d_id, |ns| {
-        let expected_depth = ns.mat_stack.len();
-        if expected_depth == 0 {
-            return None;
-        }
-        if let Some(saved_m) = ns.mat_stack.pop() {
-            ns.mat = saved_m;
-        }
-        if let Some(saved_clip) = ns.clip_stack.pop() {
-            ns.clip = saved_clip;
-        }
-        if let Some(saved_dash) = ns.has_line_dash_stack.pop() {
-            ns.has_line_dash = saved_dash;
-        }
-        if let Some(saved_font) = ns.font_stack.pop() {
-            ns.font = saved_font;
-        }
-        if let Some(saved_cold) = ns.cold_attrs_stack.pop() {
-            ns.cold_attrs = saved_cold;
-        }
-        let saved_ver = ns.attr_ver_stack.pop();
-        let attrs_ok = saved_ver.is_some_and(|v| v == ns.attr_ver);
-        let saved_ver_nz = saved_ver.is_some_and(|v| v != 0);
-        let (fo, so, fc, sc) =
-            pop_restore_native_style_snap(ns, expected_depth).unwrap_or((false, false, true, true));
-        Some((ns.mat_stack.len(), attrs_ok, saved_ver_nz, fo, so, fc, sc))
-    });
-    if let Some(pop_opt) = native_pop {
-        let Some((
-            new_depth,
-            attrs_unchanged,
-            saved_ver_nz,
-            fill_was_obj,
-            stroke_was_obj,
-            fill_ch,
-            stroke_ch,
-        )) = pop_opt
-        else {
-            return;
-        };
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        if this.internal_field_count() == C2D_PACKED_FIELD_COUNT {
-            if fill_ch || fill_was_obj {
-                this.set_internal_field(3, undef.into());
-            }
-            if stroke_ch || stroke_was_obj {
-                this.set_internal_field(4, undef.into());
-            }
-        }
-        let Some(stack) = c2d_stack_arr(scope, this, st) else {
-            return;
-        };
-        let base = (new_depth * 4) as u32;
-        if fill_was_obj {
-            if let Some(v) = stack.get_index(scope, base)
-                && !v.is_undefined()
-                && !get_istr(scope, this, b"fillStyle").is_some_and(|cur| cur.strict_equals(v))
-            {
-                set_istr(scope, this, b"fillStyle", v);
-            }
-            stack.set_index(scope, base, undef);
-        }
-        if stroke_was_obj {
-            if let Some(v) = stack.get_index(scope, base + 1)
-                && !v.is_undefined()
-                && !get_istr(scope, this, b"strokeStyle").is_some_and(|cur| cur.strict_equals(v))
-            {
-                set_istr(scope, this, b"strokeStyle", v);
-            }
-            stack.set_index(scope, base + 1, undef);
-        }
-        if !attrs_unchanged {
-            if saved_ver_nz {
-                if let Some(saved_attrs) = stack.get_index(scope, base + 3) {
-                    restore_attr_snap(scope, this, st, c2d_id, saved_attrs);
-                }
-                stack.set_index(scope, base + 3, undef);
-            } else {
-                restore_attr_snap(scope, this, st, c2d_id, undef);
-            }
-        } else if saved_ver_nz {
-            stack.set_index(scope, base + 3, undef);
-        }
-        return;
-    }
-    let Some(stack) = c2d_stack_arr(scope, this, st) else {
-        return;
-    };
-    let len = stack.length();
-    if len == 0 {
-        return;
-    }
-    let Some(snap) = stack
-        .get_index(scope, len - 1)
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
-    set_istr(scope, stack.into(), b"length", new_len.into());
-    for (i, prop) in SAVE_PROP_BYTES.iter().enumerate() {
-        if let Some(v) = snap.get_index(scope, i as u32)
-            && !v.is_undefined()
-            && !get_istr(scope, this, prop).is_some_and(|cur| cur.strict_equals(v))
-        {
-            set_istr(scope, this, prop, v);
-        }
-    }
-    if let Some(fs) = snap.get_index(scope, 9) {
-        let cur_fs = priv_get(scope, this, PRIV_C2D_FONT);
-        let unchanged = if fs.is_null_or_undefined() {
-            cur_fs.is_none_or(|c| c.is_null_or_undefined())
-        } else {
-            cur_fs.is_some_and(|c| c.strict_equals(fs))
-        };
-        if !unchanged {
-            let undef = v8::undefined(scope);
-            priv_set(
-                scope,
-                this,
-                PRIV_C2D_FONT,
-                if fs.is_null_or_undefined() {
-                    undef.into()
-                } else {
-                    fs
-                },
-            );
-            c2d_invalidate_font(scope, this);
-        }
-    }
-    if let Some(saved_attrs) = snap.get_index(scope, 10) {
-        restore_attr_snap(scope, this, st, c2d_id, saved_attrs);
-    }
-}
-
-fn restore_attr_snap(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    c2d_id: u64,
-    saved_attrs: Local<'_, v8::Value>,
-) {
-    if saved_attrs.is_null_or_undefined() {
-        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
-        if let Some(cur_st) = priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
-            super::super::canvas_api::fill_state_defaults(scope, cur_st);
-        }
-        let _ = with_c2d_native_mut(c2d_id, |ns| {
-            ns.attr_ver = ns.attr_ver.wrapping_add(1);
-            ns.cached_attr_snap_ver = u64::MAX;
-        });
-    } else if let Ok(attr_arr) = Local::<v8::Array>::try_from(saved_attrs) {
-        let holder = super::super::canvas_api::c2d_slot_holder(scope, this);
-        let target_st = match priv_get_obj(scope, holder, PRIV_C2D_ATTR) {
-            Some(o) => o,
-            None => {
-                let o = v8::Object::new(scope);
-                priv_set(scope, holder, PRIV_C2D_ATTR, o.into());
-                o
-            }
-        };
-        let n_attrs = super::super::canvas_api::STATE_ATTRS.len();
-        for (i, &attr) in super::super::canvas_api::STATE_ATTRS.iter().enumerate() {
-            if let Some(v) = attr_arr.get_index(scope, i as u32)
-                && !v.is_undefined()
-            {
-                set_istr(scope, target_st, attr.as_bytes(), v);
-            }
-        }
-        if let Some(ld) = attr_arr
-            .get_index(scope, n_attrs as u32)
-            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-        {
-            let copy_ld = clone_line_dash_arr(scope, ld);
-            set_istr(scope, target_st, b"lineDash", copy_ld.into());
-        }
-        set_istr(scope, st, b"attrSnap", saved_attrs);
-        let _ = with_c2d_native_mut(c2d_id, |ns| {
-            ns.attr_ver = ns.attr_ver.wrapping_add(1);
-            ns.cached_attr_snap_ver = ns.attr_ver;
-        });
     }
 }

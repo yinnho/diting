@@ -10,7 +10,6 @@ use crate::apply_visual::{
 use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length, LineHeightSpec, Sides};
 use crate::parsed_decl::{CssWideKeyword, ParsedDeclBlock, parse_declaration_block};
-use crate::vars::substitute_vars;
 
 /// The element's used color-scheme, as a dark-branch bool for
 /// `light-dark()` (#18). Own tokens decide: a list carrying `dark` without
@@ -769,6 +768,7 @@ fn apply_parsed_decls_inner(
         }
         _ => {}
     }
+    let mut custom_snap: Option<crate::CustomProps> = None;
     for decl in block.decls() {
         if decl.is_custom {
             continue;
@@ -785,7 +785,8 @@ fn apply_parsed_decls_inner(
         // parse-time drop (so an inherited property resets to inherited,
         // clobbering an earlier rule on the same element).
         if decl.has_var {
-            match substitute_vars(&decl.value, &style.custom, 0) {
+            let snap = custom_snap.get_or_insert_with(|| style.custom.clone());
+            match crate::vars::substitute_vars_cow(&decl.value, snap, 0) {
                 Some(v) => {
                     if apply_resolved_normal_decl(style, &decl.name, &v, fonts, parent)
                         || apply_css_wide_keyword(style, &decl.name, "unset", parent)

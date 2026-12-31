@@ -94,15 +94,16 @@ pub(crate) fn node_has_inline_style(node: &Node) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AncestorInfo {
+    pub(crate) root: NodeId,
     pub(crate) connected: bool,
     pub(crate) inside_style: bool,
     pub(crate) crossed_shadow: bool,
 }
 
 /// Single ancestor walk from `node` up to the root (crossing `ShadowRoot -> host`
-/// edges). Reports whether `node` is connected to `inner.document`, whether
-/// `node` itself or any ancestor is a `<style>` element, and whether any
-/// `ShadowRoot -> host` boundary was crossed.
+/// edges). Reports the shadow-including root, whether `node` is connected to
+/// `inner.document`, whether `node` itself or any ancestor is a `<style>`
+/// element, and whether any `ShadowRoot -> host` boundary was crossed.
 pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> AncestorInfo {
     let doc = inner.document;
     let mut current = node;
@@ -111,6 +112,7 @@ pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> Ancesto
     for _ in 0..=inner.nodes.len() {
         if current == doc {
             return AncestorInfo {
+                root: doc,
                 connected: true,
                 inside_style,
                 crossed_shadow,
@@ -118,6 +120,7 @@ pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> Ancesto
         }
         let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref()) else {
             return AncestorInfo {
+                root: current,
                 connected: false,
                 inside_style,
                 crossed_shadow,
@@ -133,6 +136,7 @@ pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> Ancesto
             current = root.host;
         } else {
             return AncestorInfo {
+                root: current,
                 connected: false,
                 inside_style,
                 crossed_shadow,
@@ -140,6 +144,7 @@ pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> Ancesto
         }
     }
     AncestorInfo {
+        root: current,
         connected: false,
         inside_style,
         crossed_shadow,

@@ -24,6 +24,7 @@ use crate::style_tree_hash::{
     is_pure_childless_fixed_cb_toggle, resolve_inc_pseudo, scan_sheet_features,
     style_inherited_hash, synth_css_key,
 };
+use crate::style_tree_meta::{StyleMetaTable, WarmInPlaceSink};
 
 const COMPACT_CSS_KEY_SALT: u64 = 0x434f_4d50_4143_5431;
 const IFRAME_SHARE_LRU_CAP: usize = 24;
@@ -286,16 +287,17 @@ impl CompactRuleMap {
             for i in 0..ulen {
                 offsets[i + 1] = offsets[i] + group_counts[i];
             }
-            let mut cursor = offsets[..ulen].to_vec();
             let mut flat = vec![0usize; surviving_total];
             for (ri, &ci) in rule_to_compact.iter().enumerate() {
                 if ci != u32::MAX {
                     let c = ci as usize;
-                    let at = cursor[c] as usize;
+                    let at = offsets[c] as usize;
                     flat[at] = ri;
-                    cursor[c] = (at + 1) as u32;
+                    offsets[c] = (at + 1) as u32;
                 }
             }
+            offsets.copy_within(0..ulen, 1);
+            offsets[0] = 0;
             (offsets.into_boxed_slice(), flat.into_boxed_slice())
         };
         (
@@ -348,7 +350,7 @@ impl CompactRuleMap {
 }
 
 #[inline]
-fn is_checkable_input_node(n: &Node) -> bool {
+pub(super) fn is_checkable_input_node(n: &Node) -> bool {
     n.first_child.is_none()
         && n.as_element().is_some_and(|e| {
             e.local.as_str().eq_ignore_ascii_case("input")
@@ -546,8 +548,7 @@ pub(super) fn is_pure_fixed_cb_toggle_cached(
 /// deltas, and flags directly during `cascade_walk::visit_with_share_cache`.
 struct ColdStyleSink<'a> {
     styles: &'a mut SharedStyleMap,
-    meta: &'a mut FxHashMap<NodeId, StyleNodeMeta>,
-    slot_to_node: &'a mut FxHashMap<u32, NodeId>,
+    meta: &'a mut StyleMetaTable,
     pseudo_nodes: &'a mut FxHashSet<NodeId>,
     animated_nodes: &'a mut FxHashSet<NodeId>,
     always_check_nodes: &'a mut Vec<NodeId>,
@@ -638,7 +639,6 @@ impl StyleSink for ColdStyleSink<'_> {
         let zoom_accum_bits = cs.zoom_accum.to_bits();
         self.dirty_layout_nodes.push(nid);
         self.dirty_paint_nodes.push(nid);
-        self.slot_to_node.insert(nid.index() as u32, nid);
         self.meta.insert(
             nid,
             StyleNodeMeta {
@@ -989,16 +989,13 @@ impl StyleTree {
         if !had_previous && transitions.is_empty() {
             self.styles.clear();
             self.meta.clear();
-            self.slot_to_node.clear();
             self.styles.reserve(init_cap);
-            self.meta.reserve(init_cap);
-            self.slot_to_node.reserve(init_cap);
+            self.meta.reserve_slots(init_cap);
             self.dirty_layout_nodes.reserve(init_cap);
             self.dirty_paint_nodes.reserve(init_cap);
             let mut sink = ColdStyleSink {
                 styles: &mut self.styles,
                 meta: &mut self.meta,
-                slot_to_node: &mut self.slot_to_node,
                 pseudo_nodes: &mut self.pseudo_nodes,
                 animated_nodes: &mut self.animated_nodes,
                 always_check_nodes: &mut self.always_check_nodes,
@@ -1035,6 +1032,77 @@ impl StyleTree {
             self.tree_has_inline_url = sink.tree_has_inline_url;
             tree_has_counters_or_quotes = sink.tree_has_counters_or_quotes;
             tree_has_slots = sink.tree_has_slots;
+        } else if had_previous && transitions.is_empty() && !has_shadows {
+            let prev_styles_len = self.styles.len();
+            let prev_had_cq = self.tree_has_counters_or_quotes;
+            let matched_old = {
+                let mut sink = WarmInPlaceSink {
+                    view: tree.read_view(),
+                    styles: &mut self.styles,
+                    meta: &mut self.meta,
+                    pseudo_nodes: &mut self.pseudo_nodes,
+                    animated_nodes: &mut self.animated_nodes,
+                    always_check_nodes: &mut self.always_check_nodes,
+                    dirty_layout_nodes: &mut self.dirty_layout_nodes,
+                    dirty_paint_nodes: &mut self.dirty_paint_nodes,
+                    pure_live_check_nodes: &mut self.pure_live_check_nodes,
+                    canon_hashes: &mut self.canon_hashes,
+                    arc_hashes: FxHashMap::with_capacity_and_hasher(128, Default::default()),
+                    style_eq_cache: FxHashMap::with_capacity_and_hasher(128, Default::default()),
+                    run_gen,
+                    cache_persisted,
+                    prev_had_cq,
+                    matched_old: 0,
+                    structural_change: false,
+                    has_anim: false,
+                    has_inline_inherit: false,
+                    tree_has_inline_url: false,
+                    tree_has_counters_or_quotes: false,
+                };
+                diting_css::with_custom_props_eq_memo(|| {
+                    for &node in &root_nodes {
+                        visit_with_share_cache(
+                            &walk_ctx,
+                            node,
+                            None,
+                            diting_css::DEFAULT_ROOT_FONT_SIZE,
+                            &mut sink,
+                            &mut counters,
+                            0,
+                            1.0,
+                            &mut memo,
+                            Some(style_memo::ROOT_PARENT),
+                            &mut share_cache,
+                        );
+                    }
+                });
+                has_anim = sink.has_anim;
+                self.has_inline_inherit = sink.has_inline_inherit;
+                self.tree_has_inline_url = sink.tree_has_inline_url;
+                tree_has_counters_or_quotes = sink.tree_has_counters_or_quotes;
+                if sink.structural_change {
+                    self.structural_change = true;
+                }
+                sink.matched_old
+            };
+            if matched_old < prev_styles_len {
+                let meta = &mut self.meta;
+                let removed_nodes = &mut self.removed_nodes;
+                let mut any_removed = false;
+                self.styles.retain(|&old_nid, _| {
+                    if meta.get(old_nid).is_some_and(|m| m.last_seen == run_gen) {
+                        true
+                    } else {
+                        removed_nodes.push(old_nid);
+                        meta.remove(old_nid);
+                        any_removed = true;
+                        false
+                    }
+                });
+                if any_removed {
+                    self.structural_change = true;
+                }
+            }
         } else {
             let mut sink = WarmMetaSink {
                 styles: FxHashMap::with_capacity_and_hasher(init_cap, Default::default()),
@@ -1085,8 +1153,7 @@ impl StyleTree {
                 FxHashMap::with_capacity_and_hasher(128, Default::default());
             if !had_previous {
                 let n = fresh.len();
-                self.slot_to_node.reserve(n);
-                self.meta.reserve(n);
+                self.meta.reserve_slots(n);
                 self.dirty_layout_nodes.reserve(n);
                 self.dirty_paint_nodes.reserve(n);
                 for WarmMetaEntry {
@@ -1144,7 +1211,6 @@ impl StyleTree {
                     }
                     self.dirty_layout_nodes.push(nid);
                     self.dirty_paint_nodes.push(nid);
-                    self.slot_to_node.insert(nid.index() as u32, nid);
                     self.meta.insert(
                         nid,
                         StyleNodeMeta {
@@ -1205,7 +1271,7 @@ impl StyleTree {
                         let ptr_key = Arc::as_ptr(new_cs) as usize;
                         if let Some(old_cs) = self.styles.get(&nid)
                             && Arc::ptr_eq(old_cs, new_cs)
-                            && let Some(old_meta) = self.meta.get_mut(&nid)
+                            && let Some(old_meta) = self.meta.get_mut(nid)
                         {
                             if old_meta.last_seen != run_gen {
                                 matched_old += 1;
@@ -1222,10 +1288,7 @@ impl StyleTree {
                                 old_meta.is_uncacheable = is_uncacheable;
                                 old_meta.has_inline_inherit = has_inline_inherit;
                                 old_meta.attr_rev = live_attr_rev;
-                                if old_meta.nid_raw != nid.raw() {
-                                    old_meta.nid_raw = nid.raw();
-                                    self.slot_to_node.insert(nid.index() as u32, nid);
-                                }
+                                old_meta.nid_raw = nid.raw();
                             } else if (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
                                 && view.get(nid).is_some_and(is_checkable_input_node)
                             {
@@ -1268,12 +1331,11 @@ impl StyleTree {
                             self.always_check_nodes.push(nid);
                         }
                         if let (Some(old_cs), Some(old_meta)) =
-                            (self.styles.get(&nid), self.meta.get_mut(&nid))
+                            (self.styles.get(&nid), self.meta.get_mut(nid))
                         {
                             if old_meta.last_seen != run_gen {
                                 matched_old += 1;
                             }
-                            let same_nid = old_meta.nid_raw == nid.raw();
                             if old_meta.layout_hash != new_layout_hash
                                 || (old_meta.attr_rev != live_attr_rev
                                     && (view.dirty_bits(nid) & DIRTY_LAYOUT_MASK) != 0
@@ -1309,9 +1371,6 @@ impl StyleTree {
                             {
                                 self.pure_live_check_nodes.push(nid);
                             }
-                            if !same_nid {
-                                self.slot_to_node.insert(nid.index() as u32, nid);
-                            }
                             *old_meta = StyleNodeMeta {
                                 layout_hash: new_layout_hash,
                                 inherited_hash: new_inherited_hash,
@@ -1332,7 +1391,6 @@ impl StyleTree {
                         self.dirty_layout_nodes.push(nid);
                         self.dirty_paint_nodes.push(nid);
                         self.structural_change = true;
-                        self.slot_to_node.insert(nid.index() as u32, nid);
                         self.meta.insert(
                             nid,
                             StyleNodeMeta {
@@ -1359,10 +1417,7 @@ impl StyleTree {
                 for &old_nid in self.styles.keys() {
                     if !fresh.contains_key(&old_nid) {
                         self.removed_nodes.push(old_nid);
-                        self.meta.remove(&old_nid);
-                        if self.slot_to_node.get(&(old_nid.index() as u32)) == Some(&old_nid) {
-                            self.slot_to_node.remove(&(old_nid.index() as u32));
-                        }
+                        self.meta.remove(old_nid);
                         self.structural_change = true;
                     }
                 }

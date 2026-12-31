@@ -704,7 +704,7 @@ fn cascade_element_with_candidates(
             );
         }
         let d = fs_win.unwrap();
-        match super::vars::substitute_vars(&d.value, &pre_custom, 0) {
+        match super::vars::substitute_vars_cow(&d.value, &pre_custom, 0) {
             Some(sub) => {
                 let st = sub.trim();
                 if let Some(kw) = CssWideKeyword::from_trimmed(st) {
@@ -948,12 +948,13 @@ fn cascade_element_with_candidates(
                         continue;
                     }
                     if d.name == "writing-mode" || d.name == "direction" {
-                        let resolved_v: Option<std::borrow::Cow<'_, str>> = if d.has_var {
-                            super::vars::substitute_vars(&d.value, &st.custom, 0)
-                                .map(std::borrow::Cow::Owned)
-                        } else {
-                            Some(std::borrow::Cow::Borrowed(d.value.as_str()))
-                        };
+                        let custom_snap = d.has_var.then(|| st.custom.clone());
+                        let resolved_v: Option<std::borrow::Cow<'_, str>> =
+                            if let Some(ref snap) = custom_snap {
+                                super::vars::substitute_vars_cow(&d.value, snap, 0)
+                            } else {
+                                Some(std::borrow::Cow::Borrowed(d.value.as_str()))
+                            };
                         if let Some(rv) = resolved_v {
                             super::apply_decl::apply_resolved_normal_decl(
                                 st, &d.name, &rv, &fonts, parent,

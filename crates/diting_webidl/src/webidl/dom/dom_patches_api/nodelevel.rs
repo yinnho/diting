@@ -165,12 +165,15 @@ fn nl_resolve_entry<'s>(
 webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
-    if data_v.is_int32()
-        && let Some(packed) = data_v.int32_value(scope)
-    {
+    if data_v.is_int32() {
+        // SAFETY: `data_v.is_int32()` verified directly above (avoids V8
+        // `GetCurrentContext` + `ToInt32` inside `Value::int32_value`).
+        let packed = unsafe { Local::<v8::Int32>::cast_unchecked(data_v) }.value();
         let tag = packed >> 20;
         if tag > 0
-            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+            // fast-path: non-packed/proxy receivers fall through to `dom_node_nid_and_brand`.
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
         {
             if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
                 if tag == 1 {
@@ -188,7 +191,7 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
             if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
                 != 0
                 && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
-                && matches!(tag, 1 | 5 | 6 | 8..=13)
+                && matches!(tag, 1 | 3 | 5 | 6 | 8..=13)
             {
                 crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
                     scope, this, nid, brand, tag, &mut rv,

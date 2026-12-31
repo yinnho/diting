@@ -766,33 +766,34 @@ pub(crate) fn wrap_function_ctor_family_in_context(
     global: Local<'_, v8::Object>,
     use_patch_slots: bool,
 ) {
-    let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> = Vec::new();
+    use crate::webidl::core::v8_util::istr;
+    let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> =
+        Vec::with_capacity(4);
+    let pk = istr(scope, b"prototype");
+    let ck = istr(scope, b"constructor");
     if let Some(fctor) = prop_fn(scope, global, "Function")
-        && let Some(fproto) = prop_obj(scope, fctor.into(), "prototype")
+        && let Some(fproto) = fctor.get(scope, pk.into()).and_then(as_obj)
     {
         targets.push((Some("Function"), fctor, fproto));
     }
-    for expr in [
-        "(async function(){})",
-        "(function*(){})",
-        "(async function*(){})",
-    ] {
-        let Some(src) = v8::String::new(scope, expr) else {
-            continue;
-        };
-        let Some(script) = v8::Script::compile(scope, src, None) else {
-            continue;
-        };
-        let Some(fn_obj) = script.run(scope).and_then(as_obj) else {
-            continue;
-        };
-        let Some(proto) = fn_obj.get_prototype(scope).and_then(as_obj) else {
-            continue;
-        };
-        let Some(ctor) = prop_fn(scope, proto, "constructor") else {
-            continue;
-        };
-        targets.push((None, ctor, proto));
+    // Single tiny compile instead of 3 separate `v8::Script::compile` + `run`
+    // round-trips on every new iframe child context.
+    let expr = istr(scope, b"[async()=>{},function*(){},async function*(){}]");
+    if let Some(script) = v8::Script::compile(scope, expr, None)
+        && let Some(arr) = script.run(scope).and_then(as_arr)
+    {
+        for i in 0..arr.length() {
+            let Some(fn_obj) = arr.get_index(scope, i).and_then(as_obj) else {
+                continue;
+            };
+            let Some(proto) = fn_obj.get_prototype(scope).and_then(as_obj) else {
+                continue;
+            };
+            let Some(ctor) = proto.get(scope, ck.into()).and_then(as_fn) else {
+                continue;
+            };
+            targets.push((None, ctor, proto));
+        }
     }
 
     let mut wrapped_function_ctor: Option<Local<v8::Object>> = None;
@@ -805,12 +806,11 @@ pub(crate) fn wrap_function_ctor_family_in_context(
             orig_ctor.into()
         };
         let name_v = v8_str(scope, &cname);
-        let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_fn_ctor_wrap)
+        let Some(wrapped) = v8::Function::builder_raw(cb_tt_fn_ctor_wrap)
             .data(data)
             .length(1)
-            .build(scope);
-        tmpl.set_class_name(name_v);
-        let Some(wrapped) = tmpl.get_function(scope) else {
+            .build(scope)
+        else {
             continue;
         };
         wrapped.set_name(name_v);
@@ -820,7 +820,6 @@ pub(crate) fn wrap_function_ctor_family_in_context(
         {
             let _ = wobj.set_prototype(scope, wf.into());
         }
-        let pk = v8_str(scope, "prototype");
         let _ = wobj.define_own_property(
             scope,
             pk.into(),
@@ -829,7 +828,6 @@ pub(crate) fn wrap_function_ctor_family_in_context(
                 | PropertyAttribute::DONT_ENUM
                 | PropertyAttribute::DONT_DELETE,
         );
-        let ck = v8_str(scope, "constructor");
         let c_attr = if global_key.is_some() {
             PropertyAttribute::DONT_ENUM
         } else {
@@ -837,7 +835,7 @@ pub(crate) fn wrap_function_ctor_family_in_context(
         };
         let _ = proto.define_own_property(scope, ck.into(), wobj.into(), c_attr);
         if let Some(gk) = global_key {
-            let k = v8_str(scope, gk);
+            let k = istr(scope, gk.as_bytes());
             let _ = global.define_own_property(
                 scope,
                 k.into(),

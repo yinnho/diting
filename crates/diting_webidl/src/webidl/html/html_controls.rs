@@ -16,7 +16,9 @@ use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 mod fast;
-pub(crate) use fast::{FAST_INPUT_CHECKED_GET, any_raw_live_surr};
+pub(crate) use fast::{
+    FAST_INPUT_CHECKED_GET, any_raw_live_surr, normalize_valid_input_type_static,
+};
 use fast::{
     clear_checked_clean_after_reset_fast, clear_user_edit_if_present,
     is_checked_clean_after_reset_fast, note_raw_live_surr, try_get_input_value_fast,
@@ -115,43 +117,6 @@ webidl_cb!(fn cb_select_px_set(scope, args, mut rv) -> Option<()> {
         rv_opt(&mut rv, sf.call(scope, refl.into(), &[target.into(), prop, val, receiver]));
     }
 });
-
-#[inline]
-pub(crate) fn normalize_valid_input_type_static(raw: &str) -> &'static str {
-    let b = raw.as_bytes();
-    if b.is_empty() || b.len() > 14 {
-        return "text";
-    }
-    let mut low = [0u8; 16];
-    for (i, &c) in b.iter().enumerate() {
-        low[i] = c.to_ascii_lowercase();
-    }
-    match &low[..b.len()] {
-        b"hidden" => "hidden",
-        b"text" => "text",
-        b"search" => "search",
-        b"tel" => "tel",
-        b"url" => "url",
-        b"email" => "email",
-        b"password" => "password",
-        b"date" => "date",
-        b"month" => "month",
-        b"week" => "week",
-        b"time" => "time",
-        b"datetime-local" => "datetime-local",
-        b"number" => "number",
-        b"range" => "range",
-        b"color" => "color",
-        b"checkbox" => "checkbox",
-        b"radio" => "radio",
-        b"file" => "file",
-        b"submit" => "submit",
-        b"image" => "image",
-        b"reset" => "reset",
-        b"button" => "button",
-        _ => "text",
-    }
-}
 
 /// Pure-Rust `DomReadView` helpers shared with `html_controls_sel.rs` to avoid
 /// per-node `v8::Object::Get` (`childNodes`, `localName`, `hasAttribute`).
@@ -332,7 +297,7 @@ pub(crate) fn set_input_value_impl(
     this: Local<'_, v8::Object>,
     v: Local<'_, v8::Value>,
 ) -> Option<()> {
-    if try_set_input_value_ascii_fast(scope, global, this, v) {
+    if try_set_input_value_ascii_fast(scope, this, v) {
         return Some(());
     }
     // HTMLInputElement set value ([LegacyNullToEmptyString])
@@ -492,7 +457,11 @@ pub(crate) fn set_input_value_impl(
         crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
         crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
         crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
-        super::html_selectedcontent::mirror_selection_direct(scope, this, len, len);
+        if let Some(nid_i) = nid_opt {
+            super::html_selectedcontent::mirror_selection_direct_nid(scope, nid_i, len, len);
+        } else {
+            super::html_selectedcontent::mirror_selection_direct(scope, this, len, len);
+        }
     }
     Some(())
 }
@@ -547,13 +516,15 @@ webidl_cb!(fn cb_ctrl_form(scope, global, args, mut rv) {
 // 10=get checked, 11=set checked, 12=get indeterminate, 13=set indeterminate,
 // 14=get size, 15=set size, 16=get textarea.value, 17=set textarea.value
 webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
-    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
         0 => {
-            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this).filter(|&n| n >= 0)
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .map(|(n, _)| n)
+                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, this))
+                .filter(|&n| n >= 0)
                 && let Some(out) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
                     let rv = h.0.read_view();
                     let n = rv.get(diting_dom::NodeId::new(nid as u32))?;
@@ -579,16 +550,17 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
             let _ = call_method(scope, this, "setAttribute", &[tk.into(), args.get(0)]);
         }
         2 => {
-            // HTMLInputElement get value: zero-String-itype fast path for common types.
+            // HTMLInputElement get value: zero-String-itype & zero-heap fast path for common types.
             let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
                 .map(|(n, _)| n)
                 .or_else(|| crate::dom_wrapper::dom_node_nid(scope, this))
                 .filter(|&n| n >= 0);
             let no_surr = !crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever();
             if let Some(fast_val) = try_get_input_value_fast(scope, nid_opt, no_surr) {
-                rv.set(v8_str(scope, &fast_val).into());
+                rv.set(fast_val.into());
                 return None;
             }
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let dom_snap = nid_opt.and_then(|nid_i| {
                 crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
                     let live = h.get_live_value(nid_i);
@@ -701,17 +673,24 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
             rv.set(v8_str(scope, &clean).into());
         }
         3 => {
-            set_input_value_impl(scope, global, this, args.get(0));
+            let val = args.get(0);
+            if try_set_input_value_ascii_fast(scope, this, val) {
+                return None;
+            }
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            set_input_value_impl(scope, global, this, val);
         }
         4 => {
             if input_type(scope, this) != "file" {
                 rv.set_null();
                 return None;
             }
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             rv_opt(&mut rv, get_or_build_file_list(scope, global, this, nid));
         }
         5 => {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let v = args.get(0);
             let is_fl = is_instance_of_global(scope, global, v, "FileList");
             if !v.is_null() && !v.is_undefined() && !is_fl {
@@ -729,6 +708,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         6 => {
             // get valueAsNumber
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let t = input_type(scope, this);
             let ok = prop_obj(scope, global, "_INPUT_NUM_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
@@ -785,6 +765,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         7 => {
             // set valueAsNumber
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let n = crate::webidl::core::convert::unrestricted_double(
                 scope,
                 args.get(0),
@@ -824,6 +805,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         8 => {
             // get valueAsDate
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let t = input_type(scope, this);
             let ok = prop_obj(scope, global, "_INPUT_DATE_TYPES")
                 .and_then(|m| get_prop(scope, m, &t))
@@ -864,6 +846,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         9 => {
             // set valueAsDate
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let d = args.get(0);
             if !d.is_null() && !d.is_undefined() && !is_instance_of_global(scope, global, d, "Date")
             {
@@ -950,6 +933,15 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         11 => {
             let checked = args.get(0).boolean_value(scope);
+            let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .map(|(n, _)| n)
+                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, this));
+            if let Some(nid_i) = nid_opt.filter(|&n| n >= 0)
+                && try_set_input_checked_fast(scope, this, nid_i, checked)
+            {
+                return None;
+            }
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             set_input_checked_impl(scope, global, this, checked);
         }
         12 => {
@@ -963,6 +955,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
             rv.set_bool(ind);
         }
         13 => {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             bump_mutation_epoch(scope, global);
             let b = args.get(0).boolean_value(scope);
             if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
@@ -1037,6 +1030,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         }
         17 => {
             // textarea set value
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
             let v = args.get(0);
             let shown = if v.is_null() {
                 String::new()

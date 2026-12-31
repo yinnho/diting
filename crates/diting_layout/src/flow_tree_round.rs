@@ -513,37 +513,6 @@ pub(super) fn compute_word_leaf(inputs: LayoutInput, size: Size<f32>) -> LayoutO
     }
 }
 
-#[inline(always)]
-fn push_round_frame(
-    frame: (NodeId, f32, f32, f32, f32),
-    stack_buf: &mut [(NodeId, f32, f32, f32, f32); 64],
-    sp: &mut usize,
-    overflow: &mut Vec<(NodeId, f32, f32, f32, f32)>,
-) {
-    if *sp < stack_buf.len() {
-        stack_buf[*sp] = frame;
-        *sp += 1;
-    } else {
-        overflow.push(frame);
-    }
-}
-
-#[inline(always)]
-fn pop_round_frame(
-    stack_buf: &[(NodeId, f32, f32, f32, f32); 64],
-    sp: &mut usize,
-    overflow: &mut Vec<(NodeId, f32, f32, f32, f32)>,
-) -> Option<(NodeId, f32, f32, f32, f32)> {
-    if let Some(f) = overflow.pop() {
-        Some(f)
-    } else if *sp > 0 {
-        *sp -= 1;
-        Some(stack_buf[*sp])
-    } else {
-        None
-    }
-}
-
 impl<C> FlowTree<C> {
     #[inline]
     pub(super) fn invalidate_round_origin(&mut self, id: NodeId) {
@@ -596,20 +565,38 @@ impl<C> FlowTree<C> {
         start_x: f32,
         start_y: f32,
     ) {
-        let mut stack_buf = [(NodeId::from(0u64), 0.0f32, 0.0f32, 0.0f32, 0.0f32); 64];
-        stack_buf[0] = (
+        type RoundFrame = (NodeId, f32, f32, f32, f32);
+        let mut stack_buf: [std::mem::MaybeUninit<RoundFrame>; 64] =
+            [const { std::mem::MaybeUninit::uninit() }; 64];
+        let mut sp = 0usize;
+        let mut overflow: Vec<RoundFrame> = Vec::new();
+        let Self { nodes, words, .. } = self;
+
+        let mut cur_frame = Some((
             root,
             start_x,
             start_y,
             taffy_round(start_x),
             taffy_round(start_y),
-        );
-        let mut sp = 1usize;
-        let mut overflow: Vec<(NodeId, f32, f32, f32, f32)> = Vec::new();
-        let Self { nodes, words, .. } = self;
+        ));
+        let pop_next = |stack_buf: &[std::mem::MaybeUninit<RoundFrame>; 64],
+                        sp: &mut usize,
+                        overflow: &mut Vec<RoundFrame>|
+         -> Option<RoundFrame> {
+            if let Some(f) = overflow.pop() {
+                return Some(f);
+            }
+            if *sp > 0 {
+                *sp -= 1;
+                // SAFETY: `stack_buf[0..*sp]` entries were initialized on push.
+                return Some(unsafe { stack_buf[*sp].assume_init() });
+            }
+            None
+        };
 
-        while let Some((node_id, parent_x, parent_y, parent_rx, parent_ry)) =
-            pop_round_frame(&stack_buf, &mut sp, &mut overflow)
+        while let Some((node_id, parent_x, parent_y, parent_rx, parent_ry)) = cur_frame
+            .take()
+            .or_else(|| pop_next(&stack_buf, &mut sp, &mut overflow))
         {
             if let Some(i) = word_index(node_id) {
                 let Some(Some(w)) = words.get_mut(i) else {
@@ -629,7 +616,7 @@ impl<C> FlowTree<C> {
                 continue;
             }
             let slot = usize::from(node_id);
-            let (cumulative_x, cumulative_y, rx, ry, has_children, has_hoisted) = {
+            let (cumulative_x, cumulative_y, rx, ry, child_len, has_hoisted, only_child) = {
                 let Some(Some(n)) = nodes.get_mut(slot) else {
                     continue;
                 };
@@ -644,32 +631,62 @@ impl<C> FlowTree<C> {
                 n.final_layout = layout;
                 n.last_round_origin = (parent_x, parent_y);
                 n.round_subtree_dirty = false;
-                (
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    !n.children.is_empty(),
-                    !n.hoisted.is_empty(),
-                )
+                let clen = n.children.len();
+                let hh = !n.hoisted.is_empty();
+                let only = if clen == 1 && !hh {
+                    Some(n.children[0])
+                } else {
+                    None
+                };
+                (cx, cy, rx, ry, clen, hh, only)
             };
-            if !has_children && !has_hoisted {
+            if child_len == 0 && !has_hoisted {
                 continue;
             }
             let cx_bits = cumulative_x.to_bits();
             let cy_bits = cumulative_y.to_bits();
+            // Zero-stack tail-loop fast path for single-child wrapper chains.
+            if let Some(child) = only_child {
+                if let Some(wi) = word_index(child) {
+                    if let Some(Some(w)) = words.get_mut(wi)
+                        && (w.round_dirty
+                            || w.last_round_origin.0.to_bits() != cx_bits
+                            || w.last_round_origin.1.to_bits() != cy_bits)
+                    {
+                        let (layout, _, _, _, _) =
+                            round_single_layout(w.unrounded, cumulative_x, cumulative_y, rx, ry);
+                        w.final_layout = layout;
+                        w.round_dirty = false;
+                        w.last_round_origin = (cumulative_x, cumulative_y);
+                    }
+                } else {
+                    let cn = nodes
+                        .get(usize::from(child))
+                        .and_then(|n| n.as_ref())
+                        .expect("live child");
+                    if (cn.style_flags & STYLE_IS_OOF) == 0
+                        && (cn.round_subtree_dirty
+                            || cn.last_round_origin.0.to_bits() != cx_bits
+                            || cn.last_round_origin.1.to_bits() != cy_bits)
+                    {
+                        cur_frame = Some((child, cumulative_x, cumulative_y, rx, ry));
+                    }
+                }
+                continue;
+            }
             let parent = nodes.get(slot).and_then(|n| n.as_ref()).expect("live");
             if has_hoisted {
                 for &child in parent.hoisted.iter().rev() {
-                    push_round_frame(
-                        (child, cumulative_x, cumulative_y, rx, ry),
-                        &mut stack_buf,
-                        &mut sp,
-                        &mut overflow,
-                    );
+                    let f = (child, cumulative_x, cumulative_y, rx, ry);
+                    if sp < stack_buf.len() {
+                        stack_buf[sp].write(f);
+                        sp += 1;
+                    } else {
+                        overflow.push(f);
+                    }
                 }
             }
-            if has_children {
+            if child_len > 0 {
                 for &child in parent.children.iter().rev() {
                     if let Some(wi) = word_index(child) {
                         if let Some(Some(w)) = words.get_mut(wi)
@@ -699,12 +716,13 @@ impl<C> FlowTree<C> {
                                 || cn.last_round_origin.0.to_bits() != cx_bits
                                 || cn.last_round_origin.1.to_bits() != cy_bits)
                         {
-                            push_round_frame(
-                                (child, cumulative_x, cumulative_y, rx, ry),
-                                &mut stack_buf,
-                                &mut sp,
-                                &mut overflow,
-                            );
+                            let f = (child, cumulative_x, cumulative_y, rx, ry);
+                            if sp < stack_buf.len() {
+                                stack_buf[sp].write(f);
+                                sp += 1;
+                            } else {
+                                overflow.push(f);
+                            }
                         }
                     }
                 }

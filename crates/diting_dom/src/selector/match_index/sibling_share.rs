@@ -56,9 +56,9 @@ const FLAG_IS_EMPTY: u8 = 1 << 4;
 const FLAG_SAMPLE_HAS_STYLE: u8 = 1 << 5;
 
 const COUSIN_SCOPE_TAG: u64 = 1u64 << 63;
-const TABLE_SIZE: usize = 1024;
+const TABLE_SIZE: usize = 2048;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
-const EQUIV_TABLE_SIZE: usize = 2048;
+const EQUIV_TABLE_SIZE: usize = 4096;
 const EQUIV_TABLE_MASK: usize = EQUIV_TABLE_SIZE - 1;
 const PROBE_WINDOW: usize = 4;
 const MAX_SHAREABLE_ATTRS: usize = 16;

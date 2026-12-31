@@ -159,6 +159,7 @@ pub(super) fn drain_watches_batch(
     let fast_dense = watch_fast_ok && tbl.overflow.is_empty();
     let single_if = tbl.single_iframe_root;
     let wn_total = watch_nids.len();
+    let dense_live_words = tbl.live_bits.len();
 
     for w in watches {
         let is_if_root = if single_if >= 0 {
@@ -173,10 +174,20 @@ pub(super) fn drain_watches_batch(
         let start = w.start as usize;
         let end = start.saturating_add(w.len as usize).min(wn_total);
         let Some(root_node) = view.get(root_id) else {
-            tbl.clear_dead_weak(w.root);
-            if start < end {
-                for &wnid in &watch_nids[start..end] {
-                    tbl.clear_dead_weak(wnid);
+            if fast_dense {
+                let (dense, live_bits) = (tbl.dense.as_mut_slice(), tbl.live_bits.as_mut_slice());
+                let _ = check_dense_live_fast(dense, live_bits, dense_live_words, w.root);
+                if start < end {
+                    for &wnid in &watch_nids[start..end] {
+                        let _ = check_dense_live_fast(dense, live_bits, dense_live_words, wnid);
+                    }
+                }
+            } else {
+                tbl.clear_dead_weak(w.root);
+                if start < end {
+                    for &wnid in &watch_nids[start..end] {
+                        tbl.clear_dead_weak(wnid);
+                    }
                 }
             }
             checked_roots.insert(w.root);

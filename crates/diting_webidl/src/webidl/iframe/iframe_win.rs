@@ -1,6 +1,9 @@
 //! Native WebIDL `_IframeWindow`, prototype links, and `__iframeBlankLoad`.
 //! Replaces `crates/diting_js/js/iframe_realm.js` (together with `iframe_doc_d1n.rs`).
 
+#[path = "iframe_win_tmpl.rs"]
+mod iframe_win_tmpl;
+
 use super::iframe_doc::install_iframe_doc_and_xo;
 use super::iframe_nav::{make_frame_history, make_frame_location};
 use super::iframe_win_methods::cb_iframe_win_method;
@@ -182,7 +185,7 @@ webidl_cb!(fn cb_iframe_win_function(scope, global, args, mut rv) -> Option<()> 
 });
 
 // data: [orig_getter_fn_or_null, kind_i32] (0=isSecureContext, 1=scrollX/pageXOffset, 2=scrollY/pageYOffset)
-webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()> {
+webidl_cb!(pub(super) fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()> {
     let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
     let kind = idx_i32(scope, cfg, 1).unwrap_or(-1);
     match kind {
@@ -699,7 +702,15 @@ fn install_census_parity_cached(
 
 webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     crate::dom_wrapper::mark_child_iframes_present(scope);
-    let this = args.this();
+    let raw_this = args.this();
+    let fast_pair = raw_this
+        .get_prototype(scope)
+        .and_then(as_obj)
+        .and_then(|wp| iframe_win_tmpl::instantiate_iframe_win(scope, global, wp));
+    let (this, fast_init) = match fast_pair {
+        Some((obj, init)) => (obj, Some(init)),
+        None => (raw_this, None),
+    };
 
     let doc = args.get(0);
     let url = args.get(1);
@@ -961,74 +972,81 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         set_prop(scope, this, "Function", ff.into());
     }
 
-    {
-        // Copy snapshot frame globals with per-iframe function/constructor
-        // isolation so iframe realm patches (e.g. Symbol.hasInstance on
-        // HTMLIFrameElement / Array) never mutate or recurse into host globals.
-        if let Some(fg) = priv_get_arr(scope, global, b"diting#g:frame_globals") {
-            install_iframe_globals_native(scope, global, this, fg);
-        }
-        if let Some(dobj) = as_obj(doc) {
-            let wm_v = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ssWmSlot")
-                .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-            let pair = v8::Array::new(scope, 2);
-            let k0 = v8_str(scope, "0");
-            let k1 = v8_str(scope, "1");
-            let _ = pair.create_data_property(scope, k0.into(), wm_v);
-            let _ = pair.create_data_property(scope, k1.into(), dobj.into());
-            let css_ctor = crate::webidl::dom::dom_wrap_sel::mk_ctor(
-                scope,
-                crate::webidl::cssom::cssom_sheets::cb_css_stylesheet_ctor,
-                "CSSStyleSheet",
-                0,
-                pair.into(),
-            );
-            if let Some(main_proto) = prop_obj(scope, global, "CSSStyleSheet")
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
-            {
-                let sub_proto =
-                    super::iframe_proto::win_child_proto(scope, global, this, main_proto);
-                super::iframe_proto::set_child_proto_ctor_if_not_busy(
-                    scope,
-                    sub_proto,
-                    css_ctor.into(),
-                );
-                let pk = v8_str(scope, "prototype");
-                let _ = css_ctor.set(scope, pk.into(), sub_proto.into());
-            }
-            set_prop(scope, this, "CSSStyleSheet", css_ctor.into());
-        }
-
-        // Forced own properties + census parity (cached per realm on `global`).
-        install_forced_own_props_cached(scope, global, this);
-        install_census_parity_cached(scope, global, this, same_origin_with_top);
+    if let Some(ref init) = fast_init {
+        iframe_win_tmpl::finish_iframe_win_fast_props(scope, this, init, same_origin_with_top);
         if super::iframe_xo_parity::is_touch_enabled(scope, global) {
             super::iframe_xo_parity::install_win_touch_handlers(scope, this);
         }
-    }
+    } else {
+        {
+            // Copy snapshot frame globals with per-iframe function/constructor
+            // isolation so iframe realm patches (e.g. Symbol.hasInstance on
+            // HTMLIFrameElement / Array) never mutate or recurse into host globals.
+            if let Some(fg) = priv_get_arr(scope, global, b"diting#g:frame_globals") {
+                install_iframe_globals_native(scope, global, this, fg);
+            }
+            if let Some(dobj) = as_obj(doc) {
+                let wm_v = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ssWmSlot")
+                    .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+                let pair = v8::Array::new(scope, 2);
+                let k0 = v8_str(scope, "0");
+                let k1 = v8_str(scope, "1");
+                let _ = pair.create_data_property(scope, k0.into(), wm_v);
+                let _ = pair.create_data_property(scope, k1.into(), dobj.into());
+                let css_ctor = crate::webidl::dom::dom_wrap_sel::mk_ctor(
+                    scope,
+                    crate::webidl::cssom::cssom_sheets::cb_css_stylesheet_ctor,
+                    "CSSStyleSheet",
+                    0,
+                    pair.into(),
+                );
+                if let Some(main_proto) = prop_obj(scope, global, "CSSStyleSheet")
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .and_then(as_obj)
+                {
+                    let sub_proto =
+                        super::iframe_proto::win_child_proto(scope, global, this, main_proto);
+                    super::iframe_proto::set_child_proto_ctor_if_not_busy(
+                        scope,
+                        sub_proto,
+                        css_ctor.into(),
+                    );
+                    let pk = v8_str(scope, "prototype");
+                    let _ = css_ctor.set(scope, pk.into(), sub_proto.into());
+                }
+                set_prop(scope, this, "CSSStyleSheet", css_ctor.into());
+            }
 
-    for cname in ["Text", "Comment"] {
-        if let Some(base_c) = prop_obj(scope, global, cname)
-            && let Some(proxied) = make_iframe_doc_ctor_proxy(scope, global, base_c, this) {
+            // Forced own properties + census parity (cached per realm on `global`).
+            install_forced_own_props_cached(scope, global, this);
+            install_census_parity_cached(scope, global, this, same_origin_with_top);
+            if super::iframe_xo_parity::is_touch_enabled(scope, global) {
+                super::iframe_xo_parity::install_win_touch_handlers(scope, this);
+            }
+        }
+
+        for cname in ["Text", "Comment"] {
+            if let Some(base_c) = prop_obj(scope, global, cname)
+                && let Some(proxied) = make_iframe_doc_ctor_proxy(scope, global, base_c, this)
+            {
                 set_prop(scope, this, cname, proxied);
             }
-    }
-    let iframe_dp = crate::webidl::dom::domparser::make_iframe_domparser(scope, this);
-    set_prop(scope, this, "DOMParser", iframe_dp.into());
+        }
+        let iframe_dp = crate::webidl::dom::domparser::make_iframe_domparser(scope, this);
+        set_prop(scope, this, "DOMParser", iframe_dp.into());
 
-    // Per-iframe CSSOM sub-realm constructors (`getComputedStyle-realm.html`,
-    // `insertRule-across-context.html`, Zone.js isolation) backed by full
-    // realm-local mirror prototypes so `Object.getPrototypeOf(style)` and
-    // `rule.constructor` reflect the owning iframe's realm without sharing
-    // parent-window WebIDL prototypes.
-    let tr = v8::Boolean::new(scope, true);
-    for css_iface in ["CSSStyleDeclaration", "CSSRule", "CSSStyleRule"] {
-        if let Some(main_proto) = prop_obj(scope, global, css_iface)
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj)
-            && let Some(sub_ctor) =
-                make_native_fn(scope, cb_iframe_css_illegal_ctor, css_iface, 0, None)
+        // Per-iframe CSSOM sub-realm constructors (`getComputedStyle-realm.html`,
+        // `insertRule-across-context.html`, Zone.js isolation) backed by full
+        // realm-local mirror prototypes so `Object.getPrototypeOf(style)` and
+        // `rule.constructor` reflect the owning iframe's realm without sharing
+        // parent-window WebIDL prototypes.
+        let tr = v8::Boolean::new(scope, true);
+        for css_iface in ["CSSStyleDeclaration", "CSSRule", "CSSStyleRule"] {
+            if let Some(main_proto) = prop_obj(scope, global, css_iface)
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)
+                && let Some(sub_ctor) =
+                    make_native_fn(scope, cb_iframe_css_illegal_ctor, css_iface, 0, None)
             {
                 let sub_proto =
                     super::iframe_proto::win_child_proto(scope, global, this, main_proto);
@@ -1058,6 +1076,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 );
                 set_prop(scope, this, css_iface, sub_ctor.into());
             }
+        }
     }
 
     // Isolate this iframe window, document, per-window singletons, and any
@@ -1081,7 +1100,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     rv.set(this.into());
 });
 
-webidl_cb!(fn cb_iframe_css_illegal_ctor(scope) {
+webidl_cb!(pub(super) fn cb_iframe_css_illegal_ctor(scope) {
     crate::webidl::core::convert::throw_type_error(scope, "Illegal constructor");
 });
 

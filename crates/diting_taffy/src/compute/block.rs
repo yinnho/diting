@@ -506,6 +506,163 @@ struct PreResolvedBlock {
     justify_items: AlignItems,
 }
 
+/// Resolve a `Size<Dimension>` with an auto fast path and optional aspect-ratio / box-sizing adjustment.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_dim_size_fast<Tree: LayoutBlockContainer>(
+    tree: &Tree,
+    raw: Size<Dimension>,
+    basis: Size<Option<f32>>,
+    aspect_ratio: Option<f32>,
+    box_sizing_adjustment: Size<f32>,
+) -> Size<Option<f32>> {
+    if raw.width.is_auto() && raw.height.is_auto() {
+        return Size::NONE;
+    }
+    let mut s = raw.maybe_resolve(basis, |val, b| tree.calc(val, b));
+    if aspect_ratio.is_some() {
+        s = s.maybe_apply_aspect_ratio(aspect_ratio);
+    }
+    if box_sizing_adjustment != Size::ZERO {
+        s = s.maybe_add(box_sizing_adjustment);
+    }
+    s
+}
+
+/// Resolve a `Size<LengthPercentageAuto>` with an auto fast path and optional aspect-ratio / box-sizing adjustment.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_lpa_size_fast<Tree: LayoutBlockContainer>(
+    tree: &Tree,
+    raw: Size<LengthPercentageAuto>,
+    basis: Size<Option<f32>>,
+    aspect_ratio: Option<f32>,
+    box_sizing_adjustment: Size<f32>,
+) -> Size<Option<f32>> {
+    if raw.width.is_auto() && raw.height.is_auto() {
+        return Size::NONE;
+    }
+    let mut s = raw.maybe_resolve(basis, |val, b| tree.calc(val, b));
+    if aspect_ratio.is_some() {
+        s = s.maybe_apply_aspect_ratio(aspect_ratio);
+    }
+    if box_sizing_adjustment != Size::ZERO {
+        s = s.maybe_add(box_sizing_adjustment);
+    }
+    s
+}
+
+/// Resolve block padding and border, bypassing percentage/calc resolution when all sides are plain lengths.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_padding_and_border_fast<Tree: LayoutBlockContainer>(
+    tree: &Tree,
+    raw_padding: Rect<crate::LengthPercentage>,
+    raw_border: Rect<crate::LengthPercentage>,
+    basis_w: Option<f32>,
+) -> (Rect<f32>, Rect<f32>, bool) {
+    let has_pct = ((raw_padding.left.into_raw().tag()
+        | raw_padding.right.into_raw().tag()
+        | raw_padding.top.into_raw().tag()
+        | raw_padding.bottom.into_raw().tag()
+        | raw_border.left.into_raw().tag()
+        | raw_border.right.into_raw().tag()
+        | raw_border.top.into_raw().tag()
+        | raw_border.bottom.into_raw().tag())
+        & crate::style::CompactLength::PERCENTAGE_BIT)
+        != 0;
+    if !has_pct {
+        (
+            Rect {
+                left: raw_padding.left.into_raw().value(),
+                right: raw_padding.right.into_raw().value(),
+                top: raw_padding.top.into_raw().value(),
+                bottom: raw_padding.bottom.into_raw().value(),
+            },
+            Rect {
+                left: raw_border.left.into_raw().value(),
+                right: raw_border.right.into_raw().value(),
+                top: raw_border.top.into_raw().value(),
+                bottom: raw_border.bottom.into_raw().value(),
+            },
+            false,
+        )
+    } else {
+        (
+            raw_padding.resolve_or_zero(basis_w, |val, basis| tree.calc(val, basis)),
+            raw_border.resolve_or_zero(basis_w, |val, basis| tree.calc(val, basis)),
+            true,
+        )
+    }
+}
+
+/// Resolve block child margins, fast-pathing when all four sides are plain lengths (no percentage or `auto`).
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_item_margins_fast<Tree: LayoutBlockContainer>(
+    tree: &Tree,
+    rm: Rect<LengthPercentageAuto>,
+    container_inner_width: f32,
+) -> (Rect<Option<f32>>, Rect<f32>, bool) {
+    let tags_or = rm.left.into_raw().tag()
+        | rm.right.into_raw().tag()
+        | rm.top.into_raw().tag()
+        | rm.bottom.into_raw().tag();
+    if (tags_or
+        & (crate::style::CompactLength::PERCENTAGE_BIT
+            | crate::style::CompactLength::KEYWORD_BIT))
+        == 0
+    {
+        let v = Rect {
+            left: rm.left.into_raw().value(),
+            right: rm.right.into_raw().value(),
+            top: rm.top.into_raw().value(),
+            bottom: rm.bottom.into_raw().value(),
+        };
+        (
+            Rect {
+                left: Some(v.left),
+                right: Some(v.right),
+                top: Some(v.top),
+                bottom: Some(v.bottom),
+            },
+            v,
+            true,
+        )
+    } else {
+        let im = rm.map(|margin| {
+            margin.resolve_to_option(container_inner_width, |val, basis| tree.calc(val, basis))
+        });
+        (im, im.map(|m| m.unwrap_or(0.0)), false)
+    }
+}
+
+/// Compute horizontal auto-margin count and resolved margins (skipped on `ComputeSize` or plain-length margins).
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn resolve_x_auto_margin_fast(
+    item_margin: Rect<Option<f32>>,
+    item_non_auto_margin: Rect<f32>,
+    stretch_width: f32,
+    final_width: f32,
+    all_plain_len: bool,
+    is_perform: bool,
+) -> (u8, Rect<f32>) {
+    if all_plain_len || !is_perform {
+        return (0u8, item_non_auto_margin);
+    }
+    let count = item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
+    let x_auto = if count > 0 {
+        f32_max(0.0, stretch_width - final_width) / count as f32
+    } else {
+        0.0
+    };
+    (
+        count,
+        Rect {
+            left: item_margin.left.unwrap_or(x_auto),
+            right: item_margin.right.unwrap_or(x_auto),
+            top: item_non_auto_margin.top,
+            bottom: item_non_auto_margin.bottom,
+        },
+    )
+}
+
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
 pub fn compute_block_layout(
     tree: &mut impl LayoutBlockContainer,
@@ -533,21 +690,12 @@ pub fn compute_block_layout(
         || style.align_content().keyword != AlignContentKeyword::Normal
         || contain.establishes_independent_formatting_context();
     let aspect_ratio = style.aspect_ratio();
-    let raw_padding = style.padding();
-    let raw_border = style.border();
-    let has_pct_padding_or_border = ((raw_padding.left.into_raw().tag()
-        | raw_padding.right.into_raw().tag()
-        | raw_padding.top.into_raw().tag()
-        | raw_padding.bottom.into_raw().tag()
-        | raw_border.left.into_raw().tag()
-        | raw_border.right.into_raw().tag()
-        | raw_border.top.into_raw().tag()
-        | raw_border.bottom.into_raw().tag())
-        & crate::style::CompactLength::PERCENTAGE_BIT)
-        != 0;
-    let padding =
-        raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let (padding, border, has_pct_padding_or_border) = resolve_padding_and_border_fast(
+        tree,
+        style.padding(),
+        style.border(),
+        parent_size.width,
+    );
     let padding_border = padding + border;
     let padding_border_size = padding_border.sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox {
@@ -556,32 +704,45 @@ pub fn compute_block_layout(
         Size::ZERO
     };
 
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let min_size = resolve_lpa_size_fast(
+        tree,
+        style.min_size(),
+        parent_size,
+        aspect_ratio,
+        box_sizing_adjustment,
+    );
+    let max_size = resolve_lpa_size_fast(
+        tree,
+        style.max_size(),
+        parent_size,
+        aspect_ratio,
+        box_sizing_adjustment,
+    );
     let raw_size = style.size();
     let (style_size, clamped_style_size) = if inputs.sizing_mode == SizingMode::InherentSize {
-        let resolved = raw_size
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+        let resolved = resolve_dim_size_fast(
+            tree,
+            raw_size,
+            parent_size,
+            aspect_ratio,
+            box_sizing_adjustment,
+        );
         (Some(resolved), resolved.maybe_clamp(min_size, max_size))
     } else {
         (None, Size::NONE)
     };
 
     // If both min and max in a given axis are set and max <= min then this determines the size in that axis
-    let min_max_definite_size = min_size.zip_map(max_size, |min, max| match (min, max) {
-        (Some(min), Some(max)) if max <= min => Some(min),
-        _ => None,
-    });
+    let min_max_definite_size = if (min_size.width.is_none() && min_size.height.is_none())
+        || (max_size.width.is_none() && max_size.height.is_none())
+    {
+        Size::NONE
+    } else {
+        min_size.zip_map(max_size, |min, max| match (min, max) {
+            (Some(min), Some(max)) if max <= min => Some(min),
+            _ => None,
+        })
+    };
 
     let styled_based_known_dimensions = known_dimensions
         .or(min_max_definite_size)
@@ -2923,16 +3084,16 @@ fn compute_inner_known_width_normal_align<Tree: LayoutBlockContainer>(
                 continue;
             }
             let aspect_ratio = child_style.aspect_ratio();
-            let padding = child_style
-                .padding()
-                .resolve_or_zero(container_content_box_size.width, |val, basis| {
-                    tree.calc(val, basis)
-                });
-            let border = child_style
-                .border()
-                .resolve_or_zero(container_content_box_size.width, |val, basis| {
-                    tree.calc(val, basis)
-                });
+            let padding = crate::util::resolve_rect_lp_or_zero(
+                child_style.padding(),
+                container_content_box_size.width,
+                |val, basis| tree.calc(val, basis),
+            );
+            let border = crate::util::resolve_rect_lp_or_zero(
+                child_style.border(),
+                container_content_box_size.width,
+                |val, basis| tree.calc(val, basis),
+            );
             let pb_sum = (padding + border).sum_axes();
             let box_sizing_adjustment = if child_style.box_sizing() == BoxSizing::ContentBox {
                 pb_sum
@@ -2961,27 +3122,28 @@ fn compute_inner_known_width_normal_align<Tree: LayoutBlockContainer>(
                 && child_style.align_content().keyword == AlignContentKeyword::Normal;
 
             let size_style = child_style.size();
-            let size = size_style
-                .maybe_resolve(container_content_box_size, |val, basis| {
-                    tree.calc(val, basis)
-                })
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let min_size = child_style
-                .min_size()
-                .maybe_resolve(container_content_box_size, |val, basis| {
-                    tree.calc(val, basis)
-                })
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let max_size = child_style
-                .max_size()
-                .maybe_resolve(container_content_box_size, |val, basis| {
-                    tree.calc(val, basis)
-                })
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let raw_inset = if position == Position::Relative {
+            let size = resolve_dim_size_fast(
+                tree,
+                size_style,
+                container_content_box_size,
+                aspect_ratio,
+                box_sizing_adjustment,
+            );
+            let min_size = resolve_lpa_size_fast(
+                tree,
+                child_style.min_size(),
+                container_content_box_size,
+                aspect_ratio,
+                box_sizing_adjustment,
+            );
+            let max_size = resolve_lpa_size_fast(
+                tree,
+                child_style.max_size(),
+                container_content_box_size,
+                aspect_ratio,
+                box_sizing_adjustment,
+            );
+            let raw_inset = if is_perform && position == Position::Relative {
                 child_style.inset()
             } else {
                 Rect::AUTO
@@ -3013,10 +3175,8 @@ fn compute_inner_known_width_normal_align<Tree: LayoutBlockContainer>(
             }
         };
 
-        let item_margin = cs.raw_margin.map(|margin| {
-            margin.resolve_to_option(container_inner_width, |val, basis| tree.calc(val, basis))
-        });
-        let item_non_auto_margin = item_margin.map(|m| m.unwrap_or(0.0));
+        let (item_margin, item_non_auto_margin, all_plain_len_margin) =
+            resolve_item_margins_fast(tree, cs.raw_margin, container_inner_width);
         let item_non_auto_x_margin_sum = item_non_auto_margin.horizontal_axis_sum();
 
         #[cfg(feature = "float_layout")]
@@ -3296,22 +3456,16 @@ fn compute_inner_known_width_normal_align<Tree: LayoutBlockContainer>(
             .bottom_margin
             .collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
 
-        let free_x_space = f32_max(0.0, stretch_width - final_size.width);
-        let auto_margin_count =
-            item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
-        let x_axis_auto_margin_size = if auto_margin_count > 0 {
-            free_x_space / auto_margin_count as f32
-        } else {
-            0.0
-        };
-        let resolved_margin = Rect {
-            left: item_margin.left.unwrap_or(x_axis_auto_margin_size),
-            right: item_margin.right.unwrap_or(x_axis_auto_margin_size),
-            top: item_margin.top.unwrap_or(0.0),
-            bottom: item_margin.bottom.unwrap_or(0.0),
-        };
+        let (auto_margin_count, resolved_margin) = resolve_x_auto_margin_fast(
+            item_margin,
+            item_non_auto_margin,
+            stretch_width,
+            final_size.width,
+            all_plain_len_margin,
+            is_perform,
+        );
 
-        let inset_offset = if cs.position == Position::Relative {
+        let inset_offset = if is_perform && cs.position == Position::Relative {
             resolve_relative_offset_raw(cs.raw_inset, child_parent_size, direction, tree)
         } else {
             Point::ZERO

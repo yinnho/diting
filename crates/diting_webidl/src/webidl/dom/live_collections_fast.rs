@@ -9,24 +9,14 @@
 
 use v8::Local;
 
+#[cfg(test)]
 use super::{HC_KIND_TAG_NAME, hc_kind};
 
-/// Inline fast path for `inspect_hc_tag_id_qn` on the hottest HTML element
-/// tags (`div`, `li`, `input`, `label`, `button`, `span`, `a`, `p`), avoiding
-/// an out-of-line cross-module call on every element in `populate_hc_fast_entry`.
-#[inline(always)]
-fn fast_hc_tag_id(name: &diting_dom::diting_html5ever::QualName) -> u8 {
-    use diting_dom::diting_html5ever::{local_name, ns};
-    if name.ns != ns!(html) || name.prefix.is_some() {
-        return 0;
-    }
+#[cold]
+#[inline(never)]
+fn fast_hc_tag_id_rest(name: &diting_dom::diting_html5ever::QualName) -> u8 {
+    use diting_dom::diting_html5ever::local_name;
     match name.local {
-        local_name!("div") => 1,
-        local_name!("li") => 5,
-        local_name!("input") => 9,
-        local_name!("label") => 16,
-        local_name!("button") => 10,
-        local_name!("span") => 2,
         local_name!("a") => 4,
         local_name!("p") => 3,
         local_name!("ul") => 6,
@@ -43,6 +33,26 @@ fn fast_hc_tag_id(name: &diting_dom::diting_html5ever::QualName) -> u8 {
         local_name!("article") => 53,
         local_name!("form") | local_name!("select") | local_name!("script") => 0,
         _ => crate::dom_wrapper::inspect_hc_tag_id_qn(name).unwrap_or(0),
+    }
+}
+
+/// Inline fast path for `inspect_hc_tag_id_qn` on the top-6 hottest HTML tags
+/// (`div`, `li`, `input`, `label`, `button`, `span`), keeping the DFS hot loop
+/// in `populate_hc_fast_entry` tiny while outlining rare tags.
+#[inline(always)]
+fn fast_hc_tag_id(name: &diting_dom::diting_html5ever::QualName) -> u8 {
+    use diting_dom::diting_html5ever::{local_name, ns};
+    if name.ns != ns!(html) || name.prefix.is_some() {
+        return 0;
+    }
+    match name.local {
+        local_name!("div") => 1,
+        local_name!("li") => 5,
+        local_name!("input") => 9,
+        local_name!("label") => 16,
+        local_name!("button") => 10,
+        local_name!("span") => 2,
+        _ => fast_hc_tag_id_rest(name),
     }
 }
 
@@ -75,7 +85,7 @@ impl HcFastEntry {
     }
 
     #[inline(always)]
-    fn pack_key(owner_nid: i32, kind_tag: u8) -> u64 {
+    pub(super) fn pack_key(owner_nid: i32, kind_tag: u8) -> u64 {
         ((kind_tag as u64) << 32) | ((owner_nid as u32) as u64)
     }
 
@@ -89,7 +99,7 @@ impl HcFastEntry {
 }
 
 #[inline(always)]
-fn hc_fast_cache_slot(owner_nid: i32, kind_tag: u8) -> usize {
+pub(super) fn hc_fast_cache_slot(owner_nid: i32, kind_tag: u8) -> usize {
     ((((owner_nid as u32).wrapping_mul(0x9e37_79b1) >> 28) as usize) ^ (kind_tag as usize)) & 15
 }
 
@@ -318,9 +328,10 @@ fn hc_idx_simple_resolve_overrides<'s>(
 /// Single-field zero-`ArrayBuffer` fast path for `HTMLCollection` indexed reads
 /// on `.children` and `getElementsByTagName("*")` in iframes / detached subtrees.
 #[inline]
-pub(super) fn hc_idx_simple_fast<'s>(
+pub(super) fn hc_idx_simple_fast_keyed<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    packed: usize,
+    owner_key: u64,
+    slot_idx: usize,
     index: u32,
 ) -> Option<Option<Local<'s, v8::Value>>> {
     let (st_ptr, w_ptr) = {
@@ -335,10 +346,8 @@ pub(super) fn hc_idx_simple_fast<'s>(
     }
     let st = unsafe { &*st_ptr };
     let tbl = unsafe { &*w_ptr };
-    let owner_nid = ((packed as u32) >> 1) as i32;
-    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
-    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
-    let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
+    let owner_nid = owner_key as u32 as i32;
+    let kind_tag = (owner_key >> 32) as u8;
 
     let js_ep = st.dom_core.borrow().mutation_epoch();
     let (dom_ep, realm_gen, has_overrides) = {
@@ -443,8 +452,26 @@ pub(super) fn hc_idx_simple_fast<'s>(
     Some(Some(el.into()))
 }
 
+#[cfg(test)]
 #[inline]
-pub(super) fn hc_simple_len_fast(scope: &v8::PinScope<'_, '_>, packed: usize) -> Option<u32> {
+pub(super) fn hc_idx_simple_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    packed: usize,
+    index: u32,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let owner_nid = ((packed as u32) >> 1) as i32;
+    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
+    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
+    let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
+    hc_idx_simple_fast_keyed(scope, owner_key, slot_idx, index)
+}
+
+#[inline]
+pub(super) fn hc_simple_len_fast_keyed(
+    scope: &v8::PinScope<'_, '_>,
+    owner_key: u64,
+    slot_idx: usize,
+) -> Option<u32> {
     let (st_ptr, w_ptr) = {
         let fp = crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
         if fp.has_membrane() {
@@ -457,10 +484,8 @@ pub(super) fn hc_simple_len_fast(scope: &v8::PinScope<'_, '_>, packed: usize) ->
     }
     let st = unsafe { &*st_ptr };
     let tbl = unsafe { &*w_ptr };
-    let owner_nid = ((packed as u32) >> 1) as i32;
-    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
-    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
-    let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
+    let owner_nid = owner_key as u32 as i32;
+    let kind_tag = (owner_key >> 32) as u8;
 
     let js_ep = st.dom_core.borrow().mutation_epoch();
     let (dom_ep, realm_gen, _) = {
@@ -486,6 +511,16 @@ pub(super) fn hc_simple_len_fast(scope: &v8::PinScope<'_, '_>, packed: usize) ->
     let entry = &mut cache[slot_idx];
     populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
     Some(entry.items.len() as u32)
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn hc_simple_len_fast(scope: &v8::PinScope<'_, '_>, packed: usize) -> Option<u32> {
+    let owner_nid = ((packed as u32) >> 1) as i32;
+    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
+    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
+    let slot_idx = hc_fast_cache_slot(owner_nid, kind_tag);
+    hc_simple_len_fast_keyed(scope, owner_key, slot_idx)
 }
 
 #[cfg(test)]
@@ -662,6 +697,58 @@ mod tests {
             eprintln!(
                 "wave17b_hc_simple_fast_200x600_reads: elapsed={:?}",
                 t0.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn wave21b_hc_cppgc_unwrap_vs_aligned_ptr_parity_and_bench() {
+        use super::super::cache::{HcMetaCppObj, TAG_HC_META, unwrap_hc_holder_meta, wrap_hc_meta};
+        use crate::dom_wrapper::DOM_PTR_TAG;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let ot = v8::ObjectTemplate::new(scope);
+            ot.set_internal_field_count(8);
+            let obj = ot.new_instance(scope).unwrap();
+            let packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(42), true, true);
+            assert!(wrap_hc_meta(scope, obj, packed));
+            obj.set_aligned_pointer_in_internal_field(
+                1,
+                packed as *const std::ffi::c_void,
+                DOM_PTR_TAG,
+            );
+            // Verify parity & non-interference between Oilpan wrap and internal fields.
+            let p_meta = unwrap_hc_holder_meta(scope, obj).unwrap();
+            let p_unwrap = unsafe { p_meta.as_ref() }.packed;
+            let p_if =
+                unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+            assert_eq!(p_unwrap, packed);
+            assert_eq!(p_if, packed);
+
+            // Microbenchmark 200k reads of each.
+            let mut acc_u = 0usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..200_000 {
+                let ptr =
+                    unsafe { v8::Object::unwrap::<TAG_HC_META, HcMetaCppObj>(scope, obj) }.unwrap();
+                acc_u = acc_u.wrapping_add(unsafe { ptr.as_ref() }.packed);
+            }
+            let d_unwrap = t0.elapsed();
+
+            let mut acc_if = 0usize;
+            let t1 = std::time::Instant::now();
+            for _ in 0..200_000 {
+                let p =
+                    unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+                acc_if = acc_if.wrapping_add(p);
+            }
+            let d_if = t1.elapsed();
+            assert_eq!(acc_u, acc_if);
+            eprintln!(
+                "wave21b_200k_reads: cppgc_unwrap={:?} vs aligned_ptr_if={:?}",
+                d_unwrap, d_if
             );
         });
     }

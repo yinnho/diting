@@ -657,6 +657,14 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
     let mut check_within = CHECK_WITHIN && st.check_within_match_nodes;
     let within_gens_len = within_gens.len();
     let mut min_free_word = usize::MAX;
+    let mut cur_free_w = usize::MAX;
+    let mut cur_free_mask = 0u64;
+
+    let mut nodes_ptr = inner.nodes.as_mut_ptr();
+    let mut gens_ptr = inner.generations.as_mut_ptr();
+    let mut dirty_ptr = inner.dirty_bits.as_mut_ptr();
+    let mut attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+    let mut free_words_ptr = inner.free_list.words_mut_ptr();
 
     let mut stack_buf = [NodeId::new(0); 32];
     let mut sp = 0usize;
@@ -677,10 +685,10 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
             continue;
         }
         // SAFETY: `r_idx < slot_cap <= generations.len().min(nodes.len())`.
-        if unsafe { *inner.generations.get_unchecked(r_idx) } != root.generation() {
+        if unsafe { *gens_ptr.add(r_idx) } != root.generation() {
             continue;
         }
-        if unsafe { inner.nodes.get_unchecked(r_idx) }
+        if unsafe { &*nodes_ptr.add(r_idx) }
             .as_ref()
             .is_none_or(|n| n.parent.is_some())
         {
@@ -716,20 +724,24 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     run_cnt = 1;
                 }
             }
+            nodes_ptr = inner.nodes.as_mut_ptr();
+            gens_ptr = inner.generations.as_mut_ptr();
+            dirty_ptr = inner.dirty_bits.as_mut_ptr();
+            attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+            free_words_ptr = inner.free_list.words_mut_ptr();
         }
         let mut track_sac = !NO_SPECIAL_OR_ID
             && st.has_shadow
             && super::super::shadow::sac_contains_if_valid(inner, root);
         let mut cur = root;
-        let mut is_root = true;
 
         loop {
             let idx = cur.index();
             let cur_gen = cur.generation();
             if idx < slot_cap
                 // SAFETY: `idx < slot_cap` covers `generations`, `nodes`, `dirty_bits`, `attr_revs`, and `free_list`.
-                && unsafe { *inner.generations.get_unchecked(idx) } == cur_gen
-                && let Some(node) = (unsafe { inner.nodes.get_unchecked(idx) }).as_ref()
+                && unsafe { *gens_ptr.add(idx) } == cur_gen
+                && let Some(node) = (unsafe { &*nodes_ptr.add(idx) }).as_ref()
             {
                 let first_child = node.first_child;
                 let next_sibling = node.next_sibling;
@@ -759,12 +771,38 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                 if !NO_SPECIAL_OR_ID && check_id {
                     free_taken_node_cold_id(inner, st, cur, idx);
                     (id_min, id_span, id_bits) = st.id_filter.flatten();
+                    nodes_ptr = inner.nodes.as_mut_ptr();
+                    gens_ptr = inner.generations.as_mut_ptr();
+                    dirty_ptr = inner.dirty_bits.as_mut_ptr();
+                    attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+                    free_words_ptr = inner.free_list.words_mut_ptr();
                 }
-                // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack).
+                // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack)
+                // while keeping all 5 dense-table base pointers hoisted in registers.
                 // SAFETY: `idx < slot_cap` verified above; cold helpers never shrink dense tables.
                 unsafe {
-                    *inner.nodes.get_unchecked_mut(idx) = None;
-                    *inner.dirty_bits.get_unchecked_mut(idx) = 0;
+                    *nodes_ptr.add(idx) = None;
+                    *dirty_ptr.add(idx) = 0;
+                    *gens_ptr.add(idx) = cur_gen.wrapping_add(1) & crate::tree::GEN_MASK_U8;
+                    let r = attr_revs_ptr.add(idx);
+                    *r = (*r).wrapping_add(1);
+                }
+                // Register-coalesce consecutive 64-slot `free_list` word updates
+                // (turns ~14 per-`<li>` RMWs into 1-2 word writes).
+                let fw = idx >> 6;
+                let fbit = 1u64 << (idx & 63);
+                if fw == cur_free_w {
+                    cur_free_mask |= fbit;
+                } else {
+                    if cur_free_w != usize::MAX {
+                        // SAFETY: `cur_free_w <= (slot_cap - 1) >> 6 < free_list.words_len()`.
+                        unsafe {
+                            *free_words_ptr.add(cur_free_w) |= cur_free_mask;
+                        }
+                        min_free_word = min_free_word.min(cur_free_w);
+                    }
+                    cur_free_w = fw;
+                    cur_free_mask = fbit;
                 }
                 if CHECK_WITHIN && check_within {
                     let rel = idx.wrapping_sub(within_min);
@@ -799,6 +837,11 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                         if inner.within_match_dirty.full {
                             check_within = false;
                         }
+                        nodes_ptr = inner.nodes.as_mut_ptr();
+                        gens_ptr = inner.generations.as_mut_ptr();
+                        dirty_ptr = inner.dirty_bits.as_mut_ptr();
+                        attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+                        free_words_ptr = inner.free_list.words_mut_ptr();
                     }
                 }
                 if has_realm_overrides
@@ -819,6 +862,11 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     if inner.fast_aux.node_realm_override_count == 0 {
                         has_realm_overrides = false;
                     }
+                    nodes_ptr = inner.nodes.as_mut_ptr();
+                    gens_ptr = inner.generations.as_mut_ptr();
+                    dirty_ptr = inner.dirty_bits.as_mut_ptr();
+                    attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+                    free_words_ptr = inner.free_list.words_mut_ptr();
                 }
                 if !NO_SPECIAL_OR_ID
                     && (idx.wrapping_sub(special_min) <= special_span
@@ -856,25 +904,15 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     {
                         st.sac_dirty = true;
                     }
-                }
-                // SAFETY: `idx < slot_cap` and all 5 table lengths were asserted above.
-                unsafe {
-                    inner
-                        .free_list
-                        .push_reserved_unique_unchecked(idx as u32, &mut min_free_word);
-                    *inner.generations.get_unchecked_mut(idx) =
-                        cur_gen.wrapping_add(1) & crate::tree::GEN_MASK_U8;
-                    let r = inner.attr_revs.get_unchecked_mut(idx);
-                    *r = r.wrapping_add(1);
+                    nodes_ptr = inner.nodes.as_mut_ptr();
+                    gens_ptr = inner.generations.as_mut_ptr();
+                    dirty_ptr = inner.dirty_bits.as_mut_ptr();
+                    attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+                    free_words_ptr = inner.free_list.words_mut_ptr();
                 }
                 freed_count += 1;
 
-                let next_sib = if is_root {
-                    is_root = false;
-                    None
-                } else {
-                    next_sibling
-                };
+                let next_sib = if cur == root { None } else { next_sibling };
                 if let Some(ch) = first_child {
                     if let Some(ns) = next_sib {
                         push_dfs_node(ns, &mut stack_buf, &mut sp, &mut stack_overflow);
@@ -892,6 +930,14 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
             };
             cur = next;
         }
+    }
+
+    if cur_free_w != usize::MAX {
+        // SAFETY: `cur_free_w <= (slot_cap - 1) >> 6 < free_list.words_len()`.
+        unsafe {
+            *inner.free_list.words_mut_ptr().add(cur_free_w) |= cur_free_mask;
+        }
+        min_free_word = min_free_word.min(cur_free_w);
     }
 
     st.freed_count += freed_count;
@@ -1408,23 +1454,16 @@ mod wave10b_bulk_free_tests {
     #[test]
     #[ignore]
     fn bench_wave16d_t2_es5_replace_and_bulk_free() {
-        use super::super::super::fragment::{BATCH_NONE, BatchNode};
+        use super::super::super::fragment::{BATCH_NONE, BatchNode, BatchNodeData};
         use diting_html5ever::{LocalName, QualName, local_name, ns};
         use std::time::{Duration, Instant};
 
-        let mk_q = |ln: LocalName| QualName::new(None, ns!(html), ln);
         let mk_attr = |ln: LocalName, val: &str| crate::tree::Attribute {
             name: QualName::new(None, ns!(), ln),
             value: val.into(),
         };
-        let mk_el_data = |ln: LocalName, attrs: Vec<crate::tree::Attribute>| NodeData::Element {
-            name: mk_q(ln),
-            attrs,
-            template_contents: None,
-            mathml_annotation_xml_integration_point: false,
-            live_value: None,
-            live_checked: None,
-            live_indeterminate: false,
+        let mk_el_data = |ln: LocalName, attrs: Vec<crate::tree::Attribute>| {
+            BatchNodeData::HtmlElement { local: ln, attrs }
         };
         let build_batch = |n_items: usize, nodes: &mut Vec<BatchNode>| {
             nodes.clear();
@@ -1489,9 +1528,7 @@ mod wave10b_bulk_free_tests {
                     child_count: 1,
                 });
                 nodes.push(BatchNode {
-                    data: NodeData::Text {
-                        contents: "Something to do".into(),
-                    },
+                    data: BatchNodeData::Text("Something to do".into()),
                     parent: lbl,
                     first_child: BATCH_NONE,
                     last_child: BATCH_NONE,

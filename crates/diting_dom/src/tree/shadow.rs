@@ -26,8 +26,11 @@ fn is_html_slot_node(node: &Node) -> bool {
 /// crosses `ShadowRoot -> host` if the local root is a `ShadowRoot`.
 #[inline]
 fn scope_walk_inner(inner: &DomTreeInner, node: NodeId) -> (bool, bool, Option<NodeId>) {
+    if inner.shadow_roots.is_empty() {
+        let connected = super::alloc_pool::is_connected_cached(inner, node);
+        return (connected, connected, None);
+    }
     let doc = inner.document;
-    let has_shadow = !inner.shadow_roots.is_empty();
     let max_steps = inner.nodes.len();
     let mut cur = node;
     for _ in 0..=max_steps {
@@ -40,9 +43,6 @@ fn scope_walk_inner(inner: &DomTreeInner, node: NodeId) -> (bool, bool, Option<N
         if let Some(p) = cn.parent {
             cur = p;
         } else {
-            if !has_shadow {
-                return (false, false, None);
-            }
             let Some(sr_info) = inner.shadow_roots.get(&cur) else {
                 return (false, false, None);
             };

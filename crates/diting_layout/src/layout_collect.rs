@@ -1222,6 +1222,11 @@ pub(crate) struct SubtreeCollectCache {
     pub(crate) abs_by_node: FxHashMap<diting_taffy::tree::NodeId, Rect>,
     pub(crate) kid_to_flattened: FxHashMap<diting_taffy::tree::NodeId, FlattenedOwners>,
     pub(crate) flattened_index_ready: bool,
+    pub(crate) scratch_neg: Vec<(i32, usize)>,
+    pub(crate) scratch_mid: Vec<(i32, usize)>,
+    pub(crate) scratch_pos: Vec<(i32, usize)>,
+    pub(crate) scratch_seq: Vec<(i32, SharedPosSlot)>,
+    pub(crate) scratch_esc: Vec<SharedZEscape>,
 }
 
 impl Default for SubtreeCollectCache {
@@ -1234,6 +1239,11 @@ impl Default for SubtreeCollectCache {
             abs_by_node: FxHashMap::default(),
             kid_to_flattened: FxHashMap::default(),
             flattened_index_ready: false,
+            scratch_neg: Vec::new(),
+            scratch_mid: Vec::new(),
+            scratch_pos: Vec::new(),
+            scratch_seq: Vec::new(),
+            scratch_esc: Vec::new(),
         }
     }
 }
@@ -1296,6 +1306,20 @@ impl SubtreeCollectCache {
         self.abs_by_node.clear();
         self.kid_to_flattened.clear();
         self.flattened_index_ready = false;
+        self.scratch_neg.clear();
+        self.scratch_mid.clear();
+        self.scratch_pos.clear();
+        self.scratch_seq.clear();
+        self.scratch_esc.clear();
+        if self.scratch_mid.capacity() > 4096 {
+            self.scratch_mid.shrink_to(256);
+        }
+        if self.scratch_seq.capacity() > 1024 {
+            self.scratch_seq.shrink_to(64);
+        }
+        if self.scratch_esc.capacity() > 1024 {
+            self.scratch_esc.shrink_to(64);
+        }
     }
 
     pub(crate) fn remove(&mut self, id: diting_taffy::tree::NodeId) {
@@ -1336,6 +1360,7 @@ impl SubtreeCollectCache {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SharedZEscape {
     pub(crate) z: i32,
     pub(crate) child: diting_taffy::tree::NodeId,
@@ -1344,6 +1369,12 @@ pub(crate) struct SharedZEscape {
     pub(crate) xf: Xf,
     pub(crate) order_delta: i32,
     pub(crate) pseudo_delta: i32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SharedPosSlot {
+    Own(usize),
+    Up(SharedZEscape),
 }
 
 #[derive(Clone, Copy)]

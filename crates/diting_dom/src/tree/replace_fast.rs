@@ -855,6 +855,7 @@ impl DomTree {
             }
             if !anc.connected
                 && dst_root_aux != inner.document
+                && inner.fast_aux.should_bump_orphan_attach(dst_root_aux)
                 && !inner.subdoc_roots.contains(&dst_root_aux)
             {
                 inner.fast_aux.detached_orphan_attach_gen =

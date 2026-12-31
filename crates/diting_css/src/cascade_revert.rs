@@ -421,6 +421,7 @@ pub fn reapply_var_decls(
         return;
     }
     blocks.sort_unstable_by_key(|&(e, l, s, i, _)| (e, l, s, i));
+    let custom_snap = style.custom.clone();
     let mut apply_var_only = |block: &ParsedDeclBlock, want_imp: bool| {
         for decl in block.decls() {
             if decl.is_custom || !decl.has_var || decl.important != want_imp {
@@ -429,7 +430,7 @@ pub fn reapply_var_decls(
             if skip_props.contains(&decl.name.as_str()) {
                 continue;
             }
-            match crate::vars::substitute_vars(&decl.value, &style.custom, 0) {
+            match crate::vars::substitute_vars_cow(&decl.value, &custom_snap, 0) {
                 Some(v) => {
                     if !crate::apply_decl::apply_resolved_normal_decl(
                         style, &decl.name, &v, fonts, parent,

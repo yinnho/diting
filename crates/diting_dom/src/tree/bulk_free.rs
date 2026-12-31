@@ -11,9 +11,9 @@ use fast::IdIndexFilter;
 pub(crate) use realms::DomFastAux;
 pub(super) use realms::{
     aux_root_of_pub, materialize_cross_realm_subtree_pub, note_orphan_attach_inner,
-    on_detached_fast_reparent, on_fragment_spliced, on_node_attached, on_node_detached,
-    on_node_freed_realm, on_nodes_attached, on_nodes_detached, on_template_detached,
-    on_text_replaced, root_default_realm_of,
+    note_orphan_attach_with_root, on_detached_fast_reparent, on_fragment_spliced, on_node_attached,
+    on_node_attached_with_root, on_node_detached, on_node_freed_realm, on_nodes_attached,
+    on_nodes_detached, on_template_detached, on_text_replaced, root_default_realm_of,
 };
 
 use super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId};

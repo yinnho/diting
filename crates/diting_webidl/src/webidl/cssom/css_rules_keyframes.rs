@@ -231,8 +231,18 @@ fn has_top_level_colon(s: &str) -> bool {
     false
 }
 
-fn is_valid_overflow_kw(s: &str) -> bool {
-    matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto")
+#[inline]
+fn match_css_wide_kw_static(s: &str) -> Option<&'static str> {
+    ["initial", "inherit", "unset", "revert", "revert-layer"]
+        .into_iter()
+        .find(|&kw| s.eq_ignore_ascii_case(kw))
+}
+
+#[inline]
+fn match_overflow_kw_static(s: &str) -> Option<&'static str> {
+    ["visible", "hidden", "clip", "scroll", "auto"]
+        .into_iter()
+        .find(|&kw| s.eq_ignore_ascii_case(kw))
 }
 
 fn is_valid_css_length_or_pct_tok(s: &str) -> bool {
@@ -254,49 +264,57 @@ fn is_valid_css_length_or_pct_tok(s: &str) -> bool {
     parse_css_number(&low) == Some(0.0)
 }
 
-pub(crate) fn canonicalize_overflow_shorthand(trimmed: &str) -> Option<(String, String)> {
-    if is_css_wide_keyword(trimmed) {
-        let kw = trimmed.to_ascii_lowercase();
-        return Some((kw.clone(), kw));
+pub(crate) fn canonicalize_overflow_shorthand(
+    trimmed: &str,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(kw) = match_css_wide_kw_static(trimmed) {
+        return Some((kw, kw));
     }
-    let toks: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    match toks.as_slice() {
-        [a] if is_valid_overflow_kw(a) => Some((a.clone(), a.clone())),
-        [a, b] if is_valid_overflow_kw(a) && is_valid_overflow_kw(b) => {
-            Some((a.clone(), b.clone()))
-        }
+    let mut it = trimmed.split_whitespace();
+    let a = match_overflow_kw_static(it.next()?)?;
+    match (it.next(), it.next()) {
+        (None, _) => Some((a, a)),
+        (Some(b_raw), None) => Some((a, match_overflow_kw_static(b_raw)?)),
         _ => None,
     }
 }
 
 pub(crate) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, String, String)> {
-    if is_css_wide_keyword(trimmed) {
-        let kw = trimmed.to_ascii_lowercase();
-        return Some((kw.clone(), kw.clone(), kw));
+    if let Some(kw) = match_css_wide_kw_static(trimmed) {
+        return Some((kw.into(), kw.into(), kw.into()));
     }
-    let low = trimmed.to_ascii_lowercase();
-    if low == "none" {
+    if trimmed.eq_ignore_ascii_case("none") {
         return Some(("0".into(), "0".into(), "auto".into()));
     }
-    if low == "auto" {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Some(("1".into(), "1".into(), "auto".into()));
     }
-    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut it = trimmed.split_whitespace();
+    let mut toks = [""; 3];
+    let mut n = 0usize;
+    for t in &mut it {
+        if n == 3 {
+            return None;
+        }
+        toks[n] = t;
+        n += 1;
+    }
     let is_basis = |t: &str| {
-        let tl = t.to_ascii_lowercase();
-        matches!(
-            tl.as_str(),
-            "auto" | "content" | "min-content" | "max-content" | "fit-content"
-        ) || is_valid_css_length_or_pct_tok(t)
+        t.eq_ignore_ascii_case("auto")
+            || t.eq_ignore_ascii_case("content")
+            || t.eq_ignore_ascii_case("min-content")
+            || t.eq_ignore_ascii_case("max-content")
+            || t.eq_ignore_ascii_case("fit-content")
+            || is_valid_css_length_or_pct_tok(t)
     };
     let fmt_basis = |t: &str| -> String {
-        let tl = t.to_ascii_lowercase();
-        if tl == "0" { "0px".into() } else { tl }
+        if t == "0" {
+            "0px".into()
+        } else {
+            t.to_ascii_lowercase()
+        }
     };
-    match toks.as_slice() {
+    match &toks[..n] {
         [a] => {
             if let Some(g) = parse_css_number(a).filter(|&n| n >= 0.0) {
                 Some((format_css_number(g), "1".into(), "0px".into()))
@@ -526,8 +544,7 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             if contains_var_ci(trimmed) {
                 return Some(trimmed.to_string());
             }
-            let low = trimmed.to_ascii_lowercase();
-            is_valid_overflow_kw(&low).then_some(low)
+            match_overflow_kw_static(trimmed).map(str::to_string)
         }
         "background-repeat" => canonicalize_bg_repeat(trimmed),
         "background-position" => canonicalize_bg_position(trimmed),

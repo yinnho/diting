@@ -303,7 +303,177 @@ fn set_ikey_val(
     }
 }
 
-#[inline]
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    use std::arch::aarch64::{vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8};
+    let len = bytes.len();
+    let mut i = 0usize;
+    unsafe {
+        let ptr = bytes.as_ptr();
+        while i + 16 <= len {
+            let v = vld1q_u8(ptr.add(i));
+            if vmaxvq_u8(v) >= 0x80 {
+                // Locate the exact first non-ASCII byte inside this 16-byte lane.
+                let hi = std::arch::aarch64::vcgeq_u8(v, vdupq_n_u8(0x80));
+                let lo64 =
+                    vget_lane_u64(vreinterpret_u64_u8(std::arch::aarch64::vget_low_u8(hi)), 0);
+                if lo64 != 0 {
+                    return Some(i + (lo64.trailing_zeros() as usize >> 3));
+                }
+                let hi64 =
+                    vget_lane_u64(vreinterpret_u64_u8(std::arch::aarch64::vget_high_u8(hi)), 0);
+                return Some(i + 8 + (hi64.trailing_zeros() as usize >> 3));
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        if bytes[i] >= 0x80 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn find_first_non_ascii(bytes: &[u8]) -> Option<usize> {
+    const HI_MASK: u64 = 0x8080_8080_8080_8080;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let hi = w & HI_MASK;
+        if hi != 0 {
+            return Some(i + (hi.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if bytes[i] >= 0x80 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn all_bytes_lt_0xc4(bytes: &[u8]) -> bool {
+    use std::arch::aarch64::{vld1q_u8, vmaxvq_u8};
+    let len = bytes.len();
+    let mut i = 0usize;
+    unsafe {
+        let ptr = bytes.as_ptr();
+        while i + 16 <= len {
+            if vmaxvq_u8(vld1q_u8(ptr.add(i))) >= 0xC4 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+    while i < len {
+        if bytes[i] >= 0xC4 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn all_bytes_lt_0xc4(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b < 0xC4)
+}
+
+/// Widen a known-ASCII byte slice into UTF-16 code units using NEON (`vmovl_u8`)
+/// on aarch64 or a tight scalar loop on other architectures.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn widen_ascii_into(src: &[u8], out: &mut Vec<u16>) {
+    use std::arch::aarch64::{vget_high_u8, vget_low_u8, vld1q_u8, vmovl_u8, vst1q_u16};
+    let n = src.len();
+    let base = out.len();
+    out.reserve(n);
+    let mut i = 0usize;
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = out.as_mut_ptr().add(base);
+        while i + 16 <= n {
+            let v = vld1q_u8(sp.add(i));
+            vst1q_u16(dp.add(i), vmovl_u8(vget_low_u8(v)));
+            vst1q_u16(dp.add(i + 8), vmovl_u8(vget_high_u8(v)));
+            i += 16;
+        }
+        while i < n {
+            *dp.add(i) = u16::from(*sp.add(i));
+            i += 1;
+        }
+        out.set_len(base + n);
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn widen_ascii_into(src: &[u8], out: &mut Vec<u16>) {
+    out.extend(src.iter().map(|&b| u16::from(b)));
+}
+
+/// Single-pass UTF-8 -> UTF-16 transcoder for validated Rust `&str` inputs:
+/// widens 16-byte ASCII runs via NEON (`vmovl_u8`) and decodes rare multi-byte
+/// sequences inline without UTF-8 validation or V8's 2-pass `simdutf` scan.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn transcode_utf8_to_utf16(val: &str, ascii_prefix: usize, out: &mut Vec<u16>) {
+    out.clear();
+    let bytes = val.as_bytes();
+    out.reserve(bytes.len());
+    if ascii_prefix > 0 {
+        widen_ascii_into(&bytes[..ascii_prefix], out);
+    }
+    let mut i = ascii_prefix;
+    let len = bytes.len();
+    while i < len {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            // Fast-forward entire ASCII run before next multi-byte character.
+            let rem = &bytes[i..];
+            let run = find_first_non_ascii(rem).unwrap_or(rem.len());
+            widen_ascii_into(&rem[..run], out);
+            i += run;
+            continue;
+        }
+        if b0 < 0xE0 {
+            let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(bytes[i + 1] & 0x3F);
+            out.push(cp as u16);
+            i += 2;
+        } else if b0 < 0xF0 {
+            let cp = ((u32::from(b0 & 0x0F)) << 12)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 6)
+                | u32::from(bytes[i + 2] & 0x3F);
+            out.push(cp as u16);
+            i += 3;
+        } else {
+            let cp = ((u32::from(b0 & 0x07)) << 18)
+                | ((u32::from(bytes[i + 1] & 0x3F)) << 12)
+                | ((u32::from(bytes[i + 2] & 0x3F)) << 6)
+                | u32::from(bytes[i + 3] & 0x3F);
+            let adj = cp - 0x1_0000;
+            out.push((0xD800 + (adj >> 10)) as u16);
+            out.push((0xDC00 + (adj & 0x3FF)) as u16);
+            i += 4;
+        }
+    }
+}
+
+thread_local! {
+    static FETCH_UTF16_SCRATCH: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn v8_str_fast<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     val: &str,
@@ -312,16 +482,17 @@ fn v8_str_fast<'a>(
         return Some(v8::String::empty(scope));
     }
     let bytes = val.as_bytes();
-    if bytes.is_ascii() {
+    let Some(first_non_ascii) = find_first_non_ascii(bytes) else {
         return v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal);
-    }
-    // Valid UTF-8 is pure Latin-1 (U+0000..=U+00FF) iff every byte is < 0xC4
-    // (2-byte Latin-1 sequences use lead bytes 0xC2/0xC3 and continuations 0x80..=0xBF).
-    if bytes.iter().all(|&b| b < 0xC4) {
+    };
+    // Valid UTF-8 is pure Latin-1 (U+0000..=U+00FF) iff every byte from
+    // `first_non_ascii` onward is < 0xC4 (2-byte Latin-1 lead bytes are 0xC2/0xC3).
+    if all_bytes_lt_0xc4(&bytes[first_non_ascii..]) {
         if bytes.len() <= 4096 {
             let mut stack = [0u8; 4096];
-            let mut out = 0usize;
-            let mut i = 0usize;
+            stack[..first_non_ascii].copy_from_slice(&bytes[..first_non_ascii]);
+            let mut out = first_non_ascii;
+            let mut i = first_non_ascii;
             while i < bytes.len() {
                 let b = bytes[i];
                 if b < 0x80 {
@@ -337,7 +508,8 @@ fn v8_str_fast<'a>(
             return v8::String::new_from_one_byte(scope, &stack[..out], v8::NewStringType::Normal);
         }
         let mut latin1 = Vec::with_capacity(bytes.len());
-        let mut i = 0usize;
+        latin1.extend_from_slice(&bytes[..first_non_ascii]);
+        let mut i = first_non_ascii;
         while i < bytes.len() {
             let b = bytes[i];
             if b < 0x80 {
@@ -350,7 +522,24 @@ fn v8_str_fast<'a>(
         }
         return v8::String::new_from_one_byte(scope, &latin1, v8::NewStringType::Normal);
     }
-    v8::String::new(scope, val)
+    // Non-Latin-1 valid UTF-8 (e.g. NewsSite-Nuxt bundles/JSON containing curly
+    // quotes `’`/`“` or em-dashes `—`): single-pass NEON/SWAR UTF-16 transcode
+    // into `new_from_two_byte`, bypassing V8's 2-pass `simdutf` UTF-8 validator.
+    FETCH_UTF16_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            transcode_utf8_to_utf16(val, first_non_ascii, &mut buf);
+            let res = v8::String::new_from_two_byte(scope, &buf, v8::NewStringType::Normal);
+            if buf.capacity() > 262_144 {
+                buf.clear();
+                buf.shrink_to(65_536);
+            }
+            res
+        } else {
+            let mut tmp = Vec::with_capacity(bytes.len());
+            transcode_utf8_to_utf16(val, first_non_ascii, &mut tmp);
+            v8::String::new_from_two_byte(scope, &tmp, v8::NewStringType::Normal)
+        }
+    })
 }
 
 #[inline]
@@ -811,6 +1000,24 @@ mod tests {
             let s_u8 = v8_str_fast(scope, utf8_non_l1).unwrap();
             assert!(!s_u8.is_onebyte());
             assert_eq!(s_u8.to_rust_string_lossy(scope), utf8_non_l1);
+
+            // Large mostly-ASCII payload with rare BMP punctuation + emoji (NewsSite-Nuxt shape).
+            let mut mixed_big = "a".repeat(32_768);
+            mixed_big.push_str("\u{2019}quote\u{2014}");
+            mixed_big.push_str(&"b".repeat(16_384));
+            mixed_big.push_str("\u{1F680}\u{00E9}\u{0100}");
+            mixed_big.push_str(&"c".repeat(4_099));
+            let s_mb = v8_str_fast(scope, &mixed_big).unwrap();
+            assert!(!s_mb.is_onebyte());
+            assert_eq!(s_mb.to_rust_string_lossy(scope), mixed_big);
+
+            // Verify every non-ASCII offset 0..=33 for SIMD/SWAR lane-boundary accuracy.
+            for off in 0..=33 {
+                let s = format!("{}\u{2019}tail", "x".repeat(off));
+                assert_eq!(find_first_non_ascii(s.as_bytes()), Some(off));
+                let vs = v8_str_fast(scope, &s).unwrap();
+                assert_eq!(vs.to_rust_string_lossy(scope), s);
+            }
 
             let mut hdrs = HashMap::new();
             hdrs.insert(

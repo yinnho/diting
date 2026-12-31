@@ -5,12 +5,24 @@
 //! Extracted from `bulk_free.rs` so both modules stay focused and well below
 //! the 1,500-line god-file cap.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 
 use rustc_hash::FxHashMap;
 
 use super::super::{DomReadView, DomTree, DomTreeInner, NodeData, NodeId, dirty_bits, shadow};
 use super::fast::IdIndexFilter;
+
+/// Direct-mapped 32,768-bit (`4 KiB`) zero-false-negative slot bitset matching
+/// `DomWrapperTable`'s `WatchRootBloom` so orphan attachments inside unwatched
+/// detached fragments (`jQuery.buildFragment`, `DOMParser`) do not invalidate
+/// live `UnarmedRootWatch` epochs.
+pub const WATCHED_ROOTS_WORDS: usize = 512;
+const WATCHED_ROOTS_MASK: usize = (WATCHED_ROOTS_WORDS * 64) - 1;
+
+fn alloc_zero_watched_words() -> Box<[Cell<u64>; WATCHED_ROOTS_WORDS]> {
+    let v: Vec<Cell<u64>> = (0..WATCHED_ROOTS_WORDS).map(|_| Cell::new(0)).collect();
+    v.into_boxed_slice().try_into().ok().unwrap()
+}
 
 /// Sentinel value in [`DomFastAux::node_realm_overrides`] indicating that a
 /// slot inherits its root's default creation realm (no per-node override).
@@ -184,6 +196,9 @@ pub(crate) struct DomFastAux {
     pub(crate) node_realm_override_count: usize,
     pub(crate) realm_ref_counts: FxHashMap<u32, u32>,
     pub(crate) detached_orphan_attach_gen: u64,
+    pub(crate) watched_roots_filter_active: Cell<bool>,
+    pub(crate) watched_roots_any: Cell<bool>,
+    pub(crate) watched_roots: OnceCell<Box<[Cell<u64>; WATCHED_ROOTS_WORDS]>>,
     pub(crate) within_cache_gen: u64,
     pub(crate) within_bits_gen: u64,
     pub(crate) within_bits_min_slot: usize,
@@ -212,6 +227,77 @@ impl DomFastAux {
     #[inline(always)]
     pub(crate) fn bump_id_index_gen(&mut self) {
         self.id_index_gen = self.id_index_gen.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_watched_root(&self, root: NodeId) {
+        self.watched_roots_filter_active.set(true);
+        self.watched_roots_any.set(true);
+        let words = self.watched_roots.get_or_init(alloc_zero_watched_words);
+        let idx = root.index() & WATCHED_ROOTS_MASK;
+        let c = &words[idx >> 6];
+        c.set(c.get() | (1u64 << (idx & 63)));
+    }
+
+    #[inline]
+    pub(crate) fn clear_watched_roots(&self) {
+        self.watched_roots_filter_active.set(true);
+        if self.watched_roots_any.replace(false)
+            && let Some(words) = self.watched_roots.get()
+        {
+            for c in words.iter() {
+                if c.get() != 0 {
+                    c.set(0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_watched_roots(&self, src: &[u64; WATCHED_ROOTS_WORDS]) {
+        self.watched_roots_filter_active.set(true);
+        let mut any = 0u64;
+        for &w in src {
+            any |= w;
+        }
+        if any == 0 {
+            self.clear_watched_roots();
+            return;
+        }
+        let words = self.watched_roots.get_or_init(alloc_zero_watched_words);
+        for (dst, &s) in words.iter().zip(src.iter()) {
+            if dst.get() != s {
+                dst.set(s);
+            }
+        }
+        self.watched_roots_any.set(true);
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn should_bump_orphan_attach(&self, dst_root: NodeId) -> bool {
+        if !self.watched_roots_filter_active.get() {
+            return true;
+        }
+        if !self.watched_roots_any.get() {
+            return false;
+        }
+        let Some(words) = self.watched_roots.get() else {
+            return false;
+        };
+        let idx = dst_root.index() & WATCHED_ROOTS_MASK;
+        (words[idx >> 6].get() & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn may_be_watched_root_only(&self, node: NodeId) -> bool {
+        if !self.watched_roots_any.get() {
+            return false;
+        }
+        let Some(words) = self.watched_roots.get() else {
+            return false;
+        };
+        let idx = node.index() & WATCHED_ROOTS_MASK;
+        (words[idx >> 6].get() & (1u64 << (idx & 63))) != 0
     }
     #[inline]
     pub(crate) fn invalidate_shadow_anc(&self) {
@@ -317,7 +403,7 @@ impl DomFastAux {
     }
 
     #[inline(always)]
-    pub(super) fn get_node_override_slot(&self, idx: usize) -> Option<u32> {
+    pub(in super::super) fn get_node_override_slot(&self, idx: usize) -> Option<u32> {
         if self.node_realm_override_count == 0 {
             return None;
         }
@@ -402,8 +488,10 @@ impl DomFastAux {
 
 #[inline]
 pub(super) fn aux_root_of(inner: &DomTreeInner, id: NodeId) -> NodeId {
+    if inner.template_hosts_by_contents.is_empty() {
+        return super::super::alloc_pool::root_of_node_cached(inner, id);
+    }
     let has_shadow = !inner.shadow_roots.is_empty();
-    let has_tmpl = !inner.template_hosts_by_contents.is_empty();
     let cap = inner.nodes.len();
     let mut cur = id;
     for _ in 0..=cap {
@@ -420,7 +508,7 @@ pub(super) fn aux_root_of(inner: &DomTreeInner, id: NodeId) -> NodeId {
             cur = sr.host;
             continue;
         }
-        if has_tmpl && let Some(&th) = inner.template_hosts_by_contents.get(&cur) {
+        if let Some(&th) = inner.template_hosts_by_contents.get(&cur) {
             cur = th;
             continue;
         }
@@ -629,12 +717,30 @@ pub(super) fn materialize_cross_realm_subtree(
 }
 
 #[inline]
-pub(in super::super) fn note_orphan_attach_inner(inner: &mut DomTreeInner, parent_id: NodeId) {
-    let dst_root = aux_root_of(inner, parent_id);
-    if dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+pub(in super::super) fn note_orphan_attach_with_root(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    known_root: Option<NodeId>,
+) {
+    if inner.fast_aux.watched_roots_filter_active.get() && !inner.fast_aux.watched_roots_any.get() {
+        return;
+    }
+    let dst_root = match known_root {
+        Some(r) if inner.template_hosts_by_contents.is_empty() => r,
+        _ => aux_root_of(inner, parent_id),
+    };
+    if dst_root != inner.document
+        && inner.fast_aux.should_bump_orphan_attach(dst_root)
+        && !inner.subdoc_roots.contains(&dst_root)
+    {
         inner.fast_aux.detached_orphan_attach_gen =
             inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
     }
+}
+
+#[inline]
+pub(in super::super) fn note_orphan_attach_inner(inner: &mut DomTreeInner, parent_id: NodeId) {
+    note_orphan_attach_with_root(inner, parent_id, None);
 }
 
 #[inline]
@@ -687,23 +793,40 @@ pub(in super::super) fn on_nodes_detached(
 }
 
 #[inline]
-pub(in super::super) fn on_node_attached(
+pub(in super::super) fn on_node_attached_with_root(
     inner: &mut DomTreeInner,
     parent_id: NodeId,
     child_id: NodeId,
     connected: bool,
+    known_dst_root: Option<NodeId>,
 ) {
     shadow::on_shadow_anc_node_attached(inner, parent_id, child_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
-    if connected && !has_realms {
+    let watched_any = inner.fast_aux.watched_roots_any.get();
+    if connected && !has_realms && !watched_any {
         return;
     }
-    let dst_root = if !connected || has_realms {
-        aux_root_of(inner, parent_id)
-    } else {
-        inner.document
+    if watched_any && inner.fast_aux.may_be_watched_root_only(child_id) {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+        if !has_realms {
+            return;
+        }
+    }
+    let need_orphan_check =
+        !connected && (!inner.fast_aux.watched_roots_filter_active.get() || watched_any);
+    if !need_orphan_check && !has_realms {
+        return;
+    }
+    let dst_root = match known_dst_root {
+        Some(r) if inner.template_hosts_by_contents.is_empty() => r,
+        _ => aux_root_of(inner, parent_id),
     };
-    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+    if need_orphan_check
+        && dst_root != inner.document
+        && inner.fast_aux.should_bump_orphan_attach(dst_root)
+        && !inner.subdoc_roots.contains(&dst_root)
+    {
         inner.fast_aux.detached_orphan_attach_gen =
             inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
     }
@@ -714,6 +837,16 @@ pub(in super::super) fn on_node_attached(
             materialize_cross_realm_subtree(inner, child_id, src_rid, dst_rid);
         }
     }
+}
+
+#[inline]
+pub(in super::super) fn on_node_attached(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    child_id: NodeId,
+    connected: bool,
+) {
+    on_node_attached_with_root(inner, parent_id, child_id, connected, None);
 }
 
 #[inline]
@@ -728,11 +861,32 @@ pub(in super::super) fn on_nodes_attached(
     }
     shadow::on_shadow_anc_nodes_attached(inner, parent_id, children);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
-    if connected && !has_realms {
+    let watched_any = inner.fast_aux.watched_roots_any.get();
+    if connected && !has_realms && !watched_any {
+        return;
+    }
+    let mut bumped_watch = false;
+    if watched_any
+        && children
+            .iter()
+            .any(|&c| inner.fast_aux.may_be_watched_root_only(c))
+    {
+        inner.fast_aux.detached_orphan_attach_gen =
+            inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
+        bumped_watch = true;
+    }
+    let need_orphan_check = !bumped_watch
+        && !connected
+        && (!inner.fast_aux.watched_roots_filter_active.get() || watched_any);
+    if !need_orphan_check && !has_realms {
         return;
     }
     let dst_root = aux_root_of(inner, parent_id);
-    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+    if need_orphan_check
+        && dst_root != inner.document
+        && inner.fast_aux.should_bump_orphan_attach(dst_root)
+        && !inner.subdoc_roots.contains(&dst_root)
+    {
         inner.fast_aux.detached_orphan_attach_gen =
             inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
     }
@@ -770,11 +924,18 @@ pub(in super::super) fn on_fragment_spliced(
 ) {
     shadow::on_shadow_anc_fragment_spliced(inner, parent_id, frag_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
-    if connected && !has_realms {
+    let watched_any = inner.fast_aux.watched_roots_any.get();
+    let need_orphan_check =
+        !connected && (!inner.fast_aux.watched_roots_filter_active.get() || watched_any);
+    if !need_orphan_check && !has_realms {
         return;
     }
     let dst_root = aux_root_of(inner, parent_id);
-    if !connected && dst_root != inner.document && !inner.subdoc_roots.contains(&dst_root) {
+    if need_orphan_check
+        && dst_root != inner.document
+        && inner.fast_aux.should_bump_orphan_attach(dst_root)
+        && !inner.subdoc_roots.contains(&dst_root)
+    {
         inner.fast_aux.detached_orphan_attach_gen =
             inner.fast_aux.detached_orphan_attach_gen.wrapping_add(1);
     }
@@ -833,6 +994,21 @@ impl DomReadView<'_> {
     #[inline(always)]
     pub fn detached_orphan_attach_gen(&self) -> u64 {
         self.0.fast_aux.detached_orphan_attach_gen
+    }
+
+    #[inline(always)]
+    pub fn note_watched_root(&self, root: NodeId) {
+        self.0.fast_aux.note_watched_root(root);
+    }
+
+    #[inline]
+    pub fn clear_watched_roots(&self) {
+        self.0.fast_aux.clear_watched_roots();
+    }
+
+    #[inline]
+    pub fn sync_watched_roots(&self, words: &[u64; WATCHED_ROOTS_WORDS]) {
+        self.0.fast_aux.sync_watched_roots(words);
     }
 
     #[inline(always)]
@@ -1013,5 +1189,77 @@ impl DomTree {
         if !Self::is_connected_inner(&inner, parent_id) {
             note_orphan_attach_inner(&mut inner, parent_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod watched_roots_tests {
+    use super::super::super::DomTree;
+    use diting_html5ever::local_name;
+
+    #[test]
+    fn watched_roots_filter_avoids_unwatched_orphan_churn_and_catches_all_watched_moves() {
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let body = tree.new_plain_html_element(local_name!("body"), false);
+        tree.append_child(doc, body);
+
+        // 1) Before any watched-root registration, standalone DomTree preserves legacy bumps.
+        let legacy_frag = tree.new_plain_html_element(local_name!("div"), false);
+        let legacy_child = tree.new_plain_html_element(local_name!("span"), false);
+        let g0 = tree.read_view().detached_orphan_attach_gen();
+        tree.append_child(legacy_frag, legacy_child);
+        assert!(tree.read_view().detached_orphan_attach_gen() > g0);
+
+        // 2) Register `watched_li` (with descendant `watched_div`) as a watched detached root.
+        let watched_li = tree.new_plain_html_element(local_name!("li"), false);
+        let watched_div = tree.new_plain_html_element(local_name!("div"), false);
+        tree.append_child(watched_li, watched_div);
+        tree.read_view().note_watched_root(watched_li);
+
+        // Unwatched detached `buildFragment` div + child attach must NOT bump attach_gen!
+        let g1 = tree.read_view().detached_orphan_attach_gen();
+        let build_frag = tree.new_plain_html_element(local_name!("div"), false);
+        let frag_li = tree.new_plain_html_element(local_name!("li"), false);
+        tree.append_child(build_frag, frag_li);
+        assert_eq!(
+            tree.read_view().detached_orphan_attach_gen(),
+            g1,
+            "unwatched detached buildFragment attach must not invalidate UnarmedRootWatch epoch"
+        );
+
+        // 3) Attaching into a descendant of `watched_li` MUST bump attach_gen!
+        let nested_child = tree.new_plain_html_element(local_name!("span"), false);
+        tree.append_child(watched_div, nested_child);
+        let g2 = tree.read_view().detached_orphan_attach_gen();
+        assert!(
+            g2 > g1,
+            "attaching into descendant of watched root must bump attach_gen"
+        );
+
+        // 4) Re-attaching `watched_li` itself into an UNWATCHED detached parent MUST bump!
+        let unwatched_parent = tree.new_plain_html_element(local_name!("section"), false);
+        tree.append_child(unwatched_parent, watched_li);
+        let g3 = tree.read_view().detached_orphan_attach_gen();
+        assert!(
+            g3 > g2,
+            "attaching watched root itself into unwatched parent must bump attach_gen"
+        );
+
+        // 5) Re-attaching `watched_li` into connected `body` MUST also bump!
+        tree.detach(watched_li);
+        tree.append_child(body, watched_li);
+        let g4 = tree.read_view().detached_orphan_attach_gen();
+        assert!(
+            g4 > g3,
+            "attaching watched root into connected document must bump attach_gen"
+        );
+
+        // 6) Clearing watched roots suppresses further unwatched orphan bumps.
+        tree.read_view().clear_watched_roots();
+        let other_frag = tree.new_plain_html_element(local_name!("div"), false);
+        let other_child = tree.new_plain_html_element(local_name!("p"), false);
+        tree.append_child(other_frag, other_child);
+        assert_eq!(tree.read_view().detached_orphan_attach_gen(), g4);
     }
 }

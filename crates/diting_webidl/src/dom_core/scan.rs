@@ -11,6 +11,7 @@ use crate::layout_host::DomScanPayload;
 use super::CeNodeState;
 use super::named_reg::NamedDelta;
 
+#[allow(dead_code)]
 pub(crate) fn scan_insertion(
     dom: &DomTree,
     parent: NodeId,
@@ -497,20 +498,19 @@ pub(crate) fn scan_families(
     };
     let raw_root = root.raw() as i32;
     let has_shadow = view.has_shadow_roots();
+    let root_has_shadow = has_shadow && view.subtree_has_shadow_roots(root);
     let has_tmpl = view.has_template_hosts();
+    let root_has_tc = has_tmpl
+        && matches!(
+            root_node.data,
+            NodeData::Element {
+                template_contents: Some(_),
+                ..
+            }
+        );
 
     // O(1) leaf fast path (Text, Comment, or childless plain Element without shadow/template).
-    if root_node.first_child.is_none()
-        && (!has_shadow || view.shadow_root(root).is_none())
-        && (!has_tmpl
-            || !matches!(
-                root_node.data,
-                NodeData::Element {
-                    template_contents: Some(_),
-                    ..
-                }
-            ))
-    {
+    if root_node.first_child.is_none() && !root_has_shadow && !root_has_tc {
         let mut scripts = Vec::new();
         let mut links = Vec::new();
         let mut styles = Vec::new();
@@ -566,10 +566,83 @@ pub(crate) fn scan_families(
         };
     }
 
+    // O(1) single-leaf-text/comment child fast path (`<span>text</span>`, `<a>title</a>`,
+    // `<td>123</td>`): avoids `Vec::with_capacity(16)` overallocation and DFS stack setup.
+    if !root_has_shadow
+        && !root_has_tc
+        && let Some(sole) = root_node.first_child
+        && root_node.last_child == Some(sole)
+        && sole != root
+        && let Some(sole_node) = view
+            .raw_nodes_slice()
+            .get(sole.index())
+            .and_then(Option::as_ref)
+        && sole_node.first_child.is_none()
+        && matches!(
+            sole_node.data,
+            NodeData::Text { .. } | NodeData::Comment { .. }
+        )
+    {
+        let mut scripts = Vec::new();
+        let mut links = Vec::new();
+        let mut styles = Vec::new();
+        let mut iframes = Vec::new();
+        let mut ce_candidates = Vec::new();
+        let mut has_base = false;
+        let mut has_details = false;
+        let mut has_sc_opt = false;
+        if let NodeData::Element { name, .. } = &root_node.data {
+            classify_insert_elem(
+                &name.local,
+                root,
+                raw_root,
+                false,
+                &mut scripts,
+                &mut links,
+                &mut styles,
+                &mut iframes,
+                &mut ce_candidates,
+                &mut has_base,
+                &mut has_details,
+                &mut has_sc_opt,
+            );
+        }
+        let ce = if ce_candidates.is_empty() {
+            Vec::new()
+        } else {
+            insertion_ce_reactions_pre(&ce_candidates, conn, moved_conn, ce_states)
+        };
+        let dce = if moved_conn && !ce_candidates.is_empty() {
+            removal_ce_reactions_pre(&ce_candidates, ce_states)
+                .into_iter()
+                .map(|(nid, _)| nid)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return DomScanPayload {
+            conn,
+            moved_conn,
+            s: scripts,
+            l: links,
+            y: styles,
+            f: iframes,
+            a: vec![raw_root, sole.raw() as i32],
+            ce,
+            dce,
+            nd: nd.touched.clone(),
+            has_base,
+            has_details,
+            has_sc_opt,
+            ..DomScanPayload::default()
+        };
+    }
+
     let cap = view.node_slot_count().min(200_000);
     let init_cap = (root_node.child_count as usize)
-        .saturating_mul(4)
-        .clamp(16, cap.max(16));
+        .saturating_mul(2)
+        .saturating_add(2)
+        .clamp(4, cap.max(4));
     let mut scripts: Vec<i32> = Vec::new();
     let mut links: Vec<i32> = Vec::new();
     let mut styles: Vec<i32> = Vec::new();
@@ -581,10 +654,11 @@ pub(crate) fn scan_families(
     let mut has_details = false;
     let mut has_sc_opt = false;
 
-    if !has_shadow {
-        // Peel `root_node` before the descendant loop to eliminate per-node
-        // `cur_node_opt.take()` and `cur == root` branches.
+    if !root_has_shadow {
+        // Peel `root_node` before the descendant loop and index `raw_nodes_slice()`
+        // directly (internal parent/child/sibling links are live slots).
         if cap > 0 {
+            let nodes = view.raw_nodes_slice();
             all.push(raw_root);
             if let NodeData::Element {
                 name,
@@ -620,7 +694,7 @@ pub(crate) fn scan_families(
                     if steps > cap {
                         break;
                     }
-                    let Some(node) = view.get(cur) else {
+                    let Some(Some(node)) = nodes.get(cur.index()) else {
                         break;
                     };
                     let raw = cur.raw() as i32;
@@ -824,21 +898,20 @@ pub(crate) fn scan_removal(
     };
     let raw_root = root.raw() as i32;
     let has_shadow = view.has_shadow_roots();
+    let root_has_shadow = has_shadow && view.subtree_has_shadow_roots(root);
     let has_tmpl = view.has_template_hosts();
     let has_ce_states = !ce_states.is_empty();
+    let root_has_tc = has_tmpl
+        && matches!(
+            root_node.data,
+            NodeData::Element {
+                template_contents: Some(_),
+                ..
+            }
+        );
 
     // O(1) leaf fast path.
-    if root_node.first_child.is_none()
-        && (!has_shadow || view.shadow_root(root).is_none())
-        && (!has_tmpl
-            || !matches!(
-                root_node.data,
-                NodeData::Element {
-                    template_contents: Some(_),
-                    ..
-                }
-            ))
-    {
+    if root_node.first_child.is_none() && !root_has_shadow && !root_has_tc {
         let mut elements = Vec::new();
         let mut ce_candidates = Vec::new();
         let mut has_base = false;
@@ -877,10 +950,66 @@ pub(crate) fn scan_removal(
         };
     }
 
+    // O(1) single-leaf-text/comment child fast path (`<td>123</td>`, `<span>hi</span>`):
+    // avoids two `Vec::with_capacity(16)` allocations on every removed leaf-text wrapper.
+    if !root_has_shadow
+        && !root_has_tc
+        && let Some(sole) = root_node.first_child
+        && root_node.last_child == Some(sole)
+        && sole != root
+        && let Some(sole_node) = view
+            .raw_nodes_slice()
+            .get(sole.index())
+            .and_then(Option::as_ref)
+        && sole_node.first_child.is_none()
+        && matches!(
+            sole_node.data,
+            NodeData::Text { .. } | NodeData::Comment { .. }
+        )
+    {
+        let mut elements = Vec::new();
+        let mut ce_candidates = Vec::new();
+        let mut has_base = false;
+        let mut has_dialog = false;
+        let mut has_link = false;
+        let mut has_details = false;
+        if let NodeData::Element { name, .. } = &root_node.data {
+            classify_remove_elem(
+                &name.local,
+                root,
+                false,
+                has_ce_states,
+                &mut ce_candidates,
+                &mut has_base,
+                &mut has_dialog,
+                &mut has_link,
+                &mut has_details,
+            );
+            elements.push(raw_root);
+        }
+        let ce = if ce_candidates.is_empty() {
+            Vec::new()
+        } else {
+            removal_ce_reactions_pre(&ce_candidates, ce_states)
+        };
+        return DomScanPayload {
+            ce,
+            e: elements,
+            a: vec![raw_root, sole.raw() as i32],
+            nd: nd.touched.clone(),
+            has_base,
+            has_dialog,
+            has_link,
+            has_details,
+            ..DomScanPayload::default()
+        };
+    }
+
     let cap = view.node_slot_count().min(200_000);
     let init_cap = (root_node.child_count as usize)
-        .saturating_mul(4)
-        .clamp(16, cap.max(16));
+        .saturating_mul(2)
+        .saturating_add(2)
+        .clamp(4, cap.max(4));
     let mut elements: Vec<i32> = Vec::with_capacity(init_cap);
     let mut all: Vec<i32> = Vec::with_capacity(init_cap);
     let mut ce_candidates: Vec<NodeId> = Vec::new();
@@ -890,8 +1019,9 @@ pub(crate) fn scan_removal(
     let mut has_link = false;
     let mut has_details = false;
 
-    if !has_shadow {
+    if !root_has_shadow {
         if cap > 0 {
+            let nodes = view.raw_nodes_slice();
             all.push(raw_root);
             if let NodeData::Element {
                 name,
@@ -925,7 +1055,7 @@ pub(crate) fn scan_removal(
                     if steps > cap {
                         break;
                     }
-                    let Some(node) = view.get(cur) else {
+                    let Some(Some(node)) = nodes.get(cur.index()) else {
                         break;
                     };
                     let raw = cur.raw() as i32;

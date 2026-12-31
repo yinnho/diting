@@ -148,13 +148,55 @@ pub(crate) fn probe_dom_pre_insert(
     })?
 }
 
+// Stack-only short-lived return value avoiding heap allocation on hot reflected attribute reads.
+#[allow(clippy::large_enum_variant)]
+enum SmallAttrVal {
+    None,
+    Inline([u8; 256], u16),
+    Heap(String),
+}
+
+impl SmallAttrVal {
+    #[inline]
+    fn from_opt(v: Option<&str>) -> Self {
+        let Some(s) = v else {
+            return Self::None;
+        };
+        let b = s.as_bytes();
+        if b.len() <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..b.len()].copy_from_slice(b);
+            Self::Inline(buf, b.len() as u16)
+        } else {
+            Self::Heap(s.to_string())
+        }
+    }
+
+    #[inline]
+    fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            // SAFETY: always initialized from valid UTF-8 `&str`.
+            Self::Inline(buf, len) => {
+                Some(unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) })
+            }
+            Self::Heap(s) => Some(s.as_str()),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 fn dom_read_attr_if_html_tag_matches(
     scope: &v8::PinScope<'_, '_>,
     nid: u32,
     brand: i32,
     tags: &[&str],
     attr: &str,
-) -> Option<Option<String>> {
+) -> Option<SmallAttrVal> {
     let tag_checked = (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0
         && crate::dom_wrapper::dom_brand_tag_id(brand) != 0;
     if tag_checked {
@@ -177,7 +219,7 @@ fn dom_read_attr_if_html_tag_matches(
                 return None;
             }
         }
-        Some(n.get_attribute_ns("", attr).map(str::to_string))
+        Some(SmallAttrVal::from_opt(n.get_attribute_ns("", attr)))
     })?
 }
 
@@ -274,26 +316,38 @@ fn read_nid(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option
 fn is_side_effect_set_attr(attr: &str) -> bool {
     matches!(
         attr,
-        "src"
-            | "srcdoc"
-            | "href"
-            | "srcset"
-            | "style"
-            | "rel"
-            | "open"
-            | "selected"
-            | "type"
+        "class"
+            | "disabled"
             | "data"
-            | "popover"
-            | "nonce"
             | "form"
+            | "href"
+            | "id"
             | "name"
-    )
+            | "nonce"
+            | "open"
+            | "popover"
+            | "style"
+            | "src"
+            | "srcdoc"
+            | "selected"
+            | "srcset"
+            | "type"
+            | "xlink:href"
+            | "rel"
+            | "slot"
+            | "size"
+            | "multiple"
+    ) || attr.starts_with("on")
+        || attr.starts_with("aria-")
 }
 
+/// Single-borrow direct write for non-special reflected attributes, eliminating
+/// the duplicate `SlowGetAlignedPointer` + `istr` + `normalize_html_attr_name_cow`
+/// round-trip through `set_element_attr_native`.
 #[inline]
-fn is_attr_unchanged_and_skippable(
-    scope: &v8::PinScope<'_, '_>,
+fn try_write_plain_reflect_attr_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
     nid: u32,
     attr: &str,
     value: &str,
@@ -303,19 +357,50 @@ fn is_attr_unchanged_and_skippable(
     {
         return false;
     }
-    crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, _| {
-        if c.has_ce.get() && c.ce_query(nid as i32).0 {
-            return false;
+    let has_cr = crate::dom_wrapper::has_creation_realms(scope);
+    let Some((need_cr_cold, root_info, w)) =
+        crate::webidl::dom::domcore_elem_attr::try_fast_plain_attr_write_iso(
+            scope, nid as i32, attr, value, false, has_cr,
+        )
+    else {
+        return false;
+    };
+    if need_cr_cold {
+        crate::webidl::dom::domcore_elem_attr::record_attr_realm_from_root_info(
+            scope, this, nid as i32, attr, root_info,
+        );
+    }
+    if w.has_reactions() || w.sh {
+        if let Some(ce) = &w.ce
+            && w.nd.is_none()
+            && !w.mo
+            && w.sc.is_empty()
+            && !w.sh
+        {
+            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct(
+                scope,
+                None,
+                this,
+                &ce.local,
+                ce.old.as_deref(),
+                ce.new.as_deref(),
+                ce.ns.as_deref(),
+                true,
+            );
+            return true;
         }
-        if c.has_mo.get() && crate::dom_core::mo::mo_has_attribute_observer(c) {
-            return false;
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(scope, global, this, &w, true);
+        if w.sh {
+            let _ = crate::webidl::fetch::blob_form::call_global(
+                scope,
+                global,
+                "__prepareInsertedStylesheetLink",
+                &[this.into()],
+            );
         }
-        dom.read_view()
-            .get(diting_dom::NodeId::new(nid))
-            .and_then(|n| n.get_attribute_ns("", attr))
-            == Some(value)
-    })
-    .unwrap_or(false)
+    }
+    true
 }
 
 use crate::webidl::fetch::blob_form::call_method;
@@ -328,7 +413,7 @@ fn set_attr_with_nid(
     value: &str,
 ) {
     if let Some(nid) = nid_opt {
-        if is_attr_unchanged_and_skippable(scope, nid, attr, value) {
+        if try_write_plain_reflect_attr_fast(scope, this, nid, attr, value) {
             return;
         }
         let k = istr(scope, attr.as_bytes());
@@ -363,16 +448,31 @@ fn set_attr_v8_with_nid(
         if !is_side_effect_set_attr(attr)
             && !crate::webidl::dom::domcore_elem_attr::any_surrogate_attr_ever()
         {
-            if js_s.length() == 0 {
-                if is_attr_unchanged_and_skippable(scope, nid, attr, "") {
+            let s_ref: &v8::String = &js_s;
+            let len = s_ref.length();
+            if len == 0 {
+                if try_write_plain_reflect_attr_fast(scope, this, nid, attr, "") {
                     return;
                 }
-            } else if js_s.is_onebyte() {
+            } else if s_ref.is_onebyte() && len <= 256 {
                 let mut buf = [0u8; 256];
-                if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(scope, js_s, &mut buf)
-                    && is_attr_unchanged_and_skippable(scope, nid, attr, val_str)
-                {
-                    return;
+                s_ref.write_one_byte_v2(scope, 0, &mut buf[..len], v8::WriteFlags::empty());
+                if buf[..len].is_ascii() {
+                    // SAFETY: verified ASCII above.
+                    let val_str = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                    if try_write_plain_reflect_attr_fast(scope, this, nid, attr, val_str) {
+                        return;
+                    }
+                }
+            } else if s_ref.is_onebyte() && len <= 1024 {
+                let mut buf = [0u8; 1024];
+                s_ref.write_one_byte_v2(scope, 0, &mut buf[..len], v8::WriteFlags::empty());
+                if buf[..len].is_ascii() {
+                    // SAFETY: verified ASCII above.
+                    let val_str = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                    if try_write_plain_reflect_attr_fast(scope, this, nid, attr, val_str) {
+                        return;
+                    }
                 }
             }
         }
@@ -464,18 +564,6 @@ pub(crate) fn doc_prop(
     String::new()
 }
 
-pub(crate) fn ascii_lower(v: &str) -> String {
-    v.chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() {
-                c.to_ascii_lowercase()
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn parse_int_attr(v: &str) -> Option<f64> {
     let b = v.as_bytes();
     let mut i = 0;
@@ -551,8 +639,9 @@ fn reflect_eval_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Object>,
     spec: &ReflectSpec,
-    attr: Option<String>,
+    attr: SmallAttrVal,
 ) -> Local<'s, v8::Value> {
+    let attr_s = attr.as_deref();
     match spec.kind {
         ReflectKind::String | ReflectKind::StringNte => {
             if attr.is_some()
@@ -562,49 +651,45 @@ fn reflect_eval_get<'s>(
             {
                 return raw_v;
             }
-            let out = attr.as_deref().unwrap_or(spec.default);
-            v8::String::new(scope, out).unwrap().into()
+            let out = attr_s.unwrap_or(spec.default);
+            if out.is_empty() {
+                v8::String::empty(scope).into()
+            } else {
+                v8::String::new(scope, out).unwrap().into()
+            }
         }
         ReflectKind::BoolPresence => v8::Boolean::new(scope, attr.is_some()).into(),
-        ReflectKind::BoolTrueFalse => {
-            v8::Boolean::new(scope, attr.as_deref() == Some("true")).into()
-        }
+        ReflectKind::BoolTrueFalse => v8::Boolean::new(scope, attr_s == Some("true")).into(),
         ReflectKind::Enum => {
             if spec.iface == "HTMLButtonElement" && spec.member == "type" {
-                let out = match &attr {
-                    Some(v) => {
-                        let low = ascii_lower(v);
-                        if low == "submit" {
-                            "submit"
-                        } else if low == "reset" {
-                            "reset"
-                        } else if low == "button" {
-                            "button"
-                        } else {
-                            button_auto_type(scope, this)
-                        }
-                    }
-                    None => button_auto_type(scope, this),
+                let out = match attr_s {
+                    Some(v) if v.eq_ignore_ascii_case("submit") => "submit",
+                    Some(v) if v.eq_ignore_ascii_case("reset") => "reset",
+                    Some(v) if v.eq_ignore_ascii_case("button") => "button",
+                    _ => button_auto_type(scope, this),
                 };
-                return v8::String::new(scope, out).unwrap().into();
+                return istr(scope, out.as_bytes()).into();
             }
-            let out: &str = match &attr {
+            let out: &str = match attr_s {
                 None => spec.default,
                 Some(v) => {
-                    let low = ascii_lower(v);
                     let keyed = spec
                         .map
                         .iter()
-                        .find(|(k, _)| *k == low)
+                        .find(|(k, _)| v.eq_ignore_ascii_case(k))
                         .map(|(_, val)| *val);
-                    if low.is_empty() {
+                    if v.is_empty() {
                         spec.empty.or(keyed).unwrap_or(spec.invalid)
                     } else {
                         keyed.unwrap_or(spec.invalid)
                     }
                 }
             };
-            v8::String::new(scope, out).unwrap().into()
+            if out.is_empty() {
+                v8::String::empty(scope).into()
+            } else {
+                v8::String::new(scope, out).unwrap().into()
+            }
         }
         ReflectKind::UnsignedLong | ReflectKind::UnsignedLongDim => {
             let max = if matches!(spec.kind, ReflectKind::UnsignedLong) {
@@ -612,7 +697,7 @@ fn reflect_eval_get<'s>(
             } else {
                 4294967295.0
             };
-            let out = match &attr {
+            let out = match attr_s {
                 None => 0.0,
                 Some(v) => match parse_int_attr(v) {
                     Some(n) if (0.0..=max).contains(&n) => n,
@@ -622,7 +707,7 @@ fn reflect_eval_get<'s>(
             v8::Number::new(scope, out).into()
         }
         ReflectKind::UlongDef => {
-            let out = match &attr {
+            let out = match attr_s {
                 None => f64::from(spec.udefault),
                 Some(v) => match parse_int_attr(v) {
                     Some(n) if n >= f64::from(spec.min) && n <= 2147483647.0 => n,
@@ -632,7 +717,7 @@ fn reflect_eval_get<'s>(
             v8::Number::new(scope, out).into()
         }
         ReflectKind::Long => {
-            let out = match &attr {
+            let out = match attr_s {
                 None => 0.0,
                 Some(v) => match parse_int_attr(v) {
                     Some(n) if (-2147483648.0..=2147483647.0).contains(&n) => n,
@@ -641,19 +726,19 @@ fn reflect_eval_get<'s>(
             };
             v8::Number::new(scope, out).into()
         }
-        ReflectKind::Crossorigin => match &attr {
+        ReflectKind::Crossorigin => match attr_s {
             None => v8::null(scope).into(),
             Some(v) => {
-                let out = if ascii_lower(v) == "use-credentials" {
-                    "use-credentials"
+                let out = if v.eq_ignore_ascii_case("use-credentials") {
+                    b"use-credentials".as_slice()
                 } else {
-                    "anonymous"
+                    b"anonymous".as_slice()
                 };
-                v8::String::new(scope, out).unwrap().into()
+                istr(scope, out).into()
             }
         },
         ReflectKind::Url => {
-            let out = match &attr {
+            let out = match attr_s {
                 None => {
                     if spec.fallback_doc {
                         doc_prop(scope, this, "URL")
@@ -668,7 +753,7 @@ fn reflect_eval_get<'s>(
                         .or_else(|_| url::Url::parse(v));
                     match resolved {
                         Ok(u) => u.to_string(),
-                        Err(_) => v.clone(),
+                        Err(_) => v.to_string(),
                     }
                 }
             };
@@ -729,7 +814,9 @@ fn reflect_eval_set(
             let n = number!();
             let u = to_uint32(n);
             let out = if u > 2147483647 { 0 } else { u };
-            set_attr_with_nid(scope, this, nid_opt, spec.attr, &out.to_string());
+            let mut buf = [0u8; 24];
+            let s = crate::webidl::dom::domcore_elem_attr::fmt_i64_ascii(i64::from(out), &mut buf);
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, s);
         }
         ReflectKind::UlongDef => {
             let n = number!();
@@ -739,11 +826,18 @@ fn reflect_eval_set(
             } else {
                 u
             };
-            set_attr_with_nid(scope, this, nid_opt, spec.attr, &out.to_string());
+            let mut buf = [0u8; 24];
+            let s = crate::webidl::dom::domcore_elem_attr::fmt_i64_ascii(i64::from(out), &mut buf);
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, s);
         }
         ReflectKind::Long => {
             let n = number!();
-            set_attr_with_nid(scope, this, nid_opt, spec.attr, &to_int32(n).to_string());
+            let mut buf = [0u8; 24];
+            let s = crate::webidl::dom::domcore_elem_attr::fmt_i64_ascii(
+                i64::from(to_int32(n)),
+                &mut buf,
+            );
+            set_attr_with_nid(scope, this, nid_opt, spec.attr, s);
         }
         ReflectKind::Crossorigin => {
             if v.is_null() || v.is_undefined() {
@@ -891,7 +985,12 @@ webidl_cb!(fn cb_elem_reflect_get(scope, args, mut rv) -> Option<()> {
             Some(v.to_rust_string_lossy(scope))
         }
     };
-    let val = reflect_eval_get(scope, this, spec, attr);
+    let val = reflect_eval_get(
+        scope,
+        this,
+        spec,
+        attr.map_or(SmallAttrVal::None, SmallAttrVal::Heap),
+    );
     rv.set(val);
 });
 

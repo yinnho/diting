@@ -144,7 +144,7 @@ pub(super) const GC_SHADOW: u8 = 1 << 4;
 #[derive(Default)]
 pub(crate) struct IframeContextRegistry {
     next_id: u32,
-    pub(super) contexts: HashMap<u32, v8::Global<v8::Context>>,
+    pub(crate) contexts: HashMap<u32, v8::Global<v8::Context>>,
     pub(super) modules: HashMap<u32, super::iframe_module::IframeModuleRealm>,
     /// V8 script IDs compiled inside each live child iframe context so disposal
     /// can prune `ScriptCtxRegistry` entries for that iframe immediately.
@@ -1047,7 +1047,7 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
                 ..Default::default()
             });
     run_in_child_ctx(scope, parent_global, win, |tc, _child_proxy, win, is_xo| {
-        let src = v8::String::new(tc, code_str)?;
+        let src = super::iframe_html::v8_str_fast_utf8(tc, code_str)?;
         let name = v8_str(tc, &origin_str);
         let opts_v8 = eff_opts.to_v8(tc);
         let origin = v8::ScriptOrigin::new(

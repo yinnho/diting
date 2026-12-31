@@ -11,8 +11,7 @@ use super::convert::{
     illegal_invocation as illegal, throw_dom_exception, throw_type_error as fail,
 };
 use super::v8_util::{
-    as_fn, as_obj, idx_u32, istr, priv_get, priv_get_obj, priv_set, read_slot_arr, read_slot_obj,
-    webidl_cb,
+    as_fn, as_obj, istr, priv_get, priv_get_obj, priv_set, read_slot_arr, read_slot_obj, webidl_cb,
 };
 use crate::webidl::core::v8_helpers::{def_hidden_fn, priv_set_fn, rv_opt, set_istr};
 use crate::webidl::core::v8_util::priv_get_fn;
@@ -126,28 +125,64 @@ webidl_cb!(fn cb_crypto_get_random_values(scope, global, args, mut rv) -> Option
         );
         return None;
     }
-    let global = scope.get_current_context().global(scope);
-    let rk = istr(scope, b"op_random_bytes");
-    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
-    let rf = ops.get(scope, rk.into()).and_then(as_fn)?;
-    let len_v = v8::Integer::new_from_unsigned(scope, byte_len as u32);
-    let bytes_v = rf.call(scope, ops.into(), &[len_v.into()])?;
-    let uk = istr(scope, b"Uint8Array");
-    let bk = istr(scope, b"buffer");
-    let bok = istr(scope, b"byteOffset");
-    let blk = istr(scope, b"byteLength");
-    let sk = istr(scope, b"set");
-    let view_obj: Local<v8::Object> = view.into();
-    if let (Some(u8c), Some(buf), Some(bo), Some(bl)) = (
-        global.get(scope, uk.into()).and_then(as_fn),
-        view_obj.get(scope, bk.into()),
-        view_obj.get(scope, bok.into()),
-        view_obj.get(scope, blk.into()),
-    )
-        && let Some(u8v) = u8c.new_instance(scope, &[buf, bo, bl])
-            && let Some(sf) = u8v.get(scope, sk.into()).and_then(as_fn) {
-                let _ = sf.call(scope, u8v.into(), &[bytes_v]);
+    if byte_len > 0 {
+        if let Some(ab) = view.buffer(scope) {
+            let off = view.byte_offset();
+            let store = ab.get_backing_store();
+            if off.checked_add(byte_len).is_some_and(|end| end <= store.len()) {
+                if byte_len <= 1024 {
+                    let mut stack = [0u8; 1024];
+                    if getrandom::fill(&mut stack[..byte_len]).is_err() {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to generate cryptographically secure random bytes",
+                            "OperationError",
+                        );
+                        return None;
+                    }
+                    for (dst, &src) in store[off..off + byte_len].iter().zip(&stack[..byte_len]) {
+                        dst.set(src);
+                    }
+                } else {
+                    let mut buf = vec![0u8; byte_len];
+                    if getrandom::fill(&mut buf).is_err() {
+                        throw_dom_exception(
+                            scope,
+                            "Failed to generate cryptographically secure random bytes",
+                            "OperationError",
+                        );
+                        return None;
+                    }
+                    for (dst, &src) in store[off..off + byte_len].iter().zip(&buf) {
+                        dst.set(src);
+                    }
+                }
+                rv.set(arr_val);
+                return None;
             }
+        }
+        let rk = istr(scope, b"op_random_bytes");
+        let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
+        let rf = ops.get(scope, rk.into()).and_then(as_fn)?;
+        let len_v = v8::Integer::new_from_unsigned(scope, byte_len as u32);
+        let bytes_v = rf.call(scope, ops.into(), &[len_v.into()])?;
+        let uk = istr(scope, b"Uint8Array");
+        let bk = istr(scope, b"buffer");
+        let bok = istr(scope, b"byteOffset");
+        let blk = istr(scope, b"byteLength");
+        let sk = istr(scope, b"set");
+        let view_obj: Local<v8::Object> = view.into();
+        if let (Some(u8c), Some(buf), Some(bo), Some(bl)) = (
+            global.get(scope, uk.into()).and_then(as_fn),
+            view_obj.get(scope, bk.into()),
+            view_obj.get(scope, bok.into()),
+            view_obj.get(scope, blk.into()),
+        ) && let Some(u8v) = u8c.new_instance(scope, &[buf, bo, bl])
+            && let Some(sf) = u8v.get(scope, sk.into()).and_then(as_fn)
+        {
+            let _ = sf.call(scope, u8v.into(), &[bytes_v]);
+        }
+    }
     rv.set(arr_val);
 });
 
@@ -155,23 +190,30 @@ webidl_cb!(fn cb_crypto_random_uuid(scope, global, args, mut rv) -> Option<()> {
     if !check_crypto_receiver(scope, global, args.this().into()) {
         return None;
     }
-    let rk = istr(scope, b"op_random_bytes");
-    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
-    let rf = ops.get(scope, rk.into()).and_then(as_fn)?;
-    let sixteen = v8::Integer::new(scope, 16);
-    let bytes_v = rf.call(scope, ops.into(), &[sixteen.into()])?;
-    let bytes_obj = as_obj(bytes_v)?;
     let mut b = [0u8; 16];
-    for (i, slot) in b.iter_mut().enumerate() {
-        *slot = idx_u32(scope, bytes_obj, i as u32).unwrap_or(0) as u8;
+    if getrandom::fill(&mut b).is_err() {
+        throw_dom_exception(
+            scope,
+            "Failed to generate cryptographically secure random bytes",
+            "OperationError",
+        );
+        return None;
     }
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let uuid = format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    );
-    let s = v8::String::new(scope, &uuid).unwrap();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 36];
+    let mut di = 0usize;
+    for (si, &byte) in b.iter().enumerate() {
+        if matches!(si, 4 | 6 | 8 | 10) {
+            out[di] = b'-';
+            di += 1;
+        }
+        out[di] = HEX[(byte >> 4) as usize];
+        out[di + 1] = HEX[(byte & 0x0f) as usize];
+        di += 2;
+    }
+    let s = v8::String::new_from_one_byte(scope, &out, v8::NewStringType::Normal)?;
     rv.set(s.into());
 });
 
@@ -918,4 +960,56 @@ pub fn install_pi_attrs(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
             "constructor",
         ],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diting_runtime::vm::Vm;
+
+    #[test]
+    fn wave21a_crypto_random_uuid_and_get_random_values_native_fast() {
+        let mut vm = Vm::new();
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            install_crypto_fallback(scope, global);
+        });
+        // Works with zero `_OPS` / zero `op_random_bytes` round-trip.
+        let out = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const re = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+                    const seen = new Set();
+                    for (let i = 0; i < 64; i++) {
+                        const u = crypto.randomUUID();
+                        if (!re.test(u)) throw new Error('bad uuid: ' + u);
+                        seen.add(u);
+                    }
+                    if (seen.size !== 64) throw new Error('duplicate uuid');
+                    let badRecv = false;
+                    try { crypto.randomUUID.call({}); } catch (e) { badRecv = e instanceof TypeError; }
+                    if (!badRecv) throw new Error('missing illegal invocation');
+
+                    const buf = new ArrayBuffer(32);
+                    const slice = new Uint8Array(buf, 8, 16);
+                    const ret = crypto.getRandomValues(slice);
+                    if (ret !== slice) throw new Error('getRandomValues return mismatch');
+                    const full = new Uint8Array(buf);
+                    let headZero = true, tailZero = true, midAny = false;
+                    for (let i = 0; i < 8; i++) if (full[i] !== 0) headZero = false;
+                    for (let i = 8; i < 24; i++) if (full[i] !== 0) midAny = true;
+                    for (let i = 24; i < 32; i++) if (full[i] !== 0) tailZero = false;
+                    if (!headZero || !tailZero || !midAny) throw new Error('offset fill mismatch');
+
+                    const big = new Uint32Array(1024);
+                    crypto.getRandomValues(big);
+                    if (big.every(v => v === 0)) throw new Error('big array all zero');
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out, "ok");
+    }
 }

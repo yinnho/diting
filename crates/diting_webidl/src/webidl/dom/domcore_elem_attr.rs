@@ -1188,12 +1188,9 @@ fn set_element_attr_special_body(
     true
 }
 
-webidl_cb!(pub(crate) fn cb_el_set_attr(scope, args) {
-    if !check_min_args(scope, args.length(), 2, "Element", "setAttribute") {
-        return;
-    }
-    set_element_attr_impl(scope, None, args.this(), args.get(0), args.get(1), true);
-});
+pub(crate) unsafe extern "C" fn cb_el_set_attr(info: *const v8::FunctionCallbackInfo) {
+    fast::cb_el_set_attr_fast_entry(info);
+}
 
 webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     set_element_attr_ns_direct(scope, &args, None, false)?;
