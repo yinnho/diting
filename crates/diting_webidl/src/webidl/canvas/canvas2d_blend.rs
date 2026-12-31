@@ -932,9 +932,10 @@ impl FastBlend255SpanPainter {
     }
 
     #[inline(always)]
-    unsafe fn paint_span_wide_inline(&self, mut ptr: *mut u8, mut rem: usize) {
+    unsafe fn paint_span_wide_inline(&self, ptr: *mut u8, rem: usize) {
         #[cfg(target_arch = "aarch64")]
         unsafe {
+            let (mut ptr, mut rem) = (ptr, rem);
             while rem >= 8 {
                 self.blend4(ptr);
                 self.blend4(ptr.add(16));

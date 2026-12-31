@@ -5,7 +5,9 @@
 //! L1/L2-hot low slots across benchmark iterations with zero sorting and
 //! inherent idempotency against duplicate pushes.
 
-use super::{GEN_MASK_U8, GEN_SHIFT, NodeId, SLOT_MASK};
+#[cfg(target_arch = "aarch64")]
+use super::{GEN_MASK_U8, GEN_SHIFT};
+use super::{NodeId, SLOT_MASK};
 
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(debug_assertions), inline(always))]
