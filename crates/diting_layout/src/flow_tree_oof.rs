@@ -55,6 +55,183 @@ impl<C> FlowTree<C> {
         Ok(())
     }
 
+    /// Replace an existing out-of-flow `old_child` at `parent.children[idx]`
+    /// with `new_child` WITHOUT invalidating ancestor Taffy caches or
+    /// round-dirty flags. Removes `old_child` from `parent.hoisted` and detaches
+    /// its parent pointer (caller must recycle `old_child` after purging side
+    /// maps and lay out `new_child` via
+    /// [`Self::compute_oof_children_in_place_with_block_measure`]).
+    pub fn replace_oof_child_preserving_caches(
+        &mut self,
+        parent: NodeId,
+        idx: usize,
+        old_child: NodeId,
+        new_child: NodeId,
+    ) -> Res<()> {
+        if !self.exists(new_child) {
+            return Err(TaffyError::InvalidChildNode(new_child));
+        }
+        if let Some(prev) = self.parent(new_child) {
+            let _ = self.remove_child(prev, new_child);
+        }
+        {
+            let pn = self
+                .get_mut(parent)
+                .map_err(|_| TaffyError::InvalidParentNode(parent))?;
+            if pn.children.get(idx) != Some(&old_child) {
+                return Err(TaffyError::InvalidChildNode(old_child));
+            }
+            pn.children[idx] = new_child;
+            pn.hoisted.retain(|c| *c != old_child);
+        }
+        let _ = self.set_parent(old_child, None);
+        self.set_parent(new_child, Some(parent))?;
+        self.invalidate_round_origin(new_child);
+        Ok(())
+    }
+
+    /// Recycle a detached OOF subtree whose root was already detached from its
+    /// parent via [`Self::replace_oof_child_preserving_caches`], without
+    /// touching any surviving node's Taffy cache.
+    pub fn recycle_detached_oof_subtree(&mut self, root: NodeId) {
+        if self.exists(root) {
+            self.recycle_detached_subtree(root);
+        }
+    }
+
+    /// Compute the exact OOF positioning area, writing direction, and parent
+    /// cumulative rounding origin for `parent` (matching
+    /// [`Self::compute_oof_children_in_place_with_block_measure`] bit-for-bit).
+    pub fn oof_positioning_area(
+        &self,
+        parent: NodeId,
+        icb_node: NodeId,
+        viewport_width: f32,
+    ) -> Option<(OofPositioningArea, Direction, (f32, f32))> {
+        let pn = self.get(parent).ok()?;
+        if !pn.last_round_origin.0.is_finite() || !pn.last_round_origin.1.is_finite() {
+            return None;
+        }
+        let layout = pn.unrounded;
+        let direction = pn.style.direction;
+        let area = if parent == icb_node {
+            let area_inset = layout.border
+                + Rect {
+                    left: 0.0,
+                    right: layout.scrollbar_size.width,
+                    top: 0.0,
+                    bottom: layout.scrollbar_size.height,
+                };
+            let root_padding_box_h = layout.size.height - area_inset.vertical_axis_sum();
+            OofPositioningArea {
+                size: Size {
+                    width: (viewport_width - layout.scrollbar_size.width).max(0.0),
+                    height: root_padding_box_h,
+                },
+                offset: Point {
+                    x: -layout.location.x,
+                    y: area_inset.top,
+                },
+            }
+        } else {
+            let border = layout.border;
+            OofPositioningArea {
+                size: layout.size - border.sum_axes(),
+                offset: Point {
+                    x: border.left,
+                    y: border.top,
+                },
+            }
+        };
+        let cum = (
+            pn.last_round_origin.0 + layout.location.x,
+            pn.last_round_origin.1 + layout.location.y,
+        );
+        Some((area, direction, cum))
+    }
+
+    /// Update an existing OOF child's `inset` and `unrounded.location` and
+    /// incrementally re-round ONLY its subtree, leaving `parent` and all
+    /// ancestor Taffy caches and `round_subtree_dirty` flags untouched.
+    pub fn update_oof_inset_and_reposition_preserving_caches(
+        &mut self,
+        child: NodeId,
+        new_inset: Rect<LengthPercentageAuto>,
+        new_unrounded_loc: Point<f32>,
+        parent_cum: (f32, f32),
+    ) -> Res<()> {
+        {
+            let cn = self.get_mut(child)?;
+            cn.style.inset = new_inset;
+            cn.style_flags = round::compute_style_flags(&cn.style);
+            cn.unrounded.location = new_unrounded_loc;
+            cn.last_round_origin = (f32::NAN, f32::NAN);
+        }
+        if self.rounding {
+            self.round_layout_incremental_inner(child, parent_cum.0, parent_cum.1);
+        }
+        Ok(())
+    }
+
+    /// Update an existing OOF child's `Style` and clear ONLY `child`'s own
+    /// layout cache (preserving `parent` and all ancestor caches) prior to
+    /// [`Self::compute_oof_children_in_place_with_block_measure`].
+    pub fn update_oof_style_preserving_caches(&mut self, child: NodeId, style: Style) -> Res<()> {
+        let flags = round::compute_style_flags(&style);
+        let cache_idx = {
+            let cn = self.get_mut(child)?;
+            cn.style = style;
+            cn.style_flags = flags;
+            cn.last_round_origin = (f32::NAN, f32::NAN);
+            cn.cache_idx
+        };
+        if cache_idx != NO_CACHE {
+            self.caches[cache_idx as usize].clear();
+        }
+        Ok(())
+    }
+
+    /// True when `parent` is a valid containing block for in-place OOF layout
+    /// (clean, finite round origin, no active/forced scrollbars, not wrapped
+    /// block, grid has detailed track info).
+    pub fn can_solve_oof_parent_in_place(&self, parent: NodeId, icb_node: NodeId) -> bool {
+        if word_index(parent).is_some() {
+            return false;
+        }
+        let Ok(pn) = self.get(parent) else {
+            return false;
+        };
+        if pn.round_subtree_dirty
+            || !pn.last_round_origin.0.is_finite()
+            || !pn.last_round_origin.1.is_finite()
+        {
+            return false;
+        }
+        if pn.unrounded.scrollbar_size.width != 0.0
+            || pn.unrounded.scrollbar_size.height != 0.0
+            || (pn.style.scrollbar_width != 0.0
+                && (pn.style.overflow.x == Overflow::Scroll
+                    || pn.style.overflow.y == Overflow::Scroll))
+        {
+            return false;
+        }
+        if parent == icb_node {
+            return true;
+        }
+        if pn.children.is_empty()
+            || !pn.style.position.is_positioned()
+            || pn.style.display == Display::None
+            || (pn.style.display == Display::Block && pn.style.flex_wrap == FlexWrap::Wrap)
+        {
+            return false;
+        }
+        if pn.style.display == Display::Grid && !matches!(pn.detailed, DetailedLayoutInfo::Grid(_))
+        {
+            return false;
+        }
+        true
+    }
+
     /// True when a newly built, not-yet-inserted OOF `child` can be solved and
     /// rounded in place directly against `parent`'s existing `unrounded`
     /// geometry and `last_round_origin` without re-solving `parent` or its

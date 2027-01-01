@@ -6,6 +6,10 @@
 
 #[path = "incremental_solve_ext_oof.rs"]
 mod oof_shift;
+#[path = "incremental_solve_oof_simplified.rs"]
+pub(crate) mod oof_simplified;
+#[path = "incremental_solve_oof_simplified_exec.rs"]
+pub(crate) mod oof_simplified_exec;
 pub(super) use oof_shift::{
     ExternalOofCheck, check_and_prepare_static_pos_oofs, verify_or_shift_external_oofs,
 };

@@ -9,16 +9,19 @@
 use std::collections::HashMap;
 
 use diting_css::ParsedRule;
-use diting_dom::tree::{DIRTY_LAYOUT_MASK, DIRTY_MATCH_MASK, DIRTY_STYLE_MASK, DomTree, NodeId};
+use diting_dom::tree::{DIRTY_LAYOUT_MASK, DIRTY_STYLE_MASK, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[path = "style_tree_shadow_diff.rs"]
 mod diff;
 use diff::{
-    PendingShadowDiff, ShadowSlotSnap, collect_interaction_shadow_roots,
-    flush_pending_shadow_diffs, light_children_dirty_view, rule_slice_has_relative_url,
-    scan_group_flags, slot_has_outer_hit, snapshot_shadow_range, tag_shadow_spec_view,
-    update_matched_slots_subset,
+    PendingShadowDiff, ShadowGroupFlags, ShadowSlotSnap, SrOwnScopeDirty,
+    all_pure_leaf_text_or_style_edits, all_sr_nodes_elem_structure_unchanged,
+    collect_interaction_shadow_roots, flush_pending_shadow_diffs,
+    host_context_ancestors_dirty_view, host_has_light_desc_dirty_view, host_parent_self_dirty_view,
+    host_slotted_dirty_view, inspect_sr_own_scope_dirty, record_shadow_leaf_fps_for_nodes,
+    rule_slice_has_relative_url, scan_group_flags, seed_shadow_leaf_fps, slot_has_outer_hit,
+    snapshot_shadow_range, tag_shadow_spec_view, update_matched_slots_subset,
 };
 
 use crate::cascade::current_anim_custom_overrides;
@@ -46,14 +49,13 @@ pub struct ShadowStyleGroup<'a> {
 struct ShadowGroupSlot {
     start: usize,
     end: usize,
-    has_slotted: bool,
-    has_host_context: bool,
-    has_style_attr_sel: bool,
+    flags: ShadowGroupFlags,
 }
 
 struct ShadowRootEntry {
     host: NodeId,
     matched_slots: Vec<usize>,
+    is_manual_slots: bool,
 }
 
 /// Persistent incremental state owned by [`StyleTree`] while shadow-scoped
@@ -76,6 +78,11 @@ pub(crate) struct ShadowIncState {
     ),
     last_css_target: String,
     had_multiple_shadows: bool,
+    leaf_fps: FxHashMap<(NodeId, NodeId), (u64, bool)>,
+    #[cfg(test)]
+    last_batch_probed_roots: usize,
+    #[cfg(test)]
+    last_subset_probed_roots: usize,
 }
 
 impl StyleTree {
@@ -191,8 +198,15 @@ impl StyleTree {
             );
         }
 
+        let within_is_connected = self
+            .within_root
+            .is_some_and(|r| tree.shadow_including_root(r) == Some(tree.document()));
         let relevant_structure_changed = match self.within_root {
             None => structure_epoch != self.last_structure_epoch,
+            Some(_) if within_is_connected => {
+                structure_epoch != self.last_structure_epoch
+                    || within_structure_epoch != self.last_within_structure_epoch
+            }
             Some(_) => within_structure_epoch != self.last_within_structure_epoch,
         };
         if relevant_structure_changed {
@@ -202,6 +216,12 @@ impl StyleTree {
             None => {
                 layout_epoch == self.last_layout_epoch
                     && structure_epoch == self.last_structure_epoch
+            }
+            Some(_) if within_is_connected => {
+                layout_epoch == self.last_layout_epoch
+                    && structure_epoch == self.last_structure_epoch
+                    && within_epoch == self.last_within_epoch
+                    && within_structure_epoch == self.last_within_structure_epoch
             }
             Some(_) => {
                 within_epoch == self.last_within_epoch
@@ -258,18 +278,9 @@ impl StyleTree {
                     let start = si.combined_rules.len();
                     si.combined_rules.extend_from_slice(g.rules);
                     let end = si.combined_rules.len();
-                    let (has_slotted, has_host_context, has_style_attr_sel) =
-                        scan_group_flags(g.rules);
-                    si.groups.insert(
-                        g.css_key,
-                        ShadowGroupSlot {
-                            start,
-                            end,
-                            has_slotted,
-                            has_host_context,
-                            has_style_attr_sel,
-                        },
-                    );
+                    let flags = scan_group_flags(g.rules);
+                    si.groups
+                        .insert(g.css_key, ShadowGroupSlot { start, end, flags });
                     let (exp_inh, cust_inh, _) =
                         scan_sheet_features(&si.combined_rules[start..end]);
                     if exp_inh && !self.sheet_has_explicit_inherit {
@@ -501,6 +512,7 @@ impl StyleTree {
                     purged_slots.extend_from_slice(&entry.matched_slots);
                     patch_touched_slots.extend_from_slice(&entry.matched_slots);
                     if !active_srs.contains(&sr) && purged_full_sr.insert(sr) {
+                        si.leaf_fps.retain(|&(s, _), _| s != sr);
                         let view = tree.read_view();
                         let cap = view.node_slot_count().saturating_add(16);
                         let mut stack = vec![sr];
@@ -547,19 +559,28 @@ impl StyleTree {
             && interaction_dirty_srs.is_empty()
             && !self.structural_change;
 
+        #[cfg(test)]
+        {
+            si.last_batch_probed_roots = 0;
+            si.last_subset_probed_roots = 0;
+        }
+        let mut full_reprobed_srs: FxHashSet<NodeId> = FxHashSet::default();
+        let mut probed_small_nodes: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        let any_manual_slots =
+            self.structural_change && si.roots.values().any(|e| e.is_manual_slots);
+
         if !skip_root_scan {
-            let mut candidates: Vec<(NodeId, u64, bool)> = Vec::new();
+            type ShadowCandidate = (NodeId, u64, bool, bool, Option<Vec<NodeId>>);
+            let mut candidates: Vec<ShadowCandidate> = Vec::new();
             {
                 let view = tree.read_view();
                 for &(gkey, ref sr_list) in &si.last_group_roots {
                     let Some(gslot) = si.groups.get(&gkey) else {
                         continue;
                     };
-                    let match_mask = if gslot.has_style_attr_sel {
-                        DIRTY_STYLE_MASK | DIRTY_MATCH_MASK
-                    } else {
-                        DIRTY_MATCH_MASK
-                    };
+                    let flags = gslot.flags;
+                    let self_mask = flags.self_match_mask();
+                    let desc_mask = flags.desc_match_mask();
                     for &sr in sr_list {
                         let Some(host) = view.shadow_host(sr) else {
                             continue;
@@ -567,28 +588,112 @@ impl StyleTree {
                         match si.roots.get(&(sr, gkey)) {
                             None => {
                                 newly_added_srs.push((sr, host));
-                                candidates.push((sr, gkey, false));
+                                candidates.push((sr, gkey, false, true, None));
                             }
                             Some(entry) => {
-                                let sr_dirty = (view.dirty_bits(sr) & match_mask) != 0;
-                                let host_dirty = (view.dirty_bits(host) & match_mask) != 0;
-                                let needs_reprobe = entry.host != host
+                                let host_self_dirty = (view.dirty_bits(host) & self_mask) != 0;
+                                let host_parent_dirty = flags.has_host_structural
+                                    && host_parent_self_dirty_view(&view, host, self_mask);
+                                let host_dirty = host_self_dirty
+                                    || host_parent_dirty
+                                    || (flags.has_host_has
+                                        && host_has_light_desc_dirty_view(
+                                            &view, host, self_mask, desc_mask,
+                                        ));
+                                let slotted_dirty = flags.has_slotted
+                                    && ((entry.is_manual_slots && self.structural_change)
+                                        || host_self_dirty
+                                        || host_slotted_dirty_view(
+                                            &view,
+                                            host,
+                                            self_mask,
+                                            desc_mask,
+                                            flags.has_slotted_complex,
+                                            any_manual_slots,
+                                        ));
+                                let host_ctx_dirty = flags.has_host_context
+                                    && if flags.has_host_context_complex {
+                                        any_dom_style_dirty || self.structural_change
+                                    } else {
+                                        host_context_ancestors_dirty_view(&view, host, self_mask)
+                                    };
+                                let sr_scope = if flags.has_part {
+                                    if (view.dirty_bits(sr) & (self_mask | desc_mask)) != 0 {
+                                        SrOwnScopeDirty::GeneralDirty
+                                    } else {
+                                        SrOwnScopeDirty::Clean
+                                    }
+                                } else {
+                                    inspect_sr_own_scope_dirty(&view, sr, self_mask, desc_mask)
+                                };
+                                let host_same = entry.host == host;
+                                let inter_dirty = interaction_dirty_srs.contains(&sr);
+                                let sr_dirty = !matches!(sr_scope, SrOwnScopeDirty::Clean);
+                                let mut needs_reprobe = !host_same
                                     || nested_transition
-                                    || interaction_dirty_srs.contains(&sr)
+                                    || inter_dirty
                                     || sr_dirty
                                     || host_dirty
-                                    || (gslot.has_slotted
-                                        && (self.structural_change
-                                            || light_children_dirty_view(&view, host)))
-                                    || (gslot.has_host_context
-                                        && (any_dom_style_dirty || self.structural_change));
+                                    || slotted_dirty
+                                    || host_ctx_dirty;
+                                if needs_reprobe
+                                    && host_same
+                                    && !nested_transition
+                                    && !inter_dirty
+                                    && !host_dirty
+                                    && !slotted_dirty
+                                    && !host_ctx_dirty
+                                    && !flags.has_empty_or_live_text
+                                    && !flags.has_style_attr_sel
+                                    && let SrOwnScopeDirty::SmallSelfDirty(ref dnodes) = sr_scope
+                                    && all_pure_leaf_text_or_style_edits(
+                                        &view,
+                                        &self.meta,
+                                        &si.leaf_fps,
+                                        sr,
+                                        dnodes,
+                                    )
+                                {
+                                    // Blink StyleEngine leaf-text / inline-style fast skip:
+                                    // zero selector rule in `sr` can change; `walk_incremental_roots`
+                                    // updates inline style directly without selector probing.
+                                    needs_reprobe = false;
+                                }
                                 if needs_reprobe {
-                                    let can_subset = entry.host == host
+                                    let can_subset = host_same
                                         && !nested_transition
-                                        && !interaction_dirty_srs.contains(&sr)
-                                        && !gslot.has_slotted
-                                        && !gslot.has_host_context;
-                                    candidates.push((sr, gkey, can_subset));
+                                        && !inter_dirty
+                                        && !flags.has_slotted
+                                        && !flags.has_host_context
+                                        && !flags.has_part;
+                                    let (sr_structural, small_nodes) = match sr_scope {
+                                        SrOwnScopeDirty::SmallSelfDirty(dnodes) => {
+                                            let elem_struct_ok = self.structural_change
+                                                && !host_dirty
+                                                && !host_parent_self_dirty_view(
+                                                    &view, host, self_mask,
+                                                )
+                                                && all_sr_nodes_elem_structure_unchanged(
+                                                    &view,
+                                                    &self.meta,
+                                                    &si.leaf_fps,
+                                                    sr,
+                                                    &dnodes,
+                                                );
+                                            (
+                                                self.structural_change && !elem_struct_ok,
+                                                Some(dnodes),
+                                            )
+                                        }
+                                        _ => (self.structural_change, None),
+                                    };
+                                    candidates.push((
+                                        sr,
+                                        gkey,
+                                        can_subset,
+                                        sr_structural,
+                                        small_nodes,
+                                    ));
                                 }
                             }
                         }
@@ -601,7 +706,7 @@ impl StyleTree {
             let mut after_triples: Vec<(usize, usize, u32)> = Vec::new();
             let mut subset_hit_slots: Vec<usize> = Vec::new();
 
-            for (sr, gkey, can_subset) in candidates {
+            for (sr, gkey, can_subset, sr_structural, small_nodes) in candidates {
                 let Some(gslot) = si.groups.get(&gkey).cloned() else {
                     continue;
                 };
@@ -623,14 +728,18 @@ impl StyleTree {
                                 .map(|r| r.selector.as_str())
                                 .collect()
                         },
-                        self.structural_change,
-                        gslot.has_style_attr_sel,
+                        sr_structural,
+                        gslot.flags.has_style_attr_sel,
                         |_host_id, probed_slots, hits, pseudo_hits| {
                             handled_subset = true;
                             if probed_slots.is_empty() {
                                 // Clean ancestor shadow root (dirty bit came strictly
                                 // from a nested shadow root): zero bucket work!
                                 return;
+                            }
+                            #[cfg(test)]
+                            {
+                                si.last_subset_probed_roots += 1;
                             }
                             subset_mutated = true;
                             let old_snap = snapshot_shadow_range(
@@ -722,10 +831,16 @@ impl StyleTree {
                         },
                     );
                     if ok && handled_subset {
+                        if let Some(dnodes) = small_nodes {
+                            probed_small_nodes.push((sr, dnodes));
+                        }
                         continue;
                     }
                 }
 
+                if let Some(dnodes) = small_nodes {
+                    probed_small_nodes.push((sr, dnodes));
+                }
                 if let Some(old_entry) = si.roots.remove(&(sr, gkey)) {
                     let snap = snapshot_shadow_range(
                         &buckets,
@@ -737,6 +852,7 @@ impl StyleTree {
                     buckets.purge_rule_range(&old_entry.matched_slots, gslot.start, gslot.end);
                     purged_slots.extend_from_slice(&old_entry.matched_slots);
                 }
+                full_reprobed_srs.insert(sr);
                 dirty_by_group.entry(gkey).or_default().push(sr);
             }
         }
@@ -761,12 +877,20 @@ impl StyleTree {
 
         // 3c: Batch-probe ONLY dirty/new shadow roots per group using dedicated
         // 64-entry shadow RuleIndex cache + cross-root descendant templates.
+        if !full_reprobed_srs.is_empty() {
+            si.leaf_fps
+                .retain(|&(s, _), _| !full_reprobed_srs.contains(&s));
+        }
         for (gkey, dirty_srs) in &dirty_by_group {
             let Some(gslot) = si.groups.get(gkey).cloned() else {
                 continue;
             };
             if gslot.end <= gslot.start {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                si.last_batch_probed_roots += dirty_srs.len();
             }
             let rules_len = gslot.end - gslot.start;
             let first_sel = si.combined_rules[gslot.start].selector.as_str();
@@ -865,15 +989,27 @@ impl StyleTree {
                     } else {
                         patch_touched_slots.extend_from_slice(&root_slots);
                     }
+                    let is_manual_slots = tree.shadow_root_flags(sr).manual_slots;
+                    {
+                        let view = tree.read_view();
+                        seed_shadow_leaf_fps(&view, sr, host_id, &root_slots, &mut si.leaf_fps);
+                    }
                     si.roots.insert(
                         (sr, *gkey),
                         ShadowRootEntry {
                             host: host_id,
                             matched_slots: root_slots.clone(),
+                            is_manual_slots,
                         },
                     );
                 },
             );
+        }
+        if !probed_small_nodes.is_empty() {
+            let view = tree.read_view();
+            for (sr, dnodes) in &probed_small_nodes {
+                record_shadow_leaf_fps_for_nodes(&view, *sr, dnodes, &mut si.leaf_fps);
+            }
         }
 
         buckets.finalize_patched(outer_new_rev, outer_sets.hits.len());
@@ -1076,14 +1212,8 @@ impl StyleTree {
                 let start = combined_rules.len();
                 combined_rules.extend_from_slice(g.rules);
                 let end = combined_rules.len();
-                let (has_slotted, has_host_context, has_style_attr_sel) = scan_group_flags(g.rules);
-                ShadowGroupSlot {
-                    start,
-                    end,
-                    has_slotted,
-                    has_host_context,
-                    has_style_attr_sel,
-                }
+                let flags = scan_group_flags(g.rules);
+                ShadowGroupSlot { start, end, flags }
             });
             let entry = grouped_roots.entry(g.css_key).or_default();
             for &sr in g.roots {
@@ -1151,6 +1281,7 @@ impl StyleTree {
 
         // Batch-probe every shadow group and populate per-`(ShadowRoot, group_key)` tracking entries.
         let mut roots: FxHashMap<(NodeId, u64), ShadowRootEntry> = FxHashMap::default();
+        let mut leaf_fps: FxHashMap<(NodeId, NodeId), (u64, bool)> = FxHashMap::default();
         for (gkey, sr_list) in &grouped_roots {
             let Some(gslot) = groups.get(gkey) else {
                 continue;
@@ -1227,11 +1358,17 @@ impl StyleTree {
                     }
                     matched_slots.sort_unstable();
                     matched_slots.dedup();
+                    let is_manual_slots = tree.shadow_root_flags(sr).manual_slots;
+                    {
+                        let view = tree.read_view();
+                        seed_shadow_leaf_fps(&view, sr, host_id, &matched_slots, &mut leaf_fps);
+                    }
                     roots.insert(
                         (sr, *gkey),
                         ShadowRootEntry {
                             host: host_id,
                             matched_slots,
+                            is_manual_slots,
                         },
                     );
                 },
@@ -1321,6 +1458,11 @@ impl StyleTree {
             last_interaction: cur_interaction,
             last_css_target: cur_target,
             had_multiple_shadows: nested_host_check,
+            leaf_fps,
+            #[cfg(test)]
+            last_batch_probed_roots: 0,
+            #[cfg(test)]
+            last_subset_probed_roots: 0,
         });
         let _ = self.recalc_full_shared_with_buckets(
             tree,
@@ -1863,6 +2005,430 @@ mod tests {
             &outer_rules,
             &groups_deleted,
             "multi-delete-items",
+        );
+    }
+
+    #[test]
+    fn wave25a_slotted_and_leaf_text_inline_style_scoped_invalidation() {
+        let dom = parse_html("<!DOCTYPE html><html><body><div id='app'></div></body></html>");
+        let root = dom.query_selector("html").unwrap().unwrap();
+        let body = dom.query_selector("body").unwrap().unwrap();
+        let app = dom.get_element_by_id("app").unwrap();
+
+        // Outer shell with BOTH `::slotted` and `:host-context(.dark)`.
+        let shell = make_el(&dom, "dash-shell", &[]);
+        dom.append_child(app, shell);
+        let shell_sr = dom.attach_shadow_root(shell, ShadowRootMode::Open).unwrap();
+        let shell_slot = make_el(&dom, "slot", &[]);
+        let shell_hdr = make_el(&dom, "div", &[("class", "hdr")]);
+        dom.append_child(shell_sr, shell_hdr);
+        dom.append_child(shell_sr, shell_slot);
+
+        // 4 sibling `<metric-pane>` hosts (each with `::slotted(.item)` rules) as
+        // light children of `shell` (slotted into `shell_slot`).
+        let mut pane_srs = Vec::new();
+        let mut pane_hosts = Vec::new();
+        let mut pane_items = Vec::new();
+        for i in 0..4 {
+            let ph = make_el(&dom, "metric-pane", &[("class", "pane")]);
+            let p_item = make_el(&dom, "div", &[("class", "item")]);
+            dom.append_text(p_item, &format!("M{i}"));
+            dom.append_child(ph, p_item);
+            dom.append_child(shell, ph);
+            let psr = dom.attach_shadow_root(ph, ShadowRootMode::Open).unwrap();
+            let pslot = make_el(&dom, "slot", &[]);
+            let pcard = make_el(&dom, "div", &[("class", "card")]);
+            dom.append_child(psr, pcard);
+            dom.append_child(pcard, pslot);
+            pane_hosts.push(ph);
+            pane_srs.push(psr);
+            pane_items.push(p_item);
+        }
+
+        // Chart host slotted as a light child of `shell`, with its OWN `::slotted`
+        // rule AND `_annotationLabel` tooltip leaf inside `chart_sr`.
+        let chart_host = make_el(&dom, "time-series-chart", &[("class", "pane")]);
+        let legend = make_el(&dom, "span", &[("class", "legend")]);
+        dom.append_child(chart_host, legend);
+        dom.append_child(shell, chart_host);
+        let chart_sr = dom
+            .attach_shadow_root(chart_host, ShadowRootMode::Open)
+            .unwrap();
+        let chart_slot = make_el(&dom, "slot", &[]);
+        let tooltip = make_el(
+            &dom,
+            "span",
+            &[
+                ("class", "annotation-label"),
+                ("style", "display: none; left: 10px; top: 10px;"),
+            ],
+        );
+        dom.append_text(tooltip, "0ms");
+        dom.append_child(chart_sr, chart_slot);
+        dom.append_child(chart_sr, tooltip);
+
+        // Two sentinel shadow roots: one with `[style*="color"]`, one with `:empty`.
+        let style_sel_host = make_el(&dom, "style-sel-box", &[]);
+        dom.append_child(app, style_sel_host);
+        let style_sel_sr = dom
+            .attach_shadow_root(style_sel_host, ShadowRootMode::Open)
+            .unwrap();
+        let style_sel_target = make_el(&dom, "div", &[("class", "probe")]);
+        dom.append_child(style_sel_sr, style_sel_target);
+
+        let empty_sel_host = make_el(&dom, "empty-sel-box", &[]);
+        dom.append_child(app, empty_sel_host);
+        let empty_sel_sr = dom
+            .attach_shadow_root(empty_sel_host, ShadowRootMode::Open)
+            .unwrap();
+        let empty_sel_target = make_el(&dom, "div", &[("class", "box")]);
+        dom.append_child(empty_sel_sr, empty_sel_target);
+
+        let outer_rules = parse_rules("body { color: #111111; }");
+        let shell_rules = parse_rules(
+            ":host { display: block; } ::slotted(.pane) { display: block; } :host-context(.dark) .hdr { color: #eeeeee; }",
+        );
+        let pane_rules = parse_rules(
+            ":host { display: block; } ::slotted(.item) { color: #222222; } ::slotted(.active) { color: #00aa00; }",
+        );
+        let chart_rules = parse_rules(
+            ":host { display: block; position: relative; } ::slotted(.legend) { color: #444444; } .annotation-label { position: absolute; color: #333333; }",
+        );
+        let style_sel_rules = parse_rules(
+            ".probe { color: #111111; } .probe[style*=\"color\"] { text-decoration: underline; }",
+        );
+        let empty_sel_rules =
+            parse_rules(".box { color: #222222; } .box:empty { color: #cc0000; }");
+
+        let shell_roots = [shell_sr];
+        let chart_roots = [chart_sr];
+        let style_sel_roots = [style_sel_sr];
+        let empty_sel_roots = [empty_sel_sr];
+        let groups = vec![
+            ShadowStyleGroup {
+                css_key: 101,
+                rules: &shell_rules,
+                roots: &shell_roots,
+            },
+            ShadowStyleGroup {
+                css_key: 102,
+                rules: &pane_rules,
+                roots: &pane_srs,
+            },
+            ShadowStyleGroup {
+                css_key: 103,
+                rules: &chart_rules,
+                roots: &chart_roots,
+            },
+            ShadowStyleGroup {
+                css_key: 104,
+                rules: &style_sel_rules,
+                roots: &style_sel_roots,
+            },
+            ShadowStyleGroup {
+                css_key: 105,
+                rules: &empty_sel_rules,
+                roots: &empty_sel_roots,
+            },
+        ];
+
+        let mut st = StyleTree::new(Some(root));
+        assert_inc_matches_cold(&mut st, &dom, root, &outer_rules, &groups, "cold");
+        assert_eq!(
+            st.styles()[&empty_sel_target].color,
+            Some(diting_css::Color(204, 0, 0, 255))
+        );
+
+        // Flush 1 (Perf-Dashboard hover): inline style + leaf textContent (bumps structure_epoch!).
+        // Must skip selector probing across ALL shadow roots (0 batch, 0 subset!).
+        dom.set_attribute_fast(
+            tooltip,
+            "style",
+            "display: inline; left: 10px; top: 10px;",
+            false,
+            false,
+        );
+        let mut detached = Vec::new();
+        assert!(
+            dom.set_element_text_single_borrow(tooltip, "42.5ms", &|_| false, true, &mut detached)
+                .is_some()
+        );
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "tooltip-display-and-text",
+        );
+        let si = st.shadow_inc.as_ref().unwrap();
+        assert_eq!(
+            si.last_batch_probed_roots, 0,
+            "leaf text + inline style inside nested shadow must trigger 0 batch shadow probes"
+        );
+        assert_eq!(
+            si.last_subset_probed_roots, 0,
+            "leaf text + inline style inside nested shadow must trigger 0 subset shadow probes"
+        );
+        assert_eq!(
+            st.styles()[&tooltip].display,
+            Some(diting_css::Display::Inline)
+        );
+
+        // Flush 2 (Perf-Dashboard reposition): pure inline left/top update -> 0 shadow probes!
+        dom.set_attribute_fast(
+            tooltip,
+            "style",
+            "display: inline; left: 185px; top: 64px;",
+            false,
+            false,
+        );
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "tooltip-left-top",
+        );
+        let si = st.shadow_inc.as_ref().unwrap();
+        assert_eq!(si.last_batch_probed_roots, 0);
+        assert_eq!(si.last_subset_probed_roots, 0);
+
+        // Mutating one light child's class on pane[2] must reprobe ONLY pane[2] (1 root!),
+        // NOT the other 3 sibling `::slotted` panes or `shell` or `chart`!
+        dom.set_attribute_noted(pane_items[2], "class", "item active");
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "slotted-class-toggle",
+        );
+        assert_eq!(
+            st.shadow_inc.as_ref().unwrap().last_batch_probed_roots,
+            1,
+            "only the 1 affected ::slotted shadow root should reprobe"
+        );
+        assert_eq!(
+            st.styles()[&pane_items[2]].color,
+            Some(diting_css::Color(0, 170, 0, 255))
+        );
+
+        // Appending & removing a light child on pane[1] must update `::slotted` cleanly.
+        let extra = make_el(&dom, "div", &[("class", "item active")]);
+        dom.append_child(pane_hosts[1], extra);
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "slotted-light-append",
+        );
+        assert_eq!(
+            st.styles()[&extra].color,
+            Some(diting_css::Color(0, 170, 0, 255))
+        );
+        dom.remove_child(extra);
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "slotted-light-remove",
+        );
+
+        // `[style*="color"]` sentinel shadow root MUST reprobe on inline style edit!
+        dom.set_attribute_fast(style_sel_target, "style", "color: #009900;", false, false);
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "style-attr-selector",
+        );
+        assert!(
+            st.styles()[&style_sel_target]
+                .text_decoration_line
+                .is_some_and(|d| d.underline)
+        );
+
+        // `:empty` sentinel shadow root MUST reprobe on leaf text edit!
+        let mut detached2 = Vec::new();
+        assert!(
+            dom.set_element_text_single_borrow(
+                empty_sel_target,
+                "filled",
+                &|_| false,
+                true,
+                &mut detached2
+            )
+            .is_some()
+        );
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "empty-selector-text",
+        );
+        assert_eq!(
+            st.styles()[&empty_sel_target].color,
+            Some(diting_css::Color(34, 34, 34, 255))
+        );
+
+        // `:host-context(.dark)` on ancestor `<body>` MUST reprobe `shell_sr`!
+        dom.set_attribute_noted(body, "class", "dark");
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "host-context-dark",
+        );
+        assert_eq!(
+            st.styles()[&shell_hdr].color,
+            Some(diting_css::Color(238, 238, 238, 255))
+        );
+    }
+
+    #[test]
+    fn wave25a_nested_slot_forwarding_and_manual_slot_slotted_invalidation() {
+        let dom = parse_html("<!DOCTYPE html><html><body></body></html>");
+        let root = dom.query_selector("html").unwrap().unwrap();
+        let body = dom.query_selector("body").unwrap().unwrap();
+
+        // 1. Nested `<slot>` forwarding: outer_host -> outer_sr (<inner-box><slot></slot></inner-box>)
+        //    -> inner_sr (<slot></slot> with ::slotted).
+        let outer_host = make_el(&dom, "outer-box", &[]);
+        let forwarded = make_el(&dom, "span", &[("class", "tag")]);
+        dom.append_child(outer_host, forwarded);
+        dom.append_child(body, outer_host);
+        let outer_sr = dom
+            .attach_shadow_root(outer_host, ShadowRootMode::Open)
+            .unwrap();
+        let inner_host = make_el(&dom, "inner-box", &[]);
+        let outer_slot = make_el(&dom, "slot", &[]);
+        let inner_direct = make_el(&dom, "span", &[("class", "badge")]);
+        dom.append_child(inner_host, outer_slot);
+        dom.append_child(inner_host, inner_direct);
+        dom.append_child(outer_sr, inner_host);
+        let inner_sr = dom
+            .attach_shadow_root(inner_host, ShadowRootMode::Open)
+            .unwrap();
+        let inner_slot = make_el(&dom, "slot", &[]);
+        dom.append_child(inner_sr, inner_slot);
+
+        // 2. Manual slot assignment (`manual_slots: true`) with `::slotted(.picked)`.
+        let manual_host = make_el(&dom, "manual-box", &[]);
+        let m_child = make_el(&dom, "div", &[("class", "picked")]);
+        dom.append_child(manual_host, m_child);
+        dom.append_child(body, manual_host);
+        let manual_sr = dom
+            .attach_shadow_root(manual_host, ShadowRootMode::Open)
+            .unwrap();
+        dom.set_shadow_root_flags(
+            manual_sr,
+            diting_dom::ShadowRootFlags {
+                delegates_focus: false,
+                manual_slots: true,
+                clonable: false,
+                serializable: false,
+            },
+        );
+        let manual_slot = make_el(&dom, "slot", &[]);
+        dom.append_child(manual_sr, manual_slot);
+
+        let outer_rules = parse_rules("body { margin: 0; }");
+        let outer_sr_rules =
+            parse_rules("::slotted(.tag) { color: #0055aa; } ::slotted(.hot) { color: #dd0000; }");
+        let inner_sr_rules = parse_rules("::slotted(.badge) { color: #0077cc; }");
+        let manual_sr_rules = parse_rules("::slotted(.picked) { color: #00aa55; }");
+
+        let outer_sr_roots = [outer_sr];
+        let inner_sr_roots = [inner_sr];
+        let manual_sr_roots = [manual_sr];
+        let groups = vec![
+            ShadowStyleGroup {
+                css_key: 201,
+                rules: &outer_sr_rules,
+                roots: &outer_sr_roots,
+            },
+            ShadowStyleGroup {
+                css_key: 202,
+                rules: &inner_sr_rules,
+                roots: &inner_sr_roots,
+            },
+            ShadowStyleGroup {
+                css_key: 203,
+                rules: &manual_sr_rules,
+                roots: &manual_sr_roots,
+            },
+        ];
+
+        let mut st = StyleTree::new(Some(root));
+        assert_inc_matches_cold(&mut st, &dom, root, &outer_rules, &groups, "nested-cold");
+        assert_eq!(
+            st.styles()[&inner_direct].color,
+            Some(diting_css::Color(0, 119, 204, 255))
+        );
+
+        // Mutate forwarded light child class -> `host_slotted_dirty_view` must
+        // propagate through the nested `<slot>` forwarding chain to BOTH
+        // `outer_host` AND `inner_host` (while keeping `manual_host` clean!).
+        dom.set_attribute_noted(forwarded, "class", "tag hot");
+        {
+            let view = dom.read_view();
+            let self_mask = diting_dom::tree::DIRTY_MATCH_SELF;
+            let desc_mask = diting_dom::tree::DIRTY_MATCH_DESCENDANT;
+            assert!(
+                host_slotted_dirty_view(&view, outer_host, self_mask, desc_mask, false, false),
+                "outer_host ::slotted must see forwarded light child mutation"
+            );
+            assert!(
+                host_slotted_dirty_view(&view, inner_host, self_mask, desc_mask, false, false),
+                "inner_host ::slotted must see forwarded light child mutation through nested <slot>"
+            );
+            assert!(
+                !host_slotted_dirty_view(&view, manual_host, self_mask, desc_mask, false, false),
+                "unrelated manual_host ::slotted must stay clean"
+            );
+        }
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "nested-forwarded-class",
+        );
+        // Only outer_sr + inner_sr reprobed (NOT manual_sr!).
+        assert_eq!(
+            st.shadow_inc.as_ref().unwrap().last_batch_probed_roots,
+            2,
+            "only outer_sr and inner_sr in the nested slot chain should reprobe"
+        );
+
+        // Manual `slot.assign(m_child)` -> must reprobe manual_sr & style `m_child`!
+        let changed_slots = dom.assign_manual_slot(manual_slot, &[m_child]);
+        assert_eq!(changed_slots, vec![manual_slot]);
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups,
+            "manual-slot-assign",
+        );
+        assert_eq!(
+            st.styles()[&m_child].color,
+            Some(diting_css::Color(0, 170, 85, 255))
         );
     }
 }

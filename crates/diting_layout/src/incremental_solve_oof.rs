@@ -579,6 +579,32 @@ pub(crate) fn detect_oof_child_toggles(
             continue;
         }
 
+        let ancestor_cb = if st.display == Some(CssDisplay::None) {
+            dom_to_taffy
+                .get(&d)
+                .and_then(|&t| solved.taffy_tree.parent(t))
+                .and_then(|pt| solved.node_map.get(&pt).copied())
+                .filter(|&cb| cb != p)
+        } else {
+            cb_dom_opt.filter(|&cb| cb != p)
+        };
+        if let Some(cb_dom) = ancestor_cb {
+            let op = crate::incremental_solve::ext::oof_simplified::try_ancestor_cb_oof_toggle(
+                tree,
+                styles,
+                solved,
+                dom_to_taffy,
+                &mut used_parents,
+                d,
+                p,
+                cb_dom,
+                st,
+                root_id,
+            )?;
+            ops.push(op);
+            continue;
+        }
+
         if p == root_id
             || solved.flattened.contains_key(&p)
             || is_opaque_replaced_leaf(tree, p)

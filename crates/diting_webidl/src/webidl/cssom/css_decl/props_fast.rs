@@ -5,6 +5,9 @@
 //! Works together with `props_tmpl.rs` (native `ObjectTemplate`, zero-closure
 //! `set_native_data_property`, `IndexedPropertyHandler`, and `@page` handler).
 
+#[path = "fast_parse.rs"]
+mod fast_parse;
+
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,7 +43,8 @@ use super::{helpers, mutate_known_standard_prop, require_css_decl, set_property_
 /// - field 1: aligned-pointer (`DOM_PTR_TAG`) packing `owner_nid << 1` (or 0)
 /// - field 2: `v8::Value` owning `Element` or `null`
 /// - field 3: `v8::Value` cache (`last_attr` for slow owners or cached `cssText` for rules)
-/// - fields 4..=8: unused (keeps count `9` disjoint from all other native wrappers)
+/// - field 4: aligned-pointer (`DOM_PTR_TAG`) packing last synced `(tree_id_low, attr_rev)` or 0
+/// - fields 5..=8: unused (keeps count `9` disjoint from all other native wrappers)
 pub(super) const CSS_DECL_FIELD_COUNT: usize = 9;
 
 /// 3-bit magic in bits `45..=47` of field 0 (disjoint from DOM `0b101` & HC `0b111`).
@@ -48,6 +52,42 @@ const CSS_DECL_ALIGNED_MAGIC: usize = 0b100;
 const CSS_DECL_HAS_OWNER_BIT: usize = 1 << 35;
 const CSS_DECL_HAS_FAST_NID_BIT: usize = 1 << 36;
 const CSS_DECL_OWNER_MAY_BE_IFRAME_BIT: usize = 1 << 37;
+const CSS_DECL_SYNC_VALID_BIT: usize = 1 << 46;
+
+#[inline(always)]
+fn pack_decl_attr_rev(tree_id: u64, attr_rev: u32) -> usize {
+    CSS_DECL_SYNC_VALID_BIT | (((tree_id as usize) & 0x1FFF) << 33) | ((attr_rev as usize) << 1)
+}
+
+#[inline(always)]
+pub(super) fn decl_attr_rev_matches(
+    raw: Local<'_, v8::Object>,
+    tree_id: u64,
+    attr_rev: u32,
+) -> bool {
+    if raw.is_proxy() || raw.internal_field_count() != CSS_DECL_FIELD_COUNT {
+        return false;
+    }
+    // SAFETY: slot 4 holds `0` or a 2-byte-aligned packed `(tree_id, attr_rev)`
+    // stamped under `DOM_PTR_TAG` by `stamp_decl_fields` / `decl_attr_rev_stamp`.
+    let p4 = unsafe { raw.get_aligned_pointer_from_internal_field(4, DOM_PTR_TAG) as usize };
+    p4 == pack_decl_attr_rev(tree_id, attr_rev)
+}
+
+#[inline(always)]
+pub(super) fn decl_attr_rev_stamp(raw: Local<'_, v8::Object>, tree_id: u64, attr_rev: u32) {
+    if !raw.is_proxy() && raw.internal_field_count() == CSS_DECL_FIELD_COUNT {
+        let p4 = pack_decl_attr_rev(tree_id, attr_rev);
+        raw.set_aligned_pointer_in_internal_field(4, p4 as *const std::ffi::c_void, DOM_PTR_TAG);
+    }
+}
+
+#[inline(always)]
+pub(super) fn decl_attr_rev_clear(raw: Local<'_, v8::Object>) {
+    if !raw.is_proxy() && raw.internal_field_count() == CSS_DECL_FIELD_COUNT {
+        raw.set_aligned_pointer_in_internal_field(4, std::ptr::null(), DOM_PTR_TAG);
+    }
+}
 
 pub(super) const RK_NONE: u8 = 0;
 pub(super) const RK_STYLE: u8 = 1;
@@ -205,6 +245,7 @@ pub(super) fn stamp_decl_fields(
         v8::undefined(scope).into()
     };
     obj.set_internal_field(3, init_cache.into());
+    obj.set_aligned_pointer_in_internal_field(4, std::ptr::null(), DOM_PTR_TAG);
 }
 
 #[inline]
@@ -397,23 +438,42 @@ pub(crate) static FAST_CSS_FLOAT_SET: SyncCFunction = SyncCFunction::new(
     &INFO_HOT_PROP_SET,
 );
 
-enum FastSetOutcome {
-    Done,
-    NeedPostWrite {
-        need_anim_check: bool,
-        need_iframe_resize: bool,
-        clear_rule_cache: bool,
-        need_cr_record: bool,
-        need_csp_mark: bool,
-        attr_write: Option<crate::layout_host::DomAttrWrite>,
-    },
+struct FastPostWrite {
+    need_anim_check: bool,
+    need_iframe_resize: bool,
+    clear_rule_cache: bool,
+    need_cr_record: bool,
+    need_csp_mark: bool,
+    attr_write: Option<crate::layout_host::DomAttrWrite>,
 }
 
-/// Zero-`PinScope`, zero-`get_private`, zero-`camel_to_kebab` hot setter path
-/// for compile-time-known standard CSS properties.
+enum FastSetOutcome {
+    Done,
+    NeedPostWrite(FastPostWrite),
+}
+
+#[inline]
+fn mutate_hot_prop_with_fast_path(
+    st: &mut super::CssDeclState,
+    kebab: &'static str,
+    is_empty_remove: bool,
+    v_str: &str,
+) -> bool {
+    match fast_parse::try_mutate_hot_prop_fast(st, kebab, is_empty_remove, v_str) {
+        fast_parse::FastPropMutation::Changed => true,
+        fast_parse::FastPropMutation::Unchanged => false,
+        fast_parse::FastPropMutation::Fallback => {
+            mutate_known_standard_prop(st, kebab, is_empty_remove, v_str, None)
+        }
+    }
+}
+
+/// Zero-`PinScope`, zero-`get_private`, zero-`camel_to_kebab`, zero-`is_known_css_property`
+/// hot setter path for compile-time-known standard CSS properties.
 #[inline]
 fn try_hot_prop_set_no_scope(
     isolate: &v8::Isolate,
+    raw: Local<v8::Object>,
     meta: DeclFastMeta,
     kebab: &'static str,
     val: Local<v8::Value>,
@@ -437,10 +497,11 @@ fn try_hot_prop_set_no_scope(
     };
 
     if !is_empty_remove {
-        if split_css_important(v_str).1 {
+        if v_str.len() >= 10 && v_str.as_bytes().contains(&b'!') && split_css_important(v_str).1 {
             return Some(FastSetOutcome::Done);
         }
-        if contains_ascii_ci(v_str, b"url(") {
+        if v_str.len() >= 4 && v_str.as_bytes().contains(&b'(') && contains_ascii_ci(v_str, b"url(")
+        {
             return None;
         }
     }
@@ -457,19 +518,19 @@ fn try_hot_prop_set_no_scope(
         let changed = {
             let mut decls = realm.css_decls.borrow_mut();
             let st = decls.get_mut(meta.handle)?;
-            mutate_known_standard_prop(st, kebab, is_empty_remove, v_str, None)
+            mutate_hot_prop_with_fast_path(st, kebab, is_empty_remove, v_str)
         };
         if !changed {
             return Some(FastSetOutcome::Done);
         }
-        return Some(FastSetOutcome::NeedPostWrite {
+        return Some(FastSetOutcome::NeedPostWrite(FastPostWrite {
             need_anim_check: false,
             need_iframe_resize: false,
             clear_rule_cache: true,
             need_cr_record: false,
             need_csp_mark: false,
             attr_write: None,
-        });
+        }));
     }
 
     let nid = meta.owner_nid?;
@@ -482,26 +543,34 @@ fn try_hot_prop_set_no_scope(
         return None;
     }
     let has_cr = fast_style_attr_realm_state(isolate, nid)?;
+    let node_id = diting_dom::NodeId::new(nid as u32);
 
-    let (existed, attr_text_opt): (bool, Option<String>) = {
+    let (existed, tree_id, attr_text_opt): (bool, u64, Option<String>) = {
         let dom_b = realm.dom_tree.borrow();
         let dom = dom_b.as_ref()?;
+        let tree_id = dom.tree_id();
         let view = dom.read_view();
-        let cur_attr = view
-            .get(diting_dom::NodeId::new(nid as u32))
-            .and_then(|n| n.get_attribute("style"));
-        let existed = !has_cr || cur_attr.is_some();
+        let cur_rev = view.attr_rev(node_id);
 
         let mut decls = realm.css_decls.borrow_mut();
         let st = decls.get_mut(meta.handle)?;
-        if !(st.last_attr_dom_synced && st.last_attr.as_deref() == cur_attr) {
-            if cur_attr.is_some_and(|a| contains_ascii_ci(a, b"url(")) {
-                return None;
+        let synced_fast = st.last_attr_dom_synced && decl_attr_rev_matches(raw, tree_id, cur_rev);
+        let existed = if synced_fast {
+            !has_cr || st.last_attr.is_some()
+        } else {
+            let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+            let ex = !has_cr || cur_attr.is_some();
+            if !(st.last_attr_dom_synced && st.last_attr.as_deref() == cur_attr) {
+                if cur_attr.is_some_and(|a| contains_ascii_ci(a, b"url(")) {
+                    return None;
+                }
+                st.parse_css_str(cur_attr.unwrap_or(""), None, false, None);
+                st.last_attr = cur_attr.map(str::to_string);
+                st.last_attr_dom_synced = true;
             }
-            st.parse_css_str(cur_attr.unwrap_or(""), None, false, None);
-            st.last_attr = cur_attr.map(str::to_string);
-            st.last_attr_dom_synced = true;
-        }
+            decl_attr_rev_stamp(raw, tree_id, cur_rev);
+            ex
+        };
         if !st
             .entries
             .iter()
@@ -509,23 +578,26 @@ fn try_hot_prop_set_no_scope(
         {
             return None;
         }
-        if !mutate_known_standard_prop(st, kebab, is_empty_remove, v_str, None) {
+        if !mutate_hot_prop_with_fast_path(st, kebab, is_empty_remove, v_str) {
             return Some(FastSetOutcome::Done);
         }
-        (existed, Some(serialize_css_props_fast(&st.entries)))
+        (
+            existed,
+            tree_id,
+            Some(serialize_css_props_fast(&st.entries)),
+        )
     };
 
     let text = attr_text_opt?;
-    let (doc_has_csp, w) = {
+    let (doc_has_csp, post_rev, w) = {
         let core = realm.dom_core.borrow();
         let dom_g = realm.dom_tree.borrow();
         let dom = dom_g.as_ref()?;
         let host_g = realm.layout_host.borrow();
         let has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
-        (
-            has_csp,
-            core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""),
-        )
+        let w = core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+        let post_rev = dom.attr_rev(node_id);
+        (has_csp, post_rev, w)
     };
 
     {
@@ -535,20 +607,73 @@ fn try_hot_prop_set_no_scope(
             st.last_attr_dom_synced = true;
         }
     }
+    decl_attr_rev_stamp(raw, tree_id, post_rev);
 
     let need_iframe_resize = meta.owner_may_be_iframe && (kebab == "width" || kebab == "height");
     let has_react = w.has_reactions();
     if !w.conn && !need_iframe_resize && existed && !doc_has_csp && !has_react {
         return Some(FastSetOutcome::Done);
     }
-    Some(FastSetOutcome::NeedPostWrite {
+    Some(FastSetOutcome::NeedPostWrite(FastPostWrite {
         need_anim_check: w.conn,
         need_iframe_resize,
         clear_rule_cache: false,
         need_cr_record: !existed,
         need_csp_mark: doc_has_csp,
         attr_write: has_react.then_some(w),
-    })
+    }))
+}
+
+#[inline]
+fn finish_fast_hot_prop_post_write(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    meta: DeclFastMeta,
+    post: FastPostWrite,
+) {
+    if post.clear_rule_cache {
+        finish_rule_decl_write(scope, obj);
+    } else if let Some(owner) = decl_owner_obj_fast(scope, obj) {
+        if post.need_cr_record
+            && let Some(nid) = meta.owner_nid
+        {
+            let rid =
+                crate::webidl::dom::domcore_elem_attr::elem_doc_realm_id_fast(scope, owner, nid);
+            crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "style", rid);
+        }
+        if post.need_csp_mark {
+            crate::webidl::core::v8_util::priv_set_bool(
+                scope,
+                owner,
+                b"diting#styleAttrChecked",
+                true,
+            );
+            crate::webidl::core::v8_util::priv_set_bool(scope, owner, b"diting#clonedCssom", true);
+        }
+        if let Some(ref w) = post.attr_write {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
+                scope, global, owner, w, true,
+            );
+        }
+        if post.need_anim_check {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
+                scope, global,
+            ) {
+                let _ = call_global(scope, global, "_scheduleAnimationCheck", &[owner.into()]);
+                let _ = call_global(scope, global, "_scheduleTransitionCheck", &[owner.into()]);
+            }
+        }
+        if post.need_iframe_resize
+            && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
+        {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
+                scope, global, owner,
+            );
+        }
+    }
 }
 
 #[inline]
@@ -568,81 +693,13 @@ fn exec_fast_hot_prop_set(
     {
         // SAFETY: `opts` belongs to the currently entered isolate on this thread.
         let isolate = unsafe { opts.isolate_unchecked() };
-        if let Some(outcome) = try_hot_prop_set_no_scope(isolate, meta, kebab, val) {
+        if let Some(outcome) = try_hot_prop_set_no_scope(isolate, obj, meta, kebab, val) {
             match outcome {
                 FastSetOutcome::Done => return,
-                FastSetOutcome::NeedPostWrite {
-                    need_anim_check,
-                    need_iframe_resize,
-                    clear_rule_cache,
-                    need_cr_record,
-                    need_csp_mark,
-                    attr_write,
-                } => {
+                FastSetOutcome::NeedPostWrite(post) => {
                     // SAFETY: `opts` originates from an active V8 Fast API callback.
                     v8::callback_scope!(unsafe scope, opts);
-                    if clear_rule_cache {
-                        finish_rule_decl_write(scope, obj);
-                    } else if let Some(owner) = decl_owner_obj_fast(scope, obj) {
-                        if need_cr_record && let Some(nid) = meta.owner_nid {
-                            let rid = crate::webidl::dom::domcore_elem_attr::elem_doc_realm_id_fast(
-                                scope, owner, nid,
-                            );
-                            crate::dom_wrapper::record_attr_creation_realm(
-                                scope, nid, "", "style", rid,
-                            );
-                        }
-                        if need_csp_mark {
-                            crate::webidl::core::v8_util::priv_set_bool(
-                                scope,
-                                owner,
-                                b"diting#styleAttrChecked",
-                                true,
-                            );
-                            crate::webidl::core::v8_util::priv_set_bool(
-                                scope,
-                                owner,
-                                b"diting#clonedCssom",
-                                true,
-                            );
-                        }
-                        if let Some(ref w) = attr_write {
-                            let global =
-                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-                            crate::webidl::dom::domcore_elem_attr::handle_dom_attr_write(
-                                scope, global, owner, w, true,
-                            );
-                        }
-                        if need_anim_check {
-                            let global =
-                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-                            if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(
-                                scope, global,
-                            ) {
-                                let _ = call_global(
-                                    scope,
-                                    global,
-                                    "_scheduleAnimationCheck",
-                                    &[owner.into()],
-                                );
-                                let _ = call_global(
-                                    scope,
-                                    global,
-                                    "_scheduleTransitionCheck",
-                                    &[owner.into()],
-                                );
-                            }
-                        }
-                        if need_iframe_resize
-                            && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
-                        {
-                            let global =
-                                crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-                            crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
-                                scope, global, owner,
-                            );
-                        }
-                    }
+                    finish_fast_hot_prop_post_write(scope, obj, meta, post);
                     return;
                 }
             }
@@ -666,17 +723,17 @@ fn fast_hot_prop_set_slow(
 fn hot_prop_set_in_scope(
     scope: &mut v8::PinScope<'_, '_>,
     recv: Local<'_, v8::Value>,
-    kebab: &str,
+    kebab: &'static str,
     val: Local<'_, v8::Value>,
 ) {
     let Ok(this_obj) = Local::<v8::Object>::try_from(recv) else {
         illegal_invocation(scope);
         return;
     };
-    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
     let (raw, meta_opt) = if let Some(m) = read_decl_meta_fast(this_obj) {
         (this_obj, Some(m))
     } else {
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         let Some(r) = require_css_decl(scope, global, this_obj) else {
             return;
         };
@@ -688,6 +745,18 @@ fn hot_prop_set_in_scope(
         let _ = call_method(scope, this_obj, "setProperty", &[kv.into(), val]);
         return;
     };
+    if meta.rule_kind == RK_NONE
+        && kebab != "transition"
+        && let Some(outcome) = try_hot_prop_set_no_scope(scope, raw, meta, kebab, val)
+    {
+        match outcome {
+            FastSetOutcome::Done => return,
+            FastSetOutcome::NeedPostWrite(post) => {
+                finish_fast_hot_prop_post_write(scope, raw, meta, post);
+                return;
+            }
+        }
+    }
     if meta.rule_kind == RK_PAGE && !helpers::prop_allowed_in_rule_kind(Some("page"), kebab) {
         return;
     }
@@ -1075,5 +1144,202 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, "true|block|15px|display|width|2|red|red");
+    }
+
+    #[test]
+    fn wave25a_css_parser_fast_paths_and_attr_rev_sync_exact_cssom_parity() {
+        crate::init_runtime();
+        let mut vm = diting_runtime::Vm::new();
+        let dom = diting_dom::DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        let div =
+            dom.new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("div"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, body);
+        dom.append_child(body, div);
+        let div_nid = div.raw() as i32;
+        let dom_ref = dom.clone();
+        let core = Rc::new(crate::DomCore::new());
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, core);
+
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::cssom::css_dom::install_css_names(scope, global);
+            crate::webidl::cssom::css_dom::install_dataset_style(scope, global);
+            super::super::install_css_style_decl(scope, global);
+
+            let tmpl = v8::FunctionTemplate::builder(
+                |_s: &mut v8::PinScope<'_, '_>,
+                 _a: v8::FunctionCallbackArguments<'_>,
+                 _r: v8::ReturnValue<'_, v8::Value>| {},
+            )
+            .build(scope);
+            tmpl.instance_template(scope)
+                .set_internal_field_count(crate::dom_wrapper::DOM_PACKED_FIELD_COUNT);
+            let el_obj = tmpl
+                .get_function(scope)
+                .unwrap()
+                .new_instance(scope, &[])
+                .unwrap();
+            crate::dom_wrapper::stamp_dom_packed(
+                el_obj,
+                Some(div_nid),
+                crate::dom_wrapper::DOM_BRAND_NODE
+                    | crate::dom_wrapper::DOM_BRAND_ELEMENT
+                    | crate::dom_wrapper::DOM_BRAND_HTML,
+            );
+            let style = super::super::create_decl_raw(scope, global, Some(el_obj.into())).unwrap();
+            let k_style = v8::String::new(scope, "__elStyle").unwrap();
+            let _ = global.set(scope, k_style.into(), style.into());
+        });
+
+        // Exercise Ignition (non-TurboFan single-call `cb_css_hot_prop_set`) first!
+        let res = vm
+            .eval_string(
+                r#"
+            (() => {
+                'use strict';
+                const s = globalThis.__elStyle;
+                const check = (cond, msg) => { if (!cond) throw new Error(msg + ' | cssText=' + s.cssText); };
+
+                // 1. display keywords, case folding, whitespace, empty remove, invalid no-op, !important reject.
+                for (const kw of ['none', 'block', 'inline', 'inline-block', 'flex', 'grid', 'contents', 'table']) {
+                    s.display = kw;
+                    check(s.display === kw, 'display ' + kw);
+                }
+                s.display = '  BLOCK  ';
+                check(s.display === 'block', 'display uppercase trim');
+                s.display = 'not-a-display';
+                check(s.display === 'block', 'invalid display must be no-op');
+                s.display = 'none !important';
+                check(s.display === 'block', '!important in value must be rejected');
+                s.display = '';
+                check(s.display === '' && s.cssText === '', 'empty remove');
+
+                // 2. visibility, position, overflow, pointerEvents.
+                s.visibility = 'hidden';
+                s.visibility = 'bogus';
+                check(s.visibility === 'hidden', 'visibility');
+                s.position = 'absolute';
+                s.position = 'floating';
+                check(s.position === 'absolute', 'position');
+                s.overflow = 'hidden';
+                check(s.overflow === 'hidden' && s.overflowX === 'hidden' && s.overflowY === 'hidden', 'overflow shorthand');
+                s.overflow = 'auto scroll';
+                check(s.overflow === 'auto scroll', 'overflow 2-value fallback');
+                s.pointerEvents = 'none';
+                check(s.pointerEvents === 'none', 'pointerEvents');
+                s.cssText = '';
+
+                // 3. Lengths, negative rejection on width/padding, numeric normalization fallback, inset merge.
+                s.display = 'inline';
+                s.left = '120px';
+                s.top = '45.5px';
+                check(s.cssText === 'display: inline; left: 120px; top: 45.5px;', 'non-merged inset serialize');
+                s.left = '-12px';
+                check(s.left === '-12px', 'negative left allowed');
+                s.left = '-0px';
+                check(s.left === '0px', '-0px normalizes via fallback');
+                s.left = '.5px';
+                check(s.left === '0.5px', '.5px normalizes via fallback');
+                s.left = '0';
+                check(s.left === '0', 'unitless zero length');
+                s.left = '123';
+                check(s.left === '0', 'unitless nonzero length rejected');
+                s.width = '80%';
+                s.width = '-10px';
+                check(s.width === '80%', 'negative width rejected');
+                s.paddingLeft = '6px';
+                s.paddingLeft = '-4px';
+                check(s.paddingLeft === '6px', 'negative padding rejected');
+                s.marginTop = '-8px';
+                check(s.marginTop === '-8px', 'negative margin allowed');
+                s.cssText = '';
+                s.top = '1px';
+                s.right = '2px';
+                s.bottom = '3px';
+                s.left = '4px';
+                check(s.cssText === 'inset: 1px 2px 3px 4px;', 'full 4-side inset shorthand merge');
+
+                // 4. opacity & zIndex.
+                s.cssText = '';
+                s.opacity = '0.5';
+                check(s.opacity === '0.5', 'opacity fast');
+                s.opacity = '0.50';
+                check(s.opacity === '0.5', 'opacity trailing zero fallback');
+                s.opacity = 'abc';
+                check(s.opacity === '0.5', 'opacity invalid rejected');
+                s.zIndex = '42';
+                check(s.zIndex === '42', 'zIndex fast');
+                s.zIndex = '-7';
+                check(s.zIndex === '-7', 'zIndex negative fast');
+                s.zIndex = 'auto';
+                check(s.zIndex === 'auto', 'zIndex auto fast');
+                s.zIndex = '1.5';
+                check(s.zIndex === 'auto', 'zIndex float rejected');
+
+                // 5. !important preservation & normal overwrite.
+                s.cssText = 'display: block !important;';
+                s.display = 'none !important';
+                check(s.display === 'block' && s.getPropertyPriority('display') === 'important', '!important preserved');
+                s.display = 'inline';
+                check(s.display === 'inline' && s.getPropertyPriority('display') === '', 'normal overwrite clears priority');
+
+                s.cssText = '';
+                s.display = 'inline';
+                s.left = '12px';
+                s.top = '34px';
+                return s.cssText;
+            })()
+            "#,
+            )
+            .unwrap();
+        assert_eq!(res, "display: inline; left: 12px; top: 34px;");
+
+        // Verify DomTree `style` attribute matches CSSOM bit-for-bit.
+        let attr1 = vm.with_scope(|scope| {
+            crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.get_attribute_ns(div_nid, "", "style")
+            })
+            .flatten()
+        });
+        assert_eq!(
+            attr1.as_deref(),
+            Some("display: inline; left: 12px; top: 34px;")
+        );
+
+        // Simulate external `setAttribute("style", ...)` + unrelated `setAttribute("id", ...)`
+        // to prove internal field 4 `attr_rev` cache invalidates and re-syncs cleanly!
+        dom_ref.set_attribute_fast(div, "style", "display: flex; color: red;", false, false);
+        dom_ref.set_attribute_fast(div, "id", "target", false, false);
+        let res2 = vm
+            .eval_string(
+                r#"
+            (() => {
+                const s = globalThis.__elStyle;
+                if (s.display !== 'flex' || s.color !== 'red') {
+                    throw new Error('external style attr not pulled: ' + s.cssText);
+                }
+                s.left = '9px';
+                return s.cssText;
+            })()
+            "#,
+            )
+            .unwrap();
+        assert_eq!(res2, "display: flex; color: red; left: 9px;");
+        let attr2 = vm.with_scope(|scope| {
+            crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.get_attribute_ns(div_nid, "", "style")
+            })
+            .flatten()
+        });
+        assert_eq!(
+            attr2.as_deref(),
+            Some("display: flex; color: red; left: 9px;")
+        );
     }
 }

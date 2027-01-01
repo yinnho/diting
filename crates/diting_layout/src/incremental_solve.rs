@@ -97,29 +97,31 @@ impl IncrementalLayoutOutput {
 /// and a warm-cache `SolvedGeometry` (`FlowTree`) across frames.
 pub struct PersistentLayoutSession {
     within_root: Option<NodeId>,
-    style_tree: StyleTree,
-    solved: Option<SolvedGeometry>,
-    dom_to_taffy: FxHashMap<NodeId, diting_taffy::tree::NodeId>,
-    collect_cache: SubtreeCollectCache,
-    output: IncrementalLayoutOutput,
+    pub(in crate::incremental_solve) style_tree: StyleTree,
+    pub(in crate::incremental_solve) solved: Option<SolvedGeometry>,
+    pub(in crate::incremental_solve) dom_to_taffy: FxHashMap<NodeId, diting_taffy::tree::NodeId>,
+    pub(in crate::incremental_solve) collect_cache: SubtreeCollectCache,
+    pub(in crate::incremental_solve) output: IncrementalLayoutOutput,
     last_viewport: (f32, f32),
     last_style_rev: u64,
     last_layout_rev: u64,
     last_dom_tree_id: u64,
     last_can_incremental_solve: bool,
-    last_vp_scrollbar: diting_css::UsedScrollbar,
+    pub(in crate::incremental_solve) last_vp_scrollbar: diting_css::UsedScrollbar,
     last_used_incremental_solve: bool,
     last_skipped_harvest: bool,
-    last_size_changed: bool,
+    pub(in crate::incremental_solve) last_size_changed: bool,
     pending_dirty_layout: Vec<NodeId>,
-    pending_dirty_paint: Vec<NodeId>,
+    pub(in crate::incremental_solve) pending_dirty_paint: Vec<NodeId>,
     pending_pure_live_checks: Vec<NodeId>,
     pending_removed: Vec<NodeId>,
-    pending_structural_change: bool,
+    pub(in crate::incremental_solve) pending_structural_change: bool,
     pending_full_rebuild: bool,
-    last_override_dirty_doms: Vec<NodeId>,
-    last_override_removed_doms: Vec<NodeId>,
+    pub(in crate::incremental_solve) last_override_dirty_doms: Vec<NodeId>,
+    pub(in crate::incremental_solve) last_override_removed_doms: Vec<NodeId>,
     cached_overrides: IncrementalStyleOverrides,
+    #[cfg(test)]
+    pub(in crate::incremental_solve) last_oof_simplified_tier: u8,
 }
 
 impl PersistentLayoutSession {
@@ -149,6 +151,8 @@ impl PersistentLayoutSession {
             last_override_dirty_doms: Vec::new(),
             last_override_removed_doms: Vec::new(),
             cached_overrides: IncrementalStyleOverrides::default(),
+            #[cfg(test)]
+            last_oof_simplified_tier: 0,
         }
     }
 
@@ -377,6 +381,10 @@ impl PersistentLayoutSession {
             && self.last_viewport == viewport;
         self.last_override_dirty_doms.clear();
         self.last_override_removed_doms.clear();
+        #[cfg(test)]
+        {
+            self.last_oof_simplified_tier = 0;
+        }
 
         // Case 0: completely clean — O(1) instant return.
         if same_frame_env
@@ -504,7 +512,7 @@ impl PersistentLayoutSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_into_output(
+    pub(in crate::incremental_solve) fn collect_into_output(
         &mut self,
         tree: &DomTree,
         fonts: &FontBook,
@@ -686,6 +694,29 @@ impl PersistentLayoutSession {
             &pending_removed,
             root_id,
         );
+
+        // Fast path: Blink LayoutNG OOF SimplifiedLayout for already-positioned
+        // definite-inset `position: absolute | fixed` element(s) whose containing
+        // block did not change (Tier 1A O(1) offset shift, Tier 1B in-place
+        // style re-position, Tier 2 isolated OOF subtree relayout).
+        if oof_toggles.is_none()
+            && let Some(skipped_harvest) = ext::oof_simplified::try_oof_simplified_layout(
+                self,
+                tree,
+                fonts,
+                viewport,
+                img_ctx,
+                &dirty_nodes,
+                &pending_removed,
+                &svg_visual_roots,
+                icb_node,
+                root_id,
+            )
+        {
+            return Some(skipped_harvest);
+        }
+        let styles = self.style_tree.styles();
+        let solved = self.solved.as_ref().expect("checked Some");
 
         enum SplicePlan {
             Replace {

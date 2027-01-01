@@ -27,7 +27,10 @@ use crate::webidl::finalize::finalize_window::{
     push_fast_cfunc_refs,
 };
 
-use super::props_fast::{decl_cache_clear, decl_cache_get, decl_cache_set, read_decl_meta_fast};
+use super::props_fast::{
+    decl_attr_rev_clear, decl_attr_rev_matches, decl_attr_rev_stamp, decl_cache_clear,
+    decl_cache_get, decl_cache_set, read_decl_meta_fast,
+};
 use super::{
     cb_css_decl_csstext_get, cb_css_decl_csstext_set, cb_css_decl_set_property, decl_owner_obj,
     decl_rule_kind, require_css_decl, serialize, set_property_resolved,
@@ -141,38 +144,6 @@ pub(super) fn normalize_prop_name_cow(raw_k: &str) -> Cow<'_, str> {
     Cow::Owned(k)
 }
 
-#[inline]
-fn is_shorthand_merge_participant(k: &str) -> bool {
-    k.starts_with("--")
-        || k.starts_with("border-")
-        || k.starts_with("padding-")
-        || k.starts_with("margin-")
-        || k.starts_with("inset-")
-        || matches!(
-            k,
-            "all"
-                | "overflow-x"
-                | "overflow-y"
-                | "background-position-x"
-                | "background-position-y"
-                | "flex-grow"
-                | "flex-shrink"
-                | "flex-basis"
-                | "outline-width"
-                | "outline-style"
-                | "outline-color"
-                | "list-style-position"
-                | "list-style-image"
-                | "list-style-type"
-                | "top"
-                | "right"
-                | "bottom"
-                | "left"
-                | "row-gap"
-                | "column-gap"
-        )
-}
-
 /// Fast CSSOM serialization that avoids allocating a `HashMap` and `Vec` when
 /// no entry can participate in shorthand merging or custom-ident escaping.
 #[inline]
@@ -180,10 +151,95 @@ pub(super) fn serialize_css_props_fast(entries: &[(String, String, bool)]) -> St
     if entries.is_empty() {
         return String::new();
     }
-    if entries.len() == 1
-        || entries
-            .iter()
-            .any(|(k, _, _)| is_shorthand_merge_participant(k))
+    if entries.len() == 1 {
+        let (k, v, imp) = &entries[0];
+        if k.starts_with("--") {
+            return serialize::serialize_css_props(entries);
+        }
+        let mut out = String::with_capacity(k.len() + v.len() + if *imp { 15 } else { 4 });
+        out.push_str(k);
+        out.push_str(": ");
+        out.push_str(v);
+        if *imp {
+            out.push_str(" !important");
+        }
+        out.push(';');
+        return out;
+    }
+    let mut inset_mask = 0u8;
+    let mut margin_mask = 0u8;
+    let mut padding_mask = 0u8;
+    let mut pair_mask = 0u16;
+    let mut tri_mask = 0u16;
+    let mut needs_full = false;
+    for (k, _, _) in entries {
+        let ks = k.as_str();
+        if ks.starts_with("--") || ks == "all" || ks.starts_with("border-") {
+            needs_full = true;
+            break;
+        }
+        match ks {
+            "top" => inset_mask |= 1 << 0,
+            "right" => inset_mask |= 1 << 1,
+            "bottom" => inset_mask |= 1 << 2,
+            "left" => inset_mask |= 1 << 3,
+            "margin-top" => margin_mask |= 1 << 0,
+            "margin-right" => margin_mask |= 1 << 1,
+            "margin-bottom" => margin_mask |= 1 << 2,
+            "margin-left" => margin_mask |= 1 << 3,
+            "padding-top" => padding_mask |= 1 << 0,
+            "padding-right" => padding_mask |= 1 << 1,
+            "padding-bottom" => padding_mask |= 1 << 2,
+            "padding-left" => padding_mask |= 1 << 3,
+            "overflow-x" => pair_mask |= 1 << 0,
+            "overflow-y" => pair_mask |= 1 << 1,
+            "background-position-x" => pair_mask |= 1 << 2,
+            "background-position-y" => pair_mask |= 1 << 3,
+            "row-gap" => pair_mask |= 1 << 4,
+            "column-gap" => pair_mask |= 1 << 5,
+            "padding-inline-start" => pair_mask |= 1 << 6,
+            "padding-inline-end" => pair_mask |= 1 << 7,
+            "padding-block-start" => pair_mask |= 1 << 8,
+            "padding-block-end" => pair_mask |= 1 << 9,
+            "margin-inline-start" => pair_mask |= 1 << 10,
+            "margin-inline-end" => pair_mask |= 1 << 11,
+            "margin-block-start" => pair_mask |= 1 << 12,
+            "margin-block-end" => pair_mask |= 1 << 13,
+            "inset-inline-start" => pair_mask |= 1 << 14,
+            "inset-inline-end" => pair_mask |= 1 << 15,
+            "inset-block-start" | "inset-block-end" => {
+                needs_full = true;
+                break;
+            }
+            "flex-grow" => tri_mask |= 1 << 0,
+            "flex-shrink" => tri_mask |= 1 << 1,
+            "flex-basis" => tri_mask |= 1 << 2,
+            "outline-width" => tri_mask |= 1 << 3,
+            "outline-style" => tri_mask |= 1 << 4,
+            "outline-color" => tri_mask |= 1 << 5,
+            "list-style-position" => tri_mask |= 1 << 6,
+            "list-style-image" => tri_mask |= 1 << 7,
+            "list-style-type" => tri_mask |= 1 << 8,
+            _ => {}
+        }
+    }
+    let has_complete_pair = (pair_mask & 0b0000_0000_0000_0011) == 0b0000_0000_0000_0011
+        || (pair_mask & 0b0000_0000_0000_1100) == 0b0000_0000_0000_1100
+        || (pair_mask & 0b0000_0000_0011_0000) == 0b0000_0000_0011_0000
+        || (pair_mask & 0b0000_0000_1100_0000) == 0b0000_0000_1100_0000
+        || (pair_mask & 0b0000_0011_0000_0000) == 0b0000_0011_0000_0000
+        || (pair_mask & 0b0000_1100_0000_0000) == 0b0000_1100_0000_0000
+        || (pair_mask & 0b0011_0000_0000_0000) == 0b0011_0000_0000_0000
+        || (pair_mask & 0b1100_0000_0000_0000) == 0b1100_0000_0000_0000;
+    let has_complete_tri = (tri_mask & 0b000_000_111) == 0b000_000_111
+        || (tri_mask & 0b000_111_000) == 0b000_111_000
+        || (tri_mask & 0b111_000_000) == 0b111_000_000;
+    if needs_full
+        || inset_mask == 0b1111
+        || margin_mask == 0b1111
+        || padding_mask == 0b1111
+        || has_complete_pair
+        || has_complete_tri
     {
         return serialize::serialize_css_props(entries);
     }
@@ -226,25 +282,34 @@ pub(super) fn pull_style_attr_with_handle(
             .filter(|&n| n >= 0)
     };
     if let Some(nid) = nid_opt {
-        let sync_res: Option<Option<Option<String>>> = with_realm_fast(scope, |realm| {
-            let dom_b = realm.dom_tree.borrow();
-            let dom = dom_b.as_ref()?;
-            let view = dom.read_view();
-            let cur_attr = view
-                .get(diting_dom::NodeId::new(nid as u32))
-                .and_then(|n| n.get_attribute("style"));
-            let decls = realm.css_decls.borrow();
-            if let Some(st) = decls.get(handle)
-                && st.last_attr_dom_synced
-                && st.last_attr.as_deref() == cur_attr
-            {
-                return Some(None);
-            }
-            Some(Some(cur_attr.map(str::to_string)))
-        })
-        .flatten();
-        if let Some(changed_opt) = sync_res {
+        let sync_res: Option<(u64, u32, Option<Option<String>>)> =
+            with_realm_fast(scope, |realm| {
+                let dom_b = realm.dom_tree.borrow();
+                let dom = dom_b.as_ref()?;
+                let tree_id = dom.tree_id();
+                let node_id = diting_dom::NodeId::new(nid as u32);
+                let view = dom.read_view();
+                let cur_rev = view.attr_rev(node_id);
+                let decls = realm.css_decls.borrow();
+                if let Some(st) = decls.get(handle)
+                    && st.last_attr_dom_synced
+                {
+                    if decl_attr_rev_matches(raw, tree_id, cur_rev) {
+                        return Some((tree_id, cur_rev, None));
+                    }
+                    let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+                    if st.last_attr.as_deref() == cur_attr {
+                        return Some((tree_id, cur_rev, None));
+                    }
+                    return Some((tree_id, cur_rev, Some(cur_attr.map(str::to_string))));
+                }
+                let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+                Some((tree_id, cur_rev, Some(cur_attr.map(str::to_string))))
+            })
+            .flatten();
+        if let Some((tree_id, cur_rev, changed_opt)) = sync_res {
             let Some(new_attr) = changed_opt else {
+                decl_attr_rev_stamp(raw, tree_id, cur_rev);
                 return;
             };
             let base_url = new_attr
@@ -264,9 +329,11 @@ pub(super) fn pull_style_attr_with_handle(
                     st.last_attr_dom_synced = true;
                 }
             });
+            decl_attr_rev_stamp(raw, tree_id, cur_rev);
             return;
         }
     }
+    decl_attr_rev_clear(raw);
     let last_v = decl_cache_get(scope, raw);
     let nl = v8::null(scope);
     let sk = istr(scope, b"style");
@@ -349,24 +416,22 @@ pub(super) fn push_style_attr_with_handle(
         && (brand & DOM_BRAND_ELEMENT) != 0
         && nid >= 0
         && let Some(has_cr) = fast_style_attr_realm_state(scope, nid)
-        && let Some(Some((existed, doc_has_csp, w))) = with_realm_fast(scope, |realm| {
-            let c = realm.dom_core.borrow();
-            let dom_g = realm.dom_tree.borrow();
-            let dom = dom_g.as_ref()?;
-            let existed = !has_cr
-                || dom
-                    .with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                        n.get_attribute("style").is_some()
-                    })
-                    .unwrap_or(false);
-            let host_g = realm.layout_host.borrow();
-            let doc_has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
-            Some((
-                existed,
-                doc_has_csp,
-                c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, ""),
-            ))
-        })
+        && let Some(Some((existed, doc_has_csp, tree_id, post_rev, w))) =
+            with_realm_fast(scope, |realm| {
+                let c = realm.dom_core.borrow();
+                let dom_g = realm.dom_tree.borrow();
+                let dom = dom_g.as_ref()?;
+                let node_id = diting_dom::NodeId::new(nid as u32);
+                let existed = !has_cr
+                    || dom
+                        .with_node(node_id, |n| n.get_attribute("style").is_some())
+                        .unwrap_or(false);
+                let host_g = realm.layout_host.borrow();
+                let doc_has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
+                let w = c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+                let post_rev = dom.attr_rev(node_id);
+                Some((existed, doc_has_csp, dom.tree_id(), post_rev, w))
+            })
     {
         let _ = with_realm_fast(scope, |realm| {
             let mut decls = realm.css_decls.borrow_mut();
@@ -375,6 +440,7 @@ pub(super) fn push_style_attr_with_handle(
                 st.last_attr_dom_synced = true;
             }
         });
+        decl_attr_rev_stamp(raw, tree_id, post_rev);
         if !existed {
             let rid =
                 crate::webidl::dom::domcore_elem_attr::elem_doc_realm_id_fast(scope, owner, nid);
@@ -408,6 +474,7 @@ pub(super) fn push_style_attr_with_handle(
     }
     let tv = v8_str(scope, &text);
     decl_cache_set(raw, tv.into());
+    decl_attr_rev_clear(raw);
     let _ = with_realm_fast(scope, |realm| {
         let mut decls = realm.css_decls.borrow_mut();
         if let Some(st) = decls.get_mut(handle) {
