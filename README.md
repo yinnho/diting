@@ -18,16 +18,16 @@ English | [中文](README.zh-CN.md)
 
 | Dimension | **Diting** | Headless Chrome | Lightpanda |
 | --- | --- | --- | --- |
-| **Deployment** | **1 Rust binary** (`~126 MiB`, zero Chromium, zero Docker) | `400+ MB` browser + OS libs / Docker | 1 Zig binary |
+| **Deployment** | **1 Rust binary** (`~138 MiB`, zero Chromium, zero Docker) | `400+ MB` browser + OS libs / Docker | 1 Zig binary |
 | **Memory (cold / 10 V8 tabs)** | **7.1 MB** / **56.2 MB** (`+3.74 MB`/tab, **-96%**) | `~820 MB` / `~1.8+ GB` | No multi-context |
 | **W3C WebDriver BiDi** (`wdspec`) | **97.6%** (`5,539 / 5,674`) — **#1 globally** | `96.0%` (Chrome 159) · `95.6%` (Firefox 162) | — |
 | **WebMainBench** (545 pages) | **81.82** self-run (`v0.22.0`, `108 ms`) · **67.53** indep. (**#1**) | `49.86` (`1,463 ms` p50) | `47.27` (`378 ms` p50) |
-| **Upstream WPT Tier-A** (47 suites) | **94.54%** (`9,671 / 10,229`, `99.58%` subtests) | Reference engine | — |
-| **Speedometer 3.1** (Apple Silicon) | **20.3** best 4-iter / **20.0** 5-run mean (**20.41** peak, `main`, `388–404 MB` RSS) | `38.0` (`1,548 MB` RSS) | — |
-| **CSS / Layout / Paint / GPU** | Full CSS + Flexbox/Grid + PNG/PDF + **Metal/Vulkan/GLES/DX12** (`10.1 ms` 1080p blur; runs native Vulkan on de-Androided Pixel 5) | Full Blink + Skia | No CSS / layout / paint |
+| **Upstream WPT Tier-A** (47 suites) | **94.59%** (`9,676 / 10,229`, `99.58%` subtests, `9m16s`) | Reference engine | — |
+| **Speedometer 3.1** (Apple Silicon) | **40.15** PGO 10-iter (**41.20** steady · **41.81** peak · **`13/20` suites > Chrome 159** · `606 MB` RSS; **35.61** plain release) | `39.10` (`1,548 MB` RSS) | — |
+| **CSS / Layout / Paint / GPU / 3D** | Full CSS + Flexbox/Grid + PNG/PDF + **Metal/Vulkan/GLES/DX12 2D & WebGL2 3D** (`10.1 ms` 1080p blur; `60.2 FPS` Three.js 3D; 48 kHz Web Audio; native Vulkan on Pixel 5) | Full Blink + Skia | No CSS / layout / paint |
 | **Agent Protocols (`:8089`)** | **REST · 16-tool MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP (`98.8%`)** | CDP + BiDi only | CDP only |
 
-*Every figure distinguishes released builds (`v0.22.0` / independent `v0.18.2` [WebStone](https://webstone.lexmount.io/?track=webfetch)) from `main` — full methodology and reproducible scripts in [BENCHMARKS.md](BENCHMARKS.md) and [CONFORMANCE.md](CONFORMANCE.md).*
+*`v0.23.0` is the final sealed release of Diting's `0.x` Rust + V8 era (future `1.0.0` engineering focuses on our self-developed Rust JS engine). Every figure distinguishes released builds (`v0.23.0` / `v0.22.0` / independent `v0.18.2` [WebStone](https://webstone.lexmount.io/?track=webfetch)) — full methodology and reproducible scripts in [BENCHMARKS.md](BENCHMARKS.md) and [CONFORMANCE.md](CONFORMANCE.md).*
 
 ---
 
@@ -61,14 +61,14 @@ DITING_BIND=127.0.0.1:8089 diting serve
 - **Full web engine in Rust, zero Chromium** — custom HTTP/2 + BoringSSL TLS fingerprinting, HTML5 parser, CSSOM + Cascade, Flexbox/Grid layout, CPU + `wgpu` GPU 2D rasterizer, and embedded V8 15.8 with pointer compression and `mimalloc` ([WHY-NO-CHROMIUM.md](WHY-NO-CHROMIUM.md)).
 - **Every automation & agent protocol on one port (`:8089`)** — REST, built-in 16-tool MCP stdio, drop-in Firecrawl v1/v2, Playwright CDP (`connectOverCDP`), W3C WebDriver Classic & BiDi (`97.6%` WPT), and native W3C WebMCP (`ToolManager`, `ToolSource.ready`, `ToolExecutionError`).
 - **Token-lean extraction & 0-token Flows** — tiered static→V8 rendering, numbered citations (`format: "citations"`), RAG `chunks`, HTML `tables` JSON, SQLite FTS5 local cache, and deterministic JSON Flows (`/flow/run`) that replay multi-step agent tasks with zero LLM tokens (**-92.0% tokens** on 10-task E2E).
-- **Hardware GPU 2D & Sandboxed Generative UI** — run untrusted Agent-generated HTML/CSS/JS apps and Canvas games (`diting ui-check`, `diting preview`, `diting --ui-compositor`) with a 50 ms JS spin watchdog, 48 MB heap cap, 0% idle CPU, and hardware Metal/Vulkan/GLES/DX12 acceleration (including pure-Bionic ARM64 Vulkan builds for embedded/Linux phones).
+- **Hardware GPU 2D/3D, 48 kHz Web Audio & Sandboxed Generative UI** — run untrusted Agent-generated HTML/CSS/JS apps, Canvas 2D & WebGL2 3D games (`diting ui-check`, `diting preview`, `diting --ui-compositor`) with a 50 ms JS spin watchdog, 48 MB heap cap, 0% idle CPU, multi-touch (`touch.id` 0..9), 48 kHz Web Audio DSP, and hardware Metal/Vulkan/GLES/DX12 acceleration (including pure-Bionic ARM64 Vulkan builds for embedded/Linux phones).
 - **Out-of-process plugins** — extend locally with custom routes or private `search_providers` over loopback HTTP ([`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md)).
 
 <p align="center">
   <img src="web/charts/fig4-wpt-tier-a-evolution-en.png" width="840" alt="Diting v0.22.0 progress on 47 curated Tier-A official upstream WPT suites (10,229 cases @ 632168c802): 43.97% to 94.54% (9,671/10,229) and 99.58% subtests in 9m30s; 10 suites at 100%, 36 >= 90%, 43 >= 80%.">
 </p>
 
-*Downloadable `wpt.fyi`-compatible `v0.22.0` report: [`wptreport-v0.22.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.22.0-tier-a-47-suites.json.gz).*
+*`v0.23.0` reaches `94.59%` (`9,676 / 10,229` cases, `99.58%` subtests, `9m16s`, `+5` over `v0.22.0`; SHA-256 `c8319c0d…eb29bb9`). Archived `wpt.fyi`-compatible `v0.22.0` report: [`wptreport-v0.22.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.22.0-tier-a-47-suites.json.gz).*
 
 ---
 

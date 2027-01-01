@@ -20,16 +20,16 @@
 
 | 维度 | **Diting** | Headless Chrome | Lightpanda |
 | --- | --- | --- | --- |
-| **部署形态** | **1 个 Rust 单文件**（`~126 MiB`，免浏览器、免 Docker） | `400+ MB` 浏览器全家桶 / Docker | 1 个 Zig 二进制 |
+| **部署形态** | **1 个 Rust 单文件**（`~138 MiB`，免浏览器、免 Docker） | `400+ MB` 浏览器全家桶 / Docker | 1 个 Zig 二进制 |
 | **内存（冷启 / 10 路 V8）** | **7.1 MB** / **56.2 MB**（`+3.74 MB`/标签，**省 96%**） | `~820 MB` / `~1.8+ GB` | 不支持多 Context |
 | **W3C WebDriver BiDi**（`wdspec`） | **97.6%**（`5,539 / 5,674`）—— **全球第 1** | `96.0%`（Chrome 159）· `95.6%`（Firefox 162） | — |
 | **WebMainBench**（545 页提取） | **81.82** 自测（`v0.22.0`，p50 `108 ms`）· **67.53** 第三方（**#1**） | `49.86`（p50 `1,463 ms`） | `47.27`（p50 `378 ms`） |
-| **官方上游 WPT Tier-A**（47 套件） | **94.54%**（`9,671 / 10,229`，子断言 `99.58%`） | 参考引擎 | — |
-| **Speedometer 3.1**（Apple Silicon） | **20.3** 最佳 4 轮 / **20.0** 五轮均值（峰值 **20.41**，`main`，末态 RSS `388–404 MB`） | `38.0`（RSS `1,548 MB`） | — |
-| **CSS / 布局 / 渲染 / GPU** | 完整 CSS + Flexbox/Grid + 截图/PDF + **Metal/Vulkan/GLES/DX12**（1080p 毛玻璃 `10.1 ms`；零 Android Pixel 5 原生点亮 Adreno 620 Vulkan） | 完整 Blink + Skia | 无 CSS / 布局 / 渲染 |
+| **官方上游 WPT Tier-A**（47 套件） | **94.59%**（`9,676 / 10,229`，子断言 `99.58%`，`9m16s`） | 参考引擎 | — |
+| **Speedometer 3.1**（Apple Silicon） | **40.15** PGO 10 轮均值（稳态 **41.20** · 峰值 **41.81** · **`13/20` 套件反超 Chrome 159** · RSS `606 MB`；非 PGO **35.61**） | `39.10`（RSS `1,548 MB`） | — |
+| **CSS / 布局 / 渲染 / GPU / 3D** | 完整 CSS + Flexbox/Grid + 截图/PDF + **Metal/Vulkan/GLES/DX12 2D 与 WebGL2 3D**（1080p 毛玻璃 `10.1 ms`；Three.js 3D `60.2 FPS`；48 kHz Web Audio；Pixel 5 原生 Vulkan） | 完整 Blink + Skia | 无 CSS / 布局 / 渲染 |
 | **全协议单端口（`:8089`）** | **REST · 16 工具 MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP（`98.8%`）** | 仅 CDP + BiDi | 仅 CDP |
 
-*所有数据严格区分发布版（`v0.22.0` / [WebStone](https://webstone.lexmount.io/?track=webfetch) 独立验证 `v0.18.2`）与 `main` 主线实测 —— 完整复现脚本与拆解见 [BENCHMARKS.md](BENCHMARKS.md) 与 [CONFORMANCE.md](CONFORMANCE.md)。*
+*`v0.23.0` 为 Diting `0.x` Rust + V8 时代的封版里程碑（后续 `1.0.0` 将全面转向自研 Rust JS 引擎）。所有数据严格区分发布版（`v0.23.0` / `v0.22.0` / [WebStone](https://webstone.lexmount.io/?track=webfetch) 独立验证 `v0.18.2`）—— 完整复现脚本与拆解见 [BENCHMARKS.md](BENCHMARKS.md) 与 [CONFORMANCE.md](CONFORMANCE.md)。*
 
 ---
 
@@ -63,14 +63,14 @@ DITING_BIND=127.0.0.1:8089 diting serve
 - **完整 Rust Web 引擎，彻底告别 Chromium** —— 自研 HTTP/2 + BoringSSL TLS 指纹、HTML5 解析、CSSOM + Cascade、Flexbox/Grid 布局、CPU + `wgpu` 硬件 GPU 2D 光栅化，以及带指针压缩与 `mimalloc` 的内置 V8 15.8（[WHY-NO-CHROMIUM.md](WHY-NO-CHROMIUM.md)）。
 - **一个端口 `:8089` 通吃全协议** —— REST、内置 16 工具 MCP stdio、本地零费用平替 Firecrawl v1/v2、Playwright CDP（`connectOverCDP`）、W3C WebDriver Classic & BiDi（`97.6%` WPT）与原生 W3C WebMCP（`ToolManager`、`ToolSource.ready`、`ToolExecutionError`）。
 - **省 Token 提取与 0 Token Flow** —— 静态→V8 分层渲染、编号引用 Markdown（`format: "citations"`）、标题级 RAG `chunks`、HTML 表格 JSON、SQLite FTS5 本地缓存，以及将多步操作固化为确定性 JSON Flow（`/flow/run`），10 题 Agent E2E 实测 **省 92.0% Token**。
-- **硬件 GPU 2D 与沙箱化 Generative UI** —— 零 Chromium 原生运行不可信的 Agent 生成 HTML/CSS/JS 微应用与 Canvas 游戏（`diting ui-check`、`diting preview`、`diting --ui-compositor`），内置 50 ms JS 死循环强杀、48 MB 堆上限、0% 空载 CPU，支持 Metal/Vulkan/GLES/DX12（含纯 Bionic 4 库 ARM64 Vulkan 嵌入式直出）。
+- **硬件 GPU 2D/3D、48 kHz Web Audio 与沙箱化 Generative UI** —— 零 Chromium 原生运行不可信的 Agent 生成 HTML/CSS/JS 微应用、Canvas 2D 与 WebGL2 3D 游戏（`diting ui-check`、`diting preview`、`diting --ui-compositor`），内置 50 ms JS 死循环强杀、48 MB 堆上限、0% 空载 CPU、多点触控（`touch.id` 0..9）、48 kHz Web Audio DSP，支持 Metal/Vulkan/GLES/DX12（含纯 Bionic 4 库 ARM64 Vulkan 嵌入式直出）。
 - **进程外插件扩展** —— 通过本地回环 HTTP 挂载自定义路由或私域搜索源（[`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md)）。
 
 <p align="center">
   <img src="web/charts/fig4-wpt-tier-a-evolution.png" width="840" alt="Diting v0.22.0 在 47 套件官方上游 WPT Tier-A 核心集（10,229 用例 @ 632168c802）上的实测演进：从 43.97% 跃升至 94.54%（9,671/10,229），子断言 99.58%，9m30s 跑完，10 套件双 100%、36 套件 >= 90%、43 套件 >= 80%。">
 </p>
 
-*可审计 `wpt.fyi` 格式 `v0.22.0` 报告下载：[`wptreport-v0.22.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.22.0-tier-a-47-suites.json.gz)。*
+*`v0.23.0` 实测达 `94.59%`（`9,676 / 10,229` 用例、子断言 `99.58%`、`9m16s`，较 `v0.22.0` 净增 `+5`，报告 SHA-256 `c8319c0d…eb29bb9`）。可审计 `wpt.fyi` 格式 `v0.22.0` 归档报告下载：[`wptreport-v0.22.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.22.0-tier-a-47-suites.json.gz)。*
 
 ---
 
