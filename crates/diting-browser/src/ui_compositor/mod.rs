@@ -383,6 +383,25 @@ mod wire {
             consecutive: u32,
             max_consecutive: u32,
         },
+        AudioOpen {
+            session: String,
+            sample_rate: u32,
+            channels: u16,
+            format: &'static str,
+            block_frames: u32,
+            transport: &'static str,
+            background_policy: &'static str,
+            #[cfg(unix)]
+            #[serde(skip)]
+            memfd: Option<Arc<std::os::fd::OwnedFd>>,
+        },
+        AudioBlock {
+            session: String,
+            pcm_b64: String,
+        },
+        AudioClose {
+            session: String,
+        },
         Error {
             session: String,
             code: &'static str,
@@ -680,7 +699,6 @@ mod unix_server {
     }
 
     async fn handle_connection(stream: UnixStream, mut stop_rx: watch::Receiver<bool>) {
-        #[cfg(feature = "gpu")]
         use std::os::fd::AsRawFd;
 
         let (read_half, mut write_half) = stream.into_split();
@@ -693,6 +711,54 @@ mod unix_server {
                     continue;
                 };
                 line.push('\n');
+                if let CompositorEvent::AudioOpen {
+                    memfd: Some(ref fd),
+                    ..
+                } = ev
+                {
+                    let raw_fd = fd.as_raw_fd();
+                    let bytes = line.as_bytes();
+                    let mut sent = 0usize;
+                    let mut failed = false;
+                    while sent < bytes.len() {
+                        if write_half.writable().await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        if sent == 0 {
+                            let sock_fd = write_half.as_ref().as_raw_fd();
+                            match write_half
+                                .as_ref()
+                                .try_io(tokio::io::Interest::WRITABLE, || {
+                                    diting::diting_js::audio_ring::send_audio_open_with_fd(
+                                        sock_fd,
+                                        &bytes[sent..],
+                                        raw_fd,
+                                    )
+                                }) {
+                                Ok(0) => {
+                                    failed = true;
+                                    break;
+                                }
+                                Ok(n) => sent += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                                Err(_) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        } else if write_half.write_all(&bytes[sent..]).await.is_err() {
+                            failed = true;
+                            break;
+                        } else {
+                            sent = bytes.len();
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    continue;
+                }
                 #[cfg(feature = "gpu")]
                 if let CompositorEvent::Opened {
                     dmabuf_fds: Some(ref fds),

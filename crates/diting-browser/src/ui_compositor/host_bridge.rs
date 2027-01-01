@@ -491,6 +491,56 @@ impl UiAudioBridge {
     }
 }
 
+/// Install a per-thread [`diting::diting_js::audio_ring::BaizeAudioOutputHost`]
+/// forwarding `audio_open` / `audio_block` / `audio_close` events onto a UI
+/// compositor session's outbound `event_tx` channel.
+#[cfg(feature = "screenshot")]
+pub(crate) fn install_session_audio_host(
+    session: String,
+    event_tx: tokio::sync::mpsc::Sender<super::CompositorEvent>,
+) -> diting::diting_js::audio_ring::ThreadAudioHostGuard {
+    use diting::diting_js::audio_ring::{
+        AudioWireEvent, BaizeAudioOutputHost, ThreadAudioHostGuard,
+    };
+    use std::sync::Arc;
+
+    let host = Arc::new(BaizeAudioOutputHost::new(
+        session,
+        "duck",
+        Arc::new(move |ev| {
+            let ce = match ev {
+                AudioWireEvent::Open {
+                    session,
+                    sample_rate,
+                    channels,
+                    format,
+                    block_frames,
+                    transport,
+                    background_policy,
+                    #[cfg(unix)]
+                    memfd,
+                } => super::CompositorEvent::AudioOpen {
+                    session,
+                    sample_rate,
+                    channels,
+                    format,
+                    block_frames,
+                    transport,
+                    background_policy,
+                    #[cfg(unix)]
+                    memfd,
+                },
+                AudioWireEvent::Block { session, pcm_b64 } => {
+                    super::CompositorEvent::AudioBlock { session, pcm_b64 }
+                }
+                AudioWireEvent::Close { session } => super::CompositorEvent::AudioClose { session },
+            };
+            event_tx.try_send(ce).is_ok()
+        }),
+    ));
+    ThreadAudioHostGuard::enter(host)
+}
+
 #[cfg(test)]
 mod audio_bridge_tests {
     use super::*;

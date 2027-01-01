@@ -14,6 +14,7 @@ pub mod ws;
 pub mod xpath_eval;
 
 pub use diting_css::{CssMediaType, MediaOverrides, media_query_applies_with};
+pub use diting_runtime::audio_ring;
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::modules::ScriptHostOptions;
 pub use diting_runtime::vm::LifecycleTarget;

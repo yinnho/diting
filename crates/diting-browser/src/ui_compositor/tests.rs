@@ -4192,3 +4192,114 @@ async fn ui_compositor_multitouch_moba_isolation_pointer_and_touch_events() {
     wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
     handle.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_web_audio_streams_open_blocks_and_close_over_uds() {
+    use base64::Engine as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("audio-app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r#"<!doctype html><html><body>
+<script>
+const ctx = new AudioContext();
+ctx.resume();
+const osc = ctx.createOscillator();
+const gain = ctx.createGain();
+osc.type = 'sine';
+osc.frequency.value = 440;
+gain.gain.value = 0.25;
+osc.connect(gain);
+gain.connect(ctx.destination);
+osc.start();
+</script>
+</body></html>"#,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("audio.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "audio-e2e",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 320,
+            "height": 200,
+        }))
+        .await;
+
+    let mut saw_open = false;
+    let mut saw_non_silent_block = false;
+    let mut is_memfd = false;
+    let mut shm_path = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(saw_open && (saw_non_silent_block || is_memfd)) {
+        let ev = client.next_event(Duration::from_secs(2)).await;
+        match ev["event"].as_str() {
+            Some("opened") => {
+                shm_path = ev["shm_path"].as_str().unwrap_or("").to_string();
+            }
+            Some("audio_open") => {
+                assert_eq!(ev["session"], "audio-e2e");
+                assert_eq!(ev["sample_rate"], 48_000);
+                assert_eq!(ev["channels"], 2);
+                assert_eq!(ev["format"], "f32le");
+                assert_eq!(ev["block_frames"], 960);
+                is_memfd = ev["transport"] == "memfd_spsc";
+                saw_open = true;
+            }
+            Some("audio_block") => {
+                assert_eq!(ev["session"], "audio-e2e");
+                let b64 = ev["pcm_b64"].as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .unwrap();
+                assert_eq!(bytes.len(), 7_680);
+                let energy: f32 = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c).abs())
+                    .sum();
+                if energy > 1.0 {
+                    saw_non_silent_block = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_open, "expected audio_open event over UDS");
+    assert!(
+        saw_non_silent_block || is_memfd,
+        "expected non-silent audio_block PCM or memfd_spsc transport"
+    );
+
+    client
+        .send(&json!({"op": "close", "session": "audio-e2e"}))
+        .await;
+    let mut saw_close = false;
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < close_deadline {
+        let Some(ev) = client.try_next_event(Duration::from_millis(500)).await else {
+            break;
+        };
+        if ev["event"] == "audio_close" && ev["session"] == "audio-e2e" {
+            saw_close = true;
+            break;
+        }
+    }
+    assert!(saw_close, "expected audio_close event on session close");
+
+    drop(client);
+    if !shm_path.is_empty() {
+        wait_for_unlink(Path::new(&shm_path), Duration::from_secs(5)).await;
+    }
+    handle.shutdown().await;
+}

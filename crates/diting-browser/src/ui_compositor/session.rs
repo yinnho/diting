@@ -118,10 +118,15 @@ impl SurfaceHandle {
                         return;
                     }
                 };
+                let _audio_guard = super::host_bridge::install_session_audio_host(
+                    params.session.clone(),
+                    event_tx.clone(),
+                );
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(
                     local.run_until(run_surface_worker(params, cmd_rx, event_tx, sink_kind)),
                 );
+                drop(_audio_guard);
                 diting::diting_js::clear_thread_caches();
                 crate::release_mem::release_to_os();
             })
