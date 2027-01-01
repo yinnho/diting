@@ -12,6 +12,7 @@
 //! - Enforces offline sandbox + canonical `file://` root jail, strict V8 heap
 //!   cap (`oom`), and strict load/interaction watchdogs (`js_timeout`).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,8 @@ use tokio::sync::mpsc;
 use super::host_bridge::{HostBridge, HostBridgeMessage};
 use super::ime::{ImeTracker, ImeTransition};
 use super::input_map::{
-    build_key_events, build_mouse_event, build_touch_op, is_mouse_move, is_timeout_error,
-    is_touch_move, write_band_kind,
+    ActiveTouchTracker, build_key_events, build_mouse_event, build_touch_op,
+    coalesce_touch_move_burst, is_mouse_move, is_timeout_error, is_touch_move, write_band_kind,
 };
 pub(crate) use super::media_loader::resolve_entry_and_root;
 use super::media_loader::{
@@ -216,6 +217,7 @@ struct SurfaceSession {
     backpressure_retry_at: Option<Instant>,
     slot_sync: SlotSyncState,
     deferred_publish: Option<(bool, bool)>,
+    active_touches: ActiveTouchTracker,
     mouse_buttons_mask: u64,
     consecutive_js_timeouts: u32,
     gesture_had_timeout: bool,
@@ -689,13 +691,15 @@ impl SurfaceSession {
         let budget = Duration::from_millis(self.cfg.interact_timeout_ms);
         match cmd {
             SessionCmd::Close => return false,
-            SessionCmd::Touch { phase, x, y } => {
-                let Some((op, is_move)) = build_touch_op(&phase, x, y) else {
-                    tracing::debug!("ui_compositor: ignoring unknown touch phase {phase:?}");
+            SessionCmd::Touch { phase, id, x, y } => {
+                let Some((op, is_move)) =
+                    build_touch_op(&phase, id, x, y, &mut self.active_touches)
+                else {
+                    tracing::debug!("ui_compositor: ignoring touch phase {phase:?} for id={id}");
                     return true;
                 };
                 let is_down_or_move = phase == "down" || phase == "move";
-                if phase == "down" {
+                if phase == "down" && self.active_touches.len() == 1 {
                     self.gesture_had_timeout = false;
                 }
                 let reset = !is_down_or_move && !self.gesture_had_timeout;
@@ -841,6 +845,7 @@ impl SurfaceSession {
                 self.last_painted_sig = None;
                 self.band_diff.reset();
                 self.pending_frame_flush = false;
+                self.active_touches.clear();
                 self.mouse_buttons_mask = 0;
                 self.sync_media_images();
                 if let Err(err) = self.render_and_publish(true, true).await {
@@ -982,12 +987,12 @@ impl SurfaceSession {
     }
 
     async fn run_loop(&mut self, mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>) {
-        let mut buffered_cmd: Option<SessionCmd> = None;
+        let mut buffered_cmds: VecDeque<SessionCmd> = VecDeque::new();
         loop {
             if self.event_closed {
                 break;
             }
-            if let Some(cmd) = buffered_cmd.take() {
+            if let Some(cmd) = buffered_cmds.pop_front() {
                 if !self.handle_command(cmd).await {
                     break;
                 }
@@ -1005,23 +1010,23 @@ impl SurfaceSession {
                     let Some(mut cmd) = maybe_cmd else {
                         break;
                     };
-                    // Coalesce back-to-back queued `touch move` or `mouse move`
-                    // bursts without dropping any subsequent non-move command.
+                    // Coalesce back-to-back queued `touch move` bursts per finger `id`
+                    // (never dropping another finger's pending move) or `mouse move`
+                    // bursts without reordering past any non-move command.
                     if is_touch_move(&cmd) {
-                        while let Ok(next) = cmd_rx.try_recv() {
-                            if is_touch_move(&next) {
-                                cmd = next;
-                            } else {
-                                buffered_cmd = Some(next);
-                                break;
-                            }
+                        let (batch, trailing) =
+                            coalesce_touch_move_burst(cmd, || cmd_rx.try_recv().ok());
+                        buffered_cmds.extend(batch);
+                        if let Some(next) = trailing {
+                            buffered_cmds.push_back(next);
                         }
+                        continue;
                     } else if is_mouse_move(&cmd) {
                         while let Ok(next) = cmd_rx.try_recv() {
                             if is_mouse_move(&next) {
                                 cmd = next;
                             } else {
-                                buffered_cmd = Some(next);
+                                buffered_cmds.push_back(next);
                                 break;
                             }
                         }
@@ -1498,6 +1503,7 @@ async fn run_surface_worker(
         backpressure_retry_at: None,
         slot_sync: SlotSyncState::new(SLOT_RELEASE_SAFETY_TIMEOUT),
         deferred_publish: None,
+        active_touches: ActiveTouchTracker::new(),
         mouse_buttons_mask: 0,
         consecutive_js_timeouts: initial_consecutive_timeouts,
         gesture_had_timeout: false,

@@ -157,6 +157,8 @@ mod wire {
             #[serde(default)]
             session: String,
             phase: String,
+            #[serde(default)]
+            id: u8,
             x: f64,
             y: f64,
             #[serde(default)]
@@ -260,6 +262,7 @@ mod wire {
     pub enum SessionCmd {
         Touch {
             phase: String,
+            id: u8,
             x: f64,
             y: f64,
         },
@@ -828,11 +831,16 @@ mod unix_server {
                 ClientCommand::Touch {
                     session,
                     phase,
+                    id,
                     x,
                     y,
                     ..
                 } => {
-                    dispatch_to_active(&mut active, &session, SessionCmd::Touch { phase, x, y });
+                    dispatch_to_active(
+                        &mut active,
+                        &session,
+                        SessionCmd::Touch { phase, id, x, y },
+                    );
                 }
                 ClientCommand::Key {
                     session,

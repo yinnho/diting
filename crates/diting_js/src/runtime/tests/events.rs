@@ -3029,3 +3029,234 @@ async fn mouse_drag_on_draggable_tile_inside_iframe_fires_dnd_in_child_realm() {
     assert_eq!(log[5]["dropEffect"], "copy", "{v}");
     assert_eq!(log[5]["ownDE"], true, "{v}");
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn multitouch_moba_strict_isolation_pointer_and_touch_lists() {
+    use super::super::{NativeTouchKind, NativeTouchPoint};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0;overflow:hidden">
+            <div id="joy" style="position:fixed;left:0;top:0;width:180px;height:300px"></div>
+            <div id="skill" style="position:fixed;left:200px;top:0;width:180px;height:140px"></div>
+            <div id="atk" style="position:fixed;left:200px;top:160px;width:180px;height:140px"></div>
+            <canvas id="hud" width="400" height="300" style="position:fixed;left:0;top:320px;width:400px;height:300px"></canvas>
+        </body></html>"#,
+    );
+    rt.evaluate(
+        r#"(() => {
+            window.__pe = [];
+            window.__te = [];
+            const ids = (list) => Array.from(list, (t) => t.identifier);
+            for (const name of ['joy', 'skill', 'atk', 'hud']) {
+                const el = document.getElementById(name);
+                for (const ty of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+                    el.addEventListener(ty, (e) => {
+                        if (ty === 'pointerdown' && el.setPointerCapture) {
+                            el.setPointerCapture(e.pointerId);
+                        }
+                        window.__pe.push({
+                            el: name,
+                            type: ty,
+                            pid: e.pointerId,
+                            pt: e.pointerType,
+                            primary: e.isPrimary,
+                            x: Math.round(e.clientX),
+                            y: Math.round(e.clientY),
+                        });
+                    });
+                }
+                for (const ty of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+                    el.addEventListener(ty, (e) => {
+                        window.__te.push({
+                            el: name,
+                            type: ty,
+                            touches: ids(e.touches),
+                            targetTouches: ids(e.targetTouches),
+                            changed: ids(e.changedTouches),
+                            force: e.changedTouches[0] ? e.changedTouches[0].force : null,
+                        });
+                    });
+                }
+            }
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let pt = |id: i64, x: f64, y: f64, force: f64| NativeTouchPoint {
+        id,
+        x,
+        y,
+        radius_x: 10.0,
+        radius_y: 10.0,
+        rotation_angle: 0.0,
+        force,
+    };
+
+    // Part 1: Separate targets (#joy, #skill, #atk) — verifies strict finger isolation and targetTouches filtering.
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt(0, 60.0, 150.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[pt(0, 90.0, 150.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt(1, 260.0, 70.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[pt(1, 300.0, 90.0, 1.0)], timeout)
+        .unwrap();
+    // Critical regression check: lifting id=1 while id=0 is held MUST lift ONLY id=1!
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(1, 310.0, 95.0, 0.0)], timeout)
+        .unwrap();
+    // Concurrent attack tap id=2 while id=0 is STILL held.
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt(2, 260.0, 220.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(2, 260.0, 220.0, 0.0)], timeout)
+        .unwrap();
+    // Stray move and stray up for inactive id=5 MUST NOT hijack or cancel id=0.
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[pt(5, 350.0, 250.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(5, 350.0, 250.0, 0.0)], timeout)
+        .unwrap();
+    // Finger 0 continues moving (even after drifting over #skill coordinates) and finally lifts.
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[pt(0, 250.0, 150.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(0, 250.0, 150.0, 0.0)], timeout)
+        .unwrap();
+
+    // Part 2: Shared <canvas id="hud"> (exact moba-3d MultiTouchController topology with pointerCapture).
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt(0, 80.0, 420.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt(1, 300.0, 460.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(1, 305.0, 465.0, 0.0)], timeout)
+        .unwrap();
+    let hud_cap_after_id1_up = rt
+        .evaluate(
+            r#"(() => {
+                const hud = document.getElementById('hud');
+                const hudEvs = window.__pe.filter((e) => e.el === 'hud');
+                const p0 = hudEvs[0].pid;
+                const p1 = hudEvs[1].pid;
+                return JSON.stringify({
+                    p0Cap: hud.hasPointerCapture(p0),
+                    p1Cap: hud.hasPointerCapture(p1),
+                });
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(hud_cap_after_id1_up.as_str().unwrap()).unwrap(),
+        serde_json::json!({ "p0Cap": true, "p1Cap": false }),
+        "lifting id=1 must release ONLY id=1's pointer capture while keeping id=0 captured"
+    );
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[pt(0, 120.0, 440.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[pt(0, 120.0, 440.0, 0.0)], timeout)
+        .unwrap();
+
+    let raw = rt
+        .evaluate("JSON.stringify({ pe: window.__pe, te: window.__te })")
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    let pe = v["pe"].as_array().unwrap();
+    let te = v["te"].as_array().unwrap();
+
+    // Part 1 assertions (9 events: no spurious events from stray id=5).
+    assert_eq!(
+        pe.len(),
+        14,
+        "expected 9 Part-1 + 5 Part-2 pointer events: {pe:?}"
+    );
+    for ev in pe {
+        assert_eq!(ev["pt"], "touch", "pointerType must be touch: {ev}");
+    }
+
+    let pid0 = pe[0]["pid"].as_i64().unwrap();
+    let pid1 = pe[2]["pid"].as_i64().unwrap();
+    let pid2 = pe[5]["pid"].as_i64().unwrap();
+    assert!(
+        pid0 >= 2 && pid1 > pid0 && pid2 > pid1,
+        "monotonic distinct pids: {pe:?}"
+    );
+
+    assert_eq!(
+        pe[0],
+        serde_json::json!({"el":"joy","type":"pointerdown","pid":pid0,"pt":"touch","primary":true,"x":60,"y":150})
+    );
+    assert_eq!(
+        pe[1],
+        serde_json::json!({"el":"joy","type":"pointermove","pid":pid0,"pt":"touch","primary":true,"x":90,"y":150})
+    );
+    assert_eq!(
+        pe[2],
+        serde_json::json!({"el":"skill","type":"pointerdown","pid":pid1,"pt":"touch","primary":false,"x":260,"y":70})
+    );
+    assert_eq!(
+        pe[3],
+        serde_json::json!({"el":"skill","type":"pointermove","pid":pid1,"pt":"touch","primary":false,"x":300,"y":90})
+    );
+    assert_eq!(
+        pe[4],
+        serde_json::json!({"el":"skill","type":"pointerup","pid":pid1,"pt":"touch","primary":false,"x":310,"y":95})
+    );
+    assert_eq!(
+        pe[5],
+        serde_json::json!({"el":"atk","type":"pointerdown","pid":pid2,"pt":"touch","primary":false,"x":260,"y":220})
+    );
+    assert_eq!(
+        pe[6],
+        serde_json::json!({"el":"atk","type":"pointerup","pid":pid2,"pt":"touch","primary":false,"x":260,"y":220})
+    );
+    assert_eq!(
+        pe[7],
+        serde_json::json!({"el":"joy","type":"pointermove","pid":pid0,"pt":"touch","primary":true,"x":250,"y":150})
+    );
+    assert_eq!(
+        pe[8],
+        serde_json::json!({"el":"joy","type":"pointerup","pid":pid0,"pt":"touch","primary":true,"x":250,"y":150})
+    );
+
+    // Part 2 assertions on shared #hud canvas.
+    let hud_p0 = pe[9]["pid"].as_i64().unwrap();
+    let hud_p1 = pe[10]["pid"].as_i64().unwrap();
+    assert!(
+        hud_p0 > pid2 && hud_p1 > hud_p0,
+        "fresh monotonic pids on #hud: {pe:?}"
+    );
+    assert_eq!(pe[9]["primary"], true);
+    assert_eq!(pe[10]["primary"], false);
+    assert_eq!(
+        pe[11],
+        serde_json::json!({"el":"hud","type":"pointerup","pid":hud_p1,"pt":"touch","primary":false,"x":305,"y":465})
+    );
+    assert_eq!(
+        pe[12],
+        serde_json::json!({"el":"hud","type":"pointermove","pid":hud_p0,"pt":"touch","primary":true,"x":120,"y":440})
+    );
+    assert_eq!(
+        pe[13],
+        serde_json::json!({"el":"hud","type":"pointerup","pid":hud_p0,"pt":"touch","primary":true,"x":120,"y":440})
+    );
+
+    // TouchEvent list invariants across both Part 1 (distinct targets) and Part 2 (shared #hud).
+    assert_eq!(
+        te,
+        &vec![
+            serde_json::json!({"el":"joy","type":"touchstart","touches":[0],"targetTouches":[0],"changed":[0],"force":1}),
+            serde_json::json!({"el":"joy","type":"touchmove","touches":[0],"targetTouches":[0],"changed":[0],"force":1}),
+            serde_json::json!({"el":"skill","type":"touchstart","touches":[0,1],"targetTouches":[1],"changed":[1],"force":1}),
+            serde_json::json!({"el":"skill","type":"touchmove","touches":[0,1],"targetTouches":[1],"changed":[1],"force":1}),
+            serde_json::json!({"el":"skill","type":"touchend","touches":[0],"targetTouches":[],"changed":[1],"force":0}),
+            serde_json::json!({"el":"atk","type":"touchstart","touches":[0,2],"targetTouches":[2],"changed":[2],"force":1}),
+            serde_json::json!({"el":"atk","type":"touchend","touches":[0],"targetTouches":[],"changed":[2],"force":0}),
+            serde_json::json!({"el":"joy","type":"touchmove","touches":[0],"targetTouches":[0],"changed":[0],"force":1}),
+            serde_json::json!({"el":"joy","type":"touchend","touches":[],"targetTouches":[],"changed":[0],"force":0}),
+            serde_json::json!({"el":"hud","type":"touchstart","touches":[0],"targetTouches":[0],"changed":[0],"force":1}),
+            serde_json::json!({"el":"hud","type":"touchstart","touches":[0,1],"targetTouches":[0,1],"changed":[1],"force":1}),
+            serde_json::json!({"el":"hud","type":"touchend","touches":[0],"targetTouches":[0],"changed":[1],"force":0}),
+            serde_json::json!({"el":"hud","type":"touchmove","touches":[0],"targetTouches":[0],"changed":[0],"force":1}),
+            serde_json::json!({"el":"hud","type":"touchend","touches":[],"targetTouches":[],"changed":[0],"force":0}),
+        ],
+        "TouchEvent touches/targetTouches/changedTouches mismatch"
+    );
+}

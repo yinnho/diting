@@ -3088,11 +3088,13 @@ async fn incremental_sink_failure_recovers_via_full_repaint_instead_of_killing_s
     // Trigger incremental subrect update -> subrect sink fails, must recover via full repaint!
     assert!(handle.send(SessionCmd::Touch {
         phase: "down".to_string(),
+        id: 0,
         x: 70.0,
         y: 70.0,
     }));
     assert!(handle.send(SessionCmd::Touch {
         phase: "up".to_string(),
+        id: 0,
         x: 70.0,
         y: 70.0,
     }));
@@ -3131,11 +3133,13 @@ async fn incremental_sink_failure_recovers_via_full_repaint_instead_of_killing_s
     fail_full.store(true, Ordering::SeqCst);
     assert!(handle.send(SessionCmd::Touch {
         phase: "down".to_string(),
+        id: 0,
         x: 70.0,
         y: 70.0,
     }));
     assert!(handle.send(SessionCmd::Touch {
         phase: "up".to_string(),
+        id: 0,
         x: 70.0,
         y: 70.0,
     }));
@@ -3822,6 +3826,366 @@ requestAnimationFrame(tick);
     assert!(
         (13.0..=17.5).contains(&p50),
         "expected empty-load rAF P50 near 16.67ms (60fps), got {p50:.2}ms (samples={deltas_ms:?})"
+    );
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[test]
+fn client_command_touch_deserializes_explicit_id_and_defaults_to_zero() {
+    use super::ClientCommand;
+
+    let with_id: ClientCommand = serde_json::from_str(
+        r#"{"op":"touch","session":"app-moba-3d","phase":"down","id":1,"x":1820,"y":920,"ts_ms":1798773600000}"#,
+    )
+    .expect("deserialize touch with explicit id");
+    match with_id {
+        ClientCommand::Touch {
+            session,
+            phase,
+            id,
+            x,
+            y,
+            ..
+        } => {
+            assert_eq!(session, "app-moba-3d");
+            assert_eq!(phase, "down");
+            assert_eq!(id, 1);
+            assert_eq!(x, 1820.0);
+            assert_eq!(y, 920.0);
+        }
+        other => panic!("expected ClientCommand::Touch, got {other:?}"),
+    }
+
+    let max_slot: ClientCommand = serde_json::from_str(
+        r#"{"op":"touch","session":"app-moba-3d","phase":"move","id":9,"x":500,"y":400}"#,
+    )
+    .expect("deserialize touch with id=9");
+    assert!(matches!(max_slot, ClientCommand::Touch { id: 9, .. }));
+
+    let omitted_id: ClientCommand =
+        serde_json::from_str(r#"{"op":"touch","session":"legacy","phase":"up","x":100,"y":200}"#)
+            .expect("deserialize legacy touch without id");
+    match omitted_id {
+        ClientCommand::Touch {
+            session,
+            phase,
+            id,
+            x,
+            y,
+            ..
+        } => {
+            assert_eq!(session, "legacy");
+            assert_eq!(phase, "up");
+            assert_eq!(id, 0, "omitted id must default to 0");
+            assert_eq!(x, 100.0);
+            assert_eq!(y, 200.0);
+        }
+        other => panic!("expected ClientCommand::Touch, got {other:?}"),
+    }
+}
+
+#[test]
+fn active_touch_tracker_and_per_id_move_coalescing() {
+    use std::collections::VecDeque;
+
+    use super::SessionCmd;
+    use super::input_map::{ActiveTouchTracker, build_touch_op, coalesce_touch_move_burst};
+    use diting::diting_js::{NativeInputOp, NativeTouchKind};
+
+    let mut tracker = ActiveTouchTracker::new();
+    assert!(tracker.is_empty());
+
+    // Stray move/up before down are ignored cleanly.
+    assert!(build_touch_op("move", 0, 10.0, 20.0, &mut tracker).is_none());
+    assert!(build_touch_op("up", 0, 10.0, 20.0, &mut tracker).is_none());
+
+    // Finger 0 down -> Finger 1 down -> Finger 0 move -> Finger 1 up leaves Finger 0 intact.
+    let (op0_down, mv0_d) = build_touch_op("down", 0, 100.0, 200.0, &mut tracker).unwrap();
+    assert!(!mv0_d);
+    assert!(matches!(
+        op0_down,
+        NativeInputOp::Touch {
+            kind: NativeTouchKind::Start,
+            ref points
+        } if points.len() == 1 && points[0].id == 0 && points[0].force == 1.0
+    ));
+    assert_eq!(tracker.coords(0), Some((100.0, 200.0)));
+
+    let (op1_down, _) = build_touch_op("down", 1, 800.0, 400.0, &mut tracker).unwrap();
+    assert!(matches!(
+        op1_down,
+        NativeInputOp::Touch {
+            kind: NativeTouchKind::Start,
+            ref points
+        } if points.len() == 1 && points[0].id == 1
+    ));
+    assert_eq!(tracker.len(), 2);
+
+    let (op0_move, mv0) = build_touch_op("move", 0, 130.0, 210.0, &mut tracker).unwrap();
+    assert!(mv0);
+    assert!(matches!(
+        op0_move,
+        NativeInputOp::Touch {
+            kind: NativeTouchKind::Move,
+            ref points
+        } if points.len() == 1 && points[0].id == 0 && points[0].x == 130.0
+    ));
+    assert_eq!(tracker.coords(1), Some((800.0, 400.0)));
+
+    let (op1_up, mv1_u) = build_touch_op("up", 1, 820.0, 410.0, &mut tracker).unwrap();
+    assert!(!mv1_u);
+    assert!(matches!(
+        op1_up,
+        NativeInputOp::Touch {
+            kind: NativeTouchKind::End,
+            ref points
+        } if points.len() == 1 && points[0].id == 1 && points[0].force == 0.0
+    ));
+    assert!(tracker.contains(0));
+    assert!(!tracker.contains(1));
+
+    // Duplicate up for finger 1 must not affect finger 0.
+    assert!(build_touch_op("up", 1, 820.0, 410.0, &mut tracker).is_none());
+    assert!(tracker.contains(0));
+
+    tracker.clear();
+    assert!(tracker.is_empty());
+
+    // Per-ID move coalescing: interleaved finger 0 + finger 1 moves coalesce independently
+    // and never cross a non-move barrier (`up`).
+    let mk_touch = |phase: &str, id: u8, x: f64, y: f64| SessionCmd::Touch {
+        phase: phase.to_string(),
+        id,
+        x,
+        y,
+    };
+    let mut q = VecDeque::from(vec![
+        mk_touch("move", 1, 100.0, 200.0),
+        mk_touch("move", 0, 20.0, 30.0),
+        mk_touch("move", 1, 115.0, 205.0),
+        mk_touch("move", 0, 35.0, 45.0),
+        mk_touch("up", 1, 115.0, 205.0),
+        mk_touch("move", 0, 50.0, 60.0),
+    ]);
+    let (batch, trailing) =
+        coalesce_touch_move_burst(mk_touch("move", 0, 10.0, 15.0), || q.pop_front());
+
+    // Both finger 0 and finger 1 latest moves are preserved in first-seen order.
+    assert_eq!(batch.len(), 2, "expected 2 coalesced moves, got {batch:?}");
+    assert!(matches!(
+        &batch[0],
+        SessionCmd::Touch { phase, id: 0, x, y } if phase == "move" && *x == 35.0 && *y == 45.0
+    ));
+    assert!(matches!(
+        &batch[1],
+        SessionCmd::Touch { phase, id: 1, x, y } if phase == "move" && *x == 115.0 && *y == 205.0
+    ));
+    // Barrier `up(id=1)` stopped draining, leaving post-up `move(id=0, 50, 60)` still queued.
+    assert!(matches!(
+        trailing,
+        Some(SessionCmd::Touch { ref phase, id: 1, .. }) if phase == "up"
+    ));
+    assert_eq!(q.len(), 1);
+    assert!(matches!(
+        q.front(),
+        Some(SessionCmd::Touch { phase, id: 0, x, y }) if phase == "move" && *x == 50.0 && *y == 60.0
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_multitouch_moba_isolation_pointer_and_touch_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 400px; height: 300px; background: #101820; overflow: hidden; }
+  #joy { position: fixed; left: 0; top: 0; width: 180px; height: 300px; background: #1b2838; }
+  #skill { position: fixed; left: 200px; top: 0; width: 200px; height: 140px; background: #2a1b38; }
+  #atk { position: fixed; left: 200px; top: 150px; width: 200px; height: 150px; background: #381b1b; }
+</style>
+</head>
+<body>
+  <div id="joy"></div>
+  <div id="skill"></div>
+  <div id="atk"></div>
+  <script>
+    const peLog = [];
+    const teLog = [];
+    const ids = (list) => Array.from(list, (t) => t.identifier);
+    for (const id of ['joy', 'skill', 'atk']) {
+      const el = document.getElementById(id);
+      for (const ty of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+        el.addEventListener(ty, (e) => {
+          if (ty === 'pointerdown' && el.setPointerCapture) {
+            try { el.setPointerCapture(e.pointerId); } catch (_) {}
+          }
+          peLog.push({
+            el: id,
+            type: ty,
+            pid: e.pointerId,
+            pt: e.pointerType,
+            primary: e.isPrimary,
+            x: Math.round(e.clientX),
+            y: Math.round(e.clientY),
+          });
+        });
+      }
+      for (const ty of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+        el.addEventListener(ty, (e) => {
+          teLog.push({
+            el: id,
+            type: ty,
+            touches: ids(e.touches),
+            targetTouches: ids(e.targetTouches),
+            changed: ids(e.changedTouches),
+          });
+        });
+      }
+    }
+    window.__ditingHost.onEvent((type) => {
+      if (type === 'dump') {
+        window.__ditingHost.call('report', { pe: peLog, te: teLog });
+      }
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("moba-mt.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "app-moba-3d",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 400,
+            "height": 300,
+            "sandbox": true
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _frame1 = client
+        .recv_until("frame_ready", Duration::from_secs(10))
+        .await;
+
+    // 1. Left joystick finger (id=0): down -> move
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"down","id":0,"x":80,"y":150,"ts_ms":1000}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"move","id":0,"x":110,"y":150,"ts_ms":1016}))
+        .await;
+
+    // 2. Concurrent right skill aim (id=1): down -> move -> up (MUST NOT disturb id=0!)
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"down","id":1,"x":260,"y":60,"ts_ms":1020}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"move","id":1,"x":290,"y":80,"ts_ms":1036}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"up","id":1,"x":300,"y":90,"ts_ms":1052}))
+        .await;
+
+    // 3. Concurrent attack tap (id=2): down -> up (id=0 STILL held!)
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"down","id":2,"x":260,"y":220,"ts_ms":1060}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"up","id":2,"x":260,"y":220,"ts_ms":1080}))
+        .await;
+
+    // 4. Left joystick continues moving and finally lifts.
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"move","id":0,"x":140,"y":180,"ts_ms":1096}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"app-moba-3d","phase":"up","id":0,"x":140,"y":180,"ts_ms":1120}))
+        .await;
+
+    // Request event log dump from the page via HostBridge.
+    client
+        .send(&json!({"op":"host_event","session":"app-moba-3d","type":"dump","payload":{}}))
+        .await;
+    let (report, _) = client.recv_until("host_call", Duration::from_secs(5)).await;
+    assert_eq!(report["method"], "report");
+    let pe = report["params"]["pe"].as_array().unwrap();
+    let te = report["params"]["te"].as_array().unwrap();
+
+    // Every PointerEvent must have pointerType === "touch".
+    assert_eq!(pe.len(), 9, "expected 9 pointer events: {pe:?}");
+    for ev in pe {
+        assert_eq!(ev["pt"], "touch", "pointerType must be touch: {ev}");
+    }
+
+    // Verify distinct, stable pointerIds and primary flags across the 3 fingers.
+    let pid0 = pe[0]["pid"].as_i64().unwrap();
+    let pid1 = pe[2]["pid"].as_i64().unwrap();
+    let pid2 = pe[5]["pid"].as_i64().unwrap();
+    assert!(
+        pid0 >= 2 && pid1 > pid0 && pid2 > pid1,
+        "pids={pid0},{pid1},{pid2}"
+    );
+
+    let expected_pe = vec![
+        ("joy", "pointerdown", pid0, true, 80, 150),
+        ("joy", "pointermove", pid0, true, 110, 150),
+        ("skill", "pointerdown", pid1, false, 260, 60),
+        ("skill", "pointermove", pid1, false, 290, 80),
+        ("skill", "pointerup", pid1, false, 300, 90),
+        ("atk", "pointerdown", pid2, false, 260, 220),
+        ("atk", "pointerup", pid2, false, 260, 220),
+        ("joy", "pointermove", pid0, true, 140, 180),
+        ("joy", "pointerup", pid0, true, 140, 180),
+    ];
+    for (idx, (el, ty, pid, primary, x, y)) in expected_pe.into_iter().enumerate() {
+        assert_eq!(
+            (
+                pe[idx]["el"].as_str().unwrap(),
+                pe[idx]["type"].as_str().unwrap(),
+                pe[idx]["pid"].as_i64().unwrap(),
+                pe[idx]["primary"].as_bool().unwrap(),
+                pe[idx]["x"].as_i64().unwrap(),
+                pe[idx]["y"].as_i64().unwrap(),
+            ),
+            (el, ty, pid, primary, x, y),
+            "pe[{idx}] mismatch in {pe:?}"
+        );
+    }
+
+    // Verify TouchEvent touches / targetTouches / changedTouches isolation at every step.
+    assert_eq!(
+        te,
+        &vec![
+            json!({"el":"joy","type":"touchstart","touches":[0],"targetTouches":[0],"changed":[0]}),
+            json!({"el":"joy","type":"touchmove","touches":[0],"targetTouches":[0],"changed":[0]}),
+            json!({"el":"skill","type":"touchstart","touches":[0,1],"targetTouches":[1],"changed":[1]}),
+            json!({"el":"skill","type":"touchmove","touches":[0,1],"targetTouches":[1],"changed":[1]}),
+            json!({"el":"skill","type":"touchend","touches":[0],"targetTouches":[],"changed":[1]}),
+            json!({"el":"atk","type":"touchstart","touches":[0,2],"targetTouches":[2],"changed":[2]}),
+            json!({"el":"atk","type":"touchend","touches":[0],"targetTouches":[],"changed":[2]}),
+            json!({"el":"joy","type":"touchmove","touches":[0],"targetTouches":[0],"changed":[0]}),
+            json!({"el":"joy","type":"touchend","touches":[],"targetTouches":[],"changed":[0]}),
+        ],
+        "TouchEvent trace mismatch"
     );
 
     drop(client);

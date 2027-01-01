@@ -852,12 +852,13 @@ mod enabled {
             ClientCommand::Touch {
                 session,
                 phase,
+                id,
                 x,
                 y,
                 ..
             } => {
                 if target_ok(&session) {
-                    handle.send(SessionCmd::Touch { phase, x, y })
+                    handle.send(SessionCmd::Touch { phase, id, x, y })
                 } else {
                     true
                 }

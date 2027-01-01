@@ -3,6 +3,8 @@
 //! Pure, cross-platform converters from protocol JSON payloads (`key`, `mouse`,
 //! `touch`) into native V8 input events. Zero `unsafe` (R3).
 
+use std::collections::BTreeMap;
+
 use diting::diting_js::{
     NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent, NativeMouseKind,
     NativeTouchKind, NativeTouchPoint,
@@ -37,28 +39,99 @@ pub fn parse_touch_phase(phase: &str) -> Option<NativeTouchKind> {
     }
 }
 
-/// Parse a `touch.phase` wire token into `(NativeInputOp::Touch, is_move)`.
-pub fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<(NativeInputOp, bool)> {
-    let kind = parse_touch_phase(phase)?;
-    let is_move = matches!(kind, NativeTouchKind::Move);
-    let force = if matches!(kind, NativeTouchKind::End | NativeTouchKind::Cancel) {
-        0.0
-    } else {
-        1.0
-    };
-    let op = NativeInputOp::Touch {
-        kind,
-        points: vec![NativeTouchPoint {
-            id: 0,
-            x,
-            y,
-            radius_x: 1.0,
-            radius_y: 1.0,
-            rotation_angle: 0.0,
-            force,
-        }],
-    };
-    Some((op, is_move))
+/// Per-session active multi-touch slot tracker (`evdev` MT Protocol B slots).
+///
+/// Tracks currently pressed fingers (`id -> (x, y)`) so each per-finger wire
+/// command (`down`/`move`/`up`/`cancel`) translates cleanly into a single-finger
+/// delta [`NativeInputOp::Touch`] without cross-talk between concurrent fingers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveTouchTracker {
+    active: BTreeMap<u8, (f64, f64)>,
+}
+
+impl ActiveTouchTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.active.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn contains(&self, id: u8) -> bool {
+        self.active.contains_key(&id)
+    }
+
+    #[allow(dead_code)]
+    pub fn coords(&self, id: u8) -> Option<(f64, f64)> {
+        self.active.get(&id).copied()
+    }
+
+    /// Update tracked multi-touch state for `(phase, id, x, y)` and build the
+    /// matching `(NativeInputOp::Touch, is_move)` delta payload.
+    pub fn build_touch_op(
+        &mut self,
+        phase: &str,
+        id: u8,
+        x: f64,
+        y: f64,
+    ) -> Option<(NativeInputOp, bool)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let kind = parse_touch_phase(phase)?;
+        let is_move = matches!(kind, NativeTouchKind::Move);
+        let force = match kind {
+            NativeTouchKind::Start => {
+                self.active.insert(id, (x, y));
+                1.0
+            }
+            NativeTouchKind::Move => {
+                let entry = self.active.get_mut(&id)?;
+                *entry = (x, y);
+                1.0
+            }
+            NativeTouchKind::End | NativeTouchKind::Cancel => {
+                self.active.remove(&id)?;
+                0.0
+            }
+        };
+        let op = NativeInputOp::Touch {
+            kind,
+            points: vec![NativeTouchPoint {
+                id: i64::from(id),
+                x,
+                y,
+                radius_x: 1.0,
+                radius_y: 1.0,
+                rotation_angle: 0.0,
+                force,
+            }],
+        };
+        Some((op, is_move))
+    }
+}
+
+/// Parse a `touch.phase` wire token into `(NativeInputOp::Touch, is_move)` while
+/// updating `tracker` for finger `id`.
+pub fn build_touch_op(
+    phase: &str,
+    id: u8,
+    x: f64,
+    y: f64,
+    tracker: &mut ActiveTouchTracker,
+) -> Option<(NativeInputOp, bool)> {
+    tracker.build_touch_op(phase, id, x, y)
 }
 
 /// Map `ui_compositor` wire modifier bits (`1 = Shift, 2 = Ctrl, 4 = Alt, 8 = Meta`)
@@ -388,6 +461,40 @@ pub(super) fn write_band_kind(
 
 pub(super) fn is_touch_move(cmd: &super::SessionCmd) -> bool {
     matches!(cmd, super::SessionCmd::Touch { phase, .. } if phase == "move")
+}
+
+/// Coalesce a contiguous run of queued `Touch { phase: "move", .. }` commands
+/// keyed by finger `id`.
+///
+/// Preserves the latest coordinates for every distinct `id` in first-seen order
+/// (never dropping finger `a`'s move when finger `b` moves) and stops at the
+/// first non-move command so `down`/`up`/`cancel` ordering is never reordered.
+pub(super) fn coalesce_touch_move_burst<F>(
+    first: super::SessionCmd,
+    mut try_next: F,
+) -> (Vec<super::SessionCmd>, Option<super::SessionCmd>)
+where
+    F: FnMut() -> Option<super::SessionCmd>,
+{
+    let mut coalesced: Vec<super::SessionCmd> = vec![first];
+    let mut trailing: Option<super::SessionCmd> = None;
+    while let Some(next) = try_next() {
+        if let super::SessionCmd::Touch { ref phase, id, .. } = next
+            && phase == "move"
+        {
+            if let Some(slot) = coalesced.iter_mut().find(|existing| {
+                matches!(existing, super::SessionCmd::Touch { id: eid, .. } if *eid == id)
+            }) {
+                *slot = next;
+            } else {
+                coalesced.push(next);
+            }
+        } else {
+            trailing = Some(next);
+            break;
+        }
+    }
+    (coalesced, trailing)
 }
 
 pub(super) fn is_mouse_move(cmd: &super::SessionCmd) -> bool {

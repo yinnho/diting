@@ -920,7 +920,7 @@ impl JsRuntime {
                 get_obj(tc, doc, "body").or_else(|| get_obj(tc, doc, "documentElement"));
             let is_end = matches!(kind, NativeTouchKind::End | NativeTouchKind::Cancel);
             let mut changed: Vec<Local<'_, v8::Object>> = Vec::new();
-            let mut remaining: Vec<Local<'_, v8::Object>> = Vec::new();
+            let mut all_list: Vec<Local<'_, v8::Object>> = Vec::new();
 
             match kind {
                 NativeTouchKind::Start => {
@@ -929,7 +929,7 @@ impl JsRuntime {
                             set_num(tc, st, "rootX", pt.x);
                             set_num(tc, st, "rootY", pt.y);
                             sync_touch_client_xy(tc, global, st, pt.x, pt.y);
-                            remaining.push(st);
+                            update_touch_metrics(tc, st, *pt, pt.force);
                         } else {
                             if active_map.len() >= 64 {
                                 continue;
@@ -955,37 +955,13 @@ impl JsRuntime {
                     {
                         changed.push(st);
                     }
+                    all_list.extend(active_map.values().copied());
                 }
                 NativeTouchKind::Move => {
                     let mut moved_ids = std::collections::HashSet::new();
                     for pt in points {
-                        let (mut mid, mut sm) = (pt.id, active_map.get(&pt.id).copied());
-                        if sm.is_none()
-                            && let Some((&first_id, &first_st)) = active_map.iter().next()
-                        {
-                            mid = first_id;
-                            sm = Some(first_st);
-                        }
-                        let st = match sm {
-                            Some(s) => s,
-                            None => {
-                                if active_map.len() >= 64 {
-                                    continue;
-                                }
-                                let hit = hit_target(tc, global, pt.x, pt.y);
-                                let Some(tgt) = hit.map(|(e, _, _)| e).or(fallback_el) else {
-                                    continue;
-                                };
-                                let s =
-                                    make_touch_state_obj(tc, mid, tgt, pt.x, pt.y, pt.x, pt.y, *pt);
-                                let pid_f = next_touch_pointer_id(tc, global) as f64;
-                                set_num(tc, s, "ptrId", pid_f);
-                                let is_prim = v8::Boolean::new(tc, active_map.is_empty());
-                                set_prop(tc, s, "primary", is_prim.into());
-                                set_prop(tc, active, &mid.to_string(), s.into());
-                                active_map.insert(mid, s);
-                                s
-                            }
+                        let Some(&st) = active_map.get(&pt.id) else {
+                            continue;
                         };
                         let (px, py) = (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
                         set_num(tc, st, "lastX", px);
@@ -1003,14 +979,11 @@ impl JsRuntime {
                         }
                         sync_touch_client_xy(tc, global, st, pt.x, pt.y);
                         update_touch_metrics(tc, st, *pt, pt.force);
-                        moved_ids.insert(mid);
-                        changed.push(st);
-                    }
-                    for (id, st) in &active_map {
-                        if !moved_ids.contains(id) {
-                            remaining.push(*st);
+                        if moved_ids.insert(pt.id) {
+                            changed.push(st);
                         }
                     }
+                    all_list.extend(active_map.values().copied());
                 }
                 NativeTouchKind::End | NativeTouchKind::Cancel => {
                     if points.is_empty() {
@@ -1026,41 +999,19 @@ impl JsRuntime {
                         for pt in points {
                             listed.insert(pt.id, *pt);
                         }
-                        let omitted: Vec<i64> = active_map
-                            .keys()
-                            .copied()
-                            .filter(|id| !listed.contains_key(id))
-                            .collect();
-                        let to_lift: std::collections::HashSet<i64> = if !omitted.is_empty() {
-                            omitted.into_iter().collect()
-                        } else {
-                            active_map
-                                .keys()
-                                .copied()
-                                .filter(|id| listed.contains_key(id))
-                                .collect()
-                        };
                         for (id, st) in active_map {
-                            let lifted = to_lift.contains(&id);
                             if let Some(lp) = listed.get(&id) {
                                 set_num(tc, st, "rootX", lp.x);
                                 set_num(tc, st, "rootY", lp.y);
-                                let f_val = if !lifted || lp.force > 0.0 {
-                                    lp.force
-                                } else {
-                                    0.0
-                                };
-                                update_touch_metrics(tc, st, *lp, f_val);
-                            } else if lifted {
-                                set_num(tc, st, "f", 0.0);
-                            }
-                            let (rx, ry) = (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
-                            sync_touch_client_xy(tc, global, st, rx, ry);
-                            if lifted {
+                                update_touch_metrics(tc, st, *lp, 0.0);
+                                sync_touch_client_xy(tc, global, st, lp.x, lp.y);
                                 changed.push(st);
                                 delete_prop_str(tc, active, &id.to_string());
                             } else {
-                                remaining.push(st);
+                                let (rx, ry) =
+                                    (num_prop(tc, st, "rootX"), num_prop(tc, st, "rootY"));
+                                sync_touch_client_xy(tc, global, st, rx, ry);
+                                all_list.push(st);
                             }
                         }
                     }
@@ -1101,13 +1052,6 @@ impl JsRuntime {
                 NativeTouchKind::End => ("touchend", "pointerup"),
                 NativeTouchKind::Cancel => ("touchcancel", "pointercancel"),
             };
-            let all_list: Vec<Local<'_, v8::Object>> = if is_end {
-                remaining
-            } else {
-                let mut v = remaining;
-                v.extend_from_slice(&changed);
-                v
-            };
             let fsc = frame_scope_of(tc, global, target);
             let mut touch_not_canceled = true;
             in_frame_scope(tc, global, fsc, |s, win| {
@@ -1128,7 +1072,10 @@ impl JsRuntime {
                         } else {
                             None
                         };
-                        let pe_target = cap_el.unwrap_or(target);
+                        let sc_target = get_obj(itc, *sc2, "target")
+                            .map(|t| retarget_if_inert(itc, global, t))
+                            .unwrap_or(target);
+                        let pe_target = cap_el.unwrap_or(sc_target);
                         let is_primary = get_prop(itc, *sc2, "primary")
                             .map(|v| v.boolean_value(itc))
                             .unwrap_or(idx == 0);
@@ -1228,9 +1175,18 @@ impl JsRuntime {
                     }
                 }
                 let touches = v8::Array::new(s, all_list.len() as i32);
+                let target_touches = v8::Array::new(s, 0);
+                let mut tt_idx = 0u32;
                 for (i, st) in all_list.iter().enumerate() {
                     let t_obj = build_touch_obj(s, global, win, *st, target);
                     touches.set_index(s, i as u32, t_obj.into());
+                    let st_tgt = get_obj(s, *st, "target")
+                        .map(|t| retarget_if_inert(s, global, t))
+                        .unwrap_or(target);
+                    if st_tgt.same_value(target.into()) {
+                        target_touches.set_index(s, tt_idx, t_obj.into());
+                        tt_idx += 1;
+                    }
                 }
                 let changed_touches = v8::Array::new(s, changed.len() as i32);
                 for (i, st) in changed.iter().enumerate() {
@@ -1269,7 +1225,7 @@ impl JsRuntime {
                         set_prop(itc, init, "composed", tv.into());
                         set_prop(itc, init, "view", win.into());
                         set_prop(itc, init, "touches", touches.into());
-                        set_prop(itc, init, "targetTouches", touches.into());
+                        set_prop(itc, init, "targetTouches", target_touches.into());
                         set_prop(itc, init, "changedTouches", changed_touches.into());
                         ctor.new_instance(itc, &[kv.into(), init.into()])
                     });
@@ -1286,12 +1242,13 @@ impl JsRuntime {
                         set_prop(itc, init, "cancelable", cv.into());
                         let ev = ctor.new_instance(itc, &[kv.into(), init.into()])?;
                         let d_t = v8::PropertyDescriptor::new_from_value(touches.into());
+                        let d_tt = v8::PropertyDescriptor::new_from_value(target_touches.into());
                         let d_c = v8::PropertyDescriptor::new_from_value(changed_touches.into());
                         let k1 = s_val(itc, "touches");
                         let k2 = s_val(itc, "targetTouches");
                         let k3 = s_val(itc, "changedTouches");
                         let _ = ev.define_property(itc, k1.into(), &d_t);
-                        let _ = ev.define_property(itc, k2.into(), &d_t);
+                        let _ = ev.define_property(itc, k2.into(), &d_tt);
                         let _ = ev.define_property(itc, k3.into(), &d_c);
                         Some(ev)
                     })
@@ -1303,7 +1260,9 @@ impl JsRuntime {
                     touch_not_canceled = not_canceled;
                     if matches!(kind, NativeTouchKind::Start) {
                         let sp_v = v8::Boolean::new(s, !not_canceled);
-                        set_prop(s, changed[0], "startPrevented", sp_v.into());
+                        for st in &changed {
+                            set_prop(s, *st, "startPrevented", sp_v.into());
+                        }
                     }
                     if not_canceled {
                         handle_pinch_zoom_visual_viewport(s, global, kind, &all_list);
