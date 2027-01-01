@@ -60,6 +60,21 @@ impl TaskInitiatorGuard {
             Self { pushed: false }
         }
     }
+
+    pub(crate) fn enter_v8(scope: &v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> Self {
+        let Ok(s) = Local::<v8::String>::try_from(val) else {
+            return Self { pushed: false };
+        };
+        if s.length() <= 7 {
+            return Self { pushed: false };
+        }
+        let mut buf = [0u8; 256];
+        if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf) {
+            return Self::enter(a);
+        }
+        let owned = s.to_rust_string_lossy(scope);
+        Self::enter(&owned)
+    }
 }
 
 impl Drop for TaskInitiatorGuard {
@@ -76,6 +91,25 @@ pub(crate) fn active_task_initiator_url() -> Option<String> {
     TASK_INITIATOR_STACK.with(|st| st.borrow().last().cloned())
 }
 
+#[inline]
+fn is_window_realm_fast(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive` guarantees `WebidlRealmState` is live on this isolate.
+            let st = unsafe { &*rp };
+            let cached = st.is_window_realm.get();
+            if cached >= 0 {
+                return cached != 0;
+            }
+            let is_win = super::perf_entries::is_window_global(scope, global);
+            st.is_window_realm.set(i8::from(is_win));
+            return is_win;
+        }
+    }
+    super::perf_entries::is_window_global(scope, global)
+}
+
 /// Capture an active JS or task initiator URL in a Window global without falling
 /// back to `document.URL`.
 ///
@@ -86,7 +120,7 @@ pub(crate) fn capture_live_js_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if !super::perf_entries::is_window_global(scope, global) {
+    if !is_window_realm_fast(scope, global) {
         return None;
     }
     if let Some(task_url) = active_task_initiator_url() {
@@ -115,6 +149,108 @@ pub(crate) fn capture_live_js_initiator_url(
     None
 }
 
+/// Zero-allocation fast capture of the scheduling script's `initiatorUrl` for
+/// `setTimeout` / `setInterval`: uses `v8::StackTrace::current_script_name_or_source_url`
+/// (zero `StackTrace` / `StackFrameInfo` allocation and zero line/column symbolization)
+/// and reuses V8's interned script-name `v8::String` directly on external scripts.
+pub(crate) fn capture_task_schedule_initiator_url_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    if !is_window_realm_fast(scope, global) {
+        return None;
+    }
+    let from_stack: Option<Local<'s, v8::Value>> = TASK_INITIATOR_STACK
+        .with(|st| st.borrow().last().map(|u| v8_str(scope, u.as_str()).into()));
+    if from_stack.is_some() {
+        return from_stack;
+    }
+    let mut known_has_js_frame = false;
+    let mut top_is_non_http_named = false;
+    if let Some(sn) = v8::StackTrace::current_script_name_or_source_url(scope) {
+        known_has_js_frame = true;
+        let mut buf = [0u8; 256];
+        let owned;
+        let raw: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, sn, &mut buf) {
+            Some(a) => a,
+            None => {
+                owned = sn.to_rust_string_lossy(scope);
+                &owned
+            }
+        };
+        let clean = strip_synthetic_inline_fragment(raw);
+        if is_http_url(clean) {
+            if clean.len() == raw.len() {
+                return Some(sn.into());
+            }
+            return Some(v8_str(scope, clean).into());
+        }
+        if !raw.is_empty() && !raw.starts_with('<') {
+            top_is_non_http_named = true;
+        }
+    }
+    // Cold fallback: when the top frame is anonymous (`eval()` / `new Function()`),
+    // scan caller frames for an HTTP(S) script URL before falling back to `document.URL`.
+    if !top_is_non_http_named && let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
+        let count = st.get_frame_count();
+        if count > 0 {
+            known_has_js_frame = true;
+            for idx in (0..count).rev() {
+                if let Some(frame) = st.get_frame(scope, idx)
+                    && let Some(sn) = frame.get_script_name(scope)
+                {
+                    let s = sn.to_rust_string_lossy(scope);
+                    let clean = strip_synthetic_inline_fragment(&s);
+                    if is_http_url(clean) {
+                        return Some(v8_str(scope, clean).into());
+                    }
+                }
+            }
+        }
+    }
+    let has_cur_script = crate::document::current_script_nid(scope) > 0;
+    let doc_url = crate::document::document_url(scope);
+    if has_cur_script
+        && let Some(doc) = prop_obj(scope, global, "document")
+        && let Some(cs) = prop_obj(scope, doc, "currentScript")
+        && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
+    {
+        return Some(v8_str(scope, &src).into());
+    }
+    if let Some(ref du) = doc_url {
+        if is_http_url(du) {
+            let has_js = known_has_js_frame
+                || v8::StackTrace::current_stack_trace(scope, 1)
+                    .is_some_and(|st| st.get_frame_count() > 0);
+            return has_js.then(|| v8_str(scope, du).into());
+        }
+        if !du.is_empty() && du != "about:blank" {
+            return None;
+        }
+    }
+    let has_js = known_has_js_frame
+        || v8::StackTrace::current_stack_trace(scope, 1).is_some_and(|st| st.get_frame_count() > 0);
+    if !has_js {
+        return None;
+    }
+    let doc = prop_obj(scope, global, "document");
+    if !has_cur_script
+        && let Some(d) = doc
+        && let Some(cs) = prop_obj(scope, d, "currentScript")
+        && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
+    {
+        return Some(v8_str(scope, &src).into());
+    }
+    doc.and_then(|d| prop_str(scope, d, "URL"))
+        .filter(|s| is_http_url(s))
+        .or_else(|| {
+            prop_obj(scope, global, "location")
+                .and_then(|l| prop_str(scope, l, "href"))
+                .filter(|s| is_http_url(s))
+        })
+        .map(|u| v8_str(scope, &u).into())
+}
+
 /// Capture the initiating URL when scheduling a JS task (`setTimeout`,
 /// `setInterval`, `scheduler.postTask`).
 ///
@@ -125,45 +261,10 @@ pub(crate) fn capture_task_schedule_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if !super::perf_entries::is_window_global(scope, global) {
-        return None;
-    }
-    if let Some(task_url) = active_task_initiator_url() {
-        return Some(task_url);
-    }
-    let mut has_js_frame = false;
-    if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
-        let count = st.get_frame_count();
-        has_js_frame = count > 0;
-        for idx in (0..count).rev() {
-            if let Some(frame) = st.get_frame(scope, idx)
-                && let Some(sn) = frame.get_script_name(scope)
-            {
-                let s = sn.to_rust_string_lossy(scope);
-                let clean = strip_synthetic_inline_fragment(&s);
-                if is_http_url(clean) {
-                    return Some(clean.to_string());
-                }
-            }
-        }
-    }
-    let doc = prop_obj(scope, global, "document");
-    if let Some(d) = doc
-        && let Some(cs) = prop_obj(scope, d, "currentScript")
-        && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
-    {
-        return Some(src);
-    }
-    if !has_js_frame {
-        return None;
-    }
-    doc.and_then(|d| prop_str(scope, d, "URL"))
-        .filter(|s| is_http_url(s))
-        .or_else(|| {
-            prop_obj(scope, global, "location")
-                .and_then(|l| prop_str(scope, l, "href"))
-                .filter(|s| is_http_url(s))
-        })
+    let v = capture_task_schedule_initiator_url_v8(scope, global)?;
+    Local::<v8::String>::try_from(v)
+        .ok()
+        .map(|s| s.to_rust_string_lossy(scope))
 }
 
 fn ensure_pending_map<'s>(

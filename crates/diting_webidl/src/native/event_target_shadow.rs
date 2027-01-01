@@ -12,9 +12,9 @@ use super::event_target_dispatch::{
     DispatchCtx, EventView, InvokeStep, ListLookupCache, RunState, invoke_with_cache,
 };
 use super::event_target_dispatch_helpers::{
-    build_closed_visible_path_fast, build_fast_iframe_doc_event_path, build_fast_non_nid_fallback,
-    build_fast_single_target_path, dom_mutation_epoch_fast, fast_iframe_event_target,
-    is_legacy_anim_or_trans_event, resolve_retargeted_obj, retarget_nid,
+    ActiveWinEventGuard, build_closed_visible_path_fast, build_fast_iframe_doc_event_path,
+    build_fast_non_nid_fallback, build_fast_single_target_path, dom_mutation_epoch_fast,
+    fast_iframe_event_target, is_legacy_anim_or_trans_event, resolve_retargeted_obj, retarget_nid,
 };
 use crate::webidl::core::v8_util::{as_obj, priv_get_val, prop_bool, prop_obj};
 use crate::webidl::dom::event_hooks;
@@ -930,9 +930,46 @@ pub(super) fn build_fast_event_path<'s>(
                 }
             }
         } else {
+            // Pure-Rust owner-document lookup for non-composed events that
+            // stopped at a ShadowRoot inside an iframe (e.g. Lit shadow trees)
+            // or detached iframe nodes, avoiding `target.ownerDocument` `Object::Get`.
+            let shadow_root_doc = if raw.tail_nid >= 0 {
+                let top_nid = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                    let view = h.0.read_view();
+                    let has_sr = view.has_shadow_roots();
+                    let mut cur = diting_dom::NodeId::new(raw.tail_nid as u32);
+                    for _ in 0..256 {
+                        let Some(node) = view.get(cur) else { break };
+                        if let Some(p) = node.parent {
+                            cur = p;
+                            continue;
+                        }
+                        if has_sr && let Some(host) = view.shadow_host(cur) {
+                            cur = host;
+                            continue;
+                        }
+                        break;
+                    }
+                    cur.raw() as i32
+                });
+                top_nid
+                    .filter(|&n| crate::dom_wrapper::is_doc_root_nid(scope, n))
+                    .and_then(|n| crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, n))
+            } else {
+                None
+            };
             let tail_obj = lazy_objs.last().and_then(|o| *o).unwrap_or(target);
-            let foreign_od = crate::webidl::core::v8_util::owner_doc_get(scope, target.into())
-                .and_then(as_obj)
+            let foreign_od = shadow_root_doc
+                .or_else(|| {
+                    let rid = crate::dom_wrapper::node_creation_realm(scope, start_nid);
+                    (rid != 0)
+                        .then(|| crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid))
+                        .flatten()
+                })
+                .or_else(|| {
+                    crate::webidl::core::v8_util::owner_doc_get(scope, target.into())
+                        .and_then(as_obj)
+                })
                 .or_else(|| {
                     crate::webidl::core::v8_util::owner_doc_get(scope, tail_obj.into())
                         .and_then(as_obj)
@@ -942,7 +979,9 @@ pub(super) fn build_fast_event_path<'s>(
                 && let Some(el) = crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, od)
                     .or_else(|| prop_obj(scope, od, "_iframeEl"))
             {
-                all_targets_fully_active = iframe_doc_is_fully_active(scope, global, od);
+                all_targets_fully_active =
+                    crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, od)
+                        .unwrap_or_else(|| iframe_doc_is_fully_active(scope, global, od));
                 if (all_targets_fully_active
                     || prop_bool(scope, el, "isConnected")
                     || prop_bool(scope, el, "_isAuxPopup")
@@ -1058,6 +1097,7 @@ pub(super) fn dispatch_shadow<'a>(
     host_empty_stack: &mut Option<bool>,
     active_cache: &mut ActiveCheckCache<'a>,
     any_listener_ran: &mut bool,
+    win_ev: &mut ActiveWinEventGuard<'a>,
 ) -> ShadowDispatchOutcome<'a> {
     let path = fp.path.as_slice();
     let kinds = fp.kinds.as_slice();
@@ -1301,6 +1341,7 @@ pub(super) fn dispatch_shadow<'a>(
                 host_empty_stack,
                 active_cache,
                 any_listener_ran,
+                win_ev,
             };
             invoke_with_cache(sc, ctx, ev, step, &mut run, mode);
             if cap && is_empty && i < 32 && listeners::listener_mut_epoch(sc) == cap_listener_epoch

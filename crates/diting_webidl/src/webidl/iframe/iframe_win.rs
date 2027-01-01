@@ -4,6 +4,7 @@
 #[path = "iframe_win_tmpl.rs"]
 mod iframe_win_tmpl;
 
+use super::iframe_direct_win::{cb_iframe_win_event_get, cb_iframe_win_event_set};
 use super::iframe_doc::install_iframe_doc_and_xo;
 use super::iframe_nav::{make_frame_history, make_frame_location};
 use super::iframe_win_methods::cb_iframe_win_method;
@@ -35,7 +36,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
     cb_iframe_win_name_get, cb_iframe_win_name_set, cb_iframe_win_loc_get, cb_iframe_win_loc_set,
     cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset,
-    cb_iframe_css_illegal_ctor,
+    cb_iframe_css_illegal_ctor, cb_iframe_win_event_get, cb_iframe_win_event_set,
 );
 
 webidl_cb!(fn cb_iframe_win_name_get(scope, args, mut rv) -> Option<()> {
@@ -1459,6 +1460,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
                 );
             }
         }
+        super::iframe_direct_win::install_iframe_win_event_accessor(scope, win_proto);
         seal_iface(scope, win_ctor, win_proto);
         let tag_sym = v8::Symbol::get_to_string_tag(scope);
         let win_tag = v8_str(scope, "Window");

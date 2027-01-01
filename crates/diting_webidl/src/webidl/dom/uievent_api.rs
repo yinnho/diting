@@ -21,15 +21,15 @@ use super::uievent_defs::{
     G_WHEEL_DELTA_MODE, G_WHEEL_DELTA_X, G_WHEEL_DELTA_Y, G_WHEEL_DELTA_Z, G_WHEEL_MOMENTUM,
     MOD_ALT, MOD_ALT_GRAPH, MOD_CAPS_LOCK, MOD_CTRL, MOD_FN, MOD_FN_LOCK, MOD_HYPER, MOD_META,
     MOD_NUM_LOCK, MOD_SCROLL_LOCK, MOD_SHIFT, MOD_SUPER, MOD_SYMBOL, MOD_SYMBOL_LOCK,
-    UiEventCppObj, apply_ui_dict_field, chain_for, conv_event_target, conv_window, dom_string_val,
-    spherical_to_tilt, tilt_to_spherical, wrap_i16, wrap_i32, wrap_u32,
+    UiEventCppObj, chain_for, conv_event_target, conv_window, dom_string_val, spherical_to_tilt,
+    tilt_to_spherical, wrap_i16, wrap_i32, wrap_u32,
 };
-use super::uievent_scroll::scroll_offset_for_event;
+use super::uievent_scroll::{
+    OBJ_PROTO_CLEAN_KEY_COUNT, apply_ui_dict_chain, scroll_offset_for_event,
+};
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::priv_set_fn;
-use crate::webidl::core::v8_util::{
-    as_arr, as_obj, istr, priv_get, priv_key_bytes, priv_set, webidl_cb,
-};
+use crate::webidl::core::v8_util::{as_arr, as_obj, istr, priv_key_bytes, priv_set, webidl_cb};
 use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
 };
@@ -43,6 +43,27 @@ const PRIV_UIEVENT_MOUSE_CTOR: &[u8] = b"diting#uievent_mouse_ctor";
 const PRIV_UIEVENT_MOUSE_PROTO: &[u8] = b"diting#uievent_mouse_proto";
 const PRIV_UIEVENT_FOCUS_CTOR: &[u8] = b"diting#uievent_focus_ctor";
 const PRIV_UIEVENT_FOCUS_PROTO: &[u8] = b"diting#uievent_focus_proto";
+const PRIV_UIEVENT_CTORS: &[u8] = b"diting#uievent_ctors";
+
+/// Resolve the native UIEvent subclass ID (`CLS_UI..=CLS_POINTER`, `0..=7`)
+/// when `host_fn` is one of the 8 unpatched native UIEvent constructors.
+pub(crate) fn native_uievent_cls_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_global: Local<'_, v8::Object>,
+    host_fn: Local<'_, v8::Value>,
+) -> Option<usize> {
+    let pk = priv_key_bytes(scope, PRIV_UIEVENT_CTORS);
+    let arr = host_global.get_private(scope, pk).and_then(as_arr)?;
+    for i in 0..arr.length().min(8) {
+        if arr
+            .get_index(scope, i)
+            .is_some_and(|c| c.strict_equals(host_fn))
+        {
+            return Some(i as usize);
+        }
+    }
+    None
+}
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_uievent_ctor, cb_uievent_slot_getter, cb_uievent_derived_getter,
@@ -112,32 +133,32 @@ fn legacy_init<'a>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
-    let cls_id = args.data().uint32_value(scope).unwrap_or(0) as usize;
+/// Core UIEvent family initializer shared between `cb_uievent_ctor` and
+/// `iframe_win_native::try_fast_construct_iframe_uievent`.
+#[inline]
+pub(crate) fn init_uievent_on_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'s, v8::Object>,
+    cls_id: usize,
+    a0: Local<'s, v8::Value>,
+    init: Local<'s, v8::Value>,
+) -> Option<()> {
     let name = CLS_NAMES[cls_id];
-    let pre = format!("Failed to construct '{name}'");
-
-    if !require_new(scope, &args, &pre) {
-        return None;
-    }
-    if !require_args(scope, args.length(), 1, &pre) {
-        return None;
-    }
-    let a0 = args.get(0);
     let ty_js: Local<v8::String> = if let Ok(s) = Local::<v8::String>::try_from(a0) {
         s
     } else {
+        let pre = format!("Failed to construct '{name}'");
         let ev_type = dom_string(scope, a0, &pre)?;
         v8::String::new(scope, &ev_type).unwrap()
     };
-    let init = args.get(1);
     let chain = chain_for(cls_id);
-    let last_dict = chain[chain.len() - 1].dict_name;
     let init_obj = if init.is_undefined() || init.is_null() {
         None
     } else if init.is_object() || init.is_function() {
         as_obj(init)
     } else {
+        let pre = format!("Failed to construct '{name}'");
+        let last_dict = chain[chain.len() - 1].dict_name;
         fail(
             scope,
             &format!("The provided value is not of type '{last_dict}'."),
@@ -146,7 +167,6 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     };
 
-    let this = args.this();
     // Brand `this` with Oilpan `EventCppObj` directly in Rust (zero
     // `Reflect.construct` bounce and zero `v8::Array` allocation).
     let ev_st = crate::native::event::init_event_from_dict_on_obj(scope, this, ty_js, init_obj)?;
@@ -154,7 +174,8 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
     // Allocate & link `UiEventCppObj` onto `EventCppObj.ui` BEFORE reading
     // dictionary getters so any GC triggered inside a user getter traces all
     // already-read `TracedSlot`s cleanly via `this -> EventCppObj -> UiEventCppObj`.
-    let ui_ptr = diting_runtime::vm::cppgc_bridge::alloc(scope, UiEventCppObj::new_default(cls_id))?;
+    let ui_ptr =
+        diting_runtime::vm::cppgc_bridge::alloc(scope, UiEventCppObj::new_default(cls_id))?;
     ev_st.as_ref().set_ui(scope, &ui_ptr);
 
     if let Some(io) = init_obj {
@@ -165,32 +186,18 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
         let mut ptr_az: Option<f64> = None;
         // SAFETY: `ui_ptr` is rooted via `this -> EventCppObj -> ui`.
         let ui = unsafe { ui_ptr.as_ref() };
-        for dict in chain {
-            for field in dict.fields {
-                let fk = istr(scope, field.name);
-                let raw = io.get(scope, fk.into())?;
-                if raw.is_undefined() {
-                    continue;
-                }
-                let fname = std::str::from_utf8(field.name).unwrap_or("");
-                let fpre = format!(
-                    "{pre}: Failed to read the '{fname}' property from '{}'",
-                    dict.dict_name
-                );
-                apply_ui_dict_field(
-                    scope,
-                    ui,
-                    field.id,
-                    raw,
-                    &fpre,
-                    &mut mod_bits,
-                    &mut ptr_tx,
-                    &mut ptr_ty,
-                    &mut ptr_alt,
-                    &mut ptr_az,
-                )?;
-            }
-        }
+        apply_ui_dict_chain(
+            scope,
+            ui,
+            name,
+            chain,
+            io,
+            &mut mod_bits,
+            &mut ptr_tx,
+            &mut ptr_ty,
+            &mut ptr_alt,
+            &mut ptr_az,
+        )?;
         if mod_bits != 0 {
             ui.mod_bits.set(mod_bits);
         }
@@ -224,7 +231,23 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
             p.azimuth_angle.set(ptr_az.unwrap_or(0.0));
         }
     }
+    Some(())
+}
 
+webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
+    let cls_id = args.data().uint32_value(scope).unwrap_or(0) as usize;
+    if !args.is_construct_call() {
+        let pre = format!("Failed to construct '{}'", CLS_NAMES[cls_id]);
+        require_new(scope, &args, &pre);
+        return None;
+    }
+    if args.length() < 1 {
+        let pre = format!("Failed to construct '{}'", CLS_NAMES[cls_id]);
+        require_args(scope, args.length(), 1, &pre);
+        return None;
+    }
+    let this = args.this();
+    init_uievent_on_obj(scope, this, cls_id, args.get(0), args.get(1))?;
     rv.set(this.into());
 });
 
@@ -733,11 +756,13 @@ pub(crate) fn create_click_mouse_event_direct<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let mk = istr(scope, b"MouseEvent");
     let live_ctor = global.get(scope, mk.into())?;
-    let stashed_ctor = priv_get(scope, global, PRIV_UIEVENT_MOUSE_CTOR)?;
+    let pk_mc = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_CTOR);
+    let stashed_ctor = global.get_private(scope, pk_mc)?;
     if !live_ctor.strict_equals(stashed_ctor) {
         return None;
     }
-    let proto = priv_get(scope, global, PRIV_UIEVENT_MOUSE_PROTO)?;
+    let pk_mp = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_PROTO);
+    let proto = global.get_private(scope, pk_mp)?;
     let ev = crate::native::event::new_event_wrapper(scope, proto)?;
     let ct = istr(scope, b"click");
     let ev_st =
@@ -764,11 +789,13 @@ pub(crate) fn create_focus_event_direct<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let fk = istr(scope, b"FocusEvent");
     let live_ctor = global.get(scope, fk.into())?;
-    let stashed_ctor = priv_get(scope, global, PRIV_UIEVENT_FOCUS_CTOR)?;
+    let pk_fc = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_CTOR);
+    let stashed_ctor = global.get_private(scope, pk_fc)?;
     if !live_ctor.strict_equals(stashed_ctor) {
         return None;
     }
-    let proto = priv_get(scope, global, PRIV_UIEVENT_FOCUS_PROTO)?;
+    let pk_fp = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_PROTO);
+    let proto = global.get_private(scope, pk_fp)?;
     let ev = crate::native::event::new_event_wrapper(scope, proto)?;
     let ty = istr(scope, ev_type);
     let ev_st = crate::native::event::init_event_on_obj(
@@ -1246,6 +1273,24 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         (c_ctor, cp),
         (p_ctor, pp),
     ];
+    let ctors_arr = v8::Array::new(scope, 8);
+    for (idx, &(nc, _)) in new_ctors.iter().enumerate() {
+        ctors_arr.set_index(scope, idx as u32, nc.into());
+    }
+    priv_set(scope, global, PRIV_UIEVENT_CTORS, ctors_arr.into());
+    if OBJ_PROTO_CLEAN_KEY_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && let Some(op) = h.object.get(scope, pk.into()).and_then(as_obj)
+    {
+        let all_args = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::SkipIndices,
+            key_conversion: v8::KeyConversionMode::KeepNumbers,
+        };
+        if let Some(names) = op.get_own_property_names(scope, all_args) {
+            OBJ_PROTO_CLEAN_KEY_COUNT.store(names.length(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if let Some(names) = h
         .gopn
         .call(scope, h.object.into(), &[global.into()])

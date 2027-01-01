@@ -1260,18 +1260,23 @@ pub(crate) fn target_is_fully_active(
     if target.strict_equals(global.into()) {
         return true;
     }
-    if target.is_proxy() {
+    let fast_obj = if target.is_proxy() {
         if let Some((active, _)) =
             crate::webidl::iframe::iframe_proxy::fast_window_proxy_active_and_win(scope, target)
         {
             return active;
         }
-    } else if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target) {
-        // fast-path: packed DOM wrappers bypass JS `nodeType`/`ownerDocument`,
-        // falling back to `ownerDocument` / `prop_i32("nodeType")` for proxies or detached docs.
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, target)
+    } else {
+        Some(target)
+    };
+    if let Some(fo) = fast_obj
+        && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(fo)
+    {
+        // fast-path: packed DOM wrappers (including unwrapped `<form>`/`<select>` proxies)
+        // bypass JS `nodeType`/`ownerDocument`, falling back to `ownerDocument` / `prop_i32("nodeType")` below.
         if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
-            if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target)
-            {
+            if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, fo) {
                 return active;
             }
         } else {
@@ -1282,7 +1287,7 @@ pub(crate) fn target_is_fully_active(
                 scope,
                 crate::webidl::core::v8_util::PRIV_OWNER_DOC,
             );
-            if let Some(d) = target.get_private(scope, pk).and_then(as_obj) {
+            if let Some(d) = fo.get_private(scope, pk).and_then(as_obj) {
                 if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, d)
                 {
                     return active;
@@ -1306,7 +1311,7 @@ pub(crate) fn target_is_fully_active(
             }
             return true;
         }
-    } else {
+    } else if !target.is_proxy() {
         if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target) {
             return active;
         }

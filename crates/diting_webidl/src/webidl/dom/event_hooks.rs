@@ -78,30 +78,6 @@ pub(crate) fn is_body_window_event(ty: &str) -> bool {
 }
 
 #[inline]
-pub(crate) fn save_and_set_iframe_ev<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    iwin: Local<'s, v8::Object>,
-    ev: Local<'_, v8::Object>,
-) -> (Local<'s, v8::Object>, Local<'s, v8::Value>) {
-    let ek = crate::webidl::core::v8_util::istr(scope, b"event");
-    let prev = iwin
-        .get(scope, ek.into())
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let _ = iwin.set(scope, ek.into(), ev.into());
-    (iwin, prev)
-}
-
-#[inline]
-pub(crate) fn restore_iframe_ev(
-    scope: &mut v8::PinScope<'_, '_>,
-    saved: (Local<'_, v8::Object>, Local<'_, v8::Value>),
-) {
-    let (iwin, prev) = saved;
-    let ek = crate::webidl::core::v8_util::istr(scope, b"event");
-    let _ = iwin.set(scope, ek.into(), prev);
-}
-
-#[inline]
 fn push_iframe_ev_stack(
     scope: &mut v8::PinScope<'_, '_>,
     iwin: Local<'_, v8::Object>,
@@ -144,8 +120,11 @@ fn pop_iframe_ev_stack(scope: &mut v8::PinScope<'_, '_>, iwin: Local<'_, v8::Obj
 }
 
 /// Direct Rust origin hook for 100% of native-hooks targets (window, main DOM,
-/// iframe DOM, shadow DOM, generic EventTargets). Never allocates a V8 stack
-/// array — returns the stack-saved `(iwin, prev_event)` to restore in epilogue.
+/// iframe DOM, shadow DOM, generic EventTargets). `window.event` for both main
+/// and iframe windows is managed lazily via `ActiveWinEventGuard` on
+/// `diting#current-event` (avoiding `iwin.get("event")` + 2x `iwin.set("event")`
+/// on every iframe dispatch and preventing own-property shadowing of Shadow DOM
+/// `window.event === undefined`).
 pub(crate) fn eh_origin_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -153,8 +132,7 @@ pub(crate) fn eh_origin_direct<'s>(
     ev: Local<'s, v8::Object>,
     ty_str: &str,
     start_nid_hint: Option<i32>,
-    iframe_win_hint: Option<Local<'s, v8::Object>>,
-) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
+) {
     if target.strict_equals(global.into()) {
         let set_doc_target = (ty_str == "load"
             && crate::webidl::perf::perf_api::has_lifecycle_flag(
@@ -179,9 +157,8 @@ pub(crate) fn eh_origin_direct<'s>(
         if ty_str == "hashchange" || ty_str == "popstate" {
             crate::webidl::html::html_dialog::expand_details_for_fragment(scope, global);
         }
-        return None;
+        return;
     }
-    let saved = iframe_win_hint.map(|iwin| save_and_set_iframe_ev(scope, iwin, ev));
     if let Some(nid) = start_nid_hint {
         super::uievent_api::set_lazy_offset_origin(scope, ev, nid);
     } else if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) {
@@ -189,7 +166,6 @@ pub(crate) fn eh_origin_direct<'s>(
     } else {
         super::uievent_api::set_lazy_offset_origin(scope, ev, -1);
     }
-    saved
 }
 
 /// Direct Rust `DOMContentLoaded` / `load` page-lifecycle epilogue hook.
@@ -952,7 +928,7 @@ webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
         super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
     }
     if target.strict_equals(global.into()) {
-        let _ = eh_origin_direct(scope, global, target, ev, &ev_type, None, None);
+        eh_origin_direct(scope, global, target, ev, &ev_type, None);
         return None;
     }
     if let Some(iwin) = iframe_win_for_target(scope, global, target) {

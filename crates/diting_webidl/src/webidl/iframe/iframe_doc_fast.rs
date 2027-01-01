@@ -8,6 +8,9 @@
 //! `ObjectTemplate`s (HTML tags, `Text`, `Comment`) and top-context-built
 //! 3-field packed allocators (SVG tags, `DocumentFragment`).
 
+#[path = "iframe_doc_create_extra.rs"]
+mod extra;
+
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
@@ -347,7 +350,10 @@ pub(super) fn iframe_doc_head_or_body_acc(
 }
 
 #[inline]
-fn doc_realm_id_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> u32 {
+pub(super) fn doc_realm_id_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+) -> u32 {
     if let Some(rid) = iframe_fast_doc_realm_id(scope, this)
         && rid != 0
     {
@@ -364,7 +370,7 @@ fn doc_realm_id_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Objec
 }
 
 #[inline]
-fn finish_new_iframe_node(
+pub(super) fn finish_new_iframe_node(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     nid: i32,
@@ -379,7 +385,7 @@ fn finish_new_iframe_node(
 }
 
 #[inline]
-fn get_cached_doc_alloc<'s>(
+pub(super) fn get_cached_doc_alloc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
     slot: u32,
@@ -395,7 +401,7 @@ fn get_cached_doc_alloc<'s>(
 }
 
 #[inline(never)]
-fn build_and_cache_doc_alloc<'s>(
+pub(super) fn build_and_cache_doc_alloc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
@@ -413,7 +419,7 @@ fn build_and_cache_doc_alloc<'s>(
     let arr = match priv_get_arr(scope, this, PRIV_IFRAME_DOC_ALLOCS) {
         Some(a) => a,
         None => {
-            let a = v8::Array::new(scope, (KNOWN_SVG_TAGS.len() + 1) as i32);
+            let a = v8::Array::new(scope, extra::IFRAME_DOC_ALLOC_SLOTS);
             priv_set(scope, this, PRIV_IFRAME_DOC_ALLOCS, a.into());
             a
         }
@@ -541,27 +547,37 @@ fn build_and_cache_realm_html_tag_template<'s>(
 }
 
 #[inline]
-fn create_iframe_doc_fragment_fast<'s>(
+fn wrap_iframe_doc_fragment_nid_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
     rid: u32,
+    nid: i32,
 ) -> Option<Local<'s, v8::Object>> {
+    if nid < 0 {
+        return None;
+    }
     let alloc_fn = get_cached_doc_alloc(scope, this, 0).or_else(|| {
         let global = scope.get_current_context().global(scope);
         let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
         let hp = prop_obj(scope, top_g, "DocumentFragment")
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj)?;
-        build_and_cache_doc_alloc(scope, global, this, 0, hp)
+        build_and_cache_doc_alloc(scope, top_g, this, 0, hp)
     })?;
-    let nid = with_fast_dom_tree(scope, |h| h.create_document_fragment())?;
-    if nid < 0 {
-        return None;
-    }
     let el = alloc_fn.new_instance(scope, &[])?;
     stamp_dom_packed(el, Some(nid), DOM_BRAND_FRAGMENT);
     finish_new_iframe_node(scope, this, nid, rid, el);
     Some(el)
+}
+
+#[inline]
+fn create_iframe_doc_fragment_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    rid: u32,
+) -> Option<Local<'s, v8::Object>> {
+    let nid = with_fast_dom_tree(scope, |h| h.create_document_fragment())?;
+    wrap_iframe_doc_fragment_nid_fast(scope, this, rid, nid)
 }
 
 #[inline]
@@ -572,8 +588,11 @@ fn try_create_known_html_in_iframe<'s>(
     tag_id: u8,
     lower_tag: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    if tag_id == 0 || matches!(tag_id, HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT) {
+    if tag_id == 0 {
         return None;
+    }
+    if matches!(tag_id, HTML_TAG_FORM | HTML_TAG_SELECT) {
+        return extra::try_create_form_or_select_in_iframe(scope, this, rid, tag_id);
     }
     let tmpl = cached_realm_html_tag_template(scope, rid, tag_id)
         .or_else(|| build_and_cache_realm_html_tag_template(scope, this, rid, tag_id, lower_tag))?;
@@ -584,6 +603,25 @@ fn try_create_known_html_in_iframe<'s>(
     let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
     let el = alloc_dom_node_from_template(scope, tmpl, nid, brand)?;
     finish_new_iframe_node(scope, this, nid, rid, el);
+    if tag_id == HTML_TAG_TEMPLATE
+        && let Some(content_nid) = with_fast_dom_tree(scope, |h| h.template_contents(nid))
+        && let Some(frag) = wrap_iframe_doc_fragment_nid_fast(scope, this, rid, content_nid)
+    {
+        let global = scope.get_current_context().global(scope);
+        let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+        let this_l = Local::new(scope, this);
+        let tpl_doc =
+            crate::webidl::html::htmlelem_sub::appropriate_template_owner_doc(scope, top_g, this_l);
+        crate::webidl::html::htmlelem_core::def_own_hidden(scope, frag, "_templateHost", el.into());
+        let pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
+        let _ = frag.set_private(scope, pk, tpl_doc.into());
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            el,
+            "_templateContent",
+            frag.into(),
+        );
+    }
     Some(el)
 }
 
@@ -1160,6 +1198,20 @@ pub(super) fn handle_iframe_doc_create_op(
                                     rv.set(el.into());
                                     return;
                                 }
+                            } else if !is_valid_ce_name(lower) && can_skip_ce_bind(scope, this) {
+                                let rid = match fast_info {
+                                    Some((_, r)) if r != 0 => r,
+                                    _ => doc_realm_id_fast(scope, this),
+                                };
+                                let lower_v8 = (lower.as_ptr() == raw.as_ptr()).then_some(ts);
+                                if rid != 0
+                                    && let Some(el) = extra::try_create_unknown_html_in_iframe(
+                                        scope, this, rid, lower, lower_v8,
+                                    )
+                                {
+                                    rv.set(el.into());
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1313,6 +1365,12 @@ pub(super) fn handle_iframe_doc_create_op(
                 && let Some(el) = create_iframe_doc_fragment_fast(scope, this, rid)
             {
                 rv.set(el.into());
+                return;
+            }
+        }
+        12 => {
+            if let Some(ev) = extra::try_create_event_in_iframe(scope, this, args) {
+                rv.set(ev.into());
                 return;
             }
         }

@@ -1251,6 +1251,14 @@ pub(crate) fn is_iframe_win_live(
     win: Local<'_, v8::Object>,
 ) -> bool {
     let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    if let Some(rid) = crate::dom_wrapper::iframe_fast_win_realm_id(scope, win)
+        && let Some(doc) = crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)
+        && crate::dom_wrapper::iframe_fast_doc_win(scope, doc)
+            .is_some_and(|dw| dw.strict_equals(win.into()))
+        && crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, doc) == Some(true)
+    {
+        return true;
+    }
     if prop_bool(scope, win, "closed")
         || crate::webidl::core::v8_util::priv_get(
             scope,

@@ -9,13 +9,13 @@ use super::event_target::{
 };
 use super::event_target_cdp::maybe_pause_event_listener;
 use super::event_target_dispatch_helpers::{
-    activate_window_user_activation, apply_on_prop_return, call_hook_noarg, call_on_error_5args,
-    cb_iframe_win_and_ctx, dom_mutation_epoch_fast, fast_dispatch_realm_info,
+    ActiveWinEventGuard, activate_window_user_activation, apply_on_prop_return, call_hook_noarg,
+    call_on_error_5args, cb_iframe_win_and_ctx, dom_mutation_epoch_fast, fast_dispatch_realm_info,
     has_click_in_progress, has_stamped_incumbent_now, inline_handler_key_fast, is_error_event_obj,
     is_legacy_anim_or_trans_event, is_reporting_error_fast, legacy_event_type_alias,
-    lookup_iframe_win_fallback_fast, mql_owner_type_error, push_cb_win_event,
-    push_incumbent_override, report_listener_exc, resolve_dispatch_hooks, resolve_parent_hook,
-    restore_cb_win_event, restore_incumbent_override, stamp_caught_err_loc,
+    lookup_iframe_win_fallback_fast, mql_owner_type_error, push_incumbent_override,
+    report_listener_exc, resolve_dispatch_hooks, resolve_parent_hook, restore_incumbent_override,
+    stamp_caught_err_loc,
 };
 use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
@@ -221,7 +221,6 @@ pub(super) struct DispatchCtx<'a, 's> {
     pub(super) global: Local<'a, v8::Object>,
     pub(super) h: Option<Local<'a, v8::Object>>,
     pub(super) et_listeners_priv: Local<'a, v8::Private>,
-    pub(super) cur_ev_priv: Local<'a, v8::Private>,
     pub(super) ty: Local<'a, v8::String>,
     pub(super) ty_s: &'s str,
     pub(super) ty_ref: EventTypeRef<'s>,
@@ -239,6 +238,7 @@ pub(super) struct RunState<'a, 'b, 'p> {
     pub(super) host_empty_stack: &'b mut Option<bool>,
     pub(super) active_cache: &'b mut ActiveCheckCache<'a>,
     pub(super) any_listener_ran: &'b mut bool,
+    pub(super) win_ev: &'b mut ActiveWinEventGuard<'a>,
 }
 
 pub(super) enum ListLookupCache<'a, 'b> {
@@ -426,8 +426,8 @@ fn invoke_for_type<'a>(
                 let inc_override = handler_incumbent(scope, handler.into(), target);
                 let global = global_for_ty;
                 let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
-                let saved_ev =
-                    push_cb_win_event(scope, ctx, step.hide_win_event, handler_iwin, ev.obj);
+                run.win_ev
+                    .set_for_cb(scope, ctx, step.hide_win_event, handler_iwin, ev.obj);
                 let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
                 let mut terminated = false;
                 {
@@ -477,7 +477,6 @@ fn invoke_for_type<'a>(
                         }
                     }
                 }
-                restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
                 restore_incumbent_override(scope, global, prev_inc);
                 if terminated || scope.is_execution_terminating() {
                     if let Some(g) = depth_guard {
@@ -559,18 +558,23 @@ fn invoke_for_type<'a>(
         let inc_override = entry_inc
             .filter(|v| v.is_object() && !v.is_null())
             .or_else(|| {
-                if dom_or_main_kind
-                    && ((!ctx.has_stamped_incumbent && !*run.any_listener_ran)
-                        || !has_stamped_incumbent_now(scope))
-                {
+                let no_stamped = (!ctx.has_stamped_incumbent && !*run.any_listener_ran)
+                    || !has_stamped_incumbent_now(scope);
+                if dom_or_main_kind && no_stamped {
                     None
+                } else if let PathTargetKind::IframeWin(raw_iwin) = kind
+                    && no_stamped
+                {
+                    Some(raw_iwin.into())
                 } else {
                     cb_obj_opt.and_then(|co| handler_incumbent(scope, co, target))
                 }
             });
         let prev_inc = push_incumbent_override(scope, global, &mut inc_priv, inc_override);
-        let saved_ev = cb_obj_opt
-            .and_then(|_| push_cb_win_event(scope, ctx, step.hide_win_event, cb_iwin, ev.obj));
+        if cb_obj_opt.is_some() {
+            run.win_ev
+                .set_for_cb(scope, ctx, step.hide_win_event, cb_iwin, ev.obj);
+        }
         let cb_flags = u8::from(is_on_prop) | (u8::from(is_beforeunload) << 1);
         let outcome = match cb_realm_ctx {
             Some(cb_ctx) => {
@@ -622,7 +626,6 @@ fn invoke_for_type<'a>(
                 terminated = scope.is_execution_terminating();
             }
         }
-        restore_cb_win_event(scope, ctx.cur_ev_priv, saved_ev);
         restore_incumbent_override(scope, global, prev_inc);
         if passive && !terminated && !scope.is_execution_terminating() {
             ev.set_bool(scope, S_PASSIVE, false);
@@ -635,6 +638,7 @@ fn invoke_for_type<'a>(
             && !is_reporting_error_fast(scope, global)
             && (ctx.has_win_event || !priv_get_bool(scope, global, b"diting#in_w_onerror"))
         {
+            run.win_ev.restore(scope);
             let u: Local<v8::Value> = v8::undefined(scope).into();
             let prev_mt = push_incumbent_override(scope, global, &mut inc_priv, Some(u));
             diting_runtime::vm::perform_current_microtask_checkpoint(scope);
@@ -727,8 +731,8 @@ pub(super) fn dispatch_direct<'a>(
     let mut click_in_progress = false;
     let mut clear_targets = false;
     let mut final_rel_override: Option<Local<v8::Object>> = None;
-    let mut saved_iwin_ev: Option<(Local<v8::Object>, Local<v8::Value>)> = None;
     let mut active_path_guard: Option<ActivePathGuard> = None;
+    let mut win_ev = ActiveWinEventGuard::new(cur_ev_priv);
     if !dead_unload {
         // HTML §6.4.4.1: trusted activation-triggering input events trigger user activation.
         if is_trusted {
@@ -759,22 +763,8 @@ pub(super) fn dispatch_direct<'a>(
         };
 
         if native_hooks {
-            let (start_nid_hint, iwin_hint) = match fast_path_opt.as_ref() {
-                Some(fp) => (fp.start_nid, fp.iframe_win),
-                None => (
-                    None,
-                    crate::webidl::dom::event_hooks::iframe_win_for_target(scope, global, target),
-                ),
-            };
-            saved_iwin_ev = event_hooks::eh_origin_direct(
-                scope,
-                global,
-                target,
-                evo,
-                ty_s,
-                start_nid_hint,
-                iwin_hint,
-            );
+            let start_nid_hint = fast_path_opt.as_ref().and_then(|fp| fp.start_nid);
+            event_hooks::eh_origin_direct(scope, global, target, evo, ty_s, start_nid_hint);
         } else if let Some(h) = h
             && let Some(f) = hook_fn(scope, h, "origin")
         {
@@ -898,7 +888,6 @@ pub(super) fn dispatch_direct<'a>(
             global,
             h,
             et_listeners_priv,
-            cur_ev_priv,
             ty,
             ty_s,
             ty_ref,
@@ -1020,6 +1009,7 @@ pub(super) fn dispatch_direct<'a>(
                     host_empty_stack: &mut host_empty_stack,
                     active_cache: &mut active_cache,
                     any_listener_ran: &mut any_listener_ran,
+                    win_ev: &mut win_ev,
                 };
                 invoke_with_cache(sc, dctx, &ev, step, &mut run, mode);
                 if sc.is_execution_terminating() {
@@ -1073,11 +1063,13 @@ pub(super) fn dispatch_direct<'a>(
                 &mut host_empty_stack,
                 &mut active_cache,
                 &mut any_listener_ran,
+                &mut win_ev,
             );
             clear_targets = outcome.clear_targets;
             final_rel_override = outcome.final_rel_override;
         }
     } // !dead_unload
+    win_ev.restore(scope);
     if let Some(g) = active_path_guard {
         g.finish(scope);
     }
@@ -1095,9 +1087,6 @@ pub(super) fn dispatch_direct<'a>(
     let canceled = ev.truthy(scope, S_PREVENTED);
     let mut ret = !canceled;
     if native_hooks {
-        if let Some(saved) = saved_iwin_ev {
-            event_hooks::restore_iframe_ev(scope, saved);
-        }
         if ty_s == "click" {
             if !click_in_progress
                 && let Some(override_ret) =

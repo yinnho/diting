@@ -12,8 +12,56 @@ use crate::webidl::dom::dom_wrap_sel::{mk_ctor, mk_fn};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use v8::{Local, PropertyAttribute};
 
+use std::cell::RefCell;
+
 pub(crate) const PRIV_FN_REALM_WIN: &[u8] = b"diting#fnRealmWin";
 pub(crate) const PRIV_CURRENT_REALM_WIN: &[u8] = b"diting#curRealmWin";
+
+thread_local! {
+    /// Per-isolate active iframe realm window stack pushed by `cb_iframe_fn_apply`
+    /// and `cb_iframe_fn_construct`, eliminating 2x `v8::Object::SetPrivate` +
+    /// 1x `GetPrivate` on every wrapped iframe method/constructor call.
+    static CURRENT_REALM_WIN_STACK: RefCell<Vec<(usize, v8::Global<v8::Object>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+struct CurrentRealmWinGuard {
+    pushed: bool,
+}
+
+impl CurrentRealmWinGuard {
+    #[inline]
+    fn push(scope: &mut v8::PinScope<'_, '_>, win_v: Local<'_, v8::Value>) -> Self {
+        let Some(win_obj) = as_obj(win_v) else {
+            return Self { pushed: false };
+        };
+        let iso = diting_runtime::isolate_identity(scope);
+        let already_top = CURRENT_REALM_WIN_STACK.with(|st| {
+            let b = st.borrow();
+            b.iter()
+                .rev()
+                .find(|(id, _)| *id == iso)
+                .is_some_and(|(_, g)| Local::new(scope, g).strict_equals(win_v))
+        });
+        if already_top {
+            return Self { pushed: false };
+        }
+        let g = v8::Global::new(scope, win_obj);
+        CURRENT_REALM_WIN_STACK.with(|st| st.borrow_mut().push((iso, g)));
+        Self { pushed: true }
+    }
+}
+
+impl Drop for CurrentRealmWinGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.pushed {
+            CURRENT_REALM_WIN_STACK.with(|st| {
+                let _ = st.borrow_mut().pop();
+            });
+        }
+    }
+}
 
 /// Return the current settings object's `_IframeWindow` when running inside a
 /// wrapped iframe constructor or static/prototype method (e.g. `iframe.Request`,
@@ -22,6 +70,17 @@ pub(crate) fn current_realm_win<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    let iso = diting_runtime::isolate_identity(scope);
+    let from_stack = CURRENT_REALM_WIN_STACK.with(|st| {
+        let b = st.borrow();
+        b.iter()
+            .rev()
+            .find(|(id, _)| *id == iso)
+            .map(|(_, g)| Local::new(scope, g))
+    });
+    if from_stack.is_some() {
+        return from_stack;
+    }
     crate::webidl::core::v8_util::priv_get_obj(scope, global, PRIV_CURRENT_REALM_WIN)
 }
 
@@ -83,14 +142,7 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     } else {
         this_arg
     };
-    let pk_cur = priv_key_bytes(scope, PRIV_CURRENT_REALM_WIN);
-    let prev_realm = global
-        .get_private(scope, pk_cur)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let changed = !prev_realm.strict_equals(win_v);
-    if changed {
-        let _ = global.set_private(scope, pk_cur, win_v);
-    }
+    let _realm_guard = CurrentRealmWinGuard::push(scope, win_v);
     let res = if let Some(arr) = as_arr(arg_list) {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let mut stack = [undef; 8];
@@ -103,9 +155,6 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     } else {
         None
     };
-    if changed {
-        let _ = global.set_private(scope, pk_cur, prev_realm);
-    }
     rv_opt(&mut rv, res);
 });
 
@@ -113,20 +162,43 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
 //   - `v8::Array` (`diting#g:ceState` from `host_global`) or `true` => `HTMLElement`
 //   - Smi `1` => native `Event`
 //   - Smi `2` => native `CustomEvent`
+//   - Smi `10..=17` => native UIEvent subclass (`CTOR_FAST_UIEVENT_BASE + cls_id`)
 const CTOR_FAST_EVENT: i32 = 1;
 const CTOR_FAST_CUSTOM_EVENT: i32 = 2;
+const CTOR_FAST_UIEVENT_BASE: i32 = 10;
 
-/// Direct Rust `new Event(ty, init)` / `new CustomEvent(ty, init)` fast path
-/// inside an iframe realm: allocates with `child_proto` directly via Oilpan
-/// `new_event_wrapper` + `init_event_on_obj` (ZERO `NewInstanceWithSideEffectType`,
-/// ZERO `PRIV_CURRENT_REALM_WIN` swap, ZERO `PRIV_FN_REALM_WIN`, ZERO `get_prototype`).
-/// Returns `Some(true)` if constructed (or threw a dict-getter exception),
-/// `Some(false)` if argument validation should fall back to `host_fn.new_instance`.
+#[inline]
+fn resolve_iframe_event_ctor_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pack: Local<'_, v8::Array>,
+    new_target: Local<'_, v8::Value>,
+    same_nt: bool,
+) -> Option<Local<'s, v8::Value>> {
+    if same_nt {
+        return pack.get_index(scope, 4).filter(|v| v.is_object());
+    }
+    let nto = as_obj(new_target)?;
+    let pk = istr(scope, b"prototype");
+    let p = nto.get(scope, pk.into())?;
+    if p.is_object() {
+        Some(p)
+    } else {
+        pack.get_index(scope, 4).filter(|v| v.is_object())
+    }
+}
+
+/// Direct Rust `new Event(ty, init)` / `new CustomEvent(ty, init)` (and JS
+/// subclasses via `super()`) fast path inside an iframe realm: allocates with
+/// `child_proto` / `new_target.prototype` directly via Oilpan `new_event_wrapper`
+/// and `init_event_on_obj` (ZERO `NewInstanceWithSideEffectType`, ZERO
+/// `Reflect.construct`, ZERO `PRIV_CURRENT_REALM_WIN` swap, ZERO `PRIV_FN_REALM_WIN`).
 #[inline]
 fn try_fast_construct_iframe_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pack: Local<'_, v8::Array>,
     arg_list: Local<'_, v8::Value>,
+    new_target: Local<'_, v8::Value>,
+    same_nt: bool,
     kind: i32,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
 ) -> bool {
@@ -179,7 +251,7 @@ fn try_fast_construct_iframe_event<'s>(
             }
         },
     };
-    let Some(cp) = pack.get_index(scope, 4).filter(|v| v.is_object()) else {
+    let Some(cp) = resolve_iframe_event_ctor_proto(scope, pack, new_target, same_nt) else {
         return false;
     };
     // Past this point user getters on `dict` may run, so never fall back.
@@ -218,6 +290,47 @@ fn try_fast_construct_iframe_event<'s>(
     )
     .is_some()
     {
+        rv.set(obj.into());
+    }
+    true
+}
+
+/// Direct Rust `new UIEvent/MouseEvent/KeyboardEvent/InputEvent/FocusEvent/...`
+/// fast path inside an iframe realm (zero `Reflect.construct`, zero
+/// `PRIV_CURRENT_REALM_WIN`, zero `PRIV_FN_REALM_WIN`, zero `SetPrototype`).
+#[inline]
+fn try_fast_construct_iframe_uievent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    pack: Local<'_, v8::Array>,
+    arg_list: Local<'_, v8::Value>,
+    new_target: Local<'_, v8::Value>,
+    same_nt: bool,
+    cls_id: usize,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Some(arr) = as_arr(arg_list) else {
+        return false;
+    };
+    let len = arr.length();
+    if len < 1 {
+        return false;
+    }
+    let Some(a0) = arr.get_index(scope, 0) else {
+        return false;
+    };
+    let a1 = if len >= 2 {
+        arr.get_index(scope, 1)
+            .unwrap_or_else(|| v8::undefined(scope).into())
+    } else {
+        v8::undefined(scope).into()
+    };
+    let Some(proto) = resolve_iframe_event_ctor_proto(scope, pack, new_target, same_nt) else {
+        return false;
+    };
+    let Some(obj) = crate::native::event::new_event_wrapper(scope, proto) else {
+        return true;
+    };
+    if crate::webidl::dom::uievent_api::init_uievent_on_obj(scope, obj, cls_id, a0, a1).is_some() {
         rv.set(obj.into());
     }
     true
@@ -273,8 +386,9 @@ fn try_fast_construct_iframe_ce_direct(
     };
     let rid = super::iframe_proto::win_realm_id(scope, win);
     crate::dom_wrapper::wrapper_insert_weak_with_realm(scope, nid, fresh_o, rid);
-    if let Some(owner_doc) =
-        get_prop(scope, ce, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
+    if let Some(owner_doc) = crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)
+        .map(Local::<v8::Value>::from)
+        .or_else(|| get_prop(scope, ce, "_ownerDoc").filter(|v| v.is_object() && !v.is_null()))
     {
         let pk = priv_key_bytes(scope, crate::webidl::core::v8_util::PRIV_OWNER_DOC);
         let _ = fresh_o.set_private(scope, pk, owner_doc);
@@ -326,28 +440,35 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, args, mut rv) -> Option<()> {
         }
     }
 
-    // Fast path B: direct `new Event(...)` / `new CustomEvent(...)` in iframe realm.
-    if same_nt
-        && let Some(p7) = pack.get_index(scope, 7)
+    // Fast path B: direct `new Event/CustomEvent/UIEvent/MouseEvent/...` (and JS subclasses).
+    if let Some(p7) = pack.get_index(scope, 7)
         && p7.is_int32()
         && let Some(kind) = p7.int32_value(scope)
-        && (kind == CTOR_FAST_EVENT || kind == CTOR_FAST_CUSTOM_EVENT)
-        && try_fast_construct_iframe_event(scope, pack, arg_list, kind, &mut rv)
     {
-        return None;
+        if (kind == CTOR_FAST_EVENT || kind == CTOR_FAST_CUSTOM_EVENT)
+            && try_fast_construct_iframe_event(scope, pack, arg_list, new_target, same_nt, kind, &mut rv)
+        {
+            return None;
+        }
+        if (CTOR_FAST_UIEVENT_BASE..CTOR_FAST_UIEVENT_BASE + 8).contains(&kind)
+            && try_fast_construct_iframe_uievent(
+                scope,
+                pack,
+                arg_list,
+                new_target,
+                same_nt,
+                (kind - CTOR_FAST_UIEVENT_BASE) as usize,
+                &mut rv,
+            )
+        {
+            return None;
+        }
     }
 
     let global = scope.get_current_context().global(scope);
     let host_fn = idx_fn(scope, pack, 0)?;
     let win_v = pack.get_index(scope, 1)?;
-    let pk_cur = priv_key_bytes(scope, PRIV_CURRENT_REALM_WIN);
-    let prev_realm = global
-        .get_private(scope, pk_cur)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let changed = !prev_realm.strict_equals(win_v);
-    if changed {
-        let _ = global.set_private(scope, pk_cur, win_v);
-    }
+    let _realm_guard = CurrentRealmWinGuard::push(scope, win_v);
     let constructed: Option<Local<v8::Value>> = if same_nt
         && let Some(arr) = as_arr(arg_list)
     {
@@ -373,9 +494,7 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, args, mut rv) -> Option<()> {
             None
         }
     };
-    if changed {
-        let _ = global.set_private(scope, pk_cur, prev_realm);
-    }
+    drop(_realm_guard);
     if let Some(res) = constructed {
         if let Some(res_obj) = as_obj(res) {
             if !res_obj.is_proxy() {
@@ -608,6 +727,11 @@ fn wrap_iframe_fn_native_inner<'s>(
         let _ = pack.set_index(scope, 7, k.into());
     } else if is_custom_event_ctor {
         let k = v8::Integer::new(scope, CTOR_FAST_CUSTOM_EVENT);
+        let _ = pack.set_index(scope, 7, k.into());
+    } else if let Some(ui_cls) =
+        crate::webidl::dom::uievent_api::native_uievent_cls_id(scope, host_global, host_fn_val)
+    {
+        let k = v8::Integer::new(scope, CTOR_FAST_UIEVENT_BASE + ui_cls as i32);
         let _ = pack.set_index(scope, 7, k.into());
     }
 

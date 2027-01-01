@@ -944,6 +944,10 @@ fn pump_one_macrotask(
                 None
             }
         });
+        let direct_iframe_win = fn_val
+            .and_then(as_arr)
+            .filter(|pcfg| pcfg.length() >= 9)
+            .and_then(|pcfg| idx_obj(scope, pcfg, 8));
         let realm_win = handler_obj
             .and_then(|h| {
                 priv_get_obj(
@@ -960,6 +964,7 @@ fn pump_one_macrotask(
                         })
                 })
             })
+            .or(direct_iframe_win)
             .filter(|w| !w.strict_equals(global.into()));
         if let Some(rw) = realm_win {
             let msg = as_obj(err)

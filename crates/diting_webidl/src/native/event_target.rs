@@ -737,7 +737,7 @@ fn check_cb_and_opts<'a>(
 }
 
 #[inline]
-fn exec_slow_add_or_remove<'a>(
+pub(crate) fn exec_slow_add_or_remove<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     args: &v8::FunctionCallbackArguments<'a>,
     is_add: bool,
@@ -1097,6 +1097,32 @@ crate::webidl::core::v8_util::webidl_cb!(fn hooks_set(scope, args) {
     crate::realm_state::set_ev_hooks_is_native(scope, global, is_native);
 });
 
+pub(crate) fn dispatch_from_args<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    args: &v8::FunctionCallbackArguments<'a>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
+    let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
+    let Some(target) = receiver(scope, args.this().into()) else {
+        return throw_type(scope, "Illegal invocation");
+    };
+    if args.length() < 1 {
+        return throw_type(
+            scope,
+            &format!("{prefix}: 1 argument required, but only 0 present."),
+        );
+    }
+    let Ok(evo) = Local::<v8::Object>::try_from(args.get(0)) else {
+        return throw_type(
+            scope,
+            &format!("{prefix}: parameter 1 is not of type 'Event'."),
+        );
+    };
+    if let Some(ret) = dispatch_direct(scope, target, evo) {
+        rv.set_bool(ret);
+    }
+}
+
 /// Dispatch `ev` on `target` directly in Rust when `target.dispatchEvent` is the
 /// unpatched native `EventTarget.prototype.dispatchEvent` and no isolated-world
 /// membrane is active; otherwise invoke the JS `dispatchEvent` method.
@@ -1108,18 +1134,26 @@ pub(crate) fn dispatch_maybe_direct(
 ) -> Option<bool> {
     let dk = crate::webidl::core::v8_util::istr(scope, b"dispatchEvent");
     let disp_val = target.get(scope, dk.into())?;
-    if !crate::dom_wrapper::has_membrane_objects(scope)
-        && let Some(native_fn) =
-            crate::webidl::core::v8_util::priv_get(scope, global, b"diting#et-dispatch-fn")
-        && disp_val.strict_equals(native_fn)
-    {
-        let target_l = Local::new(scope, target);
-        let ev_l = Local::new(scope, ev);
-        let Some(recv) = receiver(scope, target_l.into()) else {
-            throw_type(scope, "Illegal invocation");
-            return None;
-        };
-        return dispatch_direct(scope, recv, ev_l);
+    if !crate::dom_wrapper::has_membrane_objects(scope) {
+        let dkey = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#et-dispatch-fn");
+        if let Some(native_fn) = global.get_private(scope, dkey)
+            && disp_val.strict_equals(native_fn)
+        {
+            let target_l = Local::new(scope, target);
+            let ev_l = Local::new(scope, ev);
+            let recv = if crate::dom_wrapper::dom_node_brand_fast(target_l).is_some() {
+                target_l
+            } else {
+                match receiver(scope, target_l.into()) {
+                    Some(r) => r,
+                    None => {
+                        throw_type(scope, "Illegal invocation");
+                        return None;
+                    }
+                }
+            };
+            return dispatch_direct(scope, recv, ev_l);
+        }
     }
     let f = Local::<v8::Function>::try_from(disp_val).ok()?;
     let res = f.call(scope, target.into(), &[ev.into()])?;

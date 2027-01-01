@@ -95,8 +95,7 @@ pub(super) fn push_incumbent_override<'a>(
 ) -> Option<SavedInc<'a>> {
     let inc = inc_override?;
     let ipk = *inc_priv.get_or_insert_with(|| {
-        let ik = istr(scope, b"diting#g:incumbentWindow");
-        v8::Private::for_api(scope, Some(ik))
+        crate::realm_state::cached_extra_priv(scope, 8, b"diting#g:incumbentWindow")
     });
     let prev_prop = global
         .get_private(scope, ipk)
@@ -105,8 +104,12 @@ pub(super) fn push_incumbent_override<'a>(
     if prev_prop.strict_equals(inc) && prev_cont.strict_equals(inc) {
         return None;
     }
-    global.set_private(scope, ipk, inc);
-    scope.set_continuation_preserved_embedder_data(inc);
+    if !prev_prop.strict_equals(inc) {
+        global.set_private(scope, ipk, inc);
+    }
+    if !prev_cont.strict_equals(inc) {
+        scope.set_continuation_preserved_embedder_data(inc);
+    }
     Some((ipk, prev_prop, prev_cont))
 }
 
@@ -225,35 +228,77 @@ pub(super) fn call_on_error_5args<'s>(
     handler.call(tc, target.into(), &args)
 }
 
-pub(super) fn push_cb_win_event<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: DispatchCtx<'s, '_>,
-    hide_win_event: bool,
-    cb_iwin: Option<Local<'s, v8::Object>>,
-    evo: Local<'_, v8::Object>,
-) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
-    let ev_win = cb_iwin.or_else(|| ctx.has_win_event.then_some(ctx.global))?;
-    let prev = ev_win
-        .get_private(scope, ctx.cur_ev_priv)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let next: Local<v8::Value> = if hide_win_event {
-        v8::undefined(scope).into()
-    } else {
-        evo.into()
-    };
-    (!prev.strict_equals(next)).then(|| {
-        let _ = ev_win.set_private(scope, ctx.cur_ev_priv, next);
-        (ev_win, prev)
-    })
+/// Per-dispatch coalesced `window.event` (`diting#current-event`) state.
+///
+/// Lazily initialized only when a listener actually executes, coalesced across
+/// all listeners on the same window/visibility state, and restored once before
+/// any host microtask checkpoint or at dispatch epilogue — eliminating redundant
+/// `GetPrivate` / `SetPrivate` pairs across multi-listener bubble paths and
+/// achieving zero `SetPrivate` calls for Shadow DOM listeners when `window.event`
+/// is already `undefined`.
+pub(super) struct ActiveWinEventGuard<'a> {
+    cur_ev_priv: Local<'a, v8::Private>,
+    active: Option<(
+        Local<'a, v8::Object>,
+        Local<'a, v8::Value>,
+        Local<'a, v8::Value>,
+    )>,
 }
 
-pub(super) fn restore_cb_win_event(
-    scope: &mut v8::PinScope<'_, '_>,
-    cur_ev_priv: Local<'_, v8::Private>,
-    saved: Option<(Local<'_, v8::Object>, Local<'_, v8::Value>)>,
-) {
-    if let Some((ev_win, prev)) = saved {
-        let _ = ev_win.set_private(scope, cur_ev_priv, prev);
+impl<'a> ActiveWinEventGuard<'a> {
+    #[inline]
+    pub(super) fn new(cur_ev_priv: Local<'a, v8::Private>) -> Self {
+        Self {
+            cur_ev_priv,
+            active: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_for_cb(
+        &mut self,
+        scope: &mut v8::PinScope<'a, '_>,
+        ctx: DispatchCtx<'a, '_>,
+        hide_win_event: bool,
+        cb_iwin: Option<Local<'a, v8::Object>>,
+        evo: Local<'a, v8::Object>,
+    ) {
+        let Some(ev_win) = cb_iwin.or_else(|| ctx.has_win_event.then_some(ctx.global)) else {
+            return;
+        };
+        let next: Local<'a, v8::Value> = if hide_win_event {
+            v8::undefined(scope).into()
+        } else {
+            evo.into()
+        };
+        if let Some((cur_win, saved_prev, active_val)) = self.active {
+            if cur_win.strict_equals(ev_win.into()) {
+                if !active_val.strict_equals(next) {
+                    let _ = cur_win.set_private(scope, self.cur_ev_priv, next);
+                    self.active = Some((cur_win, saved_prev, next));
+                }
+                return;
+            }
+            if !active_val.strict_equals(saved_prev) {
+                let _ = cur_win.set_private(scope, self.cur_ev_priv, saved_prev);
+            }
+        }
+        let prev = ev_win
+            .get_private(scope, self.cur_ev_priv)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if !prev.strict_equals(next) {
+            let _ = ev_win.set_private(scope, self.cur_ev_priv, next);
+        }
+        self.active = Some((ev_win, prev, next));
+    }
+
+    #[inline]
+    pub(super) fn restore(&mut self, scope: &mut v8::PinScope<'_, '_>) {
+        if let Some((ev_win, saved_prev, active_val)) = self.active.take()
+            && !active_val.strict_equals(saved_prev)
+        {
+            let _ = ev_win.set_private(scope, self.cur_ev_priv, saved_prev);
+        }
     }
 }
 
@@ -481,9 +526,9 @@ pub(super) fn lookup_iframe_win_fallback_fast<'a>(
         s(scope, key)
     };
     let own_fn = |sc: &mut v8::PinScope<'a, '_>, o: Local<'a, v8::Object>| {
-        o.get(sc, ks.into())
-            .and_then(as_fn)
-            .filter(|_| o.has_own_property(sc, ks.into()) == Some(true))
+        (o.has_own_property(sc, ks.into()) == Some(true))
+            .then(|| o.get(sc, ks.into()).and_then(as_fn))
+            .flatten()
     };
     let fo_pk = crate::realm_state::cached_extra_priv(scope, 7, b"diting#frameOn");
     if let Some(m) = raw_iwin.get_private(scope, fo_pk).and_then(as_obj)
@@ -492,10 +537,8 @@ pub(super) fn lookup_iframe_win_fallback_fast<'a>(
         return Some(f);
     }
     let wh_k = crate::realm_state::cached_ev_misc_key(scope, 8);
-    if let Some(st) = raw_iwin
-        .get(scope, wh_k.into())
-        .and_then(as_obj)
-        .filter(|_| raw_iwin.has_own_property(scope, wh_k.into()) == Some(true))
+    if raw_iwin.has_own_property(scope, wh_k.into()) == Some(true)
+        && let Some(st) = raw_iwin.get(scope, wh_k.into()).and_then(as_obj)
         && let Some(f) = own_fn(scope, st)
     {
         return Some(f);

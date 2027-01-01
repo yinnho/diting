@@ -499,42 +499,30 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
             let n_depth = super::timer_wheel::mt_depth_get(scope)
                 .unwrap_or_else(|| sc_f64(scope, sc, "mtDepth"));
             let b_armed = sc_bool(scope, sc, "mtArmed");
-            let n_defers = sc_f64(scope, sc, "mtDefers");
-            let n_beats = sc_f64(scope, sc, "mtBeats");
-            let n_items = sc_f64(scope, sc, "mtItems");
-            let n_rearms = sc_f64(scope, sc, "mtRearms");
-            let n_tms = sc_f64(scope, sc, "mtTaskMs");
-            let n_tmax = sc_f64(scope, sc, "mtTaskMax");
-            let n_yms = sc_f64(scope, sc, "mtYieldMs");
-            let n_gen = sc_f64(scope, sc, "mtGen");
-            let n_stale = sc_f64(scope, sc, "mtStale");
             let n_lag = now - sc_f64(scope, sc, "mtLastBeat");
             let v_depth = v8::Number::new(scope, n_depth);
             let v_armed = v8::Boolean::new(scope, b_armed);
             let v_qlen = v8::Integer::new_from_unsigned(scope, qlen);
-            let v_defers = v8::Number::new(scope, n_defers);
-            let v_beats = v8::Number::new(scope, n_beats);
-            let v_items = v8::Number::new(scope, n_items);
-            let v_rearms = v8::Number::new(scope, n_rearms);
-            let v_tms = v8::Number::new(scope, n_tms);
-            let v_tmax = v8::Number::new(scope, n_tmax);
-            let v_yms = v8::Number::new(scope, n_yms);
-            let v_gen = v8::Number::new(scope, n_gen);
-            let v_stale = v8::Number::new(scope, n_stale);
             let v_lag = v8::Number::new(scope, n_lag);
             set_prop(scope, o, "depth", v_depth.into());
             set_prop(scope, o, "armed", v_armed.into());
             set_prop(scope, o, "qlen", v_qlen.into());
-            set_prop(scope, o, "defers", v_defers.into());
-            set_prop(scope, o, "beats", v_beats.into());
-            set_prop(scope, o, "items", v_items.into());
-            set_prop(scope, o, "rearms", v_rearms.into());
-            set_prop(scope, o, "taskMs", v_tms.into());
-            set_prop(scope, o, "taskMax", v_tmax.into());
-            set_prop(scope, o, "yieldMs", v_yms.into());
+            for (dst, src) in [
+                ("defers", "mtDefers"),
+                ("beats", "mtBeats"),
+                ("items", "mtItems"),
+                ("rearms", "mtRearms"),
+                ("taskMs", "mtTaskMs"),
+                ("taskMax", "mtTaskMax"),
+                ("yieldMs", "mtYieldMs"),
+                ("gen", "mtGen"),
+                ("stale", "mtStale"),
+            ] {
+                let n = sc_f64(scope, sc, src);
+                let v = v8::Number::new(scope, n);
+                set_prop(scope, o, dst, v.into());
+            }
             set_prop(scope, o, "slow", slow);
-            set_prop(scope, o, "gen", v_gen.into());
-            set_prop(scope, o, "stale", v_stale.into());
             set_prop(scope, o, "lag", v_lag.into());
 
             let w = v8::Object::new(scope);
@@ -542,7 +530,6 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
             let iv_len = idx_set(scope, st, ST_INTERVALS)
                 .map(|s| s.size() as u32)
                 .unwrap_or(0);
-            let wh_ivs = v8::Integer::new_from_unsigned(scope, iv_len);
             let armed_d = sc_f64(scope, sc, "timerArmed");
             let armed_in: Local<v8::Value> = if armed_d == f64::INFINITY {
                 v8::null(scope).into()
@@ -550,27 +537,24 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
                 v8::Number::new(scope, armed_d - now).into()
             };
             let b_pat = sc_bool(scope, sc, "timerPatrol");
-            let n_wk = sc_f64(scope, sc, "wheelWakes");
-            let n_st = sc_f64(scope, sc, "wheelStale");
-            let n_th = sc_f64(scope, sc, "wheelThrows");
-            let n_pa = sc_f64(scope, sc, "wheelPatrols");
-            let n_rd = sc_f64(scope, sc, "wheelRecoverDelivers");
             let wh_len = v8::Integer::new_from_unsigned(scope, hlen);
+            let wh_ivs = v8::Integer::new_from_unsigned(scope, iv_len);
             let wh_pat = v8::Boolean::new(scope, b_pat);
-            let wh_wk = v8::Number::new(scope, n_wk);
-            let wh_st = v8::Number::new(scope, n_st);
-            let wh_th = v8::Number::new(scope, n_th);
-            let wh_pa = v8::Number::new(scope, n_pa);
-            let wh_rd = v8::Number::new(scope, n_rd);
             set_prop(scope, w, "heap", wh_len.into());
             set_prop(scope, w, "intervals", wh_ivs.into());
             set_prop(scope, w, "armedIn", armed_in);
             set_prop(scope, w, "patrol", wh_pat.into());
-            set_prop(scope, w, "wakes", wh_wk.into());
-            set_prop(scope, w, "staleWakes", wh_st.into());
-            set_prop(scope, w, "throws", wh_th.into());
-            set_prop(scope, w, "patrols", wh_pa.into());
-            set_prop(scope, w, "recovers", wh_rd.into());
+            for (dst, src) in [
+                ("wakes", "wheelWakes"),
+                ("staleWakes", "wheelStale"),
+                ("throws", "wheelThrows"),
+                ("patrols", "wheelPatrols"),
+                ("recovers", "wheelRecoverDelivers"),
+            ] {
+                let n = sc_f64(scope, sc, src);
+                let v = v8::Number::new(scope, n);
+                set_prop(scope, w, dst, v.into());
+            }
             set_prop(scope, o, "wheel", w.into());
             rv.set(o.into());
         }
@@ -661,7 +645,39 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
     }
 });
 
-// Payload tuple: [st, is_interval, id, level_or_fires, handler, extra_args_or_undef, ...]
+#[inline]
+fn invoke_timer_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    recv: Local<'_, v8::Object>,
+    handler: Local<'_, v8::Function>,
+    extra_opt: Option<Local<'_, v8::Array>>,
+) {
+    if let Some(ea) = extra_opt {
+        let len = ea.length() as usize;
+        if len <= 8 {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let mut stack = [undef; 8];
+            for (i, slot) in stack.iter_mut().take(len).enumerate() {
+                if let Some(v) = ea.get_index(scope, i as u32) {
+                    *slot = v;
+                }
+            }
+            let _ = handler.call(scope, recv.into(), &stack[..len]);
+        } else {
+            let mut call_args = Vec::with_capacity(len);
+            for i in 0..len {
+                if let Some(v) = ea.get_index(scope, i as u32) {
+                    call_args.push(v);
+                }
+            }
+            let _ = handler.call(scope, recv.into(), &call_args);
+        }
+    } else {
+        let _ = handler.call(scope, recv.into(), &[]);
+    }
+}
+
+// Payload tuple: [st, is_interval, id, level_or_fires, handler, extra_args_or_undef, slot_v, init_url, (opt) iframe_win]
 pub(crate) fn run_tb_payload(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -690,38 +706,68 @@ pub(crate) fn run_tb_payload(
     {
         return;
     }
+    let iframe_win_opt = (cfg.length() >= 9)
+        .then(|| idx_obj(scope, cfg, 8))
+        .flatten();
+    if let Some(target_win) = iframe_win_opt
+        && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, target_win)
+    {
+        return;
+    }
     let extra_opt = cfg
         .get_index(scope, 5)
         .filter(|v| !v.is_undefined())
         .and_then(as_arr);
-    let init_url_opt = cfg
+    let _init_guard = cfg
         .get_index(scope, 7)
-        .filter(|v| v.is_string())
-        .and_then(|v| Local::<v8::String>::try_from(v).ok())
-        .filter(|s| s.length() > 7)
-        .map(|s| s.to_rust_string_lossy(scope));
-    let _init_guard = init_url_opt
-        .as_deref()
-        .map(super::initiator_url::TaskInitiatorGuard::enter);
+        .map(|v| super::initiator_url::TaskInitiatorGuard::enter_v8(scope, v));
     let prev = sc_idx_i32(scope, sc, SC_TIMER_NESTING);
     sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, level);
-    if let Some(ea) = extra_opt {
-        let mut call_args = Vec::with_capacity(ea.length() as usize);
-        for i in 0..ea.length() {
-            if let Some(v) = ea.get_index(scope, i) {
-                call_args.push(v);
+    if let Some(target_win) = iframe_win_opt {
+        let is_xo = crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, target_win);
+        let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(
+            scope,
+            global,
+            target_win.into(),
+        );
+        let recv =
+            crate::webidl::iframe::iframe_context::existing_child_global_for_win(scope, target_win)
+                .unwrap_or(target_win);
+        let (caught, term) = {
+            v8::tc_scope!(let tc, scope);
+            let _xo_guard = crate::realm_state::enter_xo_child_guard(tc, is_xo);
+            invoke_timer_handler(tc, recv, handler, extra_opt);
+            let t = tc.has_terminated() || tc.is_execution_terminating();
+            let ex = if t {
+                if tc.has_caught() {
+                    let _ = tc.rethrow();
+                }
+                None
+            } else if tc.has_caught() {
+                let e = tc.exception();
+                diting_runtime::tc_reset_safe!(tc);
+                e
+            } else {
+                None
+            };
+            (ex, t)
+        };
+        sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, prev);
+        if !term {
+            crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
+            if let Some(ex) = caught {
+                scope.throw_exception(ex);
             }
         }
-        let _ = handler.call(scope, global.into(), &call_args);
     } else {
-        let _ = handler.call(scope, global.into(), &[]);
+        invoke_timer_handler(scope, global, handler, extra_opt);
+        sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, prev);
     }
-    sc_set_idx_i32(scope, sc, SC_TIMER_NESTING, prev);
 }
 
 // Timer wheel fire tuple:
-// timeout:  [st, false, id, level, handler, extra_args, slot_v, initiator_url]
-// interval: [st, true, id, base_delay, handler, extra_args, fires_box_arr, slot_v, initiator_url]
+// timeout:  [st, false, id, level, handler, extra_args, slot_v, initiator_url, (opt) iframe_win]
+// interval: [st, true, id, base_delay, handler, extra_args, fires_box_arr, slot_v, initiator_url, (opt) iframe_win]
 pub(crate) fn fire_tb_timer(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -756,18 +802,23 @@ pub(crate) fn fire_tb_timer(
         if !active {
             return;
         }
-        let timer_iframe_win = as_obj(handler).and_then(|ho| {
-            priv_get_obj(
-                scope,
-                ho,
-                crate::webidl::iframe::iframe_win::PRIV_TIMER_OWNER_WIN,
-            )
-            .or_else(|| {
+        let direct_iframe_win = (cfg.length() >= 10)
+            .then(|| idx_obj(scope, cfg, 9))
+            .flatten();
+        let timer_iframe_win = direct_iframe_win.or_else(|| {
+            as_obj(handler).and_then(|ho| {
                 priv_get_obj(
                     scope,
                     ho,
-                    crate::webidl::iframe::iframe_win::PRIV_TIMER_REALM_WIN,
+                    crate::webidl::iframe::iframe_win::PRIV_TIMER_OWNER_WIN,
                 )
+                .or_else(|| {
+                    priv_get_obj(
+                        scope,
+                        ho,
+                        crate::webidl::iframe::iframe_win::PRIV_TIMER_REALM_WIN,
+                    )
+                })
             })
         });
         if let Some(rw) = timer_iframe_win
@@ -785,7 +836,7 @@ pub(crate) fn fire_tb_timer(
         let fv = v8::Integer::new(scope, fires);
         fbox.set_index(scope, 0, fv.into());
 
-        let pcfg = v8::Array::new(scope, 8);
+        let pcfg = v8::Array::new(scope, if direct_iframe_win.is_some() { 9 } else { 8 });
         let tr = v8::Boolean::new(scope, true);
         pcfg.set_index(scope, 0, st.into());
         pcfg.set_index(scope, 1, tr.into());
@@ -798,6 +849,9 @@ pub(crate) fn fire_tb_timer(
             .get_index(scope, 8)
             .unwrap_or_else(|| v8::undefined(scope).into());
         pcfg.set_index(scope, 7, iu);
+        if let Some(iw) = direct_iframe_win {
+            pcfg.set_index(scope, 8, iw.into());
+        }
         run_as_macrotask(scope, global, slot_v, st, pcfg.into());
         if let Some(rw) = timer_iframe_win
             && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rw)
@@ -815,6 +869,149 @@ pub(crate) fn fire_tb_timer(
         }
         let base = idx_f64(scope, cfg, 3).unwrap_or(0.0);
         schedule_after(scope, global, slot_v, st, base, fires + 1, cfg.into());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_timer_in_belt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot_v: Local<'_, v8::Value>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+    handler: Local<'_, v8::Function>,
+    delay: f64,
+    is_interval: bool,
+    extra_v: Local<'_, v8::Value>,
+    init_url_v: Local<'_, v8::Value>,
+    iframe_win: Option<Local<'_, v8::Object>>,
+) -> Local<'s, v8::Number> {
+    let id = sc_idx_f64(scope, sc, SC_TID) + 1.0;
+    sc_set_idx_f64(scope, sc, SC_TID, id);
+    let id_v = v8::Number::new(scope, id);
+    if !is_interval {
+        let level = sc_idx_i32(scope, sc, SC_TIMER_NESTING) + 1;
+        let fcfg = v8::Array::new(scope, if iframe_win.is_some() { 9 } else { 8 });
+        let fl = v8::Boolean::new(scope, false);
+        let lv = v8::Integer::new(scope, level);
+        fcfg.set_index(scope, 0, st.into());
+        fcfg.set_index(scope, 1, fl.into());
+        fcfg.set_index(scope, 2, id_v.into());
+        fcfg.set_index(scope, 3, lv.into());
+        fcfg.set_index(scope, 4, handler.into());
+        fcfg.set_index(scope, 5, extra_v);
+        fcfg.set_index(scope, 6, slot_v);
+        fcfg.set_index(scope, 7, init_url_v);
+        if let Some(iw) = iframe_win {
+            fcfg.set_index(scope, 8, iw.into());
+        }
+        schedule_after(scope, global, slot_v, st, delay, level, fcfg.into());
+    } else {
+        if let Some(ivs) = idx_set(scope, st, ST_INTERVALS) {
+            let _ = ivs.add(scope, id_v.into());
+        }
+        let fbox = v8::Array::new(scope, 1);
+        let z = v8::Integer::new(scope, 0);
+        fbox.set_index(scope, 0, z.into());
+        let fcfg = v8::Array::new(scope, if iframe_win.is_some() { 10 } else { 9 });
+        let tr = v8::Boolean::new(scope, true);
+        let bv = v8::Number::new(scope, delay);
+        fcfg.set_index(scope, 0, st.into());
+        fcfg.set_index(scope, 1, tr.into());
+        fcfg.set_index(scope, 2, id_v.into());
+        fcfg.set_index(scope, 3, bv.into());
+        fcfg.set_index(scope, 4, handler.into());
+        fcfg.set_index(scope, 5, extra_v);
+        fcfg.set_index(scope, 6, fbox.into());
+        fcfg.set_index(scope, 7, slot_v);
+        fcfg.set_index(scope, 8, init_url_v);
+        if let Some(iw) = iframe_win {
+            fcfg.set_index(scope, 9, iw.into());
+        }
+        schedule_after(scope, global, slot_v, st, delay, 1, fcfg.into());
+    }
+    id_v
+}
+
+/// Direct Rust fast path for scheduling an iframe `setTimeout`/`setInterval`
+/// with a `v8::Function` callback (zero `wrap_iframe_timer_cb`, zero
+/// `cb_post_msg_microtask` closure allocation, zero `SetPrivate`, zero
+/// `call_global("setTimeout")` bounce).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_iframe_fn_timer_direct<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    handler: Local<'_, v8::Function>,
+    delay: f64,
+    is_interval: bool,
+    extra_args: &[Local<'_, v8::Value>],
+    init_url_v: Local<'_, v8::Value>,
+    iframe_win: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Number>> {
+    let (slot_v, st, sc) = lookup_timer_belt(scope, top_global)?;
+    let extra_v: Local<v8::Value> = if extra_args.is_empty() {
+        v8::undefined(scope).into()
+    } else {
+        v8::Array::new_with_elements(scope, extra_args).into()
+    };
+    Some(schedule_timer_in_belt(
+        scope,
+        top_global,
+        slot_v,
+        st,
+        sc,
+        handler,
+        delay,
+        is_interval,
+        extra_v,
+        init_url_v,
+        iframe_win,
+    ))
+}
+
+#[inline]
+pub(crate) fn clear_timer_in_belt(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot_v: Local<'_, v8::Value>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+    id_i32: i32,
+) {
+    if id_i32 <= 0 {
+        return;
+    }
+    let id_f = f64::from(id_i32);
+    let id_v = v8::Number::new(scope, id_f);
+    let was_iv = idx_set(scope, st, ST_INTERVALS)
+        .and_then(|ivs| ivs.delete(scope, id_v.into()))
+        .unwrap_or(false);
+    if !was_iv
+        && id_f <= sc_idx_f64(scope, sc, SC_TID)
+        && let Some(cl) = idx_set(scope, st, ST_CLEARED)
+    {
+        let _ = cl.add(scope, id_v.into());
+    }
+    if let Some(heap) = st_vec(scope, st, ST_HEAP) {
+        let len_before = heap.length();
+        super::timer_wheel::prune_cleared_timer_heap_top(scope, st, heap);
+        if heap.length() != len_before {
+            sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+            timer_arm_next(scope, global, slot_v, st);
+        }
+    }
+}
+
+pub(crate) fn clear_timer_by_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    id_i32: i32,
+) {
+    if id_i32 <= 0 {
+        return;
+    }
+    if let Some((slot_v, st, sc)) = lookup_timer_belt(scope, top_global) {
+        clear_timer_in_belt(scope, top_global, slot_v, st, sc, id_i32);
     }
 }
 
@@ -922,17 +1119,12 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 0.0
             } else {
                 let d = args.get(1).int32_value(scope)?;
-                if d > 0 {
-                    f64::from(d)
-                } else {
-                    0.0
-                }
+                if d > 0 { f64::from(d) } else { 0.0 }
             };
-            let id = sc_idx_f64(scope, sc, SC_TID) + 1.0;
-            sc_set_idx_f64(scope, sc, SC_TID, id);
-            let id_v = v8::Number::new(scope, id);
             let Some(h) = handler else {
-                rv.set(id_v.into());
+                let id = sc_idx_f64(scope, sc, SC_TID) + 1.0;
+                sc_set_idx_f64(scope, sc, SC_TID, id);
+                rv.set(v8::Number::new(scope, id).into());
                 return None;
             };
             let extra_cnt = (args.length() - 2).max(0);
@@ -946,44 +1138,21 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 extra.into()
             };
             let init_url_v: Local<v8::Value> =
-                super::initiator_url::capture_task_schedule_initiator_url(scope, global)
-                    .map(|u| v8_str(scope, &u).into())
+                super::initiator_url::capture_task_schedule_initiator_url_v8(scope, global)
                     .unwrap_or_else(|| v8::undefined(scope).into());
-            if op == 0 {
-                let level = sc_idx_i32(scope, sc, SC_TIMER_NESTING) + 1;
-                let fcfg = v8::Array::new(scope, 8);
-                let fl = v8::Boolean::new(scope, false);
-                let lv = v8::Integer::new(scope, level);
-                fcfg.set_index(scope, 0, st.into());
-                fcfg.set_index(scope, 1, fl.into());
-                fcfg.set_index(scope, 2, id_v.into());
-                fcfg.set_index(scope, 3, lv.into());
-                fcfg.set_index(scope, 4, h.into());
-                fcfg.set_index(scope, 5, extra_v);
-                fcfg.set_index(scope, 6, slot_v);
-                fcfg.set_index(scope, 7, init_url_v);
-                schedule_after(scope, global, slot_v, st, delay, level, fcfg.into());
-            } else {
-                if let Some(ivs) = idx_set(scope, st, ST_INTERVALS) {
-                    let _ = ivs.add(scope, id_v.into());
-                }
-                let fbox = v8::Array::new(scope, 1);
-                let z = v8::Integer::new(scope, 0);
-                fbox.set_index(scope, 0, z.into());
-                let fcfg = v8::Array::new(scope, 9);
-                let tr = v8::Boolean::new(scope, true);
-                let bv = v8::Number::new(scope, delay);
-                fcfg.set_index(scope, 0, st.into());
-                fcfg.set_index(scope, 1, tr.into());
-                fcfg.set_index(scope, 2, id_v.into());
-                fcfg.set_index(scope, 3, bv.into());
-                fcfg.set_index(scope, 4, h.into());
-                fcfg.set_index(scope, 5, extra_v);
-                fcfg.set_index(scope, 6, fbox.into());
-                fcfg.set_index(scope, 7, slot_v);
-                fcfg.set_index(scope, 8, init_url_v);
-                schedule_after(scope, global, slot_v, st, delay, 1, fcfg.into());
-            }
+            let id_v = schedule_timer_in_belt(
+                scope,
+                global,
+                slot_v,
+                st,
+                sc,
+                h,
+                delay,
+                op == 2,
+                extra_v,
+                init_url_v,
+                None,
+            );
             rv.set(id_v.into());
         }
         1 | 3 => {
@@ -991,26 +1160,7 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let id_i32 = args.get(0).int32_value(scope)?;
-            if id_i32 <= 0 {
-                return None;
-            }
-            let id_f = f64::from(id_i32);
-            let id_v = v8::Number::new(scope, id_f);
-            let was_iv = st_obj(scope, st, ST_INTERVALS)
-                .and_then(|ivs| call_method(scope, ivs, "delete", &[id_v.into()]))
-                .is_some_and(|v| v.boolean_value(scope));
-            if !was_iv && id_f <= sc_f64(scope, sc, "tid")
-                && let Some(cl) = st_obj(scope, st, ST_CLEARED) {
-                    let _ = call_method(scope, cl, "add", &[id_v.into()]);
-                }
-            if let Some(heap) = st_vec(scope, st, ST_HEAP) {
-                let len_before = heap.length();
-                super::timer_wheel::prune_cleared_timer_heap_top(scope, st, heap);
-                if heap.length() != len_before {
-                    sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
-                    timer_arm_next(scope, global, slot_v, st);
-                }
-            }
+            clear_timer_in_belt(scope, global, slot_v, st, sc, id_i32);
         }
         _ => {}
     }
@@ -1284,53 +1434,21 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // rAF / webkitRequestAnimationFrame / cAF / queueMicrotask
-    let d0 = v8::Integer::new(scope, 0);
-    let d1 = v8::Integer::new(scope, 1);
-    let d2 = v8::Integer::new(scope, 2);
-    if let Some(raf) = make_native_fn(
-        scope,
-        cb_tb_raf_caf,
-        "requestAnimationFrame",
-        1,
-        Some(d0.into()),
-    ) {
-        set_prop(scope, global, "requestAnimationFrame", raf.into());
-        let _ = crate::webidl::core::v8_util::priv_call(
-            scope,
-            global,
-            b"diting#g:markNative",
-            &[raf.into()],
-        );
-    }
-    if let Some(wraf) = make_native_fn(
-        scope,
-        cb_tb_raf_caf,
-        "webkitRequestAnimationFrame",
-        1,
-        Some(d2.into()),
-    ) {
-        set_prop(scope, global, "webkitRequestAnimationFrame", wraf.into());
-        let _ = crate::webidl::core::v8_util::priv_call(
-            scope,
-            global,
-            b"diting#g:markNative",
-            &[wraf.into()],
-        );
-    }
-    if let Some(caf) = make_native_fn(
-        scope,
-        cb_tb_raf_caf,
-        "cancelAnimationFrame",
-        1,
-        Some(d1.into()),
-    ) {
-        set_prop(scope, global, "cancelAnimationFrame", caf.into());
-        let _ = crate::webidl::core::v8_util::priv_call(
-            scope,
-            global,
-            b"diting#g:markNative",
-            &[caf.into()],
-        );
+    for (name, op) in [
+        ("requestAnimationFrame", 0),
+        ("webkitRequestAnimationFrame", 2),
+        ("cancelAnimationFrame", 1),
+    ] {
+        let dv = v8::Integer::new(scope, op);
+        if let Some(f) = make_native_fn(scope, cb_tb_raf_caf, name, 1, Some(dv.into())) {
+            set_prop(scope, global, name, f.into());
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
+        }
     }
     let has_qm = prop_bool(scope, global, "queueMicrotask");
     if !has_qm && let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {

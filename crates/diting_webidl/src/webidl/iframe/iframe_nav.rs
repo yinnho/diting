@@ -16,8 +16,8 @@ pub(crate) use super::iframe_proxy::{
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_i32, idx_obj, idx_str_lossy, priv_call, priv_get, priv_get_fn,
-    priv_get_i32, priv_set, priv_set_i32, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str, prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    priv_get_i32, priv_set_i32, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{call_method, object_create};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -172,11 +172,17 @@ pub(crate) fn swap_incumbent_window<'s>(
     global: Local<'_, v8::Object>,
     next: Local<'_, v8::Value>,
 ) -> (Local<'s, v8::Value>, Local<'s, v8::Value>) {
-    let prev_prop = priv_get(scope, global, b"diting#g:incumbentWindow")
+    let pk = crate::realm_state::cached_extra_priv(scope, 8, b"diting#g:incumbentWindow");
+    let prev_prop = global
+        .get_private(scope, pk)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let prev_cont = scope.get_continuation_preserved_embedder_data();
-    priv_set(scope, global, b"diting#g:incumbentWindow", next);
-    scope.set_continuation_preserved_embedder_data(next);
+    if !prev_prop.strict_equals(next) {
+        let _ = global.set_private(scope, pk, next);
+    }
+    if !prev_cont.strict_equals(next) {
+        scope.set_continuation_preserved_embedder_data(next);
+    }
     (prev_prop, prev_cont)
 }
 
@@ -185,8 +191,19 @@ pub(crate) fn restore_incumbent_window(
     global: Local<'_, v8::Object>,
     saved: (Local<'_, v8::Value>, Local<'_, v8::Value>),
 ) {
-    priv_set(scope, global, b"diting#g:incumbentWindow", saved.0);
-    scope.set_continuation_preserved_embedder_data(saved.1);
+    let pk = crate::realm_state::cached_extra_priv(scope, 8, b"diting#g:incumbentWindow");
+    if global
+        .get_private(scope, pk)
+        .is_none_or(|cur| !cur.strict_equals(saved.0))
+    {
+        let _ = global.set_private(scope, pk, saved.0);
+    }
+    if !scope
+        .get_continuation_preserved_embedder_data()
+        .strict_equals(saved.1)
+    {
+        scope.set_continuation_preserved_embedder_data(saved.1);
+    }
 }
 
 pub(crate) fn window_base_url(

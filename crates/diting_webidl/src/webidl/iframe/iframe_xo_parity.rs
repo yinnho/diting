@@ -282,6 +282,7 @@ pub(super) fn install_child_window_iface(
         ctor.into(),
         PropertyAttribute::DONT_ENUM,
     );
+    super::iframe_direct_win::install_iframe_win_event_accessor(cscope, child_proto);
     let _ = child_proxy.define_own_property(
         cscope,
         wname.into(),
