@@ -29,7 +29,15 @@
 | **CSS / 布局 / 渲染 / GPU / 3D** | 完整 CSS + Flexbox/Grid + 截图/PDF + **Metal/Vulkan/GLES/DX12 2D 与 WebGL2 3D**（1080p 毛玻璃 `10.1 ms`；Three.js 3D `60.2 FPS`；48 kHz Web Audio；Pixel 5 原生 Vulkan） | 完整 Blink + Skia | 无 CSS / 布局 / 渲染 |
 | **全协议单端口（`:8089`）** | **REST · 16 工具 MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP（`98.8%`）** | 仅 CDP + BiDi | 仅 CDP |
 
-*`v0.23.0` 为 Diting `0.x` Rust + V8 时代的封版里程碑（后续 `1.0.0` 将全面转向自研 Rust JS 引擎）。所有数据严格区分发布版（`v0.23.0` / `v0.22.0` / [WebStone](https://webstone.lexmount.io/?track=webfetch) 独立验证 `v0.18.2`）—— 完整复现脚本与拆解见 [BENCHMARKS.md](BENCHMARKS.md) 与 [CONFORMANCE.md](CONFORMANCE.md)。*
+*所有数据严格区分发布版（`v0.23.0` / `v0.22.0` / [WebStone](https://webstone.lexmount.io/?track=webfetch) 独立验证 `v0.18.2`）—— 完整复现脚本与拆解见 [BENCHMARKS.md](BENCHMARKS.md) 与 [CONFORMANCE.md](CONFORMANCE.md)。*
+
+<p align="center">
+  <img src="web/charts/fig15-speedometer-v0230-en.png" width="840" alt="Diting v0.23.0 Speedometer 3.1 对比 Chrome 159：PGO 40.15（稳态 41.20，标准版 35.61）在 13/20 个子套件上反超 Chrome 159（39.10），内存 606.3 MB 较 Chrome 省 60.8%，官方 WPT Tier-A 94.59% 零回归，W3C BiDi 97.6% 全球第一。">
+</p>
+
+<p align="center">
+  <em>观看 45 秒英文旁白发布视频：<a href="https://github.com/yinnho/diting/releases/download/v0.23.0/diting-v0230-launch-en.mp4">Diting v0.23.0 — The 40.15 Leap (1080p MP4)</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.23.0">v0.23.0 发布说明与五平台二进制下载</a></em>
+</p>
 
 ---
 

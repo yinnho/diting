@@ -27,7 +27,15 @@ English | [中文](README.zh-CN.md)
 | **CSS / Layout / Paint / GPU / 3D** | Full CSS + Flexbox/Grid + PNG/PDF + **Metal/Vulkan/GLES/DX12 2D & WebGL2 3D** (`10.1 ms` 1080p blur; `60.2 FPS` Three.js 3D; 48 kHz Web Audio; native Vulkan on Pixel 5) | Full Blink + Skia | No CSS / layout / paint |
 | **Agent Protocols (`:8089`)** | **REST · 16-tool MCP · Playwright CDP · BiDi · Firecrawl v1/v2 · WebMCP (`98.8%`)** | CDP + BiDi only | CDP only |
 
-*`v0.23.0` is the final sealed release of Diting's `0.x` Rust + V8 era (future `1.0.0` engineering focuses on our self-developed Rust JS engine). Every figure distinguishes released builds (`v0.23.0` / `v0.22.0` / independent `v0.18.2` [WebStone](https://webstone.lexmount.io/?track=webfetch)) — full methodology and reproducible scripts in [BENCHMARKS.md](BENCHMARKS.md) and [CONFORMANCE.md](CONFORMANCE.md).*
+*Every figure distinguishes released builds (`v0.23.0` / `v0.22.0` / independent `v0.18.2` [WebStone](https://webstone.lexmount.io/?track=webfetch)) — full methodology and reproducible scripts in [BENCHMARKS.md](BENCHMARKS.md) and [CONFORMANCE.md](CONFORMANCE.md).*
+
+<p align="center">
+  <img src="web/charts/fig15-speedometer-v0230-en.png" width="840" alt="Diting v0.23.0 Speedometer 3.1 vs Chrome 159: 40.15 PGO (41.20 steady, 35.61 plain) overtaking Chrome 159 (39.10) on 13/20 suites (up to -43.4% on Editor-TipTap) at 606.3 MB RSS (-60.8% RAM vs Chrome's 1,548.3 MB), with 94.59% WPT Tier-A (0 regressions) and 97.6% W3C BiDi #1.">
+</p>
+
+<p align="center">
+  <em>Watch the 45s narrated launch film: <a href="https://github.com/yinnho/diting/releases/download/v0.23.0/diting-v0230-launch-en.mp4">Diting v0.23.0 — The 40.15 Leap (1080p MP4)</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.23.0">v0.23.0 Release Notes &amp; 5-Platform Binaries</a></em>
+</p>
 
 ---
 

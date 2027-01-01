@@ -4,9 +4,9 @@ Detailed release engineering history for **Diting**. For current conformance and
 
 ---
 
-## v0.23.0 — Speedometer 3.1 `40.15` (Overtakes Chrome 159 on `13/20` Suites), `94.59%` WPT Tier-A (`+5`, Zero Regressions), Native GPU WebGL2 3D & 48 kHz Web Audio *(Final `0.x` V8-Era Milestone)*
+## v0.23.0 — Speedometer 3.1 `40.15` (Overtakes Chrome 159 on `13/20` Suites), `94.59%` WPT Tier-A (`+5`, Zero Regressions), Native GPU WebGL2 3D & 48 kHz Web Audio
 
-> **Release Milestone**: `v0.23.0` seals the `0.x` Rust + V8 era of Diting (`98` commits over `v0.22.0`, Waves 1–26), lifting Speedometer 3.1 **`13.2×`** (`3.05 → 40.15` PGO / `35.61` plain release) past Chrome 159 while raising 47-suite official upstream WPT Tier-A to **`94.59%`** with zero deterministic regressions and adding native GPU WebGL2 3D, multi-touch, and 48 kHz Web Audio. Future `1.0.0` engineering shifts to Diting's own next-generation Rust JavaScript engine.
+> **Release Highlights**: Across `98` commits over `v0.22.0` (Waves 1–26), `v0.23.0` lifts Speedometer 3.1 **`13.2×`** (`3.05 → 40.15` PGO / `35.61` plain release) past Chrome 159 on `13/20` suites at `-60.8%` RAM, raises 47-suite official upstream WPT Tier-A to **`94.59%`** with zero deterministic regressions, and adds native GPU WebGL2 3D (`60.24 FPS`), multi-touch, and 48 kHz stereo Web Audio.
 
 - **Speedometer 3.1 (`40.15` 10-iter PGO mean / `41.20` steady / `41.81` peak; `35.61` plain non-PGO release) — Overtakes Chrome 159 (`39.10`) on `13/20` Suites at `-60.8%` RAM**:
   - **PGO ThinLTO (10 iterations, Apple Silicon macOS)**: **`40.15`** mean, **`41.20`** steady (Iter 2–9), **`41.81`** peak (Run 2 Iter 1), **`25.02 ms`** geomean, **`606.3 MB`** end RSS (**`-60.8%`** vs. Chrome 159's `1,548.3 MB` peak RSS) — **`13.2×`** vs. `v0.22.0` (`3.05`) and **`27.5×`** vs. `v0.20.0` (`1.46`), with **9/9 BIT-EXACT** DOM+Canvas pixel parity.

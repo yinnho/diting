@@ -1,6 +1,6 @@
 # Benchmarks
 
-Reproducible standards, extraction, speed, memory, token-efficiency, and hardware GPU 2D/3D measurements for **Diting** (`v0.23.0`, Rust 1.101.0 · Edition 2024 · V8 15.8 / Chrome 158 · BoringSSL · zero Chromium — sealed milestone of the `0.x` Rust + V8 era).
+Reproducible standards, extraction, speed, memory, token-efficiency, and hardware GPU 2D/3D measurements for **Diting** (`v0.23.0`, Rust 1.101.0 · Edition 2024 · V8 15.8 / Chrome 158 · BoringSSL · zero Chromium).
 
 Every table explicitly distinguishes independent third-party runs from local self-runs. For detailed W3C WebDriver BiDi, WPT 47-suite, and Lexbench conformance breakdowns, see [`CONFORMANCE.md`](CONFORMANCE.md) and [`tools/diting-wpt-runner/SCORECARD.md`](tools/diting-wpt-runner/SCORECARD.md).
 

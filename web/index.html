@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Diting v0.23.0 — Self-Hosted Firecrawl, Playwright &amp; #1 WebDriver BiDi Engine in One Rust 1.101 + V8 15.8 Binary (Zero Chromium)</title>
-<meta name="description" content="Diting v0.23.0 is the final sealed 0.x Rust 1.101.0 + V8 15.8 + BoringSSL release of the open-source information engine for AI agents: Speedometer 3.1 40.15 PGO (41.20 steady, 41.81 peak, beating Chrome 159 39.10 on 13/20 suites at 606 MB RSS; 35.61 plain release), 97.6% native W3C WebDriver BiDi wdspec (5,539/5,674 across 74/74 shards — #1 globally), 94.59% upstream WPT Tier-A (9,676/10,229, 99.58% subtests, 93.89% non-encoding, 10 suites 100%, 36 &gt;=90%, 43 &gt;=80%, 9m16s), WebMainBench 81.82 self-run (545/545 OK) alongside #1 independent WebStone v0.18.2 (67.53), native GPU WebGL2 3D (60.2 FPS), multi-touch, 48 kHz Web Audio, 417 Cargo.lock crates (0 runtime duplicates), Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and 21-engine search — one binary, zero Chromium.">
+<meta name="description" content="Diting v0.23.0 — Rust 1.101.0 + V8 15.8 + BoringSSL open-source information engine for AI agents: Speedometer 3.1 40.15 PGO (41.20 steady, 41.81 peak, beating Chrome 159 39.10 on 13/20 suites at 606 MB RSS; 35.61 plain release), 97.6% native W3C WebDriver BiDi wdspec (5,539/5,674 across 74/74 shards — #1 globally), 94.59% upstream WPT Tier-A (9,676/10,229, 99.58% subtests, 93.89% non-encoding, 10 suites 100%, 36 &gt;=90%, 43 &gt;=80%, 9m16s), WebMainBench 81.82 self-run (545/545 OK) alongside #1 independent WebStone v0.18.2 (67.53), native GPU WebGL2 3D (60.2 FPS), multi-touch, 48 kHz Web Audio, 417 Cargo.lock crates (0 runtime duplicates), Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and 21-engine search — one binary, zero Chromium.">
 <meta name="keywords" content="firecrawl alternative, playwright alternative, webdriver bidi, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust 1.101, V8 15.8, BoringSSL, WPT, Speedometer 3.1, WebGL2">
 <meta property="og:title" content="Diting v0.23.0 — Speedometer 40.15 (> Chrome 159), 97.6% BiDi #1 &amp; 94.59% WPT in One Rust Binary">
 <meta property="og:description" content="One Rust 1.101 + V8 15.8 + BoringSSL binary, zero Chromium. Speedometer 3.1 40.15 PGO (beats Chrome 159 on 13/20 suites at -60.8% RAM; 35.61 plain release), 97.6% native W3C WebDriver BiDi (#1 globally), 94.59% across 47 upstream WPT Tier-A suites (10×100%, 99.58% subtests, 9m16s), native GPU WebGL2 3D, 48 kHz Web Audio, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, and native WebMCP.">
@@ -18,7 +18,7 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/brand/icon-32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="/brand/icon-16.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/brand/icon-180.png">
-<meta property="og:image" content="https://diting.aginx.net/charts/v0170-hero-en.png">
+<meta property="og:image" content="https://diting.aginx.net/charts/fig15-speedometer-v0230-en.png">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {
@@ -28,7 +28,7 @@
   "softwareVersion": "0.23.0",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
-  "description": "Open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158) + BoringSSL (final sealed 0.x V8-era milestone): Speedometer 3.1 40.15 PGO (41.20 steady, 41.81 peak, beating Chrome 159 39.10 on 13/20 suites at 606.3 MB RSS; 35.61 plain release), 97.6% native W3C WebDriver BiDi wdspec (5,539/5,674 across 74/74 shards, #1 globally), 94.59% upstream WPT Tier-A (9,676/10,229, 99.58% subtests, 10 suites 100%, 9m16s), WebMainBench 81.82 self-run (545/545 OK; independent WebStone v0.18.2 67.53 #1), native GPU WebGL2 3D (60.2 FPS), multi-touch, 48 kHz Web Audio, 417 Cargo.lock crates (0 runtime duplicates), Stage B2 Metal/Vulkan GPU 14.56x, 7.1–7.3 MB cold physical footprint, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and HTTP + CDP + BiDi protocol faces in one Rust binary with zero Chromium.",
+  "description": "Open-source information engine built for AI agents on Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158) + BoringSSL: Speedometer 3.1 40.15 PGO (41.20 steady, 41.81 peak, beating Chrome 159 39.10 on 13/20 suites at 606.3 MB RSS; 35.61 plain release), 97.6% native W3C WebDriver BiDi wdspec (5,539/5,674 across 74/74 shards, #1 globally), 94.59% upstream WPT Tier-A (9,676/10,229, 99.58% subtests, 10 suites 100%, 9m16s), WebMainBench 81.82 self-run (545/545 OK; independent WebStone v0.18.2 67.53 #1), native GPU WebGL2 3D (60.2 FPS), multi-touch, 48 kHz Web Audio, 417 Cargo.lock crates (0 runtime duplicates), Stage B2 Metal/Vulkan GPU 14.56x, 7.1–7.3 MB cold physical footprint, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, W3C WebMCP, and HTTP + CDP + BiDi protocol faces in one Rust binary with zero Chromium.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://diting.aginx.net/"
@@ -237,10 +237,10 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.23.0 Final 0.x V8 Milestone · Speedometer 3.1 40.15 (&gt; Chrome 159) · 97.6% BiDi #1 · 94.59% WPT (9m16s) · GPU WebGL2 3D &amp; 48 kHz Web Audio</span>
+    <span class="badge">v0.23.0 · Speedometer 3.1 40.15 (&gt; Chrome 159) · 97.6% BiDi #1 · 94.59% WPT (9m16s) · GPU WebGL2 3D &amp; 48 kHz Web Audio</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
     <p class="sub">One local Rust + V8 + BoringSSL binary that overtakes Chrome 159 on Speedometer 3.1 (40.15 PGO / 41.20 steady / 41.81 peak, 13/20 suites ahead at -60.8% RAM; 35.61 plain release), ranks #1 globally on W3C WebDriver BiDi (97.6% wdspec), scores 94.59% on 47 upstream WPT Tier-A suites, and ships native GPU WebGL2 3D (60.2 FPS), multi-touch, 48 kHz Web Audio, drop-in Firecrawl v1/v2 API, 16-tool built-in <code>diting mcp</code>, W3C WebMCP, 21-engine meta-search, and CDP/Playwright — zero Chromium, zero Docker.</p>
-    <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source. Sealed <code>0.x</code> V8-era release before <code>1.0.0</code> self-developed Rust JS engine.</p>
+    <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source — one Rust + V8 binary across 5 platforms.</p>
 
     <div class="install-box">
       <div class="install-label">Install locally on macOS, Linux, or Windows — HTTP, CDP, WebDriver BiDi, Firecrawl v1/v2 &amp; built-in MCP stdio</div>
@@ -344,6 +344,9 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="chart-grid">
+      <div class="chart-frame" style="background:#f6f7f5;">
+        <img src="/charts/fig15-speedometer-v0230-en.png?v=0.23.0" alt="Diting v0.23.0 Speedometer 3.1 vs Chrome 159: 40.15 PGO (41.20 steady, 35.61 plain) overtaking Chrome 159 (39.10) on 13/20 suites at 606.3 MB RSS (-60.8% RAM), 94.59% WPT Tier-A (0 regressions), and 97.6% W3C BiDi #1">
+      </div>
       <div class="chart-frame" style="background:#ffffff;">
         <img src="/charts/fig9-v0180-engine-comparison-en.png" alt="Where each agent browser is strong: 6 self-hosted engines (Diting v0.18, Crawl4AI, Lightpanda, Chrome/Playwright, Firecrawl, Browser Use) across 7 real-world dimensions — 11.8 MB vs 820 MB cold RSS, -92.0% LLM tokens, 7.6x faster to agent text, 99.9% Lexbench and 81.2% WPT with zero Chromium">
       </div>
@@ -560,7 +563,7 @@ console.log(await page.title());</pre>
   <div class="container">
     <div class="brand"><span class="dot"></span>Diting</div>
     <p>Local-first, single-binary information engine for AI agents.</p>
-    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.22.0">v0.22.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
+    <p style="margin-top:14px;"><a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="/wpt.html">WPT Scorecard</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.23.0">v0.23.0 Release</a> · <a href="https://x.com/aginxbrowser">X</a> · <a href="/blog/en.html">Blog</a> · <a href="/">中文首页</a> · <a href="https://github.com/yinnho/diting/blob/main/SKILL.md">SKILL.md</a></p>
     <p style="margin-top:18px; font-size:13px; color:#5b6f85;">© 2026 OpenCarrier · Apache-2.0 Open Source</p>
   </div>
 </footer>
@@ -587,19 +590,20 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.22.0 verified benchmarks (97.6% native W3C WebDriver BiDi wdspec [5,539/5,674, #1 globally ahead of Chrome 159 96.0% & Firefox 162 95.6%, 74/74 shards, 0 errors, 0 timeouts], 94.54% WPT Tier-A / 9,671 of 10,229 / 10 suites 100% / 99.58% subtests in 9m30s, WebMainBench 81.82 self-run [545/545 OK] alongside independent WebStone v0.18.2 67.53 #1, Speedometer 3.1 3.05 [+22.5% vs v0.21.0 / +108.9% vs v0.20.0] at 723.7 MB Peak RSS [-61.3%], BoringSSL consolidation 413 Cargo.lock crates [-45 vs v0.21.0, 0 runtime duplicates, WebCryptoAPI 338/338], Stage B2 Metal/Vulkan GPU 14.56x, 7.1–7.3 MB cold PhysFP, Firecrawl v1/v2, 16-tool MCP stdio) and links.',
+      description: 'Return Diting v0.23.0 verified benchmarks (Speedometer 3.1 40.15 PGO [41.20 steady, 41.81 peak, 13/20 suites faster than Chrome 159 39.10, 606.3 MB RSS -60.8% RAM, 9/9 bit-exact; 35.61 plain release], 94.59% WPT Tier-A / 9,676 of 10,229 [+5, 0 regressions] / 10 suites 100% / 99.58% subtests in 9m16s, 97.6% native W3C WebDriver BiDi wdspec [5,539/5,674, #1 globally ahead of Chrome 159 96.0% & Firefox 162 95.6%, 74/74 shards, 0 errors], WebMainBench 81.82 v0.22.0 self-run alongside independent WebStone v0.18.2 67.53 #1, native GPU WebGL2 3D 60.24 FPS, multi-touch 0..9, 48 kHz Web Audio, 417 Cargo.lock crates, 7.1 MB cold PhysFP, Firecrawl v1/v2, 16-tool MCP stdio) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.22.0',
+        version: 'v0.23.0',
         toolchain: 'Rust 1.101.0 · Edition 2024 · V8 15.8.62.23 (Chrome 158) · BoringSSL',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
-        wpt_tier_a_47: '9671/10229 (94.54%, +1 vs v0.21.0, +70 vs v0.20.0), subtests 1465716/1471935 (99.58%), non-encoding 93.84% (subtests 98.12%), 10 suites 100% (incl. WebCryptoAPI 338/338 on BoringSSL & compression 38/38), 36 >=90%, 43 >=80%, 9m30s [v0.22.0]',
+        wpt_tier_a_47: '9676/10229 (94.59%, +5 vs v0.22.0, +75 vs v0.20.0, 0 deterministic regressions), subtests 1465754/1471932 (99.58%), non-encoding 93.89% (subtests 98.13%), 10 suites 100% (incl. WebCryptoAPI 338/338 on BoringSSL & compression 38/38), 36 >=90%, 43 >=80%, 9m16s [v0.23.0]',
         webdriver_bidi: '5539/5674 (97.6%, #1 globally ahead of Chrome 159 96.0% & Firefox 162 95.6%; +4.6pp / +261 vs v0.21.0; 74/74 shards, 0 errors, 0 timeouts, 123.08s; 97.5% at 6s cap: errors 100%, browser 100%, input 99.9%, storage 99.1%, script 97.8%, browsing_context 97.3%, session 96.2%, network 96.0%, log 95.7%)',
         webmainbench_v0220_selfrun: '545/545 (100.0% OK), 81.82 overall (+6.54 vs v0.21.0 75.28, +14.29 vs independent WebStone v0.18.2 67.53 #1, +26.29 vs #2 Moli 55.53; text_edit 73.83, code_edit 92.31, table_edit 82.43, table_TEDS 72.72, formula_edit 87.80, p50 108.1ms)',
-        speedometer31_v0220: '3.05 (+22.5% vs v0.21.0 2.49, +108.9% vs v0.20.0 1.46), 37.55s, 723.7 MB Peak RSS (-61.3% vs v0.20.0 1868.9 MB; <50% of Chrome 1548.3 MB), TodoMVC-jQuery -31.0%, Lit-Complex-DOM -17.6%',
-        engine_hygiene_v0220: '413 Cargo.lock crates (-45 vs v0.21.0, -75 vs v0.20.0), 0 runtime multi-version duplicates, 19 direct RustCrypto crates retired onto BoringSSL (btls-sys) with WebCryptoAPI 338/338 (100.00%), 126.33 MiB release binary',
+        speedometer31_v0230: '40.15 PGO 10-iter mean (41.20 steady, 41.81 peak, 25.02ms geomean, 606.3 MB end RSS = -60.8% vs Chrome 159 1548.3 MB, 13/20 suites faster than Chrome 159 39.10, 9/9 bit-exact; 13.2x vs v0.22.0 3.05, 27.5x vs v0.20.0 1.46); 35.61 plain non-PGO release (37.00 peak)',
+        gpu_webgl2_3d_audio_v0230: 'Native GPU WebGL2 3D (--features gpu, naga GLSL ES 3.00 -> WGSL, 60.24 FPS Three.js moba-3d 66 DC / 42.9k tris), multi-touch 0..9 (PointerEvent + TouchEvent), 48 kHz stereo Web Audio DSP, bare-Linux Pixel 5 Adreno 620 Vulkan 2.3x-3.85x',
+        engine_hygiene_v0230: '417 Cargo.lock crates (0 runtime multi-version duplicates in default stealth,screenshot binary), BoringSSL WebCryptoAPI 338/338 (100.00%), 138.4 MiB release binary',
         gpu_stage_b2: 'Optional Metal/Vulkan/GLES GPU raster (14.56x vs CPU, zero impact on default CPU build)',
         jetstream2_v0200: '350.117 (64/64 PASS, 0 errors, 70.37s, 1294.3 MB peak RSS = -45.8% vs Chrome 2387.9 MB)',
         webstone_official_v0182: 'Independent third-party WebStone: #1 of 6 browsers on WebMainBench 545 pages (67.53 overall vs Moli 55.53 / Chromium 49.86 / Lightpanda 47.27, p50 103ms) and #1 of 6 local configs on LexBench Web Fetch 532 tasks (69.2% Full / 83.3% Main)',
@@ -619,7 +623,7 @@ function copyInstall() {
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.22.0 installation commands and GitHub Release binary URLs for macOS, Linux (gnu or static musl), or Windows.',
+      description: 'Return verified Diting v0.23.0 installation commands and GitHub Release binary URLs for macOS, Linux (gnu or static musl), or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -637,14 +641,14 @@ function copyInstall() {
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.22.0',
+          version: 'v0.23.0',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           mcp_setup: 'diting setup claude-code',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
           mcp_stdio: 'diting mcp',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.22.0/diting-0.22.0-${t}.tar.gz`,
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.23.0/diting-0.23.0-${t}.tar.gz`,
         };
       },
     },
