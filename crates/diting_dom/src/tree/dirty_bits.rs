@@ -723,6 +723,83 @@ impl DomTree {
         }
     }
 
+    /// Snapshot how many composed ancestors above `id` currently have
+    /// `DIRTY_LAYOUT_DESCENDANT == 0` BEFORE a pure visual/paint-only inline
+    /// `style` attribute write (`transform`, `opacity`, `visibility`, `color`,
+    /// `background-color`, etc.), returning `None` if `id` already carries
+    /// `DIRTY_LAYOUT_SELF` or is not an HTML element (e.g. SVG descendants that
+    /// rely on `DIRTY_LAYOUT_SELF` for repaint).
+    ///
+    /// Strictly O(depth) with zero sibling scans; pair with
+    /// [`Self::restore_paint_only_layout_dirty`] immediately after writing the
+    /// `style` attribute so `DIRTY_STYLE_SELF` / `DIRTY_STYLE_DESCENDANT` remain
+    /// set while avoiding spurious `DIRTY_LAYOUT_*` invalidation.
+    pub fn snapshot_paint_only_layout_dirty(&self, id: NodeId) -> Option<u32> {
+        let inner = self.inner.borrow();
+        if !is_live_slot(&inner, id) {
+            return None;
+        }
+        let slot = id.index();
+        let is_html_elem = inner
+            .nodes
+            .get(slot)
+            .and_then(Option::as_ref)
+            .and_then(|n| n.as_element())
+            .is_some_and(|q| q.ns == diting_html5ever::ns!(html));
+        if !is_html_elem {
+            return None;
+        }
+        let bits = inner.dirty_bits.get(slot).copied().unwrap_or(0);
+        if (bits & DIRTY_LAYOUT_SELF) != 0 {
+            return None;
+        }
+        if (bits & DIRTY_LAYOUT_DESCENDANT) != 0 {
+            return Some(0);
+        }
+        let max_steps = inner.nodes.len().saturating_add(16);
+        let mut cur = parent_or_shadow_host(&inner, id);
+        let mut hops = 0u32;
+        while let Some(anc) = cur {
+            if (hops as usize) >= max_steps {
+                break;
+            }
+            let abits = inner.dirty_bits.get(anc.index()).copied().unwrap_or(0);
+            if (abits & DIRTY_LAYOUT_DESCENDANT) != 0 {
+                break;
+            }
+            hops = hops.saturating_add(1);
+            cur = parent_or_shadow_host(&inner, anc);
+        }
+        Some(hops)
+    }
+
+    /// Undo the `DIRTY_LAYOUT_SELF` + `DIRTY_LAYOUT_DESCENDANT` stamps added by
+    /// an immediately preceding pure paint-only inline `style` write using the
+    /// ancestor hop count returned by [`Self::snapshot_paint_only_layout_dirty`].
+    ///
+    /// Preserves `DIRTY_STYLE_*`, `DIRTY_MATCH_*`, and every ancestor's own
+    /// `DIRTY_LAYOUT_SELF` bit.
+    pub fn restore_paint_only_layout_dirty(&self, id: NodeId, clear_anc_hops: u32) {
+        let mut inner = self.inner.borrow_mut();
+        if !is_live_slot(&inner, id) {
+            return;
+        }
+        if let Some(b) = inner.dirty_bits.get_mut(id.index()) {
+            *b &= !DIRTY_LAYOUT_SELF;
+        }
+        if clear_anc_hops == 0 {
+            return;
+        }
+        let mut cur = parent_or_shadow_host(&inner, id);
+        for _ in 0..clear_anc_hops {
+            let Some(anc) = cur else { break };
+            if let Some(b) = inner.dirty_bits.get_mut(anc.index()) {
+                *b &= !DIRTY_LAYOUT_DESCENDANT;
+            }
+            cur = parent_or_shadow_host(&inner, anc);
+        }
+    }
+
     /// Clear `mask` bits on `root` and every dirty descendant in O(dirty).
     pub fn clear_dirty_subtree(&self, root: NodeId, mask: u8) {
         let mut inner = self.inner.borrow_mut();
@@ -922,5 +999,86 @@ mod tests {
         tree.remove(stale);
         assert!(tree.get_node(reused).is_some());
         assert_eq!(tree.children(list), vec![reused]);
+    }
+
+    #[test]
+    fn paint_only_layout_dirty_snapshot_restore_preserves_siblings_ancestors_and_svg() {
+        let tree =
+            parse_html("<html><body><div id='host'></div><div id='other'></div></body></html>");
+        let doc = tree.document();
+        let host = tree.get_element_by_id("host").unwrap();
+        let other = tree.get_element_by_id("other").unwrap();
+        let sr = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let label = tree.new_plain_html_element(LocalName::from("span"), false);
+        let sib = tree.new_plain_html_element(LocalName::from("span"), false);
+        tree.append_child(sr, label);
+        tree.append_child(sr, sib);
+        let svg_rect = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(svg), LocalName::from("rect")),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(other, svg_rect);
+
+        // Warm match cache so `set_attribute_fast` executes `stamp_attr_dirty_direct`.
+        let _ = tree.rule_match_sets_incremental(&["span"], 1);
+
+        // 1. Clean shadow child: snapshot + style attr write + restore leaves
+        //    STYLE dirty intact while clearing newly-stamped LAYOUT dirty up to doc.
+        tree.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+        let hops = tree
+            .snapshot_paint_only_layout_dirty(label)
+            .expect("clean HTML node must snapshot");
+        assert!(
+            hops >= 4,
+            "expected hops through sr -> host -> body -> html -> doc"
+        );
+        let _ = tree.set_attribute_fast(
+            label,
+            "style",
+            "transform: translate(12px, 34px);",
+            false,
+            false,
+        );
+        assert_ne!(tree.dirty_bits(label) & DIRTY_LAYOUT_SELF, 0);
+        tree.restore_paint_only_layout_dirty(label, hops);
+        assert_eq!(tree.dirty_bits(label) & DIRTY_LAYOUT_MASK, 0);
+        assert_ne!(tree.dirty_bits(label) & DIRTY_STYLE_SELF, 0);
+        assert!(!tree.has_dirty_in_subtree(doc, DIRTY_LAYOUT_MASK));
+        assert!(tree.has_dirty_in_subtree(doc, DIRTY_STYLE_SELF));
+
+        // 2. Sibling already layout-dirty under `sr`: restore clears `label`'s
+        //    own DIRTY_LAYOUT_SELF while preserving `DIRTY_LAYOUT_DESCENDANT` on
+        //    `sr`, `host`, and `doc`!
+        tree.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+        tree.mark_layout_dirty(sib);
+        let hops_sib = tree
+            .snapshot_paint_only_layout_dirty(label)
+            .expect("clean target with dirty sibling must still snapshot");
+        assert_eq!(hops_sib, 0, "sr already had DIRTY_LAYOUT_DESCENDANT");
+        let _ = tree.set_attribute_fast(
+            label,
+            "style",
+            "transform: translate(50px, 0px);",
+            false,
+            false,
+        );
+        tree.restore_paint_only_layout_dirty(label, hops_sib);
+        assert_eq!(tree.dirty_bits(label) & DIRTY_LAYOUT_SELF, 0);
+        assert_ne!(tree.dirty_bits(sib) & DIRTY_LAYOUT_SELF, 0);
+        assert_ne!(tree.dirty_bits(sr) & DIRTY_LAYOUT_DESCENDANT, 0);
+        assert!(tree.has_dirty_in_subtree(doc, DIRTY_LAYOUT_MASK));
+
+        // 3. Target already layout-dirty -> snapshot returns None.
+        tree.mark_layout_dirty(label);
+        assert!(tree.snapshot_paint_only_layout_dirty(label).is_none());
+
+        // 4. SVG namespace element -> snapshot returns None so SVG repaint stays intact.
+        tree.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+        assert!(tree.snapshot_paint_only_layout_dirty(svg_rect).is_none());
     }
 }

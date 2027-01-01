@@ -308,8 +308,20 @@ pub(super) fn execute_tier2(
             let sub_has_floats = subtree_doms
                 .iter()
                 .any(|d| styles.get(d).is_some_and(|s| s.float_side.is_some()));
+            let sub_has_table = subtree_doms.iter().any(|&d| {
+                styles
+                    .get(&d)
+                    .is_some_and(|s| s.display == Some(diting_css::Display::Table))
+                    || tree
+                        .with_node(d, |n| {
+                            n.as_element().is_some_and(|e| e.local.as_str() == "table")
+                        })
+                        .unwrap_or(false)
+            });
+            let clean_round_snap =
+                sub_has_table.then(|| solved_mut.taffy_tree.snapshot_clean_round_flags());
             hydrate_subtree_imgs(tree, &subtree_doms, viewport.0, img_ctx, solved_mut);
-            let Some(new_tnid) = build_element_with_flags(
+            let build_res = build_element_with_flags(
                 tree,
                 tgt.o_dom,
                 styles,
@@ -321,7 +333,11 @@ pub(super) fn execute_tier2(
                 &mut sub_run_wrappers,
                 &mut sub_table_meta,
                 sub_has_floats,
-            ) else {
+            );
+            if let Some((cn, cw)) = clean_round_snap {
+                solved_mut.taffy_tree.restore_clean_round_flags(&cn, &cw);
+            }
+            let Some(new_tnid) = build_res else {
                 build_ok = false;
                 break;
             };

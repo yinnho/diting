@@ -122,6 +122,8 @@ pub struct PersistentLayoutSession {
     cached_overrides: IncrementalStyleOverrides,
     #[cfg(test)]
     pub(in crate::incremental_solve) last_oof_simplified_tier: u8,
+    #[cfg(test)]
+    pub(in crate::incremental_solve) last_contained_boundary_used: bool,
 }
 
 impl PersistentLayoutSession {
@@ -153,6 +155,8 @@ impl PersistentLayoutSession {
             cached_overrides: IncrementalStyleOverrides::default(),
             #[cfg(test)]
             last_oof_simplified_tier: 0,
+            #[cfg(test)]
+            last_contained_boundary_used: false,
         }
     }
 
@@ -384,6 +388,7 @@ impl PersistentLayoutSession {
         #[cfg(test)]
         {
             self.last_oof_simplified_tier = 0;
+            self.last_contained_boundary_used = false;
         }
 
         // Case 0: completely clean — O(1) instant return.
@@ -409,11 +414,18 @@ impl PersistentLayoutSession {
         {
             let paint_dirty_set: FxHashSet<NodeId> =
                 self.pending_dirty_paint.iter().copied().collect();
-            let solved = self.solved.as_ref().expect("checked Some above");
+            let solved_mut = self.solved.as_mut().expect("checked Some above");
+            ext::contained::refresh_paint_dirty_text_colors(
+                tree,
+                self.style_tree.styles(),
+                solved_mut,
+                &self.dom_to_taffy,
+                &paint_dirty_set,
+            );
             let mut dirty_taffy: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
             mark_paint_dirty_taffy(
                 tree,
-                solved,
+                solved_mut,
                 &self.dom_to_taffy,
                 &paint_dirty_set,
                 &mut dirty_taffy,
@@ -633,10 +645,18 @@ impl PersistentLayoutSession {
         {
             let paint_dirty_set: FxHashSet<NodeId> =
                 self.pending_dirty_paint.iter().copied().collect();
+            let solved_mut = self.solved.as_mut().expect("checked Some");
+            ext::contained::refresh_paint_dirty_text_colors(
+                tree,
+                self.style_tree.styles(),
+                solved_mut,
+                &self.dom_to_taffy,
+                &paint_dirty_set,
+            );
             let mut dirty_taffy: FxHashSet<diting_taffy::tree::NodeId> = FxHashSet::default();
             mark_paint_dirty_taffy(
                 tree,
-                solved,
+                solved_mut,
                 &self.dom_to_taffy,
                 &paint_dirty_set,
                 &mut dirty_taffy,
@@ -694,6 +714,32 @@ impl PersistentLayoutSession {
             &pending_removed,
             root_id,
         );
+
+        // Fast path: Blink LayoutNG-style definite-size relayout boundary
+        // (e.g. Perf-Dashboard `.chart-pane-header`, `.chart-pane-details`) —
+        // solves and rounds ONLY the minimal contained subtree(s) in place
+        // without invalidating ancestor or sibling Taffy caches. Runs before
+        // `try_oof_simplified_layout` (while stopping at definite-inset OOFs)
+        // so edits inside a contained child of an OOF (like `.chart-pane-details`
+        // inside `.chart-pane-sidebar`) rebuild only that child instead of the
+        // entire OOF container.
+        if oof_toggles.is_none()
+            && let Some(skipped_harvest) = ext::contained::try_contained_subtree_layout(
+                self,
+                tree,
+                fonts,
+                viewport,
+                img_ctx,
+                &dirty_nodes,
+                &style_dirty_layout_set,
+                &pending_removed,
+                &svg_visual_roots,
+                icb_node,
+                root_id,
+            )
+        {
+            return Some(skipped_harvest);
+        }
 
         // Fast path: Blink LayoutNG OOF SimplifiedLayout for already-positioned
         // definite-inset `position: absolute | fixed` element(s) whose containing

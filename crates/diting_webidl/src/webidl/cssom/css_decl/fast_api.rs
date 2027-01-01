@@ -11,6 +11,27 @@
 //!   are registered via `push_css_fast_api_refs`.
 
 use std::borrow::Cow;
+use std::cell::Cell;
+
+thread_local! {
+    static PAINT_ONLY_PROP_HINT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+pub(super) fn with_paint_only_prop_hint<R>(paint_only: bool, f: impl FnOnce() -> R) -> R {
+    if !paint_only {
+        return f();
+    }
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PAINT_ONLY_PROP_HINT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = PAINT_ONLY_PROP_HINT.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
 
 use v8::{Local, Name, PropertyDescriptor};
 
@@ -428,7 +449,14 @@ pub(super) fn push_style_attr_with_handle(
                         .unwrap_or(false);
                 let host_g = realm.layout_host.borrow();
                 let doc_has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
+                let paint_only_stop = PAINT_ONLY_PROP_HINT
+                    .with(Cell::get)
+                    .then(|| dom.snapshot_paint_only_layout_dirty(node_id))
+                    .flatten();
                 let w = c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+                if let Some(stop_hops) = paint_only_stop {
+                    dom.restore_paint_only_layout_dirty(node_id, stop_hops);
+                }
                 let post_rev = dom.attr_rev(node_id);
                 Some((existed, doc_has_csp, dom.tree_id(), post_rev, w))
             })
@@ -653,7 +681,10 @@ fn exec_fast_set_property(
         Some(_) => Err(()),
     };
     let owner_opt = decl_owner_obj(scope, raw);
-    set_property_resolved(scope, raw, handle, owner_opt, &prop_name, val, prio_parsed);
+    let paint_only = super::props_fast::is_paint_only_prop_name(&prop_name);
+    with_paint_only_prop_hint(paint_only, || {
+        set_property_resolved(scope, raw, handle, owner_opt, &prop_name, val, prio_parsed);
+    });
 }
 
 // SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
@@ -783,13 +814,39 @@ pub(crate) static FAST_CSS_CSSTEXT_SET: SyncCFunction = SyncCFunction::new(
 // Installer & snapshot external-reference registration
 // ---------------------------------------------------------------------------
 
+// SAFETY: V8 invokes `FunctionCallback` with a valid `FunctionCallbackInfo`
+// pointer for the duration of the call; the short-lived `callback_scope!` is
+// dropped before forwarding `info` to `cb_css_decl_set_property`.
+unsafe extern "C" fn cb_css_decl_set_property_with_hint(info: *const v8::FunctionCallbackInfo) {
+    let paint_only = {
+        // SAFETY: `info` is valid for this V8 callback invocation.
+        let info_ref = unsafe { &*info };
+        let args = v8::FunctionCallbackArguments::from_function_callback_info(info_ref);
+        if args.length() >= 1
+            && let Ok(ps) = v8::Local::<v8::String>::try_from(args.get(0))
+        {
+            // SAFETY: `info_ref` is valid for this V8 callback invocation.
+            v8::callback_scope!(unsafe scope, info_ref);
+            let mut stack_buf = [0u8; 64];
+            v8_str_ascii_fast(scope, ps, &mut stack_buf)
+                .is_some_and(super::props_fast::is_paint_only_prop_name)
+        } else {
+            false
+        }
+    };
+    with_paint_only_prop_hint(paint_only, || {
+        // SAFETY: `info` is valid for forwarding to `cb_css_decl_set_property`.
+        unsafe { cb_css_decl_set_property(info) };
+    });
+}
+
 pub(super) fn install_css_fast_set_property(
     scope: &mut v8::PinScope<'_, '_>,
     proto: Local<'_, v8::Object>,
 ) {
     if let Some(sp) = make_native_fn_fast(
         scope,
-        cb_css_decl_set_property,
+        cb_css_decl_set_property_with_hint,
         &FAST_CSS_SET_PROPERTY_OVERLOADS.0,
         "setProperty",
         2,
@@ -827,6 +884,7 @@ pub(super) fn install_css_fast_csstext(
 }
 
 pub(super) fn push_css_fast_api_refs_inner(refs: &mut Vec<RawCb>) {
+    refs.push(cb_css_decl_set_property_with_hint);
     for cfunc in &FAST_CSS_SET_PROPERTY_OVERLOADS.0 {
         // SAFETY: Identical to `push_fast_cfunc_refs`: registers `&CFunction`,
         // `address()`, and `type_info()` for each overload in the static pair.

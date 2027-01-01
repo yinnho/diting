@@ -99,6 +99,326 @@ impl<C> FlowTree<C> {
         }
     }
 
+    /// Mutable access to a node's or word's attached context (e.g. for
+    /// paint-only text color updates without rebuilding the Taffy subtree).
+    pub fn get_node_context_mut(&mut self, node: NodeId) -> Option<&mut C> {
+        match word_index(node) {
+            Some(i) => self.words.get_mut(i)?.as_mut().map(|w| &mut w.ctx),
+            None => self.get_mut(node).ok()?.ctx.as_mut(),
+        }
+    }
+
+    /// Snapshot live nodes/words whose rounding flags are currently clean before
+    /// building a detached subtree containing a `<table>` (table intrinsic
+    /// sizing temporarily calls `disable_rounding()` / `enable_rounding()`,
+    /// which otherwise sets `round_subtree_dirty = true` on every unrelated
+    /// node in the persistent `FlowTree`).
+    pub fn snapshot_clean_round_flags(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut clean_nodes = Vec::new();
+        for i in 0..self.nodes.len {
+            if let Some(Some(n)) = self.nodes.get(i)
+                && !n.round_subtree_dirty
+            {
+                clean_nodes.push(i as u32);
+            }
+        }
+        let mut clean_words = Vec::new();
+        for i in 0..self.words.len {
+            if let Some(Some(w)) = self.words.get(i)
+                && !w.round_dirty
+            {
+                clean_words.push(i as u32);
+            }
+        }
+        (clean_nodes, clean_words)
+    }
+
+    /// Restore clean rounding flags captured by [`Self::snapshot_clean_round_flags`]
+    /// immediately after a detached `build_element_with_flags` call (which only
+    /// allocates new detached slots and never modifies live pre-existing nodes).
+    pub fn restore_clean_round_flags(&mut self, clean_nodes: &[u32], clean_words: &[u32]) {
+        for &i in clean_nodes {
+            if let Some(Some(n)) = self.nodes.get_mut(i as usize) {
+                n.round_subtree_dirty = false;
+            }
+        }
+        for &i in clean_words {
+            if let Some(Some(w)) = self.words.get_mut(i as usize) {
+                w.round_dirty = false;
+            }
+        }
+    }
+
+    /// Replace an existing in-flow `old_child` at `parent.children[idx]` with
+    /// `new_child` WITHOUT invalidating `parent` or ancestor Taffy caches or
+    /// `round_subtree_dirty` flags. Detaches `old_child`'s parent pointer;
+    /// caller must recycle `old_child` after purging side maps and lay out
+    /// `new_child` via [`Self::compute_contained_subtree_in_place_with_block_measure`].
+    pub fn replace_child_preserving_caches(
+        &mut self,
+        parent: NodeId,
+        idx: usize,
+        old_child: NodeId,
+        new_child: NodeId,
+    ) -> Res<()> {
+        if !self.exists(new_child) {
+            return Err(TaffyError::InvalidChildNode(new_child));
+        }
+        if let Some(prev) = self.parent(new_child) {
+            let _ = self.remove_child(prev, new_child);
+        }
+        {
+            let pn = self
+                .get_mut(parent)
+                .map_err(|_| TaffyError::InvalidParentNode(parent))?;
+            if pn.children.get(idx) != Some(&old_child) {
+                return Err(TaffyError::InvalidChildNode(old_child));
+            }
+            pn.children[idx] = new_child;
+        }
+        let _ = self.set_parent(old_child, None);
+        self.set_parent(new_child, Some(parent))?;
+        self.invalidate_round_origin(new_child);
+        Ok(())
+    }
+
+    /// True when in-flow `node` under `parent` qualifies as a definite-size
+    /// relayout boundary whose outer border-box size cannot depend on its
+    /// descendants, allowing in-place layout without disturbing ancestor caches.
+    pub fn can_solve_contained_subtree_in_place(&self, parent: NodeId, node: NodeId) -> bool {
+        use diting_taffy::style::AlignItemsKeyword;
+        if word_index(parent).is_some() || word_index(node).is_some() {
+            return false;
+        }
+        let (Ok(pn), Ok(nn)) = (self.get(parent), self.get(node)) else {
+            return false;
+        };
+        if pn.round_subtree_dirty
+            || nn.round_subtree_dirty
+            || !pn.last_round_origin.0.is_finite()
+            || !pn.last_round_origin.1.is_finite()
+            || !nn.last_round_origin.0.is_finite()
+            || !nn.last_round_origin.1.is_finite()
+        {
+            return false;
+        }
+        if nn.style.position.is_out_of_flow()
+            || nn.style.display == Display::None
+            || nn.style.aspect_ratio.is_some()
+            || nn.style.size.height.is_auto()
+            || nn
+                .style
+                .align_self
+                .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+            || pn.style.align_items.keyword == AlignItemsKeyword::Baseline
+        {
+            return false;
+        }
+        let parent_plain_block = (pn.style.display == Display::Block
+            && pn.style.flex_wrap != FlexWrap::Wrap)
+            || pn.style.display == Display::FlowRoot;
+        if parent_plain_block {
+            // In a plain block container, an in-flow block/flex/grid child with
+            // definite height has content-independent width whether `width` is
+            // explicit or `auto` (stretched to parent content box).
+            return matches!(
+                nn.style.display,
+                Display::Block | Display::FlowRoot | Display::Flex | Display::Grid
+            );
+        }
+        if matches!(pn.style.display, Display::Flex | Display::Grid) {
+            if nn.style.size.width.is_auto() {
+                return false;
+            }
+            let min_independent = (nn.style.overflow.x != Overflow::Visible
+                && nn.style.overflow.y != Overflow::Visible)
+                || (!nn.style.min_size.width.is_auto() && !nn.style.min_size.height.is_auto());
+            return min_independent;
+        }
+        false
+    }
+
+    /// Lay out and incrementally round a freshly swapped definite-size
+    /// relayout-boundary `node` directly inside `parent_tnid` without running
+    /// `compute_root_layout` or invalidating ancestor caches.
+    ///
+    /// Returns `Ok(true)` iff `node`'s outer size, margin-collapse outputs,
+    /// OOF escape set, and unclipped scrollable-overflow contribution are all
+    /// bit-identical to `old_ul` (and `node` was incrementally rounded in place);
+    /// returns `Ok(false)` if any containment invariant broke (caller must mark
+    /// `parent_tnid` dirty and run `re_solve_taffy`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_contained_subtree_in_place_with_block_measure<M>(
+        &mut self,
+        parent_tnid: NodeId,
+        node: NodeId,
+        old_ul: Layout,
+        old_margins: Option<(CollapsibleMarginSet, CollapsibleMarginSet, bool)>,
+        in_same_bfc: bool,
+        mut measure: M,
+    ) -> Res<bool>
+    where
+        M: FnMut(
+            LayoutInput,
+            NodeId,
+            Option<&mut C>,
+            &Style,
+            Option<&mut BlockContext<'_>>,
+        ) -> LayoutOutput,
+    {
+        if !self.exists(parent_tnid) || !self.exists(node) {
+            return Ok(false);
+        }
+        let (parent_content_size, parent_cum) = {
+            let pn = self.get(parent_tnid)?;
+            if !pn.last_round_origin.0.is_finite() || !pn.last_round_origin.1.is_finite() {
+                return Ok(false);
+            }
+            let p_ul = pn.unrounded;
+            let pcs = Size {
+                width: (p_ul.size.width
+                    - p_ul.border.horizontal_axis_sum()
+                    - p_ul.padding.horizontal_axis_sum()
+                    - p_ul.scrollbar_size.width)
+                    .max(0.0),
+                height: (p_ul.size.height
+                    - p_ul.border.vertical_axis_sum()
+                    - p_ul.padding.vertical_axis_sum()
+                    - p_ul.scrollbar_size.height)
+                    .max(0.0),
+            };
+            let cum = (
+                pn.last_round_origin.0 + p_ul.location.x,
+                pn.last_round_origin.1 + p_ul.location.y,
+            );
+            (pcs, cum)
+        };
+        let (node_overflow, node_contain) = {
+            let nn = self.get(node)?;
+            (nn.style.overflow, nn.style.contain)
+        };
+
+        // Snapshot ancestors whose `round_subtree_dirty` is currently false so
+        // `set_unrounded_layout` inside `node` does not leave clean ancestors
+        // dirty after we round `node` in place.
+        let mut clean_ancestors: Vec<NodeId> = Vec::with_capacity(16);
+        let max_hops = self.nodes.len + 16;
+        let mut cur = Some(parent_tnid);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            hops += 1;
+            if hops > max_hops || word_index(id).is_some() {
+                break;
+            }
+            let Ok(n) = self.get(id) else { break };
+            if !n.round_subtree_dirty {
+                clean_ancestors.push(id);
+            }
+            cur = n.parent;
+        }
+
+        let inputs = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: diting_taffy::RequestedAxis::Both,
+            known_dimensions: Size {
+                width: Some(old_ul.size.width),
+                height: Some(old_ul.size.height),
+            },
+            known_dimensions_are_definite: Size {
+                width: true,
+                height: true,
+            },
+            parent_size: Size {
+                width: Some(parent_content_size.width),
+                height: Some(parent_content_size.height),
+            },
+            available_space: Size {
+                width: AvailableSpace::Definite(old_ul.size.width),
+                height: AvailableSpace::Definite(old_ul.size.height),
+            },
+            vertical_margins_are_collapsible: if in_same_bfc { Line::TRUE } else { Line::FALSE },
+        };
+
+        let out = {
+            let mut view = View {
+                tree: self,
+                measure: &mut measure,
+            };
+            view.compute(node, inputs, None)
+        };
+
+        if !out.oof_candidates.is_empty()
+            || out.size.width.to_bits() != old_ul.size.width.to_bits()
+            || out.size.height.to_bits() != old_ul.size.height.to_bits()
+        {
+            return Ok(false);
+        }
+
+        if in_same_bfc {
+            let margins_match = match old_margins {
+                Some((tm, bm, ct)) => {
+                    out.top_margin == tm
+                        && out.bottom_margin == bm
+                        && out.margins_can_collapse_through == ct
+                }
+                None => {
+                    (old_ul.border.top > 0.0
+                        || old_ul.padding.top > 0.0
+                        || out.top_margin == CollapsibleMarginSet::ZERO)
+                        && (old_ul.border.bottom > 0.0
+                            || old_ul.padding.bottom > 0.0
+                            || out.bottom_margin == CollapsibleMarginSet::ZERO)
+                        && !out.margins_can_collapse_through
+                }
+            };
+            if !margins_match {
+                return Ok(false);
+            }
+        }
+
+        let clips_overflow = (node_overflow.x != Overflow::Visible
+            && node_overflow.y != Overflow::Visible)
+            || node_contain.contains(Contain::LAYOUT)
+            || node_contain.contains(Contain::PAINT);
+        if !clips_overflow {
+            let old_r = old_ul.scrollable_overflow_rect.rect();
+            let new_r = out.scrollable_overflow_rect.rect();
+            let within_box = |r: Rect<f32>, sz: Size<f32>| {
+                r.left >= 0.0 && r.top >= 0.0 && r.right <= sz.width && r.bottom <= sz.height
+            };
+            let same_ov = out.scrollable_overflow_rect == old_ul.scrollable_overflow_rect
+                || (within_box(old_r, old_ul.size) && within_box(new_r, out.size));
+            if !same_ov {
+                return Ok(false);
+            }
+        }
+
+        {
+            let nn = self.get_mut(node)?;
+            nn.unrounded = Layout {
+                order: old_ul.order,
+                location: old_ul.location,
+                size: out.size,
+                scrollable_overflow_rect: out.scrollable_overflow_rect,
+                scrollbar_size: old_ul.scrollbar_size,
+                border: old_ul.border,
+                padding: old_ul.padding,
+                margin: old_ul.margin,
+            };
+            nn.last_round_origin = (f32::NAN, f32::NAN);
+        }
+        if self.rounding {
+            self.round_layout_incremental_inner(node, parent_cum.0, parent_cum.1);
+        }
+        for &anc in &clean_ancestors {
+            if let Some(Some(n)) = self.nodes.get_mut(usize::from(anc)) {
+                n.round_subtree_dirty = false;
+            }
+        }
+        Ok(true)
+    }
+
     /// Compute the exact OOF positioning area, writing direction, and parent
     /// cumulative rounding origin for `parent` (matching
     /// [`Self::compute_oof_children_in_place_with_block_measure`] bit-for-bit).

@@ -15,6 +15,125 @@ pub(super) enum FastPropMutation {
     Fallback,
 }
 
+/// True for standard CSS properties that never directly alter Taffy box layout
+/// geometry (`offsetWidth`/`offsetHeight`/`offsetLeft`/`offsetTop`), so inline
+/// `el.style.<prop> = val` writes can skip stamping `DIRTY_LAYOUT_SELF` while
+/// keeping `DIRTY_STYLE_SELF` active (so `StyleTree::layout_hash` still promotes
+/// `transform: none <-> <fn>` containing-block transitions or `visibility: collapse`
+/// to layout whenever required).
+#[inline(always)]
+pub(super) fn is_paint_only_css_prop(kebab: &str) -> bool {
+    matches!(
+        kebab,
+        "transform"
+            | "opacity"
+            | "visibility"
+            | "color"
+            | "background-color"
+            | "border-color"
+            | "cursor"
+            | "pointer-events"
+            | "z-index"
+    )
+}
+
+/// True when `arg` is a canonical transform translation length (`0`, `0px`,
+/// `12px`, `-12.5px`, `50%`) that `canonicalize_css_numeric_tokens` leaves
+/// byte-for-byte identical.
+#[inline]
+fn is_simple_canonical_transform_arg(arg: &str, allow_pct: bool) -> bool {
+    if arg == "0" {
+        return true;
+    }
+    let bytes = arg.as_bytes();
+    let num_end = if let Some(rest) = bytes.strip_suffix(b"px") {
+        rest.len()
+    } else if allow_pct && let Some(rest) = bytes.strip_suffix(b"%") {
+        rest.len()
+    } else {
+        return false;
+    };
+    if num_end == 0 {
+        return false;
+    }
+    let num = &bytes[..num_end];
+    let mut i = 0usize;
+    let neg = if num[0] == b'-' {
+        i = 1;
+        true
+    } else {
+        false
+    };
+    let int_start = i;
+    let mut any_nonzero = false;
+    while i < num_end && num[i].is_ascii_digit() {
+        if num[i] != b'0' {
+            any_nonzero = true;
+        }
+        i += 1;
+    }
+    if i == int_start {
+        return false;
+    }
+    let mut has_dot = false;
+    if i < num_end {
+        if num[i] != b'.' {
+            return false;
+        }
+        has_dot = true;
+        i += 1;
+        let frac_start = i;
+        while i < num_end && num[i].is_ascii_digit() {
+            if num[i] != b'0' {
+                any_nonzero = true;
+            }
+            i += 1;
+        }
+        if i == frac_start || i != num_end {
+            return false;
+        }
+    }
+    // `-0px` and `0.0px` canonicalize to `0px` via the slow path.
+    any_nonzero || !(neg || has_dot)
+}
+
+/// True when `t` is a canonical simple CSS `transform` literal (`none`,
+/// `translate(X, Y)`, `translate(X)`, `translateX(X)`, `translateY(Y)`,
+/// `translate3d(X, Y, Z)`) that needs no slow-path canonicalization.
+#[inline]
+fn is_simple_canonical_transform(t: &str) -> bool {
+    if t == "none" {
+        return true;
+    }
+    let Some(inner) = t.strip_suffix(')') else {
+        return false;
+    };
+    if let Some(args) = inner.strip_prefix("translate(") {
+        if let Some((x, y)) = args.split_once(", ") {
+            return !y.contains(',')
+                && is_simple_canonical_transform_arg(x, true)
+                && is_simple_canonical_transform_arg(y, true);
+        }
+        return !args.contains(',') && is_simple_canonical_transform_arg(args, true);
+    }
+    if let Some(arg) = inner
+        .strip_prefix("translateX(")
+        .or_else(|| inner.strip_prefix("translateY("))
+    {
+        return !arg.contains(',') && is_simple_canonical_transform_arg(arg, true);
+    }
+    if let Some(args) = inner.strip_prefix("translate3d(")
+        && let Some((x, rest)) = args.split_once(", ")
+        && let Some((y, z)) = rest.split_once(", ")
+    {
+        return !z.contains(',')
+            && is_simple_canonical_transform_arg(x, true)
+            && is_simple_canonical_transform_arg(y, true)
+            && is_simple_canonical_transform_arg(z, false);
+    }
+    false
+}
+
 #[inline(always)]
 fn is_hot_shorthand(kebab: &str) -> bool {
     matches!(
@@ -443,6 +562,12 @@ pub(super) fn try_mutate_hot_prop_fast(
         "max-width" | "max-height" => {
             if is_simple_canonical_length(t, false, true) {
                 return finish_simple_slot(st, kebab, t);
+            }
+            FastPropMutation::Fallback
+        }
+        "transform" => {
+            if is_simple_canonical_transform(t) {
+                return finish_simple_slot(st, "transform", t);
             }
             FastPropMutation::Fallback
         }

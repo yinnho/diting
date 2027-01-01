@@ -4,6 +4,8 @@
 //! Kept in a sibling module of [`super`] so `incremental_solve.rs` stays well
 //! under the 1,500-line production god-file cap.
 
+#[path = "incremental_solve_contained.rs"]
+pub(crate) mod contained;
 #[path = "incremental_solve_ext_oof.rs"]
 mod oof_shift;
 #[path = "incremental_solve_oof_simplified.rs"]

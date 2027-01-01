@@ -8,6 +8,21 @@
 #[path = "fast_parse.rs"]
 mod fast_parse;
 
+#[inline]
+pub(super) fn is_paint_only_prop_name(raw: &str) -> bool {
+    if raw.len() > 24 || !raw.is_ascii() {
+        return false;
+    }
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        return fast_parse::is_paint_only_css_prop(raw);
+    }
+    let mut buf = [0u8; 24];
+    for (dst, &b) in buf.iter_mut().zip(raw.as_bytes()) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..raw.len()]).is_ok_and(fast_parse::is_paint_only_css_prop)
+}
+
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -589,13 +604,20 @@ fn try_hot_prop_set_no_scope(
     };
 
     let text = attr_text_opt?;
+    let paint_only = fast_parse::is_paint_only_css_prop(kebab);
     let (doc_has_csp, post_rev, w) = {
         let core = realm.dom_core.borrow();
         let dom_g = realm.dom_tree.borrow();
         let dom = dom_g.as_ref()?;
         let host_g = realm.layout_host.borrow();
         let has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
+        let paint_only_stop = paint_only
+            .then(|| dom.snapshot_paint_only_layout_dirty(node_id))
+            .flatten();
         let w = core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+        if let Some(stop_hops) = paint_only_stop {
+            dom.restore_paint_only_layout_dirty(node_id, stop_hops);
+        }
         let post_rev = dom.attr_rev(node_id);
         (has_csp, post_rev, w)
     };
@@ -761,7 +783,9 @@ fn hot_prop_set_in_scope(
         return;
     }
     let owner_opt = decl_owner_obj_fast(scope, raw);
-    set_property_resolved(scope, raw, meta.handle, owner_opt, kebab, val, Ok(false));
+    super::fast_api::with_paint_only_prop_hint(fast_parse::is_paint_only_css_prop(kebab), || {
+        set_property_resolved(scope, raw, meta.handle, owner_opt, kebab, val, Ok(false));
+    });
 }
 
 fn hot_prop_get_in_scope(
@@ -1341,5 +1365,123 @@ mod tests {
             attr2.as_deref(),
             Some("display: flex; color: red; left: 9px;")
         );
+    }
+
+    #[test]
+    fn wave25_s2a_paint_only_transform_skips_layout_dirty_and_preserves_cssom_parity() {
+        use diting_dom::tree::{DIRTY_ALL_MASK, DIRTY_LAYOUT_MASK, DIRTY_STYLE_SELF};
+        crate::init_runtime();
+        let mut vm = diting_runtime::Vm::new();
+        let dom = diting_dom::DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        let div =
+            dom.new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("div"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, body);
+        dom.append_child(body, div);
+        let div_nid = div.raw() as i32;
+        let dom_ref = dom.clone();
+        let doc = dom_ref.document();
+        let core = Rc::new(crate::DomCore::new());
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, core);
+
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::cssom::css_dom::install_css_names(scope, global);
+            crate::webidl::cssom::css_dom::install_dataset_style(scope, global);
+            super::super::install_css_style_decl(scope, global);
+
+            let tmpl = v8::FunctionTemplate::builder(
+                |_s: &mut v8::PinScope<'_, '_>,
+                 _a: v8::FunctionCallbackArguments<'_>,
+                 _r: v8::ReturnValue<'_, v8::Value>| {},
+            )
+            .build(scope);
+            tmpl.instance_template(scope)
+                .set_internal_field_count(crate::dom_wrapper::DOM_PACKED_FIELD_COUNT);
+            let el_obj = tmpl
+                .get_function(scope)
+                .unwrap()
+                .new_instance(scope, &[])
+                .unwrap();
+            crate::dom_wrapper::stamp_dom_packed(
+                el_obj,
+                Some(div_nid),
+                crate::dom_wrapper::DOM_BRAND_NODE
+                    | crate::dom_wrapper::DOM_BRAND_ELEMENT
+                    | crate::dom_wrapper::DOM_BRAND_HTML,
+            );
+            let style = super::super::create_decl_raw(scope, global, Some(el_obj.into())).unwrap();
+            let k_style = v8::String::new(scope, "__elStyle").unwrap();
+            let _ = global.set(scope, k_style.into(), style.into());
+        });
+
+        // Warm DomTree match cache so `set_attribute_fast` runs `stamp_attr_dirty_direct`.
+        let _ = dom_ref.rule_match_sets_incremental(&["div"], 1);
+
+        // 1. Paint-only writes (`transform`, `opacity`, `visibility`, `color`,
+        //    `backgroundColor`, `setProperty('transform', ...)`) must NEVER stamp
+        //    `DIRTY_LAYOUT_MASK` while stamping `DIRTY_STYLE_SELF` and preserving
+        //    exact CSSOM serialization.
+        for (js, expected_css) in [
+            (
+                "__elStyle.transform = 'translate(120px, -45.5px)'",
+                "transform: translate(120px, -45.5px);",
+            ),
+            (
+                "__elStyle.transform = 'translate3d(10px, 20px, 0px)'",
+                "transform: translate3d(10px, 20px, 0px);",
+            ),
+            ("__elStyle.transform = 'none'", "transform: none;"),
+            (
+                "__elStyle.setProperty('transform', 'translate(5px, 6px)')",
+                "transform: translate(5px, 6px);",
+            ),
+            (
+                "__elStyle.opacity = '0.75'",
+                "transform: translate(5px, 6px); opacity: 0.75;",
+            ),
+            (
+                "__elStyle.visibility = 'hidden'",
+                "transform: translate(5px, 6px); opacity: 0.75; visibility: hidden;",
+            ),
+            (
+                "__elStyle.color = 'red'",
+                "transform: translate(5px, 6px); opacity: 0.75; visibility: hidden; color: red;",
+            ),
+            (
+                "__elStyle.backgroundColor = 'blue'",
+                "transform: translate(5px, 6px); opacity: 0.75; visibility: hidden; color: red; background-color: blue;",
+            ),
+        ] {
+            dom_ref.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+            let got = vm
+                .eval_string(&format!("(() => {{ {js}; return __elStyle.cssText; }})()"))
+                .unwrap();
+            assert_eq!(got, expected_css, "CSSOM parity mismatch for {js}");
+            assert!(
+                !dom_ref.has_dirty_in_subtree(doc, DIRTY_LAYOUT_MASK),
+                "paint-only write `{js}` must NOT stamp DIRTY_LAYOUT_MASK"
+            );
+            assert_ne!(
+                dom_ref.dirty_bits(div) & DIRTY_STYLE_SELF,
+                0,
+                "paint-only write `{js}` must stamp DIRTY_STYLE_SELF"
+            );
+        }
+
+        // 2. Layout-affecting writes (`left`, `width`) MUST still stamp DIRTY_LAYOUT_MASK.
+        for js in ["__elStyle.left = '12px'", "__elStyle.width = '200px'"] {
+            dom_ref.clear_dirty_subtree(doc, DIRTY_ALL_MASK);
+            let _ = vm.eval_string(&format!("(() => {{ {js}; }})()")).unwrap();
+            assert!(
+                dom_ref.has_dirty_in_subtree(doc, DIRTY_LAYOUT_MASK),
+                "layout write `{js}` MUST stamp DIRTY_LAYOUT_MASK"
+            );
+        }
     }
 }

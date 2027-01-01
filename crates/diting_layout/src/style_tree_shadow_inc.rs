@@ -7,21 +7,25 @@
 //! styles, outer rule buckets, or unchanged sibling shadow roots.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use diting_css::ParsedRule;
+use diting_dom::selector::RuleMatchSets;
 use diting_dom::tree::{DIRTY_LAYOUT_MASK, DIRTY_STYLE_MASK, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[path = "style_tree_shadow_diff.rs"]
 mod diff;
 use diff::{
-    PendingShadowDiff, ShadowGroupFlags, ShadowSlotSnap, SrOwnScopeDirty,
-    all_pure_leaf_text_or_style_edits, all_sr_nodes_elem_structure_unchanged,
-    collect_interaction_shadow_roots, flush_pending_shadow_diffs,
-    host_context_ancestors_dirty_view, host_has_light_desc_dirty_view, host_parent_self_dirty_view,
-    host_slotted_dirty_view, inspect_sr_own_scope_dirty, record_shadow_leaf_fps_for_nodes,
-    rule_slice_has_relative_url, scan_group_flags, seed_shadow_leaf_fps, slot_has_outer_hit,
-    snapshot_shadow_range, tag_shadow_spec_view, update_matched_slots_subset,
+    PendingShadowDiff, ShadowGroupFlags, ShadowGroupId, all_pure_leaf_text_or_style_edits,
+    all_sr_nodes_elem_structure_unchanged, collect_dead_styled_slots,
+    collect_detached_styled_slots, collect_interaction_shadow_roots,
+    diff_and_apply_shadow_root_hits, diff_and_patch_outer_sets, flush_pending_shadow_diffs,
+    has_dirty_light_dom_self, host_context_ancestors_dirty_view, host_has_light_desc_dirty_view,
+    host_parent_self_dirty_view, host_slotted_dirty_view, inspect_sr_own_scope_dirty,
+    record_shadow_leaf_fps_for_nodes, rule_slice_has_relative_url, scan_group_flags,
+    seed_shadow_leaf_fps, slot_has_outer_hit, snapshot_shadow_range, tag_shadow_spec_view,
+    update_matched_slots_subset,
 };
 
 use crate::cascade::current_anim_custom_overrides;
@@ -36,7 +40,7 @@ use crate::style_tree_hash::{scan_sheet_features, synth_css_key};
 use crate::style_tree_shadow::prune_purged_slots;
 use crate::style_tree_var::mark_patch_touched_slots;
 
-const MAX_SHADOW_COMBINED_EXTRA_RULES: usize = 4096;
+const MAX_SHADOW_COMBINED_EXTRA_RULES: usize = 8192;
 
 /// One deduplicated shadow stylesheet group (matching `ConstructedSheetStore::collect_shadow_groups`).
 pub struct ShadowStyleGroup<'a> {
@@ -50,6 +54,14 @@ struct ShadowGroupSlot {
     start: usize,
     end: usize,
     flags: ShadowGroupFlags,
+}
+
+#[inline]
+fn get_group_slot(
+    group_slots: &FxHashMap<u64, Vec<ShadowGroupSlot>>,
+    gid: ShadowGroupId,
+) -> Option<&ShadowGroupSlot> {
+    group_slots.get(&gid.0).and_then(|v| v.get(gid.1 as usize))
 }
 
 struct ShadowRootEntry {
@@ -66,9 +78,11 @@ pub(crate) struct ShadowIncState {
     outer_css_key: u64,
     outer_compact: CompactRuleMap,
     outer_match_key: u64,
-    groups: FxHashMap<u64, ShadowGroupSlot>,
-    roots: FxHashMap<(NodeId, u64), ShadowRootEntry>,
+    last_outer_sets: Arc<RuleMatchSets>,
+    group_slots: FxHashMap<u64, Vec<ShadowGroupSlot>>,
+    roots: FxHashMap<(NodeId, ShadowGroupId), ShadowRootEntry>,
     last_group_roots: Vec<(u64, Vec<NodeId>)>,
+    active_tier_roots: Vec<(ShadowGroupId, Vec<NodeId>)>,
     active_root_count: usize,
     last_interaction: (
         Option<NodeId>,
@@ -83,6 +97,8 @@ pub(crate) struct ShadowIncState {
     last_batch_probed_roots: usize,
     #[cfg(test)]
     last_subset_probed_roots: usize,
+    #[cfg(test)]
+    cold_rebuild_count: usize,
 }
 
 impl StyleTree {
@@ -256,61 +272,103 @@ impl StyleTree {
         }
 
         let mut new_groups_appended = false;
-        if !groups_unchanged {
-            let mut order_ok = true;
+        let mut incoming_pairs: FxHashSet<(NodeId, ShadowGroupId)> = FxHashSet::default();
+        let mut active_srs: FxHashSet<NodeId> = FxHashSet::default();
+        let incoming_root_count = if groups_unchanged {
+            si.active_root_count
+        } else {
+            let mut rules_cap_ok = true;
             let mut last_start_by_sr: FxHashMap<NodeId, usize> = FxHashMap::default();
+            let mut next_last_group_roots: Vec<(u64, Vec<NodeId>)> =
+                Vec::with_capacity(shadow_groups.len());
+            let mut next_tier_roots: Vec<(ShadowGroupId, Vec<NodeId>)> =
+                Vec::with_capacity(shadow_groups.len());
+            let mut tier_pos: FxHashMap<ShadowGroupId, usize> = FxHashMap::default();
+
             for g in shadow_groups {
                 if g.rules.is_empty() || g.roots.is_empty() {
                     continue;
                 }
-                if !si.groups.contains_key(&g.css_key) {
-                    // Preserve the cold-load `StyleShareCache` in the cross-iframe
-                    // LRU right before `combined_rules` grows past `env.rules_len`.
-                    if !new_groups_appended
-                        && let Some(env) = self.share_cache_env.take()
-                        && self.within_root.is_some()
-                        && !self.sheet_has_relative_url
-                        && !self.tree_has_inline_url
-                        && let Some(sc) = self.share_cache.as_ref()
-                    {
-                        put_iframe_share_cache(env, sc.clone(), self.canon_hashes.clone());
-                    }
-                    let start = si.combined_rules.len();
-                    si.combined_rules.extend_from_slice(g.rules);
-                    let end = si.combined_rules.len();
-                    let flags = scan_group_flags(g.rules);
-                    si.groups
-                        .insert(g.css_key, ShadowGroupSlot { start, end, flags });
-                    let (exp_inh, cust_inh, _) =
-                        scan_sheet_features(&si.combined_rules[start..end]);
-                    if exp_inh && !self.sheet_has_explicit_inherit {
-                        self.sheet_has_explicit_inherit = true;
-                        if let Some(sc) = self.share_cache.as_mut() {
-                            sc.set_sheet_no_explicit_inherit(false);
-                        }
-                    }
-                    self.sheet_has_custom_inherit |= cust_inh;
-                    if !self.sheet_has_relative_url
-                        && rule_slice_has_relative_url(&si.combined_rules[start..end])
-                    {
-                        self.sheet_has_relative_url = true;
-                    }
-                    new_groups_appended = true;
-                }
-                let start = si.groups[&g.css_key].start;
+                next_last_group_roots.push((g.css_key, g.roots.to_vec()));
                 for &sr in g.roots {
-                    if let Some(prev_start) = last_start_by_sr.insert(sr, start)
-                        && prev_start >= start
-                    {
-                        order_ok = false;
-                        break;
+                    let prev_start = last_start_by_sr.get(&sr).copied();
+                    let found_tier = si.group_slots.get(&g.css_key).and_then(|slots| {
+                        slots
+                            .iter()
+                            .position(|s| prev_start.is_none_or(|ps| s.start > ps))
+                            .map(|ti| (ti as u16, slots[ti].start))
+                    });
+                    let (tier, chosen_start) = match found_tier {
+                        Some(hit) => hit,
+                        None => {
+                            let existing_tiers = si.group_slots.get(&g.css_key).map_or(0, Vec::len);
+                            if existing_tiers >= u16::MAX as usize
+                                || si.combined_rules.len().saturating_add(g.rules.len())
+                                    > si.outer_len + MAX_SHADOW_COMBINED_EXTRA_RULES
+                            {
+                                rules_cap_ok = false;
+                                break;
+                            }
+                            // Preserve the cold-load `StyleShareCache` in the cross-iframe
+                            // LRU right before `combined_rules` grows past `env.rules_len`.
+                            if !new_groups_appended
+                                && let Some(env) = self.share_cache_env.take()
+                                && self.within_root.is_some()
+                                && !self.sheet_has_relative_url
+                                && !self.tree_has_inline_url
+                                && let Some(sc) = self.share_cache.as_ref()
+                            {
+                                put_iframe_share_cache(env, sc.clone(), self.canon_hashes.clone());
+                            }
+                            let start = si.combined_rules.len();
+                            si.combined_rules.extend_from_slice(g.rules);
+                            let end = si.combined_rules.len();
+                            let flags = si
+                                .group_slots
+                                .get(&g.css_key)
+                                .and_then(|v| v.first())
+                                .map_or_else(|| scan_group_flags(g.rules), |s| s.flags);
+                            let slots = si.group_slots.entry(g.css_key).or_default();
+                            let ti = slots.len() as u16;
+                            slots.push(ShadowGroupSlot { start, end, flags });
+                            if ti == 0 {
+                                let (exp_inh, cust_inh, _) =
+                                    scan_sheet_features(&si.combined_rules[start..end]);
+                                if exp_inh && !self.sheet_has_explicit_inherit {
+                                    self.sheet_has_explicit_inherit = true;
+                                    if let Some(sc) = self.share_cache.as_mut() {
+                                        sc.set_sheet_no_explicit_inherit(false);
+                                    }
+                                }
+                                self.sheet_has_custom_inherit |= cust_inh;
+                                if !self.sheet_has_relative_url
+                                    && rule_slice_has_relative_url(&si.combined_rules[start..end])
+                                {
+                                    self.sheet_has_relative_url = true;
+                                }
+                            }
+                            new_groups_appended = true;
+                            (ti, start)
+                        }
+                    };
+                    last_start_by_sr.insert(sr, chosen_start);
+                    let gid: ShadowGroupId = (g.css_key, tier);
+                    if incoming_pairs.insert((sr, gid)) {
+                        active_srs.insert(sr);
+                        let pos = *tier_pos.entry(gid).or_insert_with(|| {
+                            let idx = next_tier_roots.len();
+                            next_tier_roots.push((gid, Vec::new()));
+                            idx
+                        });
+                        next_tier_roots[pos].1.push(sr);
                     }
                 }
-                if !order_ok {
+                if !rules_cap_ok {
                     break;
                 }
             }
-            if !order_ok {
+            if !rules_cap_ok {
+                self.shadow_inc = Some(si);
                 return self.recalc_shadow_scoped_cold(
                     tree,
                     outer_rules,
@@ -345,7 +403,11 @@ impl StyleTree {
                     b.set_rules_len(new_len);
                 }
             }
-        }
+            si.last_group_roots = next_last_group_roots;
+            si.active_tier_roots = next_tier_roots;
+            si.active_root_count = active_srs.len();
+            si.active_root_count
+        };
 
         // Step 2: Incrementally patch outer-document rule range `[0..outer_len)`.
         let outer_len = si.outer_len;
@@ -356,12 +418,17 @@ impl StyleTree {
         let mut patch_touched_slots: Vec<usize> = Vec::new();
         let mut purged_slots: Vec<usize> = Vec::new();
         let mut outer_host_slots_changed: Vec<usize> = Vec::new();
+        let mut outer_patch_applied = false;
         let mut buckets = self.buckets.take().expect("checked Some above");
         let combined_ref = &si.combined_rules;
         let outer_compact_ref = &si.outer_compact;
 
-        let mut apply_outer =
-            |op: u8, a1: &[usize], a2: &[usize], triples: &[(usize, usize, u32)]| match op {
+        let mut apply_outer = |op: u8,
+                               a1: &[usize],
+                               a2: &[usize],
+                               triples: &[(usize, usize, u32)]| {
+            outer_patch_applied = true;
+            match op {
                 0 => {
                     buckets.purge_rule_range(a1, 0, outer_len);
                     purged_slots.extend_from_slice(a1);
@@ -388,7 +455,8 @@ impl StyleTree {
                     }
                 }
                 _ => {}
-            };
+            }
+        };
 
         let (outer_sets, outer_prev_rev, outer_new_rev, outer_mode) = match self.within_root {
             Some(root) => tree.rule_match_sets_within_outer_incremental_patched(
@@ -412,50 +480,62 @@ impl StyleTree {
             (outer_mode, expected_rev),
             (1, Some(exp)) if exp == outer_prev_rev
         );
-        if !outer_incremental_ok {
-            self.buckets = Some(buckets);
-            self.shadow_inc = Some(si);
-            return self.recalc_shadow_scoped_cold(
-                tree,
-                outer_rules,
-                shadow_groups,
-                keyframes,
-                css_time,
-                transitions,
-                viewport,
-                outer_css_key,
-                eff_outer_key,
-                registry,
-                viewport_bits,
-                quirks,
-                anim_custom,
-                cur_interaction,
-                cur_target,
-            );
+        let mut outer_recovered = false;
+        if outer_incremental_ok {
+            if outer_mode == 1 {
+                si.last_outer_sets = Arc::clone(&outer_sets);
+            }
+        } else {
+            let max_outer_patch = self.styles.len().max(64) / 4 + 32;
+            let recovered = !outer_patch_applied
+                && diff_and_patch_outer_sets(
+                    &si.last_outer_sets,
+                    &outer_sets,
+                    &si.outer_compact,
+                    &si.combined_rules,
+                    outer_len,
+                    &mut buckets,
+                    &mut patch_touched_slots,
+                    &mut purged_slots,
+                    &mut outer_host_slots_changed,
+                    max_outer_patch,
+                );
+            if !recovered {
+                self.buckets = Some(buckets);
+                self.shadow_inc = Some(si);
+                return self.recalc_shadow_scoped_cold(
+                    tree,
+                    outer_rules,
+                    shadow_groups,
+                    keyframes,
+                    css_time,
+                    transitions,
+                    viewport,
+                    outer_css_key,
+                    eff_outer_key,
+                    registry,
+                    viewport_bits,
+                    quirks,
+                    anim_custom,
+                    cur_interaction,
+                    cur_target,
+                );
+            }
+            si.last_outer_sets = Arc::clone(&outer_sets);
+            outer_recovered = true;
+            if self.structural_change && has_dirty_light_dom_self(tree, root_anchor) {
+                collect_detached_styled_slots(
+                    tree,
+                    self.within_root,
+                    &self.styles,
+                    &mut purged_slots,
+                );
+            }
         }
 
-        // Step 3: Diff active `(ShadowRoot, group_key)` pairs and incrementally
+        // Step 3: Diff active `(ShadowRoot, (group_key, tier))` pairs and incrementally
         // patch ONLY removed, newly added, or dirty shadow roots — with zero
         // allocation when `shadow_groups` topology is unchanged from last sync!
-        let mut incoming_pairs: FxHashSet<(NodeId, u64)> = FxHashSet::default();
-        let mut active_srs: FxHashSet<NodeId> = FxHashSet::default();
-        let incoming_root_count = if groups_unchanged {
-            si.active_root_count
-        } else {
-            si.last_group_roots.clear();
-            for g in shadow_groups {
-                if g.rules.is_empty() || g.roots.is_empty() {
-                    continue;
-                }
-                si.last_group_roots.push((g.css_key, g.roots.to_vec()));
-                for &sr in g.roots {
-                    incoming_pairs.insert((sr, g.css_key));
-                    active_srs.insert(sr);
-                }
-            }
-            si.active_root_count = active_srs.len();
-            si.active_root_count
-        };
         let nested_host_check = tree.shadow_root_count() > 1 || incoming_root_count > 1;
         let nested_transition = nested_host_check != si.had_multiple_shadows;
         si.had_multiple_shadows = nested_host_check;
@@ -494,19 +574,20 @@ impl StyleTree {
         let any_dom_style_dirty = tree.has_dirty_in_subtree(root_anchor, DIRTY_STYLE_MASK);
         let any_dom_layout_dirty = tree.has_dirty_in_subtree(root_anchor, DIRTY_LAYOUT_MASK);
 
-        // 3a: Purge removed `(sr, gkey)` pairs (skipped completely when `groups_unchanged`).
-        let mut removed_pairs: Vec<(NodeId, u64)> = Vec::new();
+        // 3a: Purge removed `(sr, gid)` pairs (skipped completely when `groups_unchanged`).
+        let mut removed_pairs: Vec<(NodeId, ShadowGroupId)> = Vec::new();
         if !groups_unchanged {
-            for &(sr, gkey) in si.roots.keys() {
-                if !incoming_pairs.contains(&(sr, gkey)) {
-                    removed_pairs.push((sr, gkey));
+            for &(sr, gid) in si.roots.keys() {
+                if !incoming_pairs.contains(&(sr, gid)) {
+                    removed_pairs.push((sr, gid));
                 }
             }
             let mut purged_full_sr: FxHashSet<NodeId> = FxHashSet::default();
             let mut dirtied_removed_sr: FxHashSet<NodeId> = FxHashSet::default();
-            for &(sr, gkey) in &removed_pairs {
-                if let Some(entry) = si.roots.remove(&(sr, gkey)) {
-                    if let Some(gs) = si.groups.get(&gkey) {
+            let mut any_freed_removed_sr = false;
+            for &(sr, gid) in &removed_pairs {
+                if let Some(entry) = si.roots.remove(&(sr, gid)) {
+                    if let Some(gs) = get_group_slot(&si.group_slots, gid) {
                         buckets.purge_rule_range(&entry.matched_slots, gs.start, gs.end);
                     }
                     purged_slots.extend_from_slice(&entry.matched_slots);
@@ -514,25 +595,29 @@ impl StyleTree {
                     if !active_srs.contains(&sr) && purged_full_sr.insert(sr) {
                         si.leaf_fps.retain(|&(s, _), _| s != sr);
                         let view = tree.read_view();
-                        let cap = view.node_slot_count().saturating_add(16);
-                        let mut stack = vec![sr];
-                        let mut steps = 0usize;
-                        while let Some(id) = stack.pop() {
-                            steps += 1;
-                            if steps > cap {
-                                break;
-                            }
-                            let Some(n) = view.get(id) else { continue };
-                            if n.is_element() {
-                                purged_slots.push(id.index());
-                                if let Some(inner_sr) = view.shadow_root(id) {
-                                    stack.push(inner_sr);
+                        if view.get(sr).is_none() {
+                            any_freed_removed_sr = true;
+                        } else {
+                            let cap = view.node_slot_count().saturating_add(16);
+                            let mut stack = vec![sr];
+                            let mut steps = 0usize;
+                            while let Some(id) = stack.pop() {
+                                steps += 1;
+                                if steps > cap {
+                                    break;
                                 }
-                            }
-                            let mut c = n.first_child;
-                            while let Some(cid) = c {
-                                stack.push(cid);
-                                c = view.get(cid).and_then(|cn| cn.next_sibling);
+                                let Some(n) = view.get(id) else { continue };
+                                if n.is_element() {
+                                    purged_slots.push(id.index());
+                                    if let Some(inner_sr) = view.shadow_root(id) {
+                                        stack.push(inner_sr);
+                                    }
+                                }
+                                let mut c = n.first_child;
+                                while let Some(cid) = c {
+                                    stack.push(cid);
+                                    c = view.get(cid).and_then(|cn| cn.next_sibling);
+                                }
                             }
                         }
                     }
@@ -542,13 +627,16 @@ impl StyleTree {
                     }
                 }
             }
+            if any_freed_removed_sr {
+                collect_dead_styled_slots(tree, &self.styles, &mut purged_slots);
+            }
         }
 
-        // 3b: Partition active `(sr, gkey)` pairs into O(1) clean skips,
+        // 3b: Partition active `(sr, gid)` pairs into O(1) clean skips,
         // element-scoped dirty-subset reprobes, or full shadow-root batch reprobes.
-        let mut dirty_by_group: FxHashMap<u64, Vec<NodeId>> = FxHashMap::default();
+        let mut dirty_by_group: FxHashMap<ShadowGroupId, Vec<NodeId>> = FxHashMap::default();
         let mut newly_added_srs: Vec<(NodeId, NodeId)> = Vec::new();
-        let mut pending_full_snaps: FxHashMap<(NodeId, u64), Vec<ShadowSlotSnap>> =
+        let mut pending_old_matched: FxHashMap<(NodeId, ShadowGroupId), Vec<usize>> =
             FxHashMap::default();
         let mut pending_diffs: Vec<PendingShadowDiff> = Vec::new();
         let mut subset_mutated = false;
@@ -570,12 +658,12 @@ impl StyleTree {
             self.structural_change && si.roots.values().any(|e| e.is_manual_slots);
 
         if !skip_root_scan {
-            type ShadowCandidate = (NodeId, u64, bool, bool, Option<Vec<NodeId>>);
+            type ShadowCandidate = (NodeId, ShadowGroupId, bool, bool, Option<Vec<NodeId>>);
             let mut candidates: Vec<ShadowCandidate> = Vec::new();
             {
                 let view = tree.read_view();
-                for &(gkey, ref sr_list) in &si.last_group_roots {
-                    let Some(gslot) = si.groups.get(&gkey) else {
+                for &(gid, ref sr_list) in &si.active_tier_roots {
+                    let Some(gslot) = get_group_slot(&si.group_slots, gid) else {
                         continue;
                     };
                     let flags = gslot.flags;
@@ -585,10 +673,10 @@ impl StyleTree {
                         let Some(host) = view.shadow_host(sr) else {
                             continue;
                         };
-                        match si.roots.get(&(sr, gkey)) {
+                        match si.roots.get(&(sr, gid)) {
                             None => {
                                 newly_added_srs.push((sr, host));
-                                candidates.push((sr, gkey, false, true, None));
+                                candidates.push((sr, gid, false, true, None));
                             }
                             Some(entry) => {
                                 let host_self_dirty = (view.dirty_bits(host) & self_mask) != 0;
@@ -619,16 +707,16 @@ impl StyleTree {
                                     };
                                 let sr_scope = if flags.has_part {
                                     if (view.dirty_bits(sr) & (self_mask | desc_mask)) != 0 {
-                                        SrOwnScopeDirty::GeneralDirty
+                                        diff::SrOwnScopeDirty::GeneralDirty
                                     } else {
-                                        SrOwnScopeDirty::Clean
+                                        diff::SrOwnScopeDirty::Clean
                                     }
                                 } else {
                                     inspect_sr_own_scope_dirty(&view, sr, self_mask, desc_mask)
                                 };
                                 let host_same = entry.host == host;
                                 let inter_dirty = interaction_dirty_srs.contains(&sr);
-                                let sr_dirty = !matches!(sr_scope, SrOwnScopeDirty::Clean);
+                                let sr_dirty = !matches!(sr_scope, diff::SrOwnScopeDirty::Clean);
                                 let mut needs_reprobe = !host_same
                                     || nested_transition
                                     || inter_dirty
@@ -645,7 +733,8 @@ impl StyleTree {
                                     && !host_ctx_dirty
                                     && !flags.has_empty_or_live_text
                                     && !flags.has_style_attr_sel
-                                    && let SrOwnScopeDirty::SmallSelfDirty(ref dnodes) = sr_scope
+                                    && let diff::SrOwnScopeDirty::SmallSelfDirty(ref dnodes) =
+                                        sr_scope
                                     && all_pure_leaf_text_or_style_edits(
                                         &view,
                                         &self.meta,
@@ -667,7 +756,7 @@ impl StyleTree {
                                         && !flags.has_host_context
                                         && !flags.has_part;
                                     let (sr_structural, small_nodes) = match sr_scope {
-                                        SrOwnScopeDirty::SmallSelfDirty(dnodes) => {
+                                        diff::SrOwnScopeDirty::SmallSelfDirty(dnodes) => {
                                             let elem_struct_ok = self.structural_change
                                                 && !host_dirty
                                                 && !host_parent_self_dirty_view(
@@ -689,7 +778,7 @@ impl StyleTree {
                                     };
                                     candidates.push((
                                         sr,
-                                        gkey,
+                                        gid,
                                         can_subset,
                                         sr_structural,
                                         small_nodes,
@@ -706,8 +795,8 @@ impl StyleTree {
             let mut after_triples: Vec<(usize, usize, u32)> = Vec::new();
             let mut subset_hit_slots: Vec<usize> = Vec::new();
 
-            for (sr, gkey, can_subset, sr_structural, small_nodes) in candidates {
-                let Some(gslot) = si.groups.get(&gkey).cloned() else {
+            for (sr, gid, can_subset, sr_structural, small_nodes) in candidates {
+                let Some(gslot) = get_group_slot(&si.group_slots, gid).cloned() else {
                     continue;
                 };
                 if can_subset && gslot.end > gslot.start {
@@ -718,7 +807,7 @@ impl StyleTree {
                     let mut handled_subset = false;
                     let ok = tree.try_probe_shadow_root_dirty_subset(
                         sr,
-                        gkey,
+                        gid.0,
                         rules_len,
                         first_sel,
                         last_sel,
@@ -815,7 +904,7 @@ impl StyleTree {
                             }
                             subset_hit_slots.sort_unstable();
                             subset_hit_slots.dedup();
-                            if let Some(entry) = si.roots.get_mut(&(sr, gkey)) {
+                            if let Some(entry) = si.roots.get_mut(&(sr, gid)) {
                                 update_matched_slots_subset(
                                     &mut entry.matched_slots,
                                     probed_slots,
@@ -841,19 +930,11 @@ impl StyleTree {
                 if let Some(dnodes) = small_nodes {
                     probed_small_nodes.push((sr, dnodes));
                 }
-                if let Some(old_entry) = si.roots.remove(&(sr, gkey)) {
-                    let snap = snapshot_shadow_range(
-                        &buckets,
-                        &old_entry.matched_slots,
-                        gslot.start,
-                        gslot.end,
-                    );
-                    pending_full_snaps.insert((sr, gkey), snap);
-                    buckets.purge_rule_range(&old_entry.matched_slots, gslot.start, gslot.end);
-                    purged_slots.extend_from_slice(&old_entry.matched_slots);
+                if let Some(old_entry) = si.roots.remove(&(sr, gid)) {
+                    pending_old_matched.insert((sr, gid), old_entry.matched_slots);
                 }
                 full_reprobed_srs.insert(sr);
-                dirty_by_group.entry(gkey).or_default().push(sr);
+                dirty_by_group.entry(gid).or_default().push(sr);
             }
         }
 
@@ -861,6 +942,7 @@ impl StyleTree {
         let shadow_mutated =
             !removed_pairs.is_empty() || !dirty_by_group.is_empty() || subset_mutated;
         if outer_mode == 0
+            && !outer_recovered
             && !shadow_mutated
             && !any_dom_style_dirty
             && !any_dom_layout_dirty
@@ -881,8 +963,8 @@ impl StyleTree {
             si.leaf_fps
                 .retain(|&(s, _), _| !full_reprobed_srs.contains(&s));
         }
-        for (gkey, dirty_srs) in &dirty_by_group {
-            let Some(gslot) = si.groups.get(gkey).cloned() else {
+        for (&gid, dirty_srs) in &dirty_by_group {
+            let Some(gslot) = get_group_slot(&si.group_slots, gid).cloned() else {
                 continue;
             };
             if gslot.end <= gslot.start {
@@ -902,7 +984,7 @@ impl StyleTree {
             let mut root_slots: Vec<usize> = Vec::new();
             tree.probe_shadow_roots_batch_fast(
                 dirty_srs,
-                *gkey,
+                gid.0,
                 rules_len,
                 first_sel,
                 last_sel,
@@ -968,25 +1050,37 @@ impl StyleTree {
                             }
                         }
                     }
-                    if !normal_triples.is_empty() {
-                        buckets.apply_patch_op(2, &[], &[], &normal_triples, combined_ref);
-                    }
-                    if !before_triples.is_empty() {
-                        buckets.apply_patch_op(3, &[], &[], &before_triples, combined_ref);
-                    }
-                    if !after_triples.is_empty() {
-                        buckets.apply_patch_op(4, &[], &[], &after_triples, combined_ref);
-                    }
                     root_slots.sort_unstable();
                     root_slots.dedup();
-                    if let Some(old_snap) = pending_full_snaps.remove(&(sr, *gkey)) {
-                        pending_diffs.push(PendingShadowDiff {
-                            start: gslot.start,
-                            end: gslot.end,
-                            old_snap,
-                            new_slots: root_slots.clone(),
-                        });
+                    if let Some(old_matched) = pending_old_matched.remove(&(sr, gid)) {
+                        normal_triples.sort_unstable_by_key(|&(s, ri, _)| (s, ri));
+                        before_triples.sort_unstable_by_key(|&(s, ri, _)| (s, ri));
+                        after_triples.sort_unstable_by_key(|&(s, ri, _)| (s, ri));
+                        diff_and_apply_shadow_root_hits(
+                            tree,
+                            &self.meta,
+                            &mut buckets,
+                            combined_ref,
+                            gslot.start,
+                            gslot.end,
+                            &old_matched,
+                            &root_slots,
+                            &normal_triples,
+                            &before_triples,
+                            &after_triples,
+                            &mut purged_slots,
+                            &mut patch_touched_slots,
+                        );
                     } else {
+                        if !normal_triples.is_empty() {
+                            buckets.apply_patch_op(2, &[], &[], &normal_triples, combined_ref);
+                        }
+                        if !before_triples.is_empty() {
+                            buckets.apply_patch_op(3, &[], &[], &before_triples, combined_ref);
+                        }
+                        if !after_triples.is_empty() {
+                            buckets.apply_patch_op(4, &[], &[], &after_triples, combined_ref);
+                        }
                         patch_touched_slots.extend_from_slice(&root_slots);
                     }
                     let is_manual_slots = tree.shadow_root_flags(sr).manual_slots;
@@ -995,7 +1089,7 @@ impl StyleTree {
                         seed_shadow_leaf_fps(&view, sr, host_id, &root_slots, &mut si.leaf_fps);
                     }
                     si.roots.insert(
-                        (sr, *gkey),
+                        (sr, gid),
                         ShadowRootEntry {
                             host: host_id,
                             matched_slots: root_slots.clone(),
@@ -1194,13 +1288,22 @@ impl StyleTree {
         ),
         cur_target: String,
     ) -> &SharedStyleMap {
+        #[cfg(test)]
+        let prev_cold_count = self
+            .shadow_inc
+            .as_ref()
+            .map_or(0, |si| si.cold_rebuild_count);
+
         let total_shadow_rules: usize = shadow_groups.iter().map(|g| g.rules.len()).sum();
         let mut combined_rules = Vec::with_capacity(outer_rules.len() + total_shadow_rules);
         combined_rules.extend_from_slice(outer_rules);
         let outer_len = outer_rules.len();
 
-        let mut groups: FxHashMap<u64, ShadowGroupSlot> = FxHashMap::default();
-        let mut grouped_roots: FxHashMap<u64, Vec<NodeId>> = FxHashMap::default();
+        let mut group_slots: FxHashMap<u64, Vec<ShadowGroupSlot>> = FxHashMap::default();
+        let mut active_tier_roots: Vec<(ShadowGroupId, Vec<NodeId>)> = Vec::new();
+        let mut tier_pos: FxHashMap<ShadowGroupId, usize> = FxHashMap::default();
+        let mut seen_pairs: FxHashSet<(NodeId, ShadowGroupId)> = FxHashSet::default();
+        let mut last_start_by_sr: FxHashMap<NodeId, usize> = FxHashMap::default();
         let mut last_group_roots: Vec<(u64, Vec<NodeId>)> = Vec::new();
         let mut distinct_srs: FxHashSet<NodeId> = FxHashSet::default();
         for g in shadow_groups {
@@ -1208,18 +1311,40 @@ impl StyleTree {
                 continue;
             }
             last_group_roots.push((g.css_key, g.roots.to_vec()));
-            groups.entry(g.css_key).or_insert_with(|| {
-                let start = combined_rules.len();
-                combined_rules.extend_from_slice(g.rules);
-                let end = combined_rules.len();
-                let flags = scan_group_flags(g.rules);
-                ShadowGroupSlot { start, end, flags }
-            });
-            let entry = grouped_roots.entry(g.css_key).or_default();
             for &sr in g.roots {
-                distinct_srs.insert(sr);
-                if !entry.contains(&sr) {
-                    entry.push(sr);
+                let prev_start = last_start_by_sr.get(&sr).copied();
+                let found_tier = group_slots.get(&g.css_key).and_then(|slots| {
+                    slots
+                        .iter()
+                        .position(|s| prev_start.is_none_or(|ps| s.start > ps))
+                        .map(|ti| (ti as u16, slots[ti].start))
+                });
+                let (tier, chosen_start) = match found_tier {
+                    Some(hit) => hit,
+                    None => {
+                        let start = combined_rules.len();
+                        combined_rules.extend_from_slice(g.rules);
+                        let end = combined_rules.len();
+                        let flags = group_slots
+                            .get(&g.css_key)
+                            .and_then(|v| v.first())
+                            .map_or_else(|| scan_group_flags(g.rules), |s| s.flags);
+                        let slots = group_slots.entry(g.css_key).or_default();
+                        let ti = slots.len() as u16;
+                        slots.push(ShadowGroupSlot { start, end, flags });
+                        (ti, start)
+                    }
+                };
+                last_start_by_sr.insert(sr, chosen_start);
+                let gid: ShadowGroupId = (g.css_key, tier);
+                if seen_pairs.insert((sr, gid)) {
+                    distinct_srs.insert(sr);
+                    let pos = *tier_pos.entry(gid).or_insert_with(|| {
+                        let idx = active_tier_roots.len();
+                        active_tier_roots.push((gid, Vec::new()));
+                        idx
+                    });
+                    active_tier_roots[pos].1.push(sr);
                 }
             }
         }
@@ -1254,11 +1379,9 @@ impl StyleTree {
         let mut outer_hit_slots: FxHashSet<usize> = FxHashSet::default();
         if nested_host_check {
             let mut host_slots: FxHashSet<usize> = FxHashSet::default();
-            for sr_list in grouped_roots.values() {
-                for &sr in sr_list {
-                    if let Some(h) = tree.shadow_host(sr) {
-                        host_slots.insert(h.index());
-                    }
+            for &sr in &distinct_srs {
+                if let Some(h) = tree.shadow_host(sr) {
+                    host_slots.insert(h.index());
                 }
             }
             if !host_slots.is_empty() {
@@ -1279,11 +1402,11 @@ impl StyleTree {
             }
         }
 
-        // Batch-probe every shadow group and populate per-`(ShadowRoot, group_key)` tracking entries.
-        let mut roots: FxHashMap<(NodeId, u64), ShadowRootEntry> = FxHashMap::default();
+        // Batch-probe every shadow group tier and populate per-`(ShadowRoot, gid)` entries.
+        let mut roots: FxHashMap<(NodeId, ShadowGroupId), ShadowRootEntry> = FxHashMap::default();
         let mut leaf_fps: FxHashMap<(NodeId, NodeId), (u64, bool)> = FxHashMap::default();
-        for (gkey, sr_list) in &grouped_roots {
-            let Some(gslot) = groups.get(gkey) else {
+        for &(gid, ref sr_list) in &active_tier_roots {
+            let Some(gslot) = get_group_slot(&group_slots, gid) else {
                 continue;
             };
             if gslot.end <= gslot.start {
@@ -1295,7 +1418,7 @@ impl StyleTree {
             let combined_ref = &combined_rules;
             tree.probe_shadow_roots_batch_fast(
                 sr_list,
-                *gkey,
+                gid.0,
                 rules_len,
                 first_sel,
                 last_sel,
@@ -1364,7 +1487,7 @@ impl StyleTree {
                         seed_shadow_leaf_fps(&view, sr, host_id, &matched_slots, &mut leaf_fps);
                     }
                     roots.insert(
-                        (sr, *gkey),
+                        (sr, gid),
                         ShadowRootEntry {
                             host: host_id,
                             matched_slots,
@@ -1451,9 +1574,11 @@ impl StyleTree {
             outer_css_key: eff_outer_key,
             outer_compact,
             outer_match_key,
-            groups,
+            last_outer_sets: outer_sets,
+            group_slots,
             roots,
             last_group_roots,
+            active_tier_roots,
             active_root_count,
             last_interaction: cur_interaction,
             last_css_target: cur_target,
@@ -1463,6 +1588,8 @@ impl StyleTree {
             last_batch_probed_roots: 0,
             #[cfg(test)]
             last_subset_probed_roots: 0,
+            #[cfg(test)]
+            cold_rebuild_count: prev_cold_count + 1,
         });
         let _ = self.recalc_full_shared_with_buckets(
             tree,
@@ -2429,6 +2556,212 @@ mod tests {
         assert_eq!(
             st.styles()[&m_child].color,
             Some(diting_css::Color(0, 170, 85, 255))
+        );
+    }
+
+    #[test]
+    fn wave25_s2a_lit_multi_shadow_adopted_order_and_outer_mode2_zero_cold_rebuilds() {
+        let dom = parse_html(
+            "<html><body>\
+                <div id='outer-bg' class='box'><span class='lbl'>big-dom</span></div>\
+                <todo-app id='app'></todo-app>\
+             </body></html>",
+        );
+        let root = dom.query_selector("html").unwrap().unwrap();
+        let app = dom.get_element_by_id("app").unwrap();
+        let app_sr = dom.attach_shadow_root(app, ShadowRootMode::Open).unwrap();
+        let list_host = dom.new_plain_html_element(LocalName::from("todo-list"), false);
+        dom.append_child(app_sr, list_host);
+        let list_sr = dom
+            .attach_shadow_root(list_host, ShadowRootMode::Open)
+            .unwrap();
+        let list_ul = dom.new_plain_html_element(LocalName::from("ul"), false);
+        dom.append_child(list_sr, list_ul);
+
+        let outer_rules = parse_rules(
+            ".box { display: block; color: #111; } \
+             .box:hover .lbl { color: #999; } \
+             .lbl { font-size: 14px; }",
+        );
+        // Three shared adopted sheets with conflicting `.item` colors so exact
+        // per-ShadowRoot cascade order is observable in computed styles!
+        let sheet_a =
+            parse_rules(":host { display: block; } .item { color: #aa0000; padding: 2px; }");
+        let sheet_b = parse_rules(".item { color: #00bb00; } .item.done { color: #555555; }");
+        let sheet_c = parse_rules(".item { color: #0000cc; margin: 1px; }");
+
+        let make_todo_item =
+            |dom: &DomTree, parent: NodeId, idx: usize| -> (NodeId, NodeId, NodeId) {
+                let host = dom.new_plain_html_element(LocalName::from("todo-item"), false);
+                dom.append_child(parent, host);
+                let sr = dom.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+                let row = dom.new_plain_html_element(LocalName::from("div"), false);
+                dom.set_attribute_noted(row, "class", "item");
+                let txt = dom.new_node(diting_dom::NodeData::Text {
+                    contents: format!("Item {idx}"),
+                });
+                dom.append_child(row, txt);
+                dom.append_child(sr, row);
+                (host, sr, row)
+            };
+
+        let mut items: Vec<(NodeId, NodeId, NodeId)> = Vec::new();
+        for i in 0..4 {
+            items.push(make_todo_item(&dom, list_ul, i));
+        }
+
+        // Initial cold sync: SR0..SR3 adopt `[sheet_a, sheet_b]` -> sheet_b wins (`#00bb00`).
+        let mut st = StyleTree::new(Some(root));
+        {
+            let srs: Vec<NodeId> = items.iter().map(|&(_, sr, _)| sr).collect();
+            let groups = [
+                ShadowStyleGroup {
+                    css_key: 1001,
+                    rules: &sheet_a,
+                    roots: &srs,
+                },
+                ShadowStyleGroup {
+                    css_key: 1002,
+                    rules: &sheet_b,
+                    roots: &srs,
+                },
+            ];
+            assert_inc_matches_cold(&mut st, &dom, root, &outer_rules, &groups, "lit-cold");
+            assert_eq!(st.shadow_inc.as_ref().unwrap().cold_rebuild_count, 1);
+            assert_eq!(
+                st.styles()[&items[0].2].color,
+                Some(diting_css::Color(0, 187, 0, 255))
+            );
+        }
+
+        // Step 1: Append new ShadowRoots adopting `[sheet_c, sheet_a]` (re-adopting
+        // already-registered `sheet_a` AFTER newly-appended `sheet_c`!) AND
+        // `[sheet_b, sheet_a]` (exact reverse order of SR0..SR3!).
+        // Previously `!order_ok` triggered `recalc_shadow_scoped_cold` here.
+        let (h_ca, sr_ca, row_ca) = make_todo_item(&dom, list_ul, 100);
+        let (h_ba, sr_ba, row_ba) = make_todo_item(&dom, list_ul, 101);
+        let mut more_items = Vec::new();
+        for i in 4..14 {
+            more_items.push(make_todo_item(&dom, list_ul, i));
+        }
+        let ab_srs: Vec<NodeId> = items
+            .iter()
+            .chain(more_items.iter())
+            .map(|&(_, sr, _)| sr)
+            .collect();
+        let b_srs: Vec<NodeId> = ab_srs.iter().copied().chain([sr_ba]).collect();
+        let c_srs = [sr_ca];
+        let tail_a_srs = [sr_ca, sr_ba];
+        let groups_out_of_order = [
+            ShadowStyleGroup {
+                css_key: 1001,
+                rules: &sheet_a,
+                roots: &ab_srs,
+            },
+            ShadowStyleGroup {
+                css_key: 1002,
+                rules: &sheet_b,
+                roots: &b_srs,
+            },
+            ShadowStyleGroup {
+                css_key: 1003,
+                rules: &sheet_c,
+                roots: &c_srs,
+            },
+            // Re-adopt `sheet_a` (key 1001) AFTER 1002 & 1003 on `sr_ca` & `sr_ba`!
+            ShadowStyleGroup {
+                css_key: 1001,
+                rules: &sheet_a,
+                roots: &tail_a_srs,
+            },
+        ];
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups_out_of_order,
+            "lit-out-of-order-adopt",
+        );
+        assert!(
+            !st.full_rebuild_last_sync,
+            "out-of-order adopted stylesheets must NOT trigger full_rebuild"
+        );
+        assert_eq!(
+            st.shadow_inc.as_ref().unwrap().cold_rebuild_count,
+            1,
+            "out-of-order adopted stylesheets must have ZERO warm cold rebuilds"
+        );
+        // Verify exact cascade priority: `sheet_a` (#aa0000) wins on sr_ca & sr_ba,
+        // while `sheet_b` (#00bb00) still wins on SR0..SR13!
+        assert_eq!(
+            st.styles()[&row_ca].color,
+            Some(diting_css::Color(170, 0, 0, 255))
+        );
+        assert_eq!(
+            st.styles()[&row_ba].color,
+            Some(diting_css::Color(170, 0, 0, 255))
+        );
+        assert_eq!(
+            st.styles()[&items[0].2].color,
+            Some(diting_css::Color(0, 187, 0, 255))
+        );
+
+        // Step 2: Toggle `.done` on one item, then detach AND `free_subtree`
+        // (simulating Lit `DeletingAllItems` -> triggers `dirty.freed` -> `outer_mode == 2`!).
+        dom.set_attribute_noted(items[0].2, "class", "item done");
+        for &(h, _, _) in &more_items {
+            dom.free_subtree(h);
+        }
+        dom.free_subtree(h_ca);
+        dom.free_subtree(h_ba);
+
+        // Also mount 4 brand-new ShadowRoots that recycle those freed arena slots!
+        let mut recycled_items = Vec::new();
+        for i in 200..204 {
+            recycled_items.push(make_todo_item(&dom, list_ul, i));
+        }
+        let live_srs: Vec<NodeId> = items
+            .iter()
+            .chain(recycled_items.iter())
+            .map(|&(_, sr, _)| sr)
+            .collect();
+        let groups_after_free = [
+            ShadowStyleGroup {
+                css_key: 1001,
+                rules: &sheet_a,
+                roots: &live_srs,
+            },
+            ShadowStyleGroup {
+                css_key: 1002,
+                rules: &sheet_b,
+                roots: &live_srs,
+            },
+        ];
+        assert_inc_matches_cold(
+            &mut st,
+            &dom,
+            root,
+            &outer_rules,
+            &groups_after_free,
+            "lit-free-subtree-outer-mode2-and-slot-reuse",
+        );
+        assert!(
+            !st.full_rebuild_last_sync,
+            "Lit delete/free_subtree + slot reuse must NOT trigger full_rebuild"
+        );
+        assert_eq!(
+            st.shadow_inc.as_ref().unwrap().cold_rebuild_count,
+            1,
+            "outer_mode == 2 recovery must keep cold_rebuild_count == 1 (ZERO warm cold rebuilds)"
+        );
+        assert_eq!(
+            st.styles()[&items[0].2].color,
+            Some(diting_css::Color(85, 85, 85, 255))
+        );
+        assert_eq!(
+            st.styles()[&recycled_items[0].2].color,
+            Some(diting_css::Color(0, 187, 0, 255))
         );
     }
 }

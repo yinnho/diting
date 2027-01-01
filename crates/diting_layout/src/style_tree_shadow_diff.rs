@@ -8,6 +8,7 @@ use std::hash::{Hash as _, Hasher as _};
 
 use diting_css::ParsedRule;
 use diting_dom::DomReadView;
+use diting_dom::selector::RuleMatchSets;
 use diting_dom::tree::{
     DIRTY_MATCH_DESCENDANT, DIRTY_MATCH_SELF, DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_SELF,
     DIRTY_STYLE_SUBTREE, DomTree, Node, NodeId,
@@ -15,7 +16,11 @@ use diting_dom::tree::{
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use crate::style_memo::CachedNodeBuckets;
+use crate::style_tree::SharedStyleMap;
+use crate::style_tree_full::CompactRuleMap;
 use crate::style_tree_meta::StyleMetaTable;
+
+pub(super) type ShadowGroupId = (u64, u16);
 
 pub(super) type ShadowSlotSnap = (
     usize,
@@ -144,6 +149,425 @@ pub(super) fn update_matched_slots_subset(
         matched.extend_from_slice(new_hit_slots);
         matched.sort_unstable();
         matched.dedup();
+    }
+}
+
+/// Collect slots from two sorted `(slot, spec)` hit slices where membership or
+/// specificity differs, returning `false` as soon as `changed_slots.len() > cap`.
+#[inline]
+fn diff_sorted_hit_slices(
+    old: &[(usize, u32)],
+    new: &[(usize, u32)],
+    changed_slots: &mut FxHashSet<usize>,
+    cap: usize,
+) -> bool {
+    if old == new {
+        return true;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() && j < new.len() {
+        let (os, osp) = old[i];
+        let (ns, nsp) = new[j];
+        if os == ns {
+            if osp != nsp {
+                changed_slots.insert(os);
+                if changed_slots.len() > cap {
+                    return false;
+                }
+            }
+            i += 1;
+            j += 1;
+        } else if os < ns {
+            changed_slots.insert(os);
+            if changed_slots.len() > cap {
+                return false;
+            }
+            i += 1;
+        } else {
+            changed_slots.insert(ns);
+            if changed_slots.len() > cap {
+                return false;
+            }
+            j += 1;
+        }
+    }
+    while i < old.len() {
+        changed_slots.insert(old[i].0);
+        if changed_slots.len() > cap {
+            return false;
+        }
+        i += 1;
+    }
+    while j < new.len() {
+        changed_slots.insert(new[j].0);
+        if changed_slots.len() > cap {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Incrementally recover outer-document buckets `[0..outer_len)` after
+/// `rule_match_sets_*_incremental_patched` fell back to `outer_mode == 2`
+/// (e.g. `WITHIN-REBUILD(wide-gate)` / `dirty.freed` during heavy shadow-DOM
+/// churn in Lit/WebComponents) by diffing `old_sets` against `new_sets`.
+///
+/// When zero outer slots changed (the 100% common case for shadow-DOM-only
+/// mutations), skips all bucket mutations, `CompactRuleMap::build`, and
+/// `recalc_shadow_scoped_cold` in microseconds. Returns `false` only if more
+/// than `max_outer_patch` outer slots actually changed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diff_and_patch_outer_sets(
+    old_sets: &RuleMatchSets,
+    new_sets: &RuleMatchSets,
+    outer_compact: &CompactRuleMap,
+    combined_rules: &[ParsedRule],
+    outer_len: usize,
+    buckets: &mut CachedNodeBuckets,
+    patch_touched_slots: &mut Vec<usize>,
+    purged_slots: &mut Vec<usize>,
+    outer_host_slots_changed: &mut Vec<usize>,
+    max_outer_patch: usize,
+) -> bool {
+    let mut changed_slots: FxHashSet<usize> = FxHashSet::default();
+
+    for (&ci, old_hits) in &old_sets.hits {
+        let new_hits = new_sets.hits.get(&ci).map_or(&[][..], Vec::as_slice);
+        if !diff_sorted_hit_slices(old_hits, new_hits, &mut changed_slots, max_outer_patch) {
+            return false;
+        }
+    }
+    for (&ci, new_hits) in &new_sets.hits {
+        if !old_sets.hits.contains_key(&ci)
+            && !diff_sorted_hit_slices(&[], new_hits, &mut changed_slots, max_outer_patch)
+        {
+            return false;
+        }
+    }
+    for (&ci, [old_b, old_a]) in &old_sets.pseudo_hits {
+        let (new_b, new_a) = match new_sets.pseudo_hits.get(&ci) {
+            Some([nb, na]) => (nb.as_slice(), na.as_slice()),
+            None => (&[][..], &[][..]),
+        };
+        if !diff_sorted_hit_slices(old_b, new_b, &mut changed_slots, max_outer_patch)
+            || !diff_sorted_hit_slices(old_a, new_a, &mut changed_slots, max_outer_patch)
+        {
+            return false;
+        }
+    }
+    for (&ci, [new_b, new_a]) in &new_sets.pseudo_hits {
+        if !old_sets.pseudo_hits.contains_key(&ci)
+            && (!diff_sorted_hit_slices(&[], new_b, &mut changed_slots, max_outer_patch)
+                || !diff_sorted_hit_slices(&[], new_a, &mut changed_slots, max_outer_patch))
+        {
+            return false;
+        }
+    }
+
+    if changed_slots.is_empty() {
+        return true;
+    }
+
+    let mut slots: Vec<usize> = changed_slots.iter().copied().collect();
+    slots.sort_unstable();
+    buckets.purge_rule_range(&slots, 0, outer_len);
+
+    let mut norm_triples: Vec<(usize, usize, u32)> = Vec::new();
+    let mut bef_triples: Vec<(usize, usize, u32)> = Vec::new();
+    let mut aft_triples: Vec<(usize, usize, u32)> = Vec::new();
+
+    for (&ci, hits) in &new_sets.hits {
+        if slots.len().saturating_mul(8) < hits.len() {
+            for &s in &slots {
+                if let Ok(idx) = hits.binary_search_by_key(&s, |&(hs, _)| hs) {
+                    norm_triples.push((s, ci, hits[idx].1));
+                }
+            }
+        } else {
+            for &(s, spec) in hits {
+                if changed_slots.contains(&s) {
+                    norm_triples.push((s, ci, spec));
+                }
+            }
+        }
+    }
+    for (&ci, [b_hits, a_hits]) in &new_sets.pseudo_hits {
+        if slots.len().saturating_mul(8) < b_hits.len() {
+            for &s in &slots {
+                if let Ok(idx) = b_hits.binary_search_by_key(&s, |&(hs, _)| hs) {
+                    bef_triples.push((s, ci, b_hits[idx].1));
+                }
+            }
+        } else {
+            for &(s, spec) in b_hits {
+                if changed_slots.contains(&s) {
+                    bef_triples.push((s, ci, spec));
+                }
+            }
+        }
+        if slots.len().saturating_mul(8) < a_hits.len() {
+            for &s in &slots {
+                if let Ok(idx) = a_hits.binary_search_by_key(&s, |&(hs, _)| hs) {
+                    aft_triples.push((s, ci, a_hits[idx].1));
+                }
+            }
+        } else {
+            for &(s, spec) in a_hits {
+                if changed_slots.contains(&s) {
+                    aft_triples.push((s, ci, spec));
+                }
+            }
+        }
+    }
+
+    if !norm_triples.is_empty() {
+        buckets.apply_patch_op_mapped(2, &[], &[], &norm_triples, combined_rules, outer_compact);
+    }
+    if !bef_triples.is_empty() {
+        buckets.apply_patch_op_mapped(3, &[], &[], &bef_triples, combined_rules, outer_compact);
+    }
+    if !aft_triples.is_empty() {
+        buckets.apply_patch_op_mapped(4, &[], &[], &aft_triples, combined_rules, outer_compact);
+    }
+    purged_slots.extend_from_slice(&slots);
+    patch_touched_slots.extend_from_slice(&slots);
+    outer_host_slots_changed.extend_from_slice(&slots);
+    true
+}
+
+/// True iff any light-DOM node under `root_anchor` (NEVER descending into
+/// shadow roots!) carries `DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE`.
+///
+/// Runs in O(dirty light nodes) — ~3 hops when all mutations occurred inside
+/// shadow trees.
+pub(super) fn has_dirty_light_dom_self(tree: &DomTree, root_anchor: NodeId) -> bool {
+    let view = tree.read_view();
+    let self_mask = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE;
+    let check_mask = self_mask | DIRTY_STYLE_DESCENDANT;
+    if (view.dirty_bits(root_anchor) & check_mask) == 0 {
+        return false;
+    }
+    let cap = view.node_slot_count().saturating_add(16);
+    let mut stack = vec![root_anchor];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            return true;
+        }
+        let bits = view.dirty_bits(id);
+        if (bits & self_mask) != 0 {
+            return true;
+        }
+        if (bits & DIRTY_STYLE_DESCENDANT) != 0
+            && let Some(node) = view.get(id)
+        {
+            let mut c = node.last_child;
+            while let Some(cid) = c {
+                if (view.dirty_bits(cid) & check_mask) != 0 {
+                    stack.push(cid);
+                }
+                c = view.get(cid).and_then(|cn| cn.prev_sibling);
+            }
+        }
+    }
+    false
+}
+
+/// Push arena slots for any styled node in `styles` that is no longer live or
+/// no longer attached under `within_root` (used only after `outer_mode == 2`
+/// recovery with structural light-DOM edits or after freeing a removed shadow
+/// root).
+pub(super) fn collect_detached_styled_slots(
+    tree: &DomTree,
+    within_root: Option<NodeId>,
+    styles: &SharedStyleMap,
+    out_purged: &mut Vec<usize>,
+) {
+    let view = tree.read_view();
+    let cap = view.node_slot_count().saturating_add(16);
+    for &nid in styles.keys() {
+        let Some(_) = view.get(nid) else {
+            out_purged.push(nid.index());
+            continue;
+        };
+        let attached = match within_root {
+            None => view.is_connected(nid),
+            Some(root) => {
+                let mut cur = Some(nid);
+                let mut ok = false;
+                for _ in 0..cap {
+                    let Some(c) = cur else { break };
+                    if c == root {
+                        ok = true;
+                        break;
+                    }
+                    cur = view
+                        .get(c)
+                        .and_then(|n| n.parent)
+                        .or_else(|| view.shadow_host(c));
+                }
+                ok
+            }
+        };
+        if !attached {
+            out_purged.push(nid.index());
+        }
+    }
+}
+
+/// Collect slots of any styled node in `styles` whose generation is dead
+/// (`view.get(nid).is_none()`), catching unmatched freed nodes inside a freed
+/// removed ShadowRoot.
+pub(super) fn collect_dead_styled_slots(
+    tree: &DomTree,
+    styles: &SharedStyleMap,
+    out_purged: &mut Vec<usize>,
+) {
+    let view = tree.read_view();
+    for &nid in styles.keys() {
+        if view.get(nid).is_none() {
+            out_purged.push(nid.index());
+        }
+    }
+}
+
+/// Advance `(idx, end)` to the contiguous subslice of sorted `triples` whose
+/// slot equals `slot`.
+#[inline]
+fn take_slot_triples<'a>(
+    triples: &'a [(usize, usize, u32)],
+    cursor: &mut usize,
+    slot: usize,
+) -> &'a [(usize, usize, u32)] {
+    while *cursor < triples.len() && triples[*cursor].0 < slot {
+        *cursor += 1;
+    }
+    let start = *cursor;
+    while *cursor < triples.len() && triples[*cursor].0 == slot {
+        *cursor += 1;
+    }
+    &triples[start..*cursor]
+}
+
+#[inline]
+fn bucket_range_eq_triples(
+    existing: &[(usize, u32)],
+    start: usize,
+    end: usize,
+    new_triples: &[(usize, usize, u32)],
+) -> bool {
+    existing
+        .iter()
+        .copied()
+        .filter(|&(ri, _)| ri >= start && ri < end)
+        .eq(new_triples.iter().map(|&(_, ri, spec)| (ri, spec)))
+}
+
+/// Zero-allocation pre-mutation shadow-root bucket diff: compares sorted new
+/// hits against `buckets[start..end)` BEFORE mutating `buckets`, purging and
+/// re-inserting ONLY the slots whose shadow rule matches actually changed or
+/// disappeared (avoiding 3×N `Vec` snapshots and untouched-slot churn on
+/// shadow roots like `ChartPane` in Perf-Dashboard).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diff_and_apply_shadow_root_hits(
+    tree: &DomTree,
+    meta: &StyleMetaTable,
+    buckets: &mut CachedNodeBuckets,
+    combined_rules: &[ParsedRule],
+    start: usize,
+    end: usize,
+    old_matched: &[usize],
+    new_matched: &[usize],
+    normal_sorted: &[(usize, usize, u32)],
+    before_sorted: &[(usize, usize, u32)],
+    after_sorted: &[(usize, usize, u32)],
+    purged_slots: &mut Vec<usize>,
+    patch_touched_slots: &mut Vec<usize>,
+) {
+    let mut slots_to_purge: Vec<usize> = Vec::new();
+    let mut ins_norm: Vec<(usize, usize, u32)> = Vec::new();
+    let mut ins_bef: Vec<(usize, usize, u32)> = Vec::new();
+    let mut ins_aft: Vec<(usize, usize, u32)> = Vec::new();
+
+    let (mut oi, mut ni) = (0usize, 0usize);
+    let (mut nc, mut bc, mut ac) = (0usize, 0usize, 0usize);
+    let view = tree.read_view();
+
+    while oi < old_matched.len() && ni < new_matched.len() {
+        let os = old_matched[oi];
+        let ns = new_matched[ni];
+        if os < ns {
+            slots_to_purge.push(os);
+            purged_slots.push(os);
+            patch_touched_slots.push(os);
+            oi += 1;
+        } else if ns < os {
+            let nt = take_slot_triples(normal_sorted, &mut nc, ns);
+            let bt = take_slot_triples(before_sorted, &mut bc, ns);
+            let at = take_slot_triples(after_sorted, &mut ac, ns);
+            ins_norm.extend_from_slice(nt);
+            ins_bef.extend_from_slice(bt);
+            ins_aft.extend_from_slice(at);
+            patch_touched_slots.push(ns);
+            ni += 1;
+        } else {
+            let nt = take_slot_triples(normal_sorted, &mut nc, ns);
+            let bt = take_slot_triples(before_sorted, &mut bc, ns);
+            let at = take_slot_triples(after_sorted, &mut ac, ns);
+            // Catch slot-reuse aliasing where a freed node was replaced by a
+            // new occupant matching the exact same shadow rules.
+            if let Some(old_nid) = meta.node_at_slot(os)
+                && view.get(old_nid).is_none()
+            {
+                purged_slots.push(os);
+            }
+            let same = bucket_range_eq_triples(buckets.get_normal(os), start, end, nt)
+                && bucket_range_eq_triples(buckets.get_pseudo(0, os), start, end, bt)
+                && bucket_range_eq_triples(buckets.get_pseudo(1, os), start, end, at);
+            if !same {
+                slots_to_purge.push(os);
+                ins_norm.extend_from_slice(nt);
+                ins_bef.extend_from_slice(bt);
+                ins_aft.extend_from_slice(at);
+                patch_touched_slots.push(os);
+            }
+            oi += 1;
+            ni += 1;
+        }
+    }
+    while oi < old_matched.len() {
+        let os = old_matched[oi];
+        slots_to_purge.push(os);
+        purged_slots.push(os);
+        patch_touched_slots.push(os);
+        oi += 1;
+    }
+    while ni < new_matched.len() {
+        let ns = new_matched[ni];
+        let nt = take_slot_triples(normal_sorted, &mut nc, ns);
+        let bt = take_slot_triples(before_sorted, &mut bc, ns);
+        let at = take_slot_triples(after_sorted, &mut ac, ns);
+        ins_norm.extend_from_slice(nt);
+        ins_bef.extend_from_slice(bt);
+        ins_aft.extend_from_slice(at);
+        patch_touched_slots.push(ns);
+        ni += 1;
+    }
+    drop(view);
+
+    if !slots_to_purge.is_empty() {
+        buckets.purge_rule_range(&slots_to_purge, start, end);
+    }
+    if !ins_norm.is_empty() {
+        buckets.apply_patch_op(2, &[], &[], &ins_norm, combined_rules);
+    }
+    if !ins_bef.is_empty() {
+        buckets.apply_patch_op(3, &[], &[], &ins_bef, combined_rules);
+    }
+    if !ins_aft.is_empty() {
+        buckets.apply_patch_op(4, &[], &[], &ins_aft, combined_rules);
     }
 }
 
