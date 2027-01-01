@@ -162,57 +162,182 @@ fn nl_resolve_entry<'s>(
     nl_resolve_entry_slow(scope, data, fast_cache, proto)
 }
 
-webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
-    let this = args.this();
+/// Zero-`CallbackScope`, zero-TLS fast path for `cb_nodelevel_get`:
+/// handles `nodeType`, `nodeValue` (null on Element), null relational links
+/// (`parentNode`, `parentElement`, `firstChild`, `lastChild`, `nextSibling`,
+/// `previousSibling`), empty `textContent`, and `isConnected` directly via
+/// `IsolateFastPtrs`.
+#[inline]
+fn try_nodelevel_get_zero_tls(
+    iso: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
     let data_v = args.data();
-    if data_v.is_int32() {
-        // SAFETY: `data_v.is_int32()` verified directly above (avoids V8
-        // `GetCurrentContext` + `ToInt32` inside `Value::int32_value`).
-        let packed = unsafe { Local::<v8::Int32>::cast_unchecked(data_v) }.value();
-        let tag = packed >> 20;
-        if tag > 0
-            // fast-path: non-packed/proxy receivers fall through to `dom_node_nid_and_brand`.
-            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
-        {
-            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-                if tag == 1 {
-                    rv.set_int32(1);
-                    return None;
-                }
-                crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
-                    scope, this, nid, brand, tag, &mut rv,
-                );
-                return None;
+    if !data_v.is_int32() {
+        return false;
+    }
+    // SAFETY: `data_v.is_int32()` verified directly above.
+    let tag = unsafe { Local::<v8::Int32>::cast_unchecked(data_v) }.value() >> 20;
+    if tag <= 0 {
+        return false;
+    }
+    // fast-path: non-packed / proxy / non-primitive-result receivers return false so slow runs.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(args.this()) else {
+        return false;
+    };
+    let is_elem = (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0;
+    let is_tc =
+        (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT)) != 0
+            && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0;
+    if !is_elem && !is_tc {
+        return false;
+    }
+    match tag {
+        1 => {
+            let nt = crate::dom_wrapper::dom_brand_to_node_type(brand);
+            if nt != 0 {
+                rv.set_int32(nt);
+                return true;
             }
-            // Text (excluding CDATASection) and Comment do not override `nodeValue`,
-            // `parentNode`, `parentElement`, `firstChild`, `lastChild`, `nextSibling`,
-            // `previousSibling`, or `textContent` on their prototypes.
-            if (brand & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
-                != 0
-                && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
-                && matches!(tag, 1 | 3 | 5 | 6 | 8..=13)
+            false
+        }
+        4 if nid >= 0 => {
+            if let Some(res) =
+                crate::webidl::dom::domcore_node::nl_fast::try_is_connected_iso_fast(iso, nid)
             {
-                crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
-                    scope, this, nid, brand, tag, &mut rv,
-                );
-                return None;
+                rv.set_bool(res);
+                return true;
+            }
+            false
+        }
+        5 => crate::webidl::dom::domcore_node::nl_fast::try_nl_rel_null_zero_tls_nid(
+            iso, nid, brand, 4, rv,
+        ),
+        6 => {
+            if nid < 0 {
+                return false;
+            }
+            let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
+                return false;
+            };
+            let rp = fp.realm_state.get();
+            if rp.is_null() {
+                return false;
+            }
+            // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+            let st = unsafe { &*rp };
+            let Ok(dom_g) = st.dom_tree.try_borrow() else {
+                return false;
+            };
+            let Some(dom) = dom_g.as_ref() else {
+                return false;
+            };
+            let view = dom.read_view();
+            let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
+                return false;
+            };
+            let parent_is_not_elem = match node.parent {
+                None => true,
+                Some(pid) => view.get(pid).is_none_or(|p| !p.is_element()),
+            };
+            if parent_is_not_elem {
+                rv.set_null();
+                return true;
+            }
+            false
+        }
+        8 => crate::webidl::dom::domcore_node::nl_fast::try_nl_rel_null_zero_tls_nid(
+            iso, nid, brand, 0, rv,
+        ),
+        9 => crate::webidl::dom::domcore_node::nl_fast::try_nl_rel_null_zero_tls_nid(
+            iso, nid, brand, 1, rv,
+        ),
+        10 => crate::webidl::dom::domcore_node::nl_fast::try_nl_rel_null_zero_tls_nid(
+            iso, nid, brand, 2, rv,
+        ),
+        11 => crate::webidl::dom::domcore_node::nl_fast::try_nl_rel_null_zero_tls_nid(
+            iso, nid, brand, 3, rv,
+        ),
+        12 => crate::webidl::dom::domcore_node::nl_fast::try_nl_text_empty_zero_tls_nid(
+            iso, nid, brand, rv,
+        ),
+        13 => {
+            if is_elem {
+                rv.set_null();
+                return true;
+            }
+            crate::webidl::dom::domcore_node::nl_fast::try_nl_text_empty_zero_tls_nid(
+                iso, nid, brand, rv,
+            )
+        }
+        _ => false,
+    }
+}
+
+crate::webidl::core::v8_util::webidl_fast_cb!(pub(super) fn cb_nodelevel_get(
+    fast(iso, args, mut rv) {
+        try_nodelevel_get_zero_tls(iso, &args, &mut rv)
+    }
+    slow(scope, args, mut rv) {
+        let this = args.this();
+        let data_v = args.data();
+        if data_v.is_int32() {
+            // SAFETY: `data_v.is_int32()` verified directly above (avoids V8
+            // `GetCurrentContext` + `ToInt32` inside `Value::int32_value`).
+            let packed = unsafe { Local::<v8::Int32>::cast_unchecked(data_v) }.value();
+            let tag = packed >> 20;
+            if tag > 0
+                // fast-path: non-packed/proxy receivers fall through to `dom_node_nid_and_brand`.
+                && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                    .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
+            {
+                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+                    if tag == 1 {
+                        rv.set_int32(1);
+                        return;
+                    }
+                    crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
+                        scope, this, nid, brand, tag, &mut rv,
+                    );
+                    return;
+                }
+                // Text (excluding CDATASection) and Comment do not override `nodeValue`,
+                // `parentNode`, `parentElement`, `firstChild`, `lastChild`, `nextSibling`,
+                // `previousSibling`, or `textContent` on their prototypes.
+                if (brand
+                    & (crate::dom_wrapper::DOM_BRAND_TEXT | crate::dom_wrapper::DOM_BRAND_COMMENT))
+                    != 0
+                    && (brand & crate::dom_wrapper::DOM_BRAND_CDATA) == 0
+                    && matches!(tag, 1 | 3 | 5 | 6 | 8..=13)
+                {
+                    crate::webidl::dom::domcore_node::exec_node_getter_fast_lazy(
+                        scope, this, nid, brand, tag, &mut rv,
+                    );
+                    return;
+                }
             }
         }
-    }
-    let global = scope.get_current_context().global(scope);
-    let data = read_nl_slot(scope, global, data_v)?;
-    let entry = nl_resolve_entry(scope, data, this)?;
-    if entry.is_int32() {
-        if let Some(tag) = entry.int32_value(scope) {
-            crate::webidl::dom::domcore_node::exec_node_getter_fast(scope, global, this, tag, &mut rv);
+        let global = scope.get_current_context().global(scope);
+        let Some(data) = read_nl_slot(scope, global, data_v) else {
+            return;
+        };
+        let Some(entry) = nl_resolve_entry(scope, data, this) else {
+            return;
+        };
+        if entry.is_int32() {
+            if let Some(tag) = entry.int32_value(scope) {
+                crate::webidl::dom::domcore_node::exec_node_getter_fast(
+                    scope, global, this, tag, &mut rv,
+                );
+            }
+            return;
         }
-        return None;
+        if let Some(gf) = as_fn(entry) {
+            rv_opt(&mut rv, gf.call(scope, this.into(), &[]));
+        }
     }
-    if let Some(gf) = as_fn(entry) {
-        rv_opt(&mut rv, gf.call(scope, this.into(), &[]));
-    }
-});
+));
 
 pub(crate) fn nodelevel_set_from_data(
     scope: &mut v8::PinScope<'_, '_>,
@@ -278,9 +403,119 @@ pub(crate) fn nodelevel_set_from_data(
     }
 }
 
-webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) {
-    nodelevel_set_from_data(scope, args.this(), args.data(), args.get(0));
-});
+/// Zero-`CallbackScope`, zero-TLS fast path for `cb_nodelevel_set`:
+/// handles `nodeValue = val` on Element (spec no-op) and plain ASCII / empty
+/// `textContent = val` on non-script/style/textarea Elements directly via
+/// `IsolateFastPtrs` when no detached live wrappers need GC demotion.
+#[inline]
+fn try_nodelevel_set_zero_tls(iso: &v8::Isolate, args: &v8::FunctionCallbackArguments<'_>) -> bool {
+    let data_v = args.data();
+    if !data_v.is_int32() {
+        return false;
+    }
+    // SAFETY: `data_v.is_int32()` verified directly above.
+    let tag = unsafe { Local::<v8::Int32>::cast_unchecked(data_v) }.value() >> 20;
+    if tag <= 0 {
+        return false;
+    }
+    let this = args.this();
+    // fast-path: non-packed / proxy / non-element receivers return false so slow runs.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
+        return false;
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return false;
+    }
+    if tag == 16 {
+        // Setting `Element.prototype.nodeValue` is a spec no-op.
+        return true;
+    }
+    if tag != 15 {
+        return false;
+    }
+    let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+    if tid == crate::dom_wrapper::HTML_TAG_SCRIPT
+        || tid == crate::dom_wrapper::HTML_TAG_STYLE
+        || tid == crate::dom_wrapper::HTML_TAG_TEXTAREA
+    {
+        return false;
+    }
+    let val = args.get(0);
+    let mut small = [0u8; 256];
+    let mut ibuf = [0u8; 16];
+    let text_str: &str = if val.is_null_or_undefined() {
+        ""
+    } else if let Ok(s) = Local::<v8::String>::try_from(val) {
+        let len = s.length();
+        if len == 0 {
+            ""
+        } else if !s.is_onebyte() || len > small.len() {
+            return false;
+        } else {
+            let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(iso, s, &mut small) else {
+                return false;
+            };
+            a
+        }
+    } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
+        crate::dom_core::mutate::fmt_i32_ascii(iv.value(), &mut ibuf)
+    } else {
+        return false;
+    };
+    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
+        return false;
+    };
+    let rp = fp.realm_state.get();
+    if rp.is_null() {
+        return false;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+    let st = unsafe { &*rp };
+    let Ok(dom_g) = st.dom_tree.try_borrow() else {
+        return false;
+    };
+    let Some(dom) = dom_g.as_ref() else {
+        return false;
+    };
+    if tid == 0
+        && dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            matches!(
+                &n.data,
+                diting_dom::NodeData::Element { name, .. }
+                    if !name.local.as_str().eq_ignore_ascii_case("script")
+                        && !name.local.as_str().eq_ignore_ascii_case("style")
+                        && !name.local.as_str().eq_ignore_ascii_case("textarea")
+            )
+        }) != Some(true)
+    {
+        return false;
+    }
+    let core_g = st.dom_core.borrow();
+    let wrappers_g = st.dom_wrappers.borrow();
+    let host_g = st.layout_host.borrow();
+    let mut detached = Vec::new();
+    let (ok, _) = crate::webidl::dom::domcore_node::try_set_element_text_or_noop(
+        core_g.as_ref(),
+        dom,
+        host_g.as_deref(),
+        nid,
+        tid,
+        text_str,
+        &|cid| wrappers_g.is_live_ref(cid),
+        false,
+        &mut detached,
+    );
+    ok
+}
+
+crate::webidl::core::v8_util::webidl_fast_cb!(pub(super) fn cb_nodelevel_set(
+    fast(iso, args) {
+        try_nodelevel_set_zero_tls(iso, &args)
+    }
+    slow(scope, args) {
+        nodelevel_set_from_data(scope, args.this(), args.data(), args.get(0));
+    }
+));
 
 webidl_cb!(pub(super) fn cb_nodelevel_method(scope, args, mut rv) -> Option<()> {
     let this = args.this();

@@ -23,6 +23,9 @@ fn ev_dispatch_stack_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8:
 
 #[inline]
 fn from_el_click_fast(scope: &mut v8::PinScope<'_, '_>, ev: Local<'_, v8::Object>) -> bool {
+    if super::uievent_scroll::is_active_el_click_ev(scope, ev) {
+        return true;
+    }
     let pk = priv_key_bytes(scope, b"diting:from_el_click");
     ev.get_private(scope, pk)
         .is_some_and(|v| v.boolean_value(scope))
@@ -33,6 +36,12 @@ fn is_checked_clean_after_reset_fast(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    if crate::dom_wrapper::with_fast_realm(scope, |st| {
+        !st.dom_core.borrow().has_checked_clean_after_reset.get()
+    }) == Some(true)
+    {
+        return false;
+    }
     let pk = priv_key_bytes(scope, b"diting#checked-clean-after-reset");
     el.get_private(scope, pk).is_some_and(|v| v.is_true())
 }
@@ -43,6 +52,18 @@ fn set_checked_clean_after_reset_fast(
     el: Local<'_, v8::Object>,
     clean: bool,
 ) {
+    if !clean
+        && crate::dom_wrapper::with_fast_realm(scope, |st| {
+            !st.dom_core.borrow().has_checked_clean_after_reset.get()
+        }) == Some(true)
+    {
+        return;
+    }
+    if clean {
+        let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.dom_core.borrow().has_checked_clean_after_reset.set(true);
+        });
+    }
     let pk = priv_key_bytes(scope, b"diting#checked-clean-after-reset");
     let bv = v8::Boolean::new(scope, clean);
     let _ = el.set_private(scope, pk, bv.into());
@@ -694,9 +715,8 @@ pub(crate) fn act_pre_click_direct<'s>(
     bubbles: bool,
     composed: bool,
 ) -> Option<ClickActToken<'s>> {
-    let from_el_click = from_el_click_fast(scope, ev);
-    if !from_el_click
-        && !super::uievent_api::is_mouse_event_fast(scope, ev)
+    if !super::uievent_api::is_mouse_event_fast(scope, ev)
+        && !from_el_click_fast(scope, ev)
         && !crate::webidl::core::value_families::is_instance_of_global(
             scope,
             global,
@@ -736,8 +756,8 @@ pub(crate) fn act_pre_click<'s>(
     target: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let ev = peek_active_dispatch_ev(scope, global)?;
-    let from_el_click = from_el_click_fast(scope, ev);
-    if !from_el_click
+    if !super::uievent_api::is_mouse_event_fast(scope, ev)
+        && !from_el_click_fast(scope, ev)
         && !crate::webidl::core::value_families::is_instance_of_global(
             scope,
             global,

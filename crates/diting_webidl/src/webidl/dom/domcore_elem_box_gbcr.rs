@@ -407,19 +407,35 @@ pub(super) fn try_fast_geom_get(
 }
 
 const PRIV_DOM_RECT_ALLOC: &[u8] = b"diting#g:rectAlloc";
+/// Context-embedder slot caching the 5-internal-field `DOMRect` fast allocator
+/// directly on `global`'s `v8::Context` (GC-traced, zero `GlobalHandles`, zero
+/// `global.get_private(PRIV_DOM_RECT_ALLOC)` `LookupInRegularHolder` on every
+/// `getBoundingClientRect()`).
+const CTX_EMBEDDER_SLOT_DOM_RECT_ALLOC: i32 = 6;
 
-/// Fast native `DOMRect` constructor bypassing `global.DOMRect` lookup, JS
-/// `cb_ctor` (`format!`, `Vec`, `4x conv_slot`, double `v8::Number` boxing)
-/// via a per-realm cached 5-internal-field `cb_noop` allocator.
+struct DomRectAllocCtxMarker;
+
 #[inline]
-pub(super) fn new_dom_rect<'s>(
+fn cached_dom_rect_alloc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-) -> Option<Local<'s, v8::Object>> {
+) -> Option<Local<'s, v8::Function>> {
+    let cur = scope.get_current_context();
+    let ctx_opt = if cur.global(scope).strict_equals(global.into()) {
+        Some(cur)
+    } else {
+        global
+            .get_creation_context(scope)
+            .filter(|c| c.global(scope).strict_equals(global.into()))
+    };
+    if let Some(ctx) = ctx_opt
+        && ctx.get_slot::<DomRectAllocCtxMarker>().is_some()
+        && let Some(f) = ctx
+            .get_embedder_data(scope, CTX_EMBEDDER_SLOT_DOM_RECT_ALLOC)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        return Some(f);
+    }
     let fast_fn = crate::webidl::core::v8_util::priv_get_fn(scope, global, PRIV_DOM_RECT_ALLOC)
         .or_else(|| {
             let dr = get_prop(scope, global, "DOMRect")
@@ -449,8 +465,30 @@ pub(super) fn new_dom_rect<'s>(
             let _ = f.set(scope, pk.into(), proto.into());
             crate::webidl::core::v8_util::priv_set(scope, global, PRIV_DOM_RECT_ALLOC, f.into());
             Some(f)
-        });
-    if let Some(alloc_fn) = fast_fn {
+        })?;
+    if let Some(ctx) = ctx_opt
+        && crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some()
+    {
+        ctx.set_embedder_data(CTX_EMBEDDER_SLOT_DOM_RECT_ALLOC, fast_fn.into());
+        ctx.set_slot(std::rc::Rc::new(DomRectAllocCtxMarker));
+    }
+    Some(fast_fn)
+}
+
+/// Fast native `DOMRect` constructor bypassing `global.DOMRect` lookup, JS
+/// `cb_ctor` (`format!`, `Vec`, `4x conv_slot`, double `v8::Number` boxing),
+/// and `global.get_private(PRIV_DOM_RECT_ALLOC)` via a Context-embedder-cached
+/// 5-internal-field `cb_noop` allocator.
+#[inline]
+pub(super) fn new_dom_rect<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(alloc_fn) = cached_dom_rect_alloc(scope, global) {
         let obj = alloc_fn.new_instance(scope, &[])?;
         let brand = v8::Integer::new(
             scope,
@@ -476,28 +514,47 @@ pub(super) fn new_dom_rect<'s>(
     ctor.new_instance(scope, &[xv, yv, wv, hv])
 }
 
-/// Cached per-stylesheet-epoch probe for whether ANY `<style>` element or
-/// `ext_sheets` entry (including `<link>`, adopted, and CSSOM-edited sheets)
-/// mentions `transition`, plus a 64-slot per-element no-transition memo keyed
-/// by `(tree_id, layout_epoch, within_epoch, ext_rev, cssom_gen, nid)`.
+/// Per-Isolate 64-slot no-transition memo keyed by
+/// `(tree_id, layout_epoch, within_epoch, ext_rev, cssom_gen, nid)` stored in
+/// a V8 Isolate slot instead of `thread_local!` (zero `_tlv_get_addr`).
 struct GbcrTransCache {
-    sheet_stamp: (u64, u64, u64, u64, u64),
-    sheet_has_trans: bool,
     no_trans: [(u64, u64, u64, u64, u64, i32); 64],
 }
 
 impl Default for GbcrTransCache {
     fn default() -> Self {
         Self {
-            sheet_stamp: (0, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
-            sheet_has_trans: true,
             no_trans: [(0, 0, 0, 0, 0, -1); 64],
         }
     }
 }
 
-thread_local! {
-    static GBCR_TRANS_CACHE: RefCell<GbcrTransCache> = RefCell::new(GbcrTransCache::default());
+struct GbcrTransCacheSlot(RefCell<GbcrTransCache>);
+
+#[inline]
+fn gbcr_no_trans_hit(
+    scope: &v8::PinScope<'_, '_>,
+    slot_i: usize,
+    key: (u64, u64, u64, u64, u64, i32),
+) -> bool {
+    scope
+        .get_slot::<GbcrTransCacheSlot>()
+        .is_some_and(|s| s.0.borrow().no_trans[slot_i] == key)
+}
+
+#[inline]
+fn gbcr_no_trans_record(
+    scope: &mut v8::PinScope<'_, '_>,
+    slot_i: usize,
+    key: (u64, u64, u64, u64, u64, i32),
+) {
+    if let Some(s) = scope.get_slot::<GbcrTransCacheSlot>() {
+        s.0.borrow_mut().no_trans[slot_i] = key;
+        return;
+    }
+    let mut cache = GbcrTransCache::default();
+    cache.no_trans[slot_i] = key;
+    scope.set_slot(GbcrTransCacheSlot(RefCell::new(cache)));
 }
 
 const TRANS_WATCHED: [(&str, &str); 10] = [
@@ -516,6 +573,7 @@ const TRANS_WATCHED: [(&str, &str); 10] = [
 /// Establish before-change transition style AFTER `layout_rect` has warmed the
 /// element's real (main or iframe) layout cache, skipping the probe completely
 /// when neither `this`'s inline `style` nor any stylesheet mentions `transition`
+/// (zero TLS via `WebidlRealmState::has_trans_snap_bit` + `sheet_may_have_transition_realm`)
 /// and passing `|vp=w,h` for iframes so we NEVER trigger a `(300, 150)` cascade.
 pub(super) fn maybe_snapshot_gbcr_transition(
     scope: &mut v8::PinScope<'_, '_>,
@@ -543,14 +601,12 @@ pub(super) fn maybe_snapshot_gbcr_transition(
         }
         return;
     }
-    let probe_info = crate::realm_state::with_active_realm_ref(scope, |st| {
+    let probe_info = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        if st.has_trans_snap_bit(nid) {
+            return Some((false, (0, 0, 0, 0, 0, -1)));
+        }
         let dom_g = st.dom_tree.borrow();
         let dom = dom_g.as_ref()?;
-        let tid = dom.tree_id();
-        let within_ss = dom.within_stylesheet_epoch();
-        let ss_ep = dom.stylesheet_epoch();
-        let ext_rev = st.dom_core.borrow().ext_sheets.borrow().rev();
-        let cssom_gen = st.cssom_anim_gen.get();
         let inline_has_trans = dom
             .with_node(diting_dom::NodeId::new(nid as u32), |n| {
                 n.get_attribute("style").is_some_and(|s| {
@@ -559,72 +615,20 @@ pub(super) fn maybe_snapshot_gbcr_transition(
                 })
             })
             .unwrap_or(false);
-        let sheet_has_trans = if inline_has_trans {
-            true
-        } else {
-            let stamp = (tid, within_ss, ss_ep, ext_rev, cssom_gen);
-            GBCR_TRANS_CACHE.with(|c| {
-                let mut cache = c.borrow_mut();
-                if cache.sheet_stamp == stamp {
-                    return cache.sheet_has_trans;
-                }
-                let mut found = st
-                    .dom_core
-                    .borrow()
-                    .ext_sheets
-                    .borrow()
-                    .values()
-                    .any(|css| {
-                        crate::webidl::anim::anim_transition::contains_ascii_ci(css, "transition")
-                    });
-                if !found && dom.stylesheet_elem_count() > 0 {
-                    let n_slots = dom.read_view().node_slot_count();
-                    for slot in 0..n_slots {
-                        let Some(id) = dom.live_node_id_at_slot(slot) else {
-                            continue;
-                        };
-                        let is_style = dom
-                            .with_node(id, |n| {
-                                n.as_element()
-                                    .is_some_and(|q| q.local.as_str().eq_ignore_ascii_case("style"))
-                            })
-                            .unwrap_or(false);
-                        if !is_style {
-                            continue;
-                        }
-                        let rv = dom.read_view();
-                        let mut c_opt = rv.get(id).and_then(|n| n.first_child);
-                        while let Some(cid) = c_opt {
-                            let Some(cn) = rv.get(cid) else { break };
-                            if cn.text_content_of_text_node().is_some_and(|t| {
-                                crate::webidl::anim::anim_transition::contains_ascii_ci(
-                                    t,
-                                    "transition",
-                                )
-                            }) {
-                                found = true;
-                                break;
-                            }
-                            c_opt = cn.next_sibling;
-                        }
-                        if found {
-                            break;
-                        }
-                    }
-                }
-                cache.sheet_stamp = stamp;
-                cache.sheet_has_trans = found;
-                found
-            })
-        };
+        let sheet_has_trans = inline_has_trans
+            || crate::webidl::anim::anim_trans_snap::sheet_may_have_transition_realm(st);
+        if !sheet_has_trans {
+            return Some((false, (0, 0, 0, 0, 0, -1)));
+        }
+        let ext_rev = st.dom_core.borrow().ext_sheets.borrow().rev();
         Some((
-            sheet_has_trans,
+            true,
             (
-                tid,
+                dom.tree_id(),
                 dom.layout_epoch(),
                 dom.within_epoch(),
                 ext_rev,
-                cssom_gen,
+                st.cssom_anim_gen.get(),
                 nid,
             ),
         ))
@@ -650,7 +654,7 @@ pub(super) fn maybe_snapshot_gbcr_transition(
         return;
     }
     let slot_i = ((nid as u32).wrapping_mul(2654435761) as usize) & 63;
-    if GBCR_TRANS_CACHE.with(|c| c.borrow().no_trans[slot_i] == elem_key) {
+    if gbcr_no_trans_hit(scope, slot_i, elem_key) {
         return;
     }
     if crate::webidl::core::v8_util::priv_get_obj(
@@ -703,7 +707,7 @@ pub(super) fn maybe_snapshot_gbcr_transition(
     })
     .flatten();
     let Some(vals) = snap_vals else {
-        GBCR_TRANS_CACHE.with(|c| c.borrow_mut().no_trans[slot_i] = elem_key);
+        gbcr_no_trans_record(scope, slot_i, elem_key);
         return;
     };
     let snap_obj = v8::Object::new(scope);

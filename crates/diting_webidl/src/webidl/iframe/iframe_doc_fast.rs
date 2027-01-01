@@ -772,11 +772,9 @@ pub(super) fn iframe_root_matches_fast(
             return hit;
         }
         if !sel_str.as_bytes().contains(&b':') {
-            return crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                h.matches_selector(nid, sel_str)
-            })
-            .and_then(Result::ok)
-            .unwrap_or(false);
+            return with_fast_dom_tree(scope, |h| h.matches_selector(nid, sel_str))
+                .and_then(Result::ok)
+                .unwrap_or(false);
         }
     }
     v8::tc_scope!(let tc, scope);

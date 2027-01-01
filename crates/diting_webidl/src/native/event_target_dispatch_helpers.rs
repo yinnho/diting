@@ -2,6 +2,8 @@
 //! core DOM §2.9 dispatch state machine focused and well below the module cap.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use super::event::{S_CANCELABLE, S_PASSIVE, S_PREVENTED};
 use super::event_target::{hook_fn, private, s};
@@ -15,6 +17,403 @@ use crate::webidl::dom::events_handlers::{iframe_doc_is_fully_active, target_is_
 use crate::webidl::fetch::blob_form::get_prop;
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
+
+// ---------------------------------------------------------------------------
+// Zero-TLS, zero-GlobalHandles active dispatch path & win.event depth
+// ---------------------------------------------------------------------------
+
+/// Largest positive 31-bit signed V8 Smi (`2^30 - 1`) so path tokens never
+/// allocate a `HeapNumber` while avoiding 0-based slot reuse.
+const MAX_ACTIVE_PATH_TOKEN: i32 = 0x3FFF_FFFF;
+/// Negative sentinels appended to `ActiveDispatchPathEntry::nids` (all valid
+/// DOM node IDs are `>= 0`) to reconstruct `[iframeDoc]` / `[iframeDoc, iframeWinProxy]`
+/// lazily on `event.composedPath()` with ZERO `v8::Global` allocation.
+const IFRAME_TAIL_DOC_ONLY_SENTINEL: i32 = -2;
+const IFRAME_TAIL_DOC_AND_WIN_SENTINEL: i32 = -3;
+
+use crate::realm_state::ActiveDispatchPathEntry;
+
+/// Lazy tail representation for `event.composedPath()`, eliminating per-dispatch
+/// `v8::Global<v8::Object>` (`GlobalHandles::Create`/`Release`) on both main-doc
+/// and iframe DOM event dispatches.
+#[derive(Clone, Copy)]
+pub(super) enum LazyPathTail {
+    None,
+    MainGlobal,
+    /// Reconstructs `[iframeDoc]` (and `[iframeWinProxy]` when `append_win`)
+    /// lazily on demand when `event.composedPath()` is actually called.
+    Iframe {
+        root_nid: i32,
+        el_nid: i32,
+        append_win: bool,
+    },
+}
+
+struct EventDispatchFastSlot {
+    fallback_paths: RefCell<Vec<ActiveDispatchPathEntry>>,
+    fallback_next_token: Cell<i32>,
+    nid_pool: RefCell<Vec<Vec<i32>>>,
+    win_ev_depth: Cell<u32>,
+}
+
+impl EventDispatchFastSlot {
+    fn new() -> Self {
+        Self {
+            fallback_paths: RefCell::new(Vec::with_capacity(2)),
+            fallback_next_token: Cell::new(1),
+            nid_pool: RefCell::new(Vec::with_capacity(4)),
+            win_ev_depth: Cell::new(0),
+        }
+    }
+}
+
+#[inline]
+fn dispatch_fast_slot(scope: &mut v8::PinScope<'_, '_>) -> Rc<EventDispatchFastSlot> {
+    if let Some(slot) = scope.get_slot::<Rc<EventDispatchFastSlot>>() {
+        return Rc::clone(slot);
+    }
+    let rc = Rc::new(EventDispatchFastSlot::new());
+    scope.set_slot(Rc::clone(&rc));
+    rc
+}
+
+#[inline]
+fn alloc_token_in(next: &Cell<i32>, stack: &[ActiveDispatchPathEntry]) -> i32 {
+    let mut tok = next.get();
+    loop {
+        let candidate = if !(1..=MAX_ACTIVE_PATH_TOKEN).contains(&tok) {
+            1
+        } else {
+            tok
+        };
+        tok = if candidate == MAX_ACTIVE_PATH_TOKEN {
+            1
+        } else {
+            candidate + 1
+        };
+        if !stack.iter().any(|e| e.token == candidate) {
+            next.set(tok);
+            return candidate;
+        }
+    }
+}
+
+#[inline]
+fn pop_entry_from(
+    stack: &mut Vec<ActiveDispatchPathEntry>,
+    tok: i32,
+    nid_pool: Option<&RefCell<Vec<Vec<i32>>>>,
+) {
+    let removed = if stack.last().is_some_and(|e| e.token == tok) {
+        stack.pop()
+    } else {
+        stack
+            .iter()
+            .rposition(|e| e.token == tok)
+            .map(|pos| stack.remove(pos))
+    };
+    if let Some(mut entry) = removed
+        && let Some(pool_ref) = nid_pool
+        && entry.nids.capacity() > 0
+        && entry.nids.capacity() <= 256
+    {
+        let mut pool = pool_ref.borrow_mut();
+        if pool.len() < 4 {
+            entry.nids.clear();
+            pool.push(entry.nids);
+        }
+    }
+}
+
+pub(super) struct ActivePathGuard {
+    token: i32,
+    isolate_addr: usize,
+    used_realm: bool,
+    slot: Option<Rc<EventDispatchFastSlot>>,
+}
+
+impl ActivePathGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn push(
+        scope: &mut v8::PinScope<'_, '_>,
+        first_override: Option<Local<'_, v8::Object>>,
+        nids: Vec<i32>,
+        append_global: bool,
+        tail: &[Local<'_, v8::Object>],
+    ) -> (Self, i32) {
+        let lazy_tail = if tail.is_empty() {
+            if append_global {
+                Some(LazyPathTail::MainGlobal)
+            } else {
+                Some(LazyPathTail::None)
+            }
+        } else {
+            None
+        };
+        Self::push_fast(scope, first_override, &nids, lazy_tail, tail)
+    }
+
+    pub(super) fn push_fast(
+        scope: &mut v8::PinScope<'_, '_>,
+        first_override: Option<Local<'_, v8::Object>>,
+        nids: &[i32],
+        lazy_tail: Option<LazyPathTail>,
+        tail: &[Local<'_, v8::Object>],
+    ) -> (Self, i32) {
+        let fo_g = first_override.map(|o| v8::Global::new(scope, o));
+        let (append_global, iframe_tail, tail_g) = match lazy_tail {
+            Some(LazyPathTail::None) => (false, None, Vec::new()),
+            Some(LazyPathTail::MainGlobal) => (true, None, Vec::new()),
+            Some(LazyPathTail::Iframe {
+                root_nid,
+                el_nid,
+                append_win,
+            }) => (false, Some((root_nid, el_nid, append_win)), Vec::new()),
+            None => (
+                false,
+                None,
+                tail.iter().map(|o| v8::Global::new(scope, *o)).collect(),
+            ),
+        };
+        let extra = if iframe_tail.is_some() { 3 } else { 0 };
+        let need_len = nids.len() + extra;
+        let slot_for_pool = scope.get_slot::<Rc<EventDispatchFastSlot>>().cloned();
+        let mut stored_nids = if need_len == 0 {
+            Vec::new()
+        } else if let Some(ref s) = slot_for_pool
+            && let Some(mut recycled) = s.nid_pool.borrow_mut().pop()
+        {
+            recycled.clear();
+            recycled.extend_from_slice(nids);
+            recycled
+        } else {
+            let mut v = Vec::with_capacity(need_len);
+            v.extend_from_slice(nids);
+            v
+        };
+        if let Some((root_nid, el_nid, append_win)) = iframe_tail {
+            let sentinel = if append_win {
+                IFRAME_TAIL_DOC_AND_WIN_SENTINEL
+            } else {
+                IFRAME_TAIL_DOC_ONLY_SENTINEL
+            };
+            stored_nids.push(sentinel);
+            stored_nids.push(root_nid);
+            stored_nids.push(el_nid);
+        }
+        let entry = ActiveDispatchPathEntry {
+            token: 0,
+            first_override: fo_g,
+            nids: stored_nids,
+            append_global,
+            tail: tail_g,
+        };
+        if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+            let rp = fp.realm_state.get();
+            if !rp.is_null() {
+                // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+                let st = unsafe { &*rp };
+                let mut stack = st.active_dispatch_paths.borrow_mut();
+                let tok = alloc_token_in(&st.next_active_path_token, &stack);
+                let mut entry = entry;
+                entry.token = tok;
+                stack.push(entry);
+                let addr = diting_runtime::isolate_identity(scope);
+                return (
+                    Self {
+                        token: tok,
+                        isolate_addr: addr,
+                        used_realm: true,
+                        slot: slot_for_pool,
+                    },
+                    tok,
+                );
+            }
+        }
+        let slot = slot_for_pool.unwrap_or_else(|| dispatch_fast_slot(scope));
+        let tok = {
+            let mut stack = slot.fallback_paths.borrow_mut();
+            let tok = alloc_token_in(&slot.fallback_next_token, &stack);
+            let mut entry = entry;
+            entry.token = tok;
+            stack.push(entry);
+            tok
+        };
+        (
+            Self {
+                token: tok,
+                isolate_addr: 0,
+                used_realm: false,
+                slot: Some(slot),
+            },
+            tok,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn finish(mut self, scope: &v8::Isolate) {
+        let tok = self.token;
+        self.token = 0;
+        if tok <= 0 {
+            return;
+        }
+        let pool = self.slot.as_deref().map(|s| &s.nid_pool);
+        if self.used_realm {
+            if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+                let rp = fp.realm_state.get();
+                if !rp.is_null() {
+                    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+                    let st = unsafe { &*rp };
+                    pop_entry_from(&mut st.active_dispatch_paths.borrow_mut(), tok, pool);
+                    return;
+                }
+            }
+            let _ = crate::realm_state::with_active_realm_addr(self.isolate_addr, |st| {
+                pop_entry_from(&mut st.active_dispatch_paths.borrow_mut(), tok, pool);
+            });
+        } else if let Some(ref s) = self.slot {
+            pop_entry_from(&mut s.fallback_paths.borrow_mut(), tok, pool);
+        }
+    }
+}
+
+impl Drop for ActivePathGuard {
+    fn drop(&mut self) {
+        let tok = self.token;
+        if tok > 0 {
+            self.token = 0;
+            let pool = self.slot.as_deref().map(|s| &s.nid_pool);
+            if self.used_realm {
+                let _ = crate::realm_state::with_active_realm_addr(self.isolate_addr, |st| {
+                    pop_entry_from(&mut st.active_dispatch_paths.borrow_mut(), tok, pool);
+                });
+            } else if let Some(ref s) = self.slot {
+                pop_entry_from(&mut s.fallback_paths.borrow_mut(), tok, pool);
+            }
+        }
+    }
+}
+
+/// Materialize `event.composedPath()` on demand from an active non-shadow
+/// dispatch token stored in `S_PATH`.
+pub(crate) fn materialize_active_path<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    token: i32,
+) -> Option<Local<'s, v8::Array>> {
+    if token <= 0 {
+        return None;
+    }
+    let extract = |stack: &[ActiveDispatchPathEntry]| {
+        let entry = stack.iter().rev().find(|e| e.token == token)?;
+        let fo = entry.first_override.as_ref().map(|g| Local::new(scope, g));
+        let tail_l: Vec<Local<'s, v8::Object>> =
+            entry.tail.iter().map(|g| Local::new(scope, g)).collect();
+        Some((fo, entry.nids.clone(), entry.append_global, tail_l))
+    };
+    let found = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope)
+        && !fp.realm_state.get().is_null()
+    {
+        // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+        let st = unsafe { &*fp.realm_state.get() };
+        extract(&st.active_dispatch_paths.borrow())
+    } else {
+        scope
+            .get_slot::<Rc<EventDispatchFastSlot>>()
+            .cloned()
+            .and_then(|s| extract(&s.fallback_paths.borrow()))
+    };
+    let (first_override, mut nids, append_global, tail) = found?;
+    let iframe_tail = if nids.len() >= 3
+        && matches!(
+            nids[nids.len() - 3],
+            IFRAME_TAIL_DOC_ONLY_SENTINEL | IFRAME_TAIL_DOC_AND_WIN_SENTINEL
+        ) {
+        let el_nid = nids.pop().unwrap_or(-1);
+        let root_nid = nids.pop().unwrap_or(-1);
+        let sent = nids.pop().unwrap_or(0);
+        Some((root_nid, el_nid, sent == IFRAME_TAIL_DOC_AND_WIN_SENTINEL))
+    } else {
+        None
+    };
+    let global = scope.get_current_context().global(scope);
+    let extra = tail.len()
+        + usize::from(append_global)
+        + iframe_tail.map_or(0, |(_, _, w)| 1 + usize::from(w));
+    let total = nids.len() + extra + usize::from(nids.is_empty() && first_override.is_some());
+    let mut elems: Vec<Local<'s, v8::Value>> = Vec::with_capacity(total);
+    if !nids.is_empty() {
+        if let Some(fo) = first_override {
+            elems.push(fo.into());
+        } else if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nids[0]) {
+            elems.push(hit.into());
+        } else {
+            elems.push(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                scope, global, nids[0],
+            ));
+        }
+        for &nid in &nids[1..] {
+            if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
+                elems.push(hit.into());
+            } else {
+                elems.push(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                    scope, global, nid,
+                ));
+            }
+        }
+    } else if let Some(fo) = first_override {
+        elems.push(fo.into());
+    }
+    if let Some((root_nid, el_nid, append_win)) = iframe_tail {
+        let el_opt = (el_nid >= 0)
+            .then(|| crate::dom_wrapper::wrapper_get_fast(scope, el_nid))
+            .flatten();
+        let od_opt =
+            crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, root_nid).or_else(|| {
+                el_opt.and_then(|el| {
+                    crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeDoc")
+                        .or_else(|| prop_obj(scope, el, "contentDocument"))
+                })
+            });
+        if let Some(od) = od_opt {
+            elems.push(od.into());
+            if append_win {
+                let el_resolved = el_opt
+                    .or_else(|| crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, od))
+                    .or_else(|| {
+                        crate::webidl::core::v8_util::priv_get_obj(scope, od, b"diting#iframeEl")
+                    });
+                let w_from_fast = crate::dom_wrapper::iframe_fast_doc_win(scope, od);
+                let win_verified = w_from_fast.is_some();
+                let w_opt = w_from_fast.or_else(|| {
+                    el_resolved.and_then(|el| {
+                        crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWin")
+                    })
+                });
+                if let (Some(el), Some(w)) = (el_resolved, w_opt) {
+                    let et = fast_iframe_event_target(scope, global, el, od, w, win_verified);
+                    if !et.strict_equals(global.into()) {
+                        elems.push(et.into());
+                    } else if let Some(dv) = prop_obj(scope, od, "defaultView")
+                        && !dv.strict_equals(global.into())
+                    {
+                        elems.push(dv.into());
+                    }
+                } else if let Some(dv) = prop_obj(scope, od, "defaultView")
+                    && !dv.strict_equals(global.into())
+                {
+                    elems.push(dv.into());
+                }
+            }
+        }
+    }
+    for t in tail {
+        elems.push(t.into());
+    }
+    if append_global {
+        elems.push(global.into());
+    }
+    Some(v8::Array::new_with_elements(scope, &elems))
+}
 
 pub(super) fn stamp_caught_err_loc<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -233,11 +632,14 @@ pub(super) fn call_on_error_5args<'s>(
 /// Lazily initialized only when a listener actually executes, coalesced across
 /// all listeners on the same window/visibility state, and restored once before
 /// any host microtask checkpoint or at dispatch epilogue — eliminating redundant
-/// `GetPrivate` / `SetPrivate` pairs across multi-listener bubble paths and
-/// achieving zero `SetPrivate` calls for Shadow DOM listeners when `window.event`
+/// `GetPrivate` / `SetPrivate` pairs across multi-listener bubble paths,
+/// skipping `ev_win.get_private(cur_ev_priv)` completely on outermost (non-nested)
+/// dispatches via `EventDispatchFastSlot::win_ev_depth`, and achieving zero
+/// `GetPrivate`/`SetPrivate` calls for Shadow DOM listeners when `window.event`
 /// is already `undefined`.
 pub(super) struct ActiveWinEventGuard<'a> {
     cur_ev_priv: Local<'a, v8::Private>,
+    depth_slot: Option<Rc<EventDispatchFastSlot>>,
     active: Option<(
         Local<'a, v8::Object>,
         Local<'a, v8::Value>,
@@ -250,6 +652,7 @@ impl<'a> ActiveWinEventGuard<'a> {
     pub(super) fn new(cur_ev_priv: Local<'a, v8::Private>) -> Self {
         Self {
             cur_ev_priv,
+            depth_slot: None,
             active: None,
         }
     }
@@ -282,22 +685,51 @@ impl<'a> ActiveWinEventGuard<'a> {
             if !active_val.strict_equals(saved_prev) {
                 let _ = cur_win.set_private(scope, self.cur_ev_priv, saved_prev);
             }
+            if let Some(ref slot) = self.depth_slot {
+                slot.win_ev_depth
+                    .set(slot.win_ev_depth.get().saturating_sub(1));
+            }
+            self.active = None;
         }
-        let prev = ev_win
-            .get_private(scope, self.cur_ev_priv)
-            .unwrap_or_else(|| v8::undefined(scope).into());
+        let slot = self
+            .depth_slot
+            .get_or_insert_with(|| dispatch_fast_slot(scope));
+        let cur_depth = slot.win_ev_depth.get();
+        let prev: Local<'a, v8::Value> = if cur_depth == 0 {
+            v8::undefined(scope).into()
+        } else {
+            ev_win
+                .get_private(scope, self.cur_ev_priv)
+                .unwrap_or_else(|| v8::undefined(scope).into())
+        };
         if !prev.strict_equals(next) {
             let _ = ev_win.set_private(scope, self.cur_ev_priv, next);
         }
+        slot.win_ev_depth.set(cur_depth + 1);
         self.active = Some((ev_win, prev, next));
     }
 
     #[inline]
     pub(super) fn restore(&mut self, scope: &mut v8::PinScope<'_, '_>) {
-        if let Some((ev_win, saved_prev, active_val)) = self.active.take()
-            && !active_val.strict_equals(saved_prev)
+        if let Some((ev_win, saved_prev, active_val)) = self.active.take() {
+            if !active_val.strict_equals(saved_prev) {
+                let _ = ev_win.set_private(scope, self.cur_ev_priv, saved_prev);
+            }
+            if let Some(ref slot) = self.depth_slot {
+                slot.win_ev_depth
+                    .set(slot.win_ev_depth.get().saturating_sub(1));
+            }
+        }
+    }
+}
+
+impl Drop for ActiveWinEventGuard<'_> {
+    fn drop(&mut self) {
+        if self.active.take().is_some()
+            && let Some(ref slot) = self.depth_slot
         {
-            let _ = ev_win.set_private(scope, self.cur_ev_priv, saved_prev);
+            slot.win_ev_depth
+                .set(slot.win_ev_depth.get().saturating_sub(1));
         }
     }
 }
@@ -536,12 +968,23 @@ pub(super) fn lookup_iframe_win_fallback_fast<'a>(
     {
         return Some(f);
     }
-    let wh_k = crate::realm_state::cached_ev_misc_key(scope, 8);
-    if raw_iwin.has_own_property(scope, wh_k.into()) == Some(true)
-        && let Some(st) = raw_iwin.get(scope, wh_k.into()).and_then(as_obj)
-        && let Some(f) = own_fn(scope, st)
-    {
-        return Some(f);
+    // Note: all standard `__windowOnHandlers` setters sync into Oilpan `ListenerStore`
+    // (`F_ON_PROP`) via `sync_on_handler_listener`, so only the 4 legacy `webkit*` names
+    // or non-standard custom `on*` own properties on `raw_iwin` need fallback lookup.
+    if matches!(
+        ty_str,
+        "webkitAnimationEnd"
+            | "webkitAnimationIteration"
+            | "webkitAnimationStart"
+            | "webkitTransitionEnd"
+    ) {
+        let wh_k = crate::realm_state::cached_ev_misc_key(scope, 8);
+        if raw_iwin.has_own_property(scope, wh_k.into()) == Some(true)
+            && let Some(st) = raw_iwin.get(scope, wh_k.into()).and_then(as_obj)
+            && let Some(f) = own_fn(scope, st)
+        {
+            return Some(f);
+        }
     }
     (!crate::webidl::dom::events_handlers::is_window_event_name(ty_str))
         .then(|| own_fn(scope, raw_iwin))
@@ -666,10 +1109,27 @@ pub(super) fn build_fast_iframe_doc_event_path<'s>(
     let mut iframe_win = None;
     let mut lazy_objs: Vec<Option<Local<'s, v8::Object>>> = Vec::with_capacity(2);
     let mut kinds: Vec<event_hooks::PathTargetKind<'s>> = Vec::with_capacity(2);
-    let mut tail_objs: Vec<Local<'s, v8::Object>> = Vec::with_capacity(2);
+    let mut tail_objs: Vec<Local<'s, v8::Object>> = Vec::new();
+    let doc_root_nid = crate::dom_wrapper::iframe_fast_doc_root_nid(scope, doc).filter(|&rn| {
+        rn >= 0
+            && crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, rn)
+                .is_some_and(|d| d.strict_equals(doc.into()))
+    });
+    // fast-path: non-packed / proxy iframe elements fall back to `tail_objs` globals below.
+    let el_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .filter(|&n| n >= 0)
+        .unwrap_or(-1);
+    let mut lazy_tail = doc_root_nid.map(|rn| LazyPathTail::Iframe {
+        root_nid: rn,
+        el_nid,
+        append_win: false,
+    });
     lazy_objs.push(Some(doc));
     kinds.push(event_hooks::PathTargetKind::IframeDoc);
-    tail_objs.push(doc);
+    if lazy_tail.is_none() {
+        tail_objs.push(doc);
+    }
     if let Some(w) = w_opt {
         if active
             || prop_bool(scope, el, "isConnected")
@@ -683,12 +1143,19 @@ pub(super) fn build_fast_iframe_doc_event_path<'s>(
             if !et.strict_equals(global.into()) {
                 lazy_objs.push(Some(et));
                 kinds.push(event_hooks::PathTargetKind::IframeWin(w));
-                tail_objs.push(et);
+                if let Some(LazyPathTail::Iframe { append_win, .. }) = &mut lazy_tail {
+                    *append_win = true;
+                } else {
+                    tail_objs.push(et);
+                }
             } else if let Some(dv) = prop_obj(scope, doc, "defaultView")
                 && !dv.strict_equals(global.into())
             {
                 lazy_objs.push(Some(dv));
                 kinds.push(event_hooks::PathTargetKind::IframeWin(w));
+                if lazy_tail.take().is_some() {
+                    tail_objs.push(doc);
+                }
                 tail_objs.push(dv);
             }
         }
@@ -699,11 +1166,14 @@ pub(super) fn build_fast_iframe_doc_event_path<'s>(
     {
         lazy_objs.push(Some(dv));
         kinds.push(event_hooks::PathTargetKind::Generic);
+        if lazy_tail.take().is_some() {
+            tail_objs.push(doc);
+        }
         tail_objs.push(dv);
     }
     let has_shadow = !active;
     let path = if has_shadow {
-        tail_objs.clone()
+        lazy_objs.iter().filter_map(|o| *o).collect()
     } else {
         Vec::new()
     };
@@ -727,6 +1197,7 @@ pub(super) fn build_fast_iframe_doc_event_path<'s>(
         raw_nids: Vec::new(),
         append_global: false,
         tail_objs,
+        lazy_tail,
         meta,
         shadow_links: Vec::new(),
         has_shadow,
@@ -771,6 +1242,11 @@ pub(super) fn build_fast_single_target_path<'s>(
         raw_nids: Vec::new(),
         append_global,
         tail_objs: Vec::new(),
+        lazy_tail: Some(if append_global {
+            LazyPathTail::MainGlobal
+        } else {
+            LazyPathTail::None
+        }),
         meta,
         shadow_links: Vec::new(),
         has_shadow: !active,

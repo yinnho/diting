@@ -759,13 +759,59 @@ pub(crate) fn node_append_child_direct<'s>(
     rv.set(c_v);
 }
 
+const CTX_EMBEDDER_SLOT_NODE_TREE_SR: i32 = 7;
+
+struct NodeTreeSrMarker;
+
+#[inline]
+fn cached_node_tree_sr_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let cur = scope.get_current_context();
+    let ctx_opt = if cur.global(scope).strict_equals(global.into()) {
+        Some(cur)
+    } else {
+        global
+            .get_creation_context(scope)
+            .filter(|c| c.global(scope).strict_equals(global.into()))
+    };
+    if let Some(ctx) = ctx_opt
+        && ctx.get_slot::<NodeTreeSrMarker>().is_some()
+        && let Some(arr) = ctx
+            .get_embedder_data(scope, CTX_EMBEDDER_SLOT_NODE_TREE_SR)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        return Some(arr);
+    }
+    let arr = sr_slot_arr(scope, global)?;
+    if let Some(ctx) = ctx_opt
+        && crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some()
+    {
+        ctx.set_embedder_data(CTX_EMBEDDER_SLOT_NODE_TREE_SR, arr.into());
+        ctx.set_slot(std::rc::Rc::new(NodeTreeSrMarker));
+    }
+    Some(arr)
+}
+
 webidl_cb!(pub(crate) fn cb_node_remove_child(scope, args, mut rv) -> Option<()> {
     let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    let sr_arr = sr_slot_arr(scope, global);
-    let ep = sr_arr
-        .and_then(|a| a.get_index(scope, 3))
-        .filter(|v| v.is_object());
-    let (c, c_is_elem) = req_dom_node_arg_fast(scope, global, &args, ep, "removeChild")?;
+    let sr_arr = cached_node_tree_sr_arr(scope, global);
+    let arg0 = args.get(0);
+    // fast-path: packed DOM node children bypass `sr_arr[3]` (`ep`) lookup; non-packed/proxy falls back to `req_dom_node_arg_fast`.
+    let (c, c_is_elem, c_nid_pre, c_brand_pre) =
+        if let Ok(co) = Local::<v8::Object>::try_from(arg0)
+            && let Some((cn, cb)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(co)
+            && cn >= 0
+        {
+            (co, (cb & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0, Some(cn), cb)
+        } else {
+            let ep = sr_arr
+                .and_then(|a| a.get_index(scope, 3))
+                .filter(|v| v.is_object());
+            let (co, is_el) = req_dom_node_arg_fast(scope, global, &args, ep, "removeChild")?;
+            (co, is_el, None, 0)
+        };
     let c_v: Local<v8::Value> = c.into();
     let this = args.this();
     let (this_nid_fast, this_brand) =
@@ -789,13 +835,14 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, args, mut rv) -> Option<()>
         );
         return None;
     }
-    let (c_nid_fast, c_brand) =
-        match crate::dom_wrapper::dom_node_nid_and_brand_fast(c)
-            .or_else(|| dom_node_nid_and_brand(scope, c))
-        {
+    let (c_nid_fast, c_brand) = if let Some(cn) = c_nid_pre {
+        (Some(cn), c_brand_pre)
+    } else {
+        match dom_node_nid_and_brand(scope, c) {
             Some((n, b)) if n >= 0 => (Some(n), b),
             _ => (None, 0),
-        };
+        }
+    };
     let has_iters = priv_get_arr(scope, global, b"diting#g:activeNodeIters")
         .is_some_and(|a| a.length() > 0);
     let has_ranges = match c_nid_fast {

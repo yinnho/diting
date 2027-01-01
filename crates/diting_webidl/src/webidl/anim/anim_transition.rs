@@ -868,6 +868,9 @@ fn has_pseudo_element_selector(t: &str) -> bool {
 }
 
 /// Fast lookup for `doc.adoptedStyleSheets`:
+/// - Zero-TLS, zero-`LookupIterator` fast skip for real main/iframe documents when
+///   neither `WebidlRealmState::has_adopted_sheets` nor `DomTree::has_doc_adopted_sheets`
+///   records any adopted sheets for `doc`.
 /// - Reads `doc._adoptedStyleSheets` directly when present (zero getter/Proxy overhead).
 /// - When absent and `adoptedStyleSheets` is not an own property on `doc`, no sheets have
 ///   ever been adopted on this `Document`, so returns `None` without allocating `_adoptedProxy`.
@@ -876,6 +879,26 @@ fn adopted_sheets_obj_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     doc: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    let realm_has_adopted =
+        crate::dom_wrapper::with_fast_realm(scope, |st| st.has_adopted_sheets.get());
+    if realm_has_adopted == Some(false) {
+        let doc_root_opt = if crate::dom_wrapper::cached_main_doc_fast(scope)
+            .is_some_and(|md| doc.strict_equals(md.into()))
+        {
+            crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.0.document())
+        } else {
+            crate::dom_wrapper::iframe_fast_doc_root_nid(scope, doc)
+                .filter(|&n| n >= 0)
+                .map(|n| diting_dom::NodeId::new(n as u32))
+        };
+        if let Some(doc_root) = doc_root_opt
+            && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                !h.0.has_doc_adopted_sheets(doc_root)
+            }) == Some(true)
+        {
+            return None;
+        }
+    }
     if let Some(arr) = prop_arr(scope, doc, "_adoptedStyleSheets") {
         return Some(arr.into());
     }
@@ -909,8 +932,15 @@ pub(crate) fn has_any_anim_or_transition_source(
     if crate::document::has_css_anim_or_transition(scope) {
         return true;
     }
-    if crate::realm_state::with_active_realm_ref(scope, |st| !st.has_adopted_sheets.get())
-        .unwrap_or(false)
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        !st.has_adopted_sheets.get()
+            && st
+                .dom_tree
+                .borrow()
+                .as_ref()
+                .is_none_or(|d| !d.has_doc_adopted_sheets(d.document()))
+    })
+    .unwrap_or(false)
     {
         return false;
     }
@@ -1229,7 +1259,9 @@ pub(crate) fn anim_candidate_selector(
     // (stylesheet_epoch, cssom_gen, adopted_sig_fast) with ZERO querySelectorAll,
     // ZERO <style>.textContent copy, and ZERO cssRules traversal on normal DOM edits.
     if let Some(sheet_ep) = crate::document::stylesheet_epoch(scope) {
-        let Some(doc) = prop_obj(scope, global, "document") else {
+        let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope)
+            .or_else(|| prop_obj(scope, global, "document"))
+        else {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             let neg1 = v8::Number::new(scope, -1.0);
             state.set_index(scope, ST_ANIM_SEL_SHEET_EPOCH, neg1.into());
@@ -1375,5 +1407,134 @@ pub(crate) fn anim_cannot_animate(
     match call_method(tc, el, "matches", &[sv.into()]) {
         Some(v) if !tc.has_caught() => !v.boolean_value(tc),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boot_anim_vm() -> diting_runtime::Vm {
+        crate::init_runtime();
+        let mut vm = diting_runtime::Vm::new();
+        let dom = diting_dom::DomTree::new();
+        let html = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
+        let head = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
+        let body = dom
+            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+        crate::set_dom_tree(&mut vm, Some(dom));
+        crate::set_dom_core(&mut vm, std::rc::Rc::new(crate::DomCore::new()));
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            crate::native::event::install(scope, g);
+            crate::native::event_target::install(scope, g);
+            crate::webidl::install_core_bootstrap(scope, g);
+            crate::webidl::install_dom_core(scope, g);
+            crate::webidl::install_html_core(scope, g);
+            crate::webidl::install_streams_and_async(scope, g);
+            crate::webidl::install_cssom_and_elements(scope, g);
+            crate::webidl::install_fetch_and_forms_early(scope, g);
+            crate::webidl::install_persona_and_timers(scope, g);
+            crate::webidl::install_canvas_and_media_early(scope, g);
+            crate::webidl::install_workers_iframes_storage(scope, g);
+            crate::webidl::install_dom_html_apis(scope, g);
+            crate::webidl::install_crypto_net_perf(scope, g);
+            crate::webidl::apply_surface_stage(scope, g);
+            crate::webidl::apply_interface_sweep_stage(scope, g);
+            crate::webidl::install_cssom_svg_gaps(scope, g);
+            crate::webidl::install_tail_and_security(scope, g);
+            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
+            crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::run_diting_init(scope, g, true);
+        });
+        vm
+    }
+
+    #[test]
+    fn wave25d_adopted_stylesheets_fast_skip_and_invalidation() {
+        let mut vm = boot_anim_vm();
+        // 1. Fresh document: fast-skip returns 0 with zero adoptedStyleSheets property access
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            assert_eq!(
+                crate::dom_wrapper::with_fast_realm(scope, |st| st.has_adopted_sheets.get()),
+                Some(false)
+            );
+            assert_eq!(adopted_sig_fast(scope, doc), 0);
+            assert!(!has_any_anim_or_transition_source(scope, g));
+        });
+
+        // 2. Adopt a CSSStyleSheet -> fast-skip invalidates, sig becomes non-zero
+        vm.eval_string(
+            "globalThis.__sh = new CSSStyleSheet(); globalThis.__sh.replaceSync('.x { color: red; }'); document.adoptedStyleSheets = [globalThis.__sh]; 'ok'",
+        )
+        .unwrap();
+        let sig1 = vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            assert!(has_any_anim_or_transition_source(scope, g));
+            let s = adopted_sig_fast(scope, doc);
+            assert_ne!(s, 0, "adopted_sig_fast must be non-zero after adoption");
+            s
+        });
+
+        // 3. Mutate rules on adopted sheet -> signature changes
+        vm.eval_string("globalThis.__sh.insertRule('.y { opacity: 0; }'); 'ok'")
+            .unwrap();
+        let sig2 = vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            let s = adopted_sig_fast(scope, doc);
+            assert_ne!(s, 0);
+            assert_ne!(s, sig1, "rule insertion must change adopted_sig_fast");
+            s
+        });
+
+        // 4. Clear via `document.adoptedStyleSheets = []` -> returns to 0
+        vm.eval_string("document.adoptedStyleSheets = []; 'ok'")
+            .unwrap();
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            assert_eq!(adopted_sig_fast(scope, doc), 0);
+            assert!(!has_any_anim_or_transition_source(scope, g));
+        });
+
+        // 5. Re-adopt via in-place `.push(sheet)` after clear -> DomTree `has_doc_adopted_sheets` catches it!
+        vm.eval_string("document.adoptedStyleSheets.push(globalThis.__sh); 'ok'")
+            .unwrap();
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            assert_eq!(
+                adopted_sig_fast(scope, doc),
+                sig2,
+                "in-place .push() after clear must bypass fast-skip and restore non-zero sig"
+            );
+            assert!(has_any_anim_or_transition_source(scope, g));
+        });
+
+        // 6. Clear again, verify standalone mock `{ adoptedStyleSheets: [sh] }` still hashes non-zero
+        vm.eval_string(
+            "document.adoptedStyleSheets = []; globalThis.__mockDoc = { adoptedStyleSheets: [globalThis.__sh] }; 'ok'",
+        )
+        .unwrap();
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let doc = prop_obj(scope, g, "document").unwrap();
+            let mock = prop_obj(scope, g, "__mockDoc").unwrap();
+            assert_eq!(adopted_sig_fast(scope, doc), 0);
+            assert_ne!(
+                adopted_sig_fast(scope, mock),
+                0,
+                "standalone mock doc must still be inspected"
+            );
+        });
     }
 }

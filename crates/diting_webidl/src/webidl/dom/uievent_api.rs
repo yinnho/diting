@@ -25,7 +25,7 @@ use super::uievent_defs::{
     tilt_to_spherical, wrap_i16, wrap_i32, wrap_u32,
 };
 use super::uievent_scroll::{
-    OBJ_PROTO_CLEAN_KEY_COUNT, apply_ui_dict_chain, scroll_offset_for_event,
+    OBJ_PROTO_CLEAN_KEY_COUNT, apply_ui_dict_chain, scan_plain_dict_snap, scroll_offset_for_event,
 };
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::priv_set_fn;
@@ -167,9 +167,20 @@ pub(crate) fn init_uievent_on_obj<'s>(
         return None;
     };
 
+    // Single own-key scan shared across `EventInit` and `apply_ui_dict_chain`
+    // so plain object literals (`{ bubbles: true, cancelable: true }`) skip all
+    // absent dictionary property probes (`LookupInRegularHolder`).
+    let mut plain_snap = init_obj.and_then(|io| scan_plain_dict_snap(scope, io, chain));
+
     // Brand `this` with Oilpan `EventCppObj` directly in Rust (zero
     // `Reflect.construct` bounce and zero `v8::Array` allocation).
-    let ev_st = crate::native::event::init_event_from_dict_on_obj(scope, this, ty_js, init_obj)?;
+    let ev_st = crate::native::event::init_event_from_dict_on_obj(
+        scope,
+        this,
+        ty_js,
+        init_obj,
+        &mut plain_snap,
+    )?;
 
     // Allocate & link `UiEventCppObj` onto `EventCppObj.ui` BEFORE reading
     // dictionary getters so any GC triggered inside a user getter traces all
@@ -192,6 +203,7 @@ pub(crate) fn init_uievent_on_obj<'s>(
             name,
             chain,
             io,
+            plain_snap,
             &mut mod_bits,
             &mut ptr_tx,
             &mut ptr_ty,
@@ -746,23 +758,87 @@ pub(crate) fn keyboard_event_key_fast(
     )
 }
 
-/// Fast direct Rust constructor for `el.click()`'s `new MouseEvent("click", { bubbles: true, cancelable: true })`
-/// with `diting:from_el_click` stamped, bypassing `init` allocation, `MouseEvent`
-/// JS call, and the 28-field dictionary scan whenever `globalThis.MouseEvent` is
-/// unpatched.
+/// Context-embedder slot caching `[mouse_ctor, mouse_proto, focus_ctor, focus_proto]`
+/// directly on `global`'s `v8::Context` (GC-traced, zero `GlobalHandles`, zero
+/// `global.get_private` `LookupInRegularHolder` on every `el.click()` / `el.focus()`).
+const CTX_EMBEDDER_SLOT_UIEV_CACHE: i32 = 5;
+
+struct UiEvCtxCacheMarker;
+
+#[inline]
+fn cached_uiev_ctor_and_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    is_mouse: bool,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Value>)> {
+    let cur = scope.get_current_context();
+    let ctx_opt = if cur.global(scope).strict_equals(global.into()) {
+        Some(cur)
+    } else {
+        global
+            .get_creation_context(scope)
+            .filter(|c| c.global(scope).strict_equals(global.into()))
+    };
+    let (ci, pi) = if is_mouse { (0u32, 1u32) } else { (2u32, 3u32) };
+    if let Some(ctx) = ctx_opt
+        && ctx.get_slot::<UiEvCtxCacheMarker>().is_some()
+        && let Some(arr) = ctx
+            .get_embedder_data(scope, CTX_EMBEDDER_SLOT_UIEV_CACHE)
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        && let (Some(c), Some(p)) = (arr.get_index(scope, ci), arr.get_index(scope, pi))
+        && !c.is_undefined()
+        && !p.is_undefined()
+    {
+        return Some((c, p));
+    }
+    let pk_mc = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_CTOR);
+    let pk_mp = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_PROTO);
+    let pk_fc = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_CTOR);
+    let pk_fp = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_PROTO);
+    let mc = global.get_private(scope, pk_mc);
+    let mp = global.get_private(scope, pk_mp);
+    let fc = global.get_private(scope, pk_fc);
+    let fp = global.get_private(scope, pk_fp);
+    if let (Some(ctx), Some(mc_v), Some(mp_v), Some(fc_v), Some(fp_v)) = (ctx_opt, mc, mp, fc, fp)
+        && crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some()
+    {
+        let populate = |sc: &mut v8::PinScope<'_, '_>| {
+            let arr = v8::Array::new(sc, 4);
+            arr.set_index(sc, 0, mc_v);
+            arr.set_index(sc, 1, mp_v);
+            arr.set_index(sc, 2, fc_v);
+            arr.set_index(sc, 3, fp_v);
+            ctx.set_embedder_data(CTX_EMBEDDER_SLOT_UIEV_CACHE, arr.into());
+        };
+        if ctx == cur {
+            populate(scope);
+        } else {
+            let cs = &mut v8::ContextScope::new(scope, ctx);
+            populate(cs);
+        }
+        ctx.set_slot(std::rc::Rc::new(UiEvCtxCacheMarker));
+    }
+    if is_mouse {
+        Some((mc?, mp?))
+    } else {
+        Some((fc?, fp?))
+    }
+}
+
+/// Fast direct Rust constructor for `el.click()`'s `new MouseEvent("click", { bubbles: true, cancelable: true })`,
+/// bypassing `init` allocation, `MouseEvent` JS call, `global.get_private`, `ev.set_private`
+/// (preserving `MouseEvent`'s pristine V8 Map), and the 28-field dictionary scan whenever
+/// `globalThis.MouseEvent` is unpatched.
 pub(crate) fn create_click_mouse_event_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let mk = istr(scope, b"MouseEvent");
     let live_ctor = global.get(scope, mk.into())?;
-    let pk_mc = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_CTOR);
-    let stashed_ctor = global.get_private(scope, pk_mc)?;
+    let (stashed_ctor, proto) = cached_uiev_ctor_and_proto(scope, global, true)?;
     if !live_ctor.strict_equals(stashed_ctor) {
         return None;
     }
-    let pk_mp = priv_key_bytes(scope, PRIV_UIEVENT_MOUSE_PROTO);
-    let proto = global.get_private(scope, pk_mp)?;
     let ev = crate::native::event::new_event_wrapper(scope, proto)?;
     let ct = istr(scope, b"click");
     let ev_st =
@@ -770,10 +846,6 @@ pub(crate) fn create_click_mouse_event_direct<'s>(
     let ui_ptr =
         diting_runtime::vm::cppgc_bridge::alloc(scope, UiEventCppObj::new_default(CLS_MOUSE))?;
     ev_st.as_ref().set_ui(scope, &ui_ptr);
-
-    let pk_click = priv_key_bytes(scope, b"diting:from_el_click");
-    let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-    let _ = ev.set_private(scope, pk_click, tr);
     Some(ev)
 }
 
@@ -789,13 +861,10 @@ pub(crate) fn create_focus_event_direct<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let fk = istr(scope, b"FocusEvent");
     let live_ctor = global.get(scope, fk.into())?;
-    let pk_fc = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_CTOR);
-    let stashed_ctor = global.get_private(scope, pk_fc)?;
+    let (stashed_ctor, proto) = cached_uiev_ctor_and_proto(scope, global, false)?;
     if !live_ctor.strict_equals(stashed_ctor) {
         return None;
     }
-    let pk_fp = priv_key_bytes(scope, PRIV_UIEVENT_FOCUS_PROTO);
-    let proto = global.get_private(scope, pk_fp)?;
     let ev = crate::native::event::new_event_wrapper(scope, proto)?;
     let ty = istr(scope, ev_type);
     let ev_st = crate::native::event::init_event_on_obj(

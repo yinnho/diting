@@ -26,7 +26,7 @@ pub(crate) fn is_native_event_hooks(
 
 #[inline]
 fn dom_has_shadow_roots(scope: &v8::PinScope<'_, '_>) -> bool {
-    crate::dom_direct::with_dom_tree_ref(scope, |d| d.0.has_shadow_roots()).unwrap_or(true)
+    crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.0.has_shadow_roots()).unwrap_or(true)
 }
 
 #[inline]
@@ -815,7 +815,7 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
         let nt = prop_i32(scope, tobj, "nodeType").unwrap_or(0);
         if (nt == 1 || nt == 3)
             && let Some(slot_nid) =
-                crate::dom_direct::with_dom_tree_ref(scope, |d| d.assigned_slot(nid))
+                crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.assigned_slot(nid))
                     .filter(|&id| id >= 0)
             {
                 let slot_obj = super::dom_wrap_sel::wrap_nid_fast(scope, global, slot_nid);

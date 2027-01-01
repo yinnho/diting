@@ -11,6 +11,8 @@ use super::event_target::listeners::{self, TypeBucketHandle};
 use super::event_target_dispatch::{
     DispatchCtx, EventView, InvokeStep, ListLookupCache, RunState, invoke_with_cache,
 };
+pub(crate) use super::event_target_dispatch_helpers::materialize_active_path;
+pub(super) use super::event_target_dispatch_helpers::{ActivePathGuard, LazyPathTail};
 use super::event_target_dispatch_helpers::{
     ActiveWinEventGuard, build_closed_visible_path_fast, build_fast_iframe_doc_event_path,
     build_fast_non_nid_fallback, build_fast_single_target_path, dom_mutation_epoch_fast,
@@ -96,246 +98,6 @@ fn build_v8_path_array<'a>(
         let elems: Vec<Local<v8::Value>> = path.iter().map(|o| (*o).into()).collect();
         v8::Array::new_with_elements(scope, &elems).into()
     }
-}
-
-// ---------------------------------------------------------------------------
-// Active dispatch path stack for zero-allocation lazy `composedPath()`
-// ---------------------------------------------------------------------------
-
-/// Largest positive 31-bit signed V8 Smi (`2^30 - 1`) so path tokens never
-/// allocate a `HeapNumber` while avoiding 0-based slot reuse.
-const MAX_ACTIVE_PATH_TOKEN: i32 = 0x3FFF_FFFF;
-
-use crate::realm_state::ActiveDispatchPathEntry;
-
-thread_local! {
-    static ACTIVE_DISPATCH_PATHS_FALLBACK: std::cell::RefCell<Vec<ActiveDispatchPathEntry>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    static NEXT_ACTIVE_PATH_TOKEN_FALLBACK: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
-}
-
-#[inline]
-fn alloc_active_path_token_in(
-    next: &std::cell::Cell<i32>,
-    stack: &[ActiveDispatchPathEntry],
-) -> i32 {
-    let mut tok = next.get();
-    loop {
-        let candidate = if !(1..=MAX_ACTIVE_PATH_TOKEN).contains(&tok) {
-            1
-        } else {
-            tok
-        };
-        tok = if candidate == MAX_ACTIVE_PATH_TOKEN {
-            1
-        } else {
-            candidate + 1
-        };
-        if !stack.iter().any(|e| e.token == candidate) {
-            next.set(tok);
-            return candidate;
-        }
-    }
-}
-
-#[inline]
-fn pop_active_path_from(stack: &mut Vec<ActiveDispatchPathEntry>, tok: i32) {
-    if stack.last().is_some_and(|e| e.token == tok) {
-        let _ = stack.pop();
-    } else if let Some(pos) = stack.iter().rposition(|e| e.token == tok) {
-        stack.remove(pos);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn push_active_path_fallback(
-    fo_g: Option<v8::Global<v8::Object>>,
-    nids: Vec<i32>,
-    append_global: bool,
-    tail_g: Vec<v8::Global<v8::Object>>,
-) -> i32 {
-    ACTIVE_DISPATCH_PATHS_FALLBACK.with(|cell| {
-        let mut stack = cell.borrow_mut();
-        let tok =
-            NEXT_ACTIVE_PATH_TOKEN_FALLBACK.with(|next| alloc_active_path_token_in(next, &stack));
-        stack.push(ActiveDispatchPathEntry {
-            token: tok,
-            first_override: fo_g,
-            nids,
-            append_global,
-            tail: tail_g,
-        });
-        tok
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn pop_active_path_fallback(tok: i32) {
-    ACTIVE_DISPATCH_PATHS_FALLBACK.with(|cell| {
-        pop_active_path_from(&mut cell.borrow_mut(), tok);
-    });
-}
-
-pub(super) struct ActivePathGuard {
-    token: i32,
-    isolate_addr: usize,
-    used_realm: bool,
-}
-
-impl ActivePathGuard {
-    pub(super) fn push(
-        scope: &mut v8::PinScope<'_, '_>,
-        first_override: Option<Local<'_, v8::Object>>,
-        nids: Vec<i32>,
-        append_global: bool,
-        tail: &[Local<'_, v8::Object>],
-    ) -> (Self, i32) {
-        let fo_g = first_override.map(|o| v8::Global::new(scope, o));
-        let tail_g: Vec<v8::Global<v8::Object>> =
-            tail.iter().map(|o| v8::Global::new(scope, *o)).collect();
-        if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
-            let rp = fp.realm_state.get();
-            if !rp.is_null() {
-                // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
-                let st = unsafe { &*rp };
-                let mut stack = st.active_dispatch_paths.borrow_mut();
-                let tok = alloc_active_path_token_in(&st.next_active_path_token, &stack);
-                stack.push(ActiveDispatchPathEntry {
-                    token: tok,
-                    first_override: fo_g,
-                    nids,
-                    append_global,
-                    tail: tail_g,
-                });
-                let addr = diting_runtime::isolate_identity(scope);
-                return (
-                    Self {
-                        token: tok,
-                        isolate_addr: addr,
-                        used_realm: true,
-                    },
-                    tok,
-                );
-            }
-        }
-        let tok = push_active_path_fallback(fo_g, nids, append_global, tail_g);
-        (
-            Self {
-                token: tok,
-                isolate_addr: 0,
-                used_realm: false,
-            },
-            tok,
-        )
-    }
-
-    #[inline(always)]
-    pub(super) fn finish(mut self, scope: &v8::Isolate) {
-        let tok = self.token;
-        self.token = 0;
-        if tok <= 0 {
-            return;
-        }
-        if self.used_realm {
-            if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
-                let rp = fp.realm_state.get();
-                if !rp.is_null() {
-                    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
-                    let st = unsafe { &*rp };
-                    pop_active_path_from(&mut st.active_dispatch_paths.borrow_mut(), tok);
-                    return;
-                }
-            }
-            let _ = crate::realm_state::with_active_realm_addr(self.isolate_addr, |st| {
-                pop_active_path_from(&mut st.active_dispatch_paths.borrow_mut(), tok);
-            });
-        } else {
-            pop_active_path_fallback(tok);
-        }
-    }
-}
-
-impl Drop for ActivePathGuard {
-    fn drop(&mut self) {
-        let tok = self.token;
-        if tok > 0 {
-            if self.used_realm {
-                let _ = crate::realm_state::with_active_realm_addr(self.isolate_addr, |st| {
-                    pop_active_path_from(&mut st.active_dispatch_paths.borrow_mut(), tok);
-                });
-            } else {
-                pop_active_path_fallback(tok);
-            }
-        }
-    }
-}
-
-/// Materialize `event.composedPath()` on demand from an active non-shadow
-/// dispatch token stored in `S_PATH`.
-pub(crate) fn materialize_active_path<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    token: i32,
-) -> Option<Local<'s, v8::Array>> {
-    if token <= 0 {
-        return None;
-    }
-    let extract = |stack: &[ActiveDispatchPathEntry]| {
-        let entry = stack.iter().rev().find(|e| e.token == token)?;
-        let fo = entry.first_override.as_ref().map(|g| Local::new(scope, g));
-        let tail_l: Vec<Local<'s, v8::Object>> =
-            entry.tail.iter().map(|g| Local::new(scope, g)).collect();
-        Some((fo, entry.nids.clone(), entry.append_global, tail_l))
-    };
-    let found = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
-        let rp = fp.realm_state.get();
-        if !rp.is_null() {
-            // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
-            let st = unsafe { &*rp };
-            extract(&st.active_dispatch_paths.borrow())
-        } else {
-            ACTIVE_DISPATCH_PATHS_FALLBACK.with(|cell| extract(&cell.borrow()))
-        }
-    } else {
-        ACTIVE_DISPATCH_PATHS_FALLBACK.with(|cell| extract(&cell.borrow()))
-    };
-    let (first_override, nids, append_global, tail) = found?;
-    let global = scope.get_current_context().global(scope);
-    let total = nids.len()
-        + tail.len()
-        + usize::from(append_global)
-        + usize::from(nids.is_empty() && first_override.is_some());
-    let mut elems: Vec<Local<'s, v8::Value>> = Vec::with_capacity(total);
-    if !nids.is_empty() {
-        if let Some(fo) = first_override {
-            elems.push(fo.into());
-        } else if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nids[0]) {
-            elems.push(hit.into());
-        } else {
-            elems.push(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                scope, global, nids[0],
-            ));
-        }
-        for &nid in &nids[1..] {
-            if let Some(hit) = crate::dom_wrapper::wrapper_get_fast(scope, nid) {
-                elems.push(hit.into());
-            } else {
-                elems.push(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                    scope, global, nid,
-                ));
-            }
-        }
-    } else if let Some(fo) = first_override {
-        elems.push(fo.into());
-    }
-    for t in tail {
-        elems.push(t.into());
-    }
-    if append_global {
-        elems.push(global.into());
-    }
-    Some(v8::Array::new_with_elements(scope, &elems))
 }
 
 /// Lazy `event.composedPath()` backing (`S_PATH`): never allocates a V8 Array
@@ -435,6 +197,7 @@ pub(super) struct FastEventPath<'s> {
     pub(super) raw_nids: Vec<i32>,
     pub(super) append_global: bool,
     pub(super) tail_objs: Vec<Local<'s, v8::Object>>,
+    pub(super) lazy_tail: Option<LazyPathTail>,
     pub(super) meta: Vec<PathNodeMeta>,
     pub(super) shadow_links: Vec<ShadowScopeLink>,
     pub(super) has_shadow: bool,
@@ -805,7 +568,7 @@ pub(super) fn build_fast_event_path<'s>(
         return build_fast_non_nid_fallback(scope, global, target, has_iframes);
     };
 
-    let mut raw = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+    let mut raw = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
         walk_dom_event_path_raw(d, start_nid, composed, on_key)
     })?;
     let path_listener_epoch = listeners::listener_mut_epoch(scope);
@@ -849,6 +612,7 @@ pub(super) fn build_fast_event_path<'s>(
     let mut iframe_win: Option<Local<'s, v8::Object>> = None;
     let mut append_global = false;
     let mut tail_objs: Vec<Local<'s, v8::Object>> = Vec::new();
+    let mut lazy_tail: Option<LazyPathTail> = Some(LazyPathTail::None);
     let light_meta = PathNodeMeta {
         nid: -1,
         scope_root_nid: -1,
@@ -858,25 +622,41 @@ pub(super) fn build_fast_event_path<'s>(
 
     if !raw.connected_main && has_iframes {
         if crate::dom_wrapper::is_doc_root_nid(scope, raw.tail_nid) {
-            let od_opt = crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, raw.tail_nid)
-                .or_else(|| {
-                    lazy_objs.last().copied().flatten().and_then(|tail_obj| {
-                        get_prop(scope, tail_obj, "_ownerDoc")
-                            .filter(|v| v.boolean_value(scope))
-                            .and_then(as_obj)
-                    })
-                });
+            let od_fast = crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, raw.tail_nid);
+            let od_is_fast = od_fast.is_some();
+            let od_opt = od_fast.or_else(|| {
+                lazy_objs.last().copied().flatten().and_then(|tail_obj| {
+                    get_prop(scope, tail_obj, "_ownerDoc")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(as_obj)
+                })
+            });
             if let Some(od) = od_opt {
                 lazy_objs.push(Some(od));
                 kinds.push(event_hooks::PathTargetKind::IframeDoc);
-                tail_objs.push(od);
-                if has_shadow_meta {
-                    raw.meta.push(light_meta);
-                }
                 let el_opt =
                     crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, od).or_else(|| {
                         crate::webidl::core::v8_util::priv_get_obj(scope, od, b"diting#iframeEl")
                     });
+                // fast-path: non-packed/proxy iframe elements fall back to `tail_objs` globals below.
+                let el_nid = el_opt
+                    .and_then(|el| crate::dom_wrapper::dom_node_nid_and_brand_fast(el))
+                    .map(|(n, _)| n)
+                    .filter(|&n| n >= 0)
+                    .unwrap_or(-1);
+                if od_is_fast && raw.tail_nid >= 0 {
+                    lazy_tail = Some(LazyPathTail::Iframe {
+                        root_nid: raw.tail_nid,
+                        el_nid,
+                        append_win: false,
+                    });
+                } else {
+                    lazy_tail = None;
+                    tail_objs.push(od);
+                }
+                if has_shadow_meta {
+                    raw.meta.push(light_meta);
+                }
                 if let Some(el) = el_opt {
                     let active = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, od)
                         .unwrap_or_else(|| iframe_doc_is_fully_active(scope, global, od));
@@ -900,7 +680,13 @@ pub(super) fn build_fast_event_path<'s>(
                             if !et.strict_equals(global.into()) {
                                 lazy_objs.push(Some(et));
                                 kinds.push(event_hooks::PathTargetKind::IframeWin(w));
-                                tail_objs.push(et);
+                                if let Some(LazyPathTail::Iframe { append_win, .. }) =
+                                    &mut lazy_tail
+                                {
+                                    *append_win = true;
+                                } else {
+                                    tail_objs.push(et);
+                                }
                                 if has_shadow_meta {
                                     raw.meta.push(light_meta);
                                 }
@@ -909,6 +695,9 @@ pub(super) fn build_fast_event_path<'s>(
                             {
                                 lazy_objs.push(Some(dv));
                                 kinds.push(event_hooks::PathTargetKind::IframeWin(w));
+                                if lazy_tail.take().is_some() {
+                                    tail_objs.push(od);
+                                }
                                 tail_objs.push(dv);
                                 if has_shadow_meta {
                                     raw.meta.push(light_meta);
@@ -922,6 +711,9 @@ pub(super) fn build_fast_event_path<'s>(
                     {
                         lazy_objs.push(Some(dv));
                         kinds.push(event_hooks::PathTargetKind::Generic);
+                        if lazy_tail.take().is_some() {
+                            tail_objs.push(od);
+                        }
                         tail_objs.push(dv);
                         if has_shadow_meta {
                             raw.meta.push(light_meta);
@@ -1015,6 +807,7 @@ pub(super) fn build_fast_event_path<'s>(
                 lazy_objs.push(Some(global));
                 kinds.push(event_hooks::PathTargetKind::MainWin);
                 append_global = true;
+                lazy_tail = Some(LazyPathTail::MainGlobal);
                 if has_shadow_meta {
                     raw.meta.push(light_meta);
                 }
@@ -1056,6 +849,7 @@ pub(super) fn build_fast_event_path<'s>(
         raw_nids: raw.nids,
         append_global,
         tail_objs,
+        lazy_tail,
         meta: raw.meta,
         shadow_links: raw.shadow_links,
         has_shadow,

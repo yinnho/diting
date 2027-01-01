@@ -139,11 +139,18 @@ fn same_iframe_doc_fast_check(
     c_rid: u32,
     p_iframe_rid: Option<u32>,
     c_iframe_rid: Option<u32>,
+    same_root: bool,
     has_templates: bool,
     c_is_doc_root: bool,
 ) -> bool {
+    if same_root && !c_is_doc_root {
+        return true;
+    }
     if p_rid == 0 || p_rid != c_rid {
         return false;
+    }
+    if p_iframe_rid == Some(p_rid) && c_iframe_rid == Some(p_rid) && !c_is_doc_root {
+        return true;
     }
     if !this.is_proxy() && !child.is_proxy() {
         let pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
@@ -156,6 +163,17 @@ fn same_iframe_doc_fast_check(
                 None => !c_is_doc_root && (c_iframe_rid == Some(p_rid) || !has_templates),
                 Some(vb) => {
                     iframe_fast_doc_for_rid(scope, p_rid).is_some_and(|d| d.strict_equals(vb))
+                }
+            };
+        }
+        // Symmetrically, when `child` is connected to iframe `p_rid`'s live root,
+        // skip `child.get_private(PRIV_OWNER_DOC)` and check only `this`.
+        if c_iframe_rid == Some(p_rid) && !c_is_doc_root {
+            let oa = this.get_private(scope, pk).filter(|v| !v.is_undefined());
+            return match oa {
+                None => !has_templates,
+                Some(va) => {
+                    iframe_fast_doc_for_rid(scope, p_rid).is_some_and(|d| d.strict_equals(va))
                 }
             };
         }
@@ -189,7 +207,7 @@ pub(crate) fn same_iframe_realm_no_cross_doc(
     if pnid < 0 || cnid < 0 {
         return false;
     }
-    let Some((p_rid, c_rid, p_iframe_rid, c_iframe_rid, has_templates, c_is_doc_root)) =
+    let Some((p_rid, c_rid, p_iframe_rid, c_iframe_rid, same_root, has_templates, c_is_doc_root)) =
         with_fast_realm(scope, |st| {
             let tbl = st.dom_wrappers.borrow();
             let dom_g = st.dom_tree.borrow();
@@ -199,10 +217,14 @@ pub(crate) fn same_iframe_realm_no_cross_doc(
             let cid = diting_dom::NodeId::new(cnid as u32);
             let rp = view.root_of_fast(pid);
             let rc = view.root_of_fast(cid);
+            let c_is_doc_root = tbl.is_doc_root_nid(cnid);
+            if rp == rc && !c_is_doc_root {
+                return Some((0, 0, None, None, true, false, false));
+            }
             let p_rid = node_rid_in_borrow(&tbl, &view, pnid, rp);
             let c_rid = node_rid_in_borrow(&tbl, &view, cnid, rc);
             if p_rid == 0 || p_rid != c_rid {
-                return Some((0, 0, None, None, true, false));
+                return Some((0, 0, None, None, false, true, false));
             }
             let p_if = tbl.iframe_root_realm_cached(rp.raw() as i32);
             let c_if = tbl.iframe_root_realm_cached(rc.raw() as i32);
@@ -211,8 +233,9 @@ pub(crate) fn same_iframe_realm_no_cross_doc(
                 c_rid,
                 p_if,
                 c_if,
+                false,
                 view.has_template_hosts(),
-                tbl.is_doc_root_nid(cnid),
+                c_is_doc_root,
             ))
         })
         .flatten()
@@ -227,6 +250,7 @@ pub(crate) fn same_iframe_realm_no_cross_doc(
         c_rid,
         p_iframe_rid,
         c_iframe_rid,
+        same_root,
         has_templates,
         c_is_doc_root,
     )
@@ -316,6 +340,7 @@ enum FusedAppendProbe {
         has_gc: bool,
         p_rid: u32,
         c_rid: u32,
+        same_root: bool,
         has_templates: bool,
     },
     ConnectedFast {
@@ -325,6 +350,7 @@ enum FusedAppendProbe {
         c_rid: u32,
         p_iframe_rid: Option<u32>,
         c_iframe_rid: Option<u32>,
+        same_root: bool,
         has_templates: bool,
         c_is_doc_root: bool,
     },
@@ -510,6 +536,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                             c_rid: 0,
                             p_iframe_rid: None,
                             c_iframe_rid: None,
+                            same_root: rp == rc,
                             has_templates,
                             c_is_doc_root: false,
                         };
@@ -521,6 +548,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                         has_gc,
                         p_rid,
                         c_rid,
+                        same_root: rp == rc,
                         has_templates,
                     };
                 }
@@ -539,7 +567,8 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
             let can_anc = !is_leaf
                 || has_templates
                 || (view.has_shadow_roots() && view.shadow_root(cid).is_some());
-            let (p_rid, c_rid, p_iframe_rid, c_iframe_rid) = if doc_flags == 1 {
+            let same_root = rp == rc;
+            let (p_rid, c_rid, p_iframe_rid, c_iframe_rid) = if doc_flags == 1 && !same_root {
                 (
                     node_rid_in_borrow(&tbl, &view, pnid, rp),
                     node_rid_in_borrow(&tbl, &view, cnid, rc),
@@ -560,6 +589,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                 c_rid,
                 p_iframe_rid,
                 c_iframe_rid,
+                same_root,
                 has_templates,
                 c_is_doc_root,
             }
@@ -578,9 +608,12 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                 has_gc,
                 p_rid,
                 c_rid,
+                same_root,
                 has_templates,
             }) => {
-                let same_doc = if p_rid != 0 && p_rid == c_rid {
+                let same_doc = if same_root {
+                    true
+                } else if p_rid != 0 && p_rid == c_rid {
                     same_iframe_doc_fast_check(
                         scope,
                         this,
@@ -589,6 +622,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                         c_rid,
                         None,
                         None,
+                        false,
                         has_templates,
                         false,
                     )
@@ -618,6 +652,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                 c_rid,
                 p_iframe_rid,
                 c_iframe_rid,
+                same_root,
                 has_templates,
                 c_is_doc_root,
             }) => {
@@ -643,6 +678,7 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
                         c_rid,
                         p_iframe_rid,
                         c_iframe_rid,
+                        same_root,
                         has_templates,
                         c_is_doc_root,
                     )

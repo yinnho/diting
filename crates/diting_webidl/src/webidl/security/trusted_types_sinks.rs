@@ -116,47 +116,128 @@ webidl_cb!(fn cb_tt_setter_wrap(scope, global, args) -> Option<()> {
     tt_setter_wrap_slow(scope, global, &args)?;
 });
 
-webidl_cb!(
+/// Zero-`CallbackScope`, zero-TLS fast no-op for `Element.prototype.innerHTML = ""`
+/// when Trusted Types internal bypass (`is_skip_attr_tt_check`) is active and the
+/// target element is already childless (plain non-script/head/style/textarea/template/select).
+#[inline]
+fn try_tt_el_inner_html_empty_noop_zero_tls(
+    iso: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+) -> bool {
+    if !is_skip_attr_tt_check() {
+        return false;
+    }
+    let val_arg = args.get(0);
+    let is_empty =
+        val_arg.is_null() || Local::<v8::String>::try_from(val_arg).is_ok_and(|s| s.length() == 0);
+    if !is_empty {
+        return false;
+    }
+    // fast-path: non-packed / proxy / non-empty receivers fall back to `cb_tt_el_inner_html_set` slow.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(args.this()) else {
+        return false;
+    };
+    if nid < 0 || (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return false;
+    }
+    let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+    if tid == 0
+        || matches!(
+            tid,
+            crate::dom_wrapper::HTML_TAG_SCRIPT
+                | crate::dom_wrapper::HTML_TAG_HEAD
+                | crate::dom_wrapper::HTML_TAG_STYLE
+                | crate::dom_wrapper::HTML_TAG_TEXTAREA
+                | crate::dom_wrapper::HTML_TAG_TEMPLATE
+                | crate::dom_wrapper::HTML_TAG_SELECT
+        )
+    {
+        return false;
+    }
+    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
+        return false;
+    };
+    let rp = fp.realm_state.get();
+    if rp.is_null() {
+        return false;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+    let st = unsafe { &*rp };
+    let Ok(dom_g) = st.dom_tree.try_borrow() else {
+        return false;
+    };
+    let Some(dom) = dom_g.as_ref() else {
+        return false;
+    };
+    dom.read_view()
+        .get(diting_dom::NodeId::new(nid as u32))
+        .is_some_and(|n| n.first_child.is_none())
+}
+
+crate::webidl::core::v8_util::webidl_fast_cb!(
     /// Dedicated flattened fast setter for `Element.prototype.innerHTML`:
     /// skips patch-slot `cfg` array lookups, `"Element innerHTML"` heap String
     /// allocation, `is_script_element`, `orig.call` V8 trampoline bounce, and
     /// `is_doc_head` for ordinary packed non-`<script>`/non-`<head>` elements
     /// whenever Trusted Types & iframe CSP policies are inactive.
-    fn cb_tt_el_inner_html_set(scope, global, args) -> Option<()> {
-        let this = args.this();
-        let val_arg = args.get(0);
-        let html_s_opt = if let Ok(s) = Local::<v8::String>::try_from(val_arg) {
-            Some(s)
-        } else if val_arg.is_null() {
-            Some(v8::String::empty(scope))
-        } else {
-            None
-        };
-        if let Some(html_s) = html_s_opt
-            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
-            && nid >= 0
-            && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
-        {
-            let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
-            let non_script_non_head = if tid != 0 {
-                tid != crate::dom_wrapper::HTML_TAG_SCRIPT
-                    && tid != crate::dom_wrapper::HTML_TAG_HEAD
-            } else {
-                ext::tt_zero_tid_pair_clean(scope, Some(nid), None)
-            };
-            if non_script_non_head
-                && (is_skip_attr_tt_check()
-                    || ext::is_tt_el_inner_html_unrestricted(scope, global, this, nid))
-            {
-                crate::webidl::dom::domcore_elem::el_inner_html_set_packed(
-                    scope, global, this, nid, brand, html_s,
-                );
-                return None;
-            }
+    fn cb_tt_el_inner_html_set(
+        fast(iso, args) {
+            try_tt_el_inner_html_empty_noop_zero_tls(iso, &args)
         }
-        tt_setter_wrap_slow(scope, global, &args)?;
-    }
+        slow(scope, args) {
+            let global = scope.get_current_context().global(scope);
+            let this = args.this();
+            let val_arg = args.get(0);
+            let html_s_opt = if let Ok(s) = Local::<v8::String>::try_from(val_arg) {
+                Some(s)
+            } else if val_arg.is_null() {
+                Some(v8::String::empty(scope))
+            } else {
+                None
+            };
+            if let Some(html_s) = html_s_opt
+                && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                    .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
+                && nid >= 0
+                && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            {
+                let tid = crate::dom_wrapper::dom_brand_tag_id(brand);
+                let non_script_non_head = if tid != 0 {
+                    tid != crate::dom_wrapper::HTML_TAG_SCRIPT
+                        && tid != crate::dom_wrapper::HTML_TAG_HEAD
+                } else {
+                    ext::tt_zero_tid_pair_clean(scope, Some(nid), None)
+                };
+                if non_script_non_head
+                    && (is_skip_attr_tt_check()
+                        || ext::is_tt_el_inner_html_unrestricted(scope, global, this, nid))
+                {
+                    if html_s.length() == 0
+                        && tid != 0
+                        && !matches!(
+                            tid,
+                            crate::dom_wrapper::HTML_TAG_STYLE
+                                | crate::dom_wrapper::HTML_TAG_TEXTAREA
+                                | crate::dom_wrapper::HTML_TAG_TEMPLATE
+                                | crate::dom_wrapper::HTML_TAG_SELECT
+                        )
+                        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                            h.0.read_view()
+                                .get(diting_dom::NodeId::new(nid as u32))
+                                .is_some_and(|n| n.first_child.is_none())
+                        }) == Some(true)
+                    {
+                        return;
+                    }
+                    crate::webidl::dom::domcore_elem::el_inner_html_set_packed(
+                        scope, global, this, nid, brand, html_s,
+                    );
+                    return;
+                }
+            }
+            let _ = tt_setter_wrap_slow(scope, global, &args);
+        }
+    )
 );
 
 webidl_cb!(fn cb_tt_method_wrap(scope, global, args, mut rv) -> Option<()> {

@@ -108,60 +108,127 @@ pub(crate) fn install_on_handler(
 
 // ---- on* handler callbacks
 
-webidl_cb!(fn cb_on_get(scope, args, mut rv) {
-    let raw_d = args.data();
-    let Ok(raw_s) = Local::<v8::String>::try_from(raw_d) else {
-        return;
-    };
-    let mut raw_buf = [0u8; 64];
-    let raw_owned;
-    let raw_str: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, raw_s, &mut raw_buf) {
-        Some(s) => s,
-        None => {
-            raw_owned = raw_s.to_rust_string_lossy(scope);
-            &raw_owned
-        }
-    };
-    let (fallback, name_v): (bool, Local<v8::Value>) = match raw_str.strip_prefix('!') {
-        Some(rest) => (true, istr(scope, rest.as_bytes()).into()),
-        None => (false, raw_d),
+#[inline]
+fn try_on_get_zero_tls(
+    iso: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Ok(raw_s) = Local::<v8::String>::try_from(args.data()) else {
+        return false;
     };
     let this = args.this();
-    let sk = istr(scope, b"__onHandlers");
-    if let Some(store) = this.get(scope, sk.into()).and_then(as_obj)
-        && let Ok(nk) = Local::<v8::Name>::try_from(name_v)
-        && store.has_own_property(scope, nk) == Some(true)
-        && let Some(val) = store.get(scope, name_v)
-    {
-        rv.set(val);
-        return;
+    // fast-path: non-packed / proxy / non-element receivers fall back to `cb_on_get` slow path.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
+        return false;
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return false;
+    }
+    let Some(idx) = crate::dom_wrapper::DomWrapperTable::dense_index(nid) else {
+        return false;
+    };
+    let mut raw_buf = [0u8; 64];
+    let Some(raw_str) = crate::dom_wrapper::v8_str_ascii_fast(iso, raw_s, &mut raw_buf) else {
+        return false;
+    };
+    let (fallback, prop) = match raw_str.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, raw_str),
+    };
+    if !prop.starts_with("on") {
+        return false;
+    }
+    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
+        return false;
+    };
+    let w_ptr = fp.wrappers.get();
+    let r_ptr = fp.realm_state.get();
+    if w_ptr.is_null() || r_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `DomWrapperTable` and `WebidlRealmState` are live.
+    let tbl = unsafe { &*w_ptr };
+    if tbl.borrow().has_listener_bit(idx) {
+        return false;
     }
     if fallback {
-        let is_el = if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        {
-            // fast-path: non-packed / proxy receivers fall back to `nodeType` property read below.
-            (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
-        } else {
-            let ntk = istr(scope, b"nodeType");
-            this.get(scope, ntk.into())
-                .and_then(|v| v.int32_value(scope))
-                == Some(1)
+        let st = unsafe { &*r_ptr };
+        let dom_g = st.dom_tree.borrow();
+        let Some(dom) = dom_g.as_ref() else {
+            return false;
         };
-        if is_el {
-            let global = scope.get_current_context().global(scope);
-            if let Some(res) = priv_call(
-                scope,
-                global,
-                b"diting#g:resolveInlineHandler",
-                &[this.into(), name_v],
-            ) {
-                rv.set(res);
-                return;
-            }
+        if dom
+            .read_view()
+            .get(diting_dom::NodeId::new(nid as u32))
+            .is_some_and(|n| n.get_attribute(prop).is_some())
+        {
+            return false;
         }
     }
     rv.set_null();
-});
+    true
+}
+
+crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_on_get(
+    fast(iso, args, mut rv) {
+        try_on_get_zero_tls(iso, &args, &mut rv)
+    }
+    slow(scope, args, mut rv) {
+        let raw_d = args.data();
+        let Ok(raw_s) = Local::<v8::String>::try_from(raw_d) else {
+            return;
+        };
+        let mut raw_buf = [0u8; 64];
+        let raw_owned;
+        let raw_str: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, raw_s, &mut raw_buf) {
+            Some(s) => s,
+            None => {
+                raw_owned = raw_s.to_rust_string_lossy(scope);
+                &raw_owned
+            }
+        };
+        let (fallback, name_v): (bool, Local<v8::Value>) = match raw_str.strip_prefix('!') {
+            Some(rest) => (true, istr(scope, rest.as_bytes()).into()),
+            None => (false, raw_d),
+        };
+        let this = args.this();
+        let sk = istr(scope, b"__onHandlers");
+        if let Some(store) = this.get(scope, sk.into()).and_then(as_obj)
+            && let Ok(nk) = Local::<v8::Name>::try_from(name_v)
+            && store.has_own_property(scope, nk) == Some(true)
+            && let Some(val) = store.get(scope, name_v)
+        {
+            rv.set(val);
+            return;
+        }
+        if fallback {
+            let is_el =
+                if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
+                    // fast-path: non-packed / proxy receivers fall back to `nodeType` property read below.
+                    (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+                } else {
+                    let ntk = istr(scope, b"nodeType");
+                    this.get(scope, ntk.into())
+                        .and_then(|v| v.int32_value(scope))
+                        == Some(1)
+                };
+            if is_el {
+                let global = scope.get_current_context().global(scope);
+                if let Some(res) = priv_call(
+                    scope,
+                    global,
+                    b"diting#g:resolveInlineHandler",
+                    &[this.into(), name_v],
+                ) {
+                    rv.set(res);
+                    return;
+                }
+            }
+        }
+        rv.set_null();
+    }
+));
 
 #[inline]
 fn dom_elem_lacks_inline_on_attr(

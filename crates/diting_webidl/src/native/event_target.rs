@@ -1126,6 +1126,45 @@ pub(crate) fn dispatch_from_args<'a>(
 /// Dispatch `ev` on `target` directly in Rust when `target.dispatchEvent` is the
 /// unpatched native `EventTarget.prototype.dispatchEvent` and no isolated-world
 /// membrane is active; otherwise invoke the JS `dispatchEvent` method.
+/// Context-embedder slot caching `EventTarget.prototype.dispatchEvent` directly
+/// on `global`'s `v8::Context` (GC-traced, zero `GlobalHandles`, zero
+/// `global.get_private("diting#et-dispatch-fn")` `LookupInRegularHolder` on
+/// every `el.click()` / `focus()` / checkbox `input` / `change`).
+const CTX_EMBEDDER_SLOT_ET_DISPATCH: i32 = 4;
+
+struct EtDispatchCtxMarker;
+
+#[inline]
+fn cached_native_dispatch_fn<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let cur = scope.get_current_context();
+    let ctx_opt = if cur.global(scope).strict_equals(global.into()) {
+        Some(cur)
+    } else {
+        global
+            .get_creation_context(scope)
+            .filter(|c| c.global(scope).strict_equals(global.into()))
+    };
+    if let Some(ctx) = ctx_opt
+        && ctx.get_slot::<EtDispatchCtxMarker>().is_some()
+        && let Some(val) = ctx.get_embedder_data(scope, CTX_EMBEDDER_SLOT_ET_DISPATCH)
+        && !val.is_undefined()
+    {
+        return Some(val);
+    }
+    let dkey = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#et-dispatch-fn");
+    let df = global.get_private(scope, dkey)?;
+    if let Some(ctx) = ctx_opt
+        && crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some()
+    {
+        ctx.set_embedder_data(CTX_EMBEDDER_SLOT_ET_DISPATCH, df);
+        ctx.set_slot(std::rc::Rc::new(EtDispatchCtxMarker));
+    }
+    Some(df)
+}
+
 pub(crate) fn dispatch_maybe_direct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1134,26 +1173,24 @@ pub(crate) fn dispatch_maybe_direct(
 ) -> Option<bool> {
     let dk = crate::webidl::core::v8_util::istr(scope, b"dispatchEvent");
     let disp_val = target.get(scope, dk.into())?;
-    if !crate::dom_wrapper::has_membrane_objects(scope) {
-        let dkey = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#et-dispatch-fn");
-        if let Some(native_fn) = global.get_private(scope, dkey)
-            && disp_val.strict_equals(native_fn)
-        {
-            let target_l = Local::new(scope, target);
-            let ev_l = Local::new(scope, ev);
-            let recv = if crate::dom_wrapper::dom_node_brand_fast(target_l).is_some() {
-                target_l
-            } else {
-                match receiver(scope, target_l.into()) {
-                    Some(r) => r,
-                    None => {
-                        throw_type(scope, "Illegal invocation");
-                        return None;
-                    }
+    if !crate::dom_wrapper::has_membrane_objects(scope)
+        && let Some(native_fn) = cached_native_dispatch_fn(scope, global)
+        && disp_val.strict_equals(native_fn)
+    {
+        let target_l = Local::new(scope, target);
+        let ev_l = Local::new(scope, ev);
+        let recv = if crate::dom_wrapper::dom_node_brand_fast(target_l).is_some() {
+            target_l
+        } else {
+            match receiver(scope, target_l.into()) {
+                Some(r) => r,
+                None => {
+                    throw_type(scope, "Illegal invocation");
+                    return None;
                 }
-            };
-            return dispatch_direct(scope, recv, ev_l);
-        }
+            }
+        };
+        return dispatch_direct(scope, recv, ev_l);
     }
     let f = Local::<v8::Function>::try_from(disp_val).ok()?;
     let res = f.call(scope, target.into(), &[ev.into()])?;

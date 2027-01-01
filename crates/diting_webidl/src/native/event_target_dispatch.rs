@@ -797,6 +797,7 @@ pub(super) fn dispatch_direct<'a>(
                 raw_nids: Vec::new(),
                 append_global: false,
                 tail_objs: Vec::new(),
+                lazy_tail: None,
                 meta: Vec::new(),
                 shadow_links: Vec::new(),
                 has_shadow: p_has_s,
@@ -903,20 +904,21 @@ pub(super) fn dispatch_direct<'a>(
         if !has_shadow {
             let mut lazy_path = if used_fast_path {
                 let first_ov = if fp.raw_nids.is_empty() {
-                    (!fp.append_global).then_some(target)
+                    (!fp.append_global
+                        && fp.tail_objs.is_empty()
+                        && matches!(
+                            fp.lazy_tail,
+                            None | Some(super::event_target_shadow::LazyPathTail::None)
+                        ))
+                    .then_some(target)
                 } else {
                     target.is_proxy().then_some(target)
                 };
-                let pass_nids = if fp.lazy_objs.iter().all(Option::is_some) {
-                    std::mem::take(&mut fp.raw_nids)
-                } else {
-                    fp.raw_nids.clone()
-                };
-                let (guard, token) = ActivePathGuard::push(
+                let (guard, token) = ActivePathGuard::push_fast(
                     scope,
                     first_ov,
-                    pass_nids,
-                    fp.append_global,
+                    &fp.raw_nids,
+                    fp.lazy_tail,
                     &fp.tail_objs,
                 );
                 active_path_guard = Some(guard);
@@ -1607,6 +1609,157 @@ mod tests {
             if (detachedHits !== 0) {
                 return 'bad-detached-active:' + detachedHits;
             }
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js).unwrap(), "ok");
+    }
+
+    #[test]
+    fn wave25d_composed_path_lazy_reconstruction_dom_iframe_and_non_dom() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                std::rc::Rc::new(NoopEvHost),
+            );
+        let js = r#"
+        (() => {
+            // 1. Main-document DOM tree (lazy nids + MainGlobal tail, zero GlobalHandles)
+            const wrap = document.createElement('div');
+            const span = document.createElement('span');
+            const btn = document.createElement('button');
+            wrap.appendChild(span);
+            span.appendChild(btn);
+            document.body.appendChild(wrap);
+            let mainPath = null;
+            let mainWinEv = null;
+            wrap.addEventListener('click', (e) => {
+                mainPath = e.composedPath();
+                mainWinEv = window.event;
+            });
+            const ev1 = new MouseEvent('click', { bubbles: true, cancelable: true });
+            btn.dispatchEvent(ev1);
+            if (!mainPath || mainPath.length !== 7) {
+                return 'bad-main-len:' + (mainPath ? mainPath.length : -1);
+            }
+            if (
+                mainPath[0] !== btn
+                || mainPath[1] !== span
+                || mainPath[2] !== wrap
+                || mainPath[3] !== document.body
+                || mainPath[4] !== document.documentElement
+                || mainPath[5] !== document
+                || mainPath[6] !== window
+            ) {
+                return 'bad-main-entries';
+            }
+            if (mainWinEv !== ev1 || window.event !== undefined) {
+                return 'bad-main-win-event';
+            }
+            if (ev1.composedPath().length !== 0) {
+                return 'bad-main-post-path';
+            }
+
+            // 2. Deep DOM tree (>26 nodes) + nested dispatchEvent verifying window.event depth stack
+            let cur = document.body;
+            const chain = [];
+            for (let i = 0; i < 28; i++) {
+                const d = document.createElement('div');
+                cur.appendChild(d);
+                chain.push(d);
+                cur = d;
+            }
+            let deepLen = -1;
+            let innerWinEv = null;
+            let outerWinEvAfterInner = null;
+            const outerEv = new Event('outer', { bubbles: true });
+            const innerEv = new Event('inner', { bubbles: true });
+            chain[0].addEventListener('outer', (e) => {
+                deepLen = e.composedPath().length;
+                btn.dispatchEvent(innerEv);
+                outerWinEvAfterInner = window.event;
+            });
+            btn.addEventListener('inner', () => {
+                innerWinEv = window.event;
+            });
+            cur.dispatchEvent(outerEv);
+            if (deepLen !== 28 + 4) {
+                return 'bad-deep-len:' + deepLen;
+            }
+            if (innerWinEv !== innerEv || outerWinEvAfterInner !== outerEv || window.event !== undefined) {
+                return 'bad-nested-win-event';
+            }
+
+            // 3. Same-origin iframe DOM path (lazy IframeDoc + IframeWin WindowProxy reconstruction)
+            const ifr = document.createElement('iframe');
+            document.body.appendChild(ifr);
+            const idoc = ifr.contentDocument;
+            const iwin = ifr.contentWindow;
+            const iul = idoc.createElement('ul');
+            const ili = idoc.createElement('li');
+            const ibtn = idoc.createElement('button');
+            iul.appendChild(ili);
+            ili.appendChild(ibtn);
+            idoc.body.appendChild(iul);
+            let ifrPath = null;
+            let topWinEv = null;
+            iul.addEventListener('click', (e) => {
+                ifrPath = e.composedPath();
+                topWinEv = window.event;
+            });
+            iwin.__ifrWinEv = null;
+            const ifrListener = iwin.eval('(function(e) { window.__ifrWinEv = window.event; })');
+            iul.addEventListener('click', ifrListener);
+            const iev = new iwin.MouseEvent('click', { bubbles: true, cancelable: true });
+            ibtn.dispatchEvent(iev);
+            if (!ifrPath || ifrPath.length !== 7) {
+                return 'bad-ifr-len:' + (ifrPath ? ifrPath.length : -1);
+            }
+            if (
+                ifrPath[0] !== ibtn
+                || ifrPath[1] !== ili
+                || ifrPath[2] !== iul
+                || ifrPath[3] !== idoc.body
+                || ifrPath[4] !== idoc.documentElement
+                || ifrPath[5] !== idoc
+                || ifrPath[6] !== iwin
+            ) {
+                return 'bad-ifr-entries';
+            }
+            if (topWinEv !== iev || window.event !== undefined) {
+                return 'bad-top-win-event';
+            }
+            if (iwin.__ifrWinEv !== iev || iwin.event !== undefined) {
+                return 'bad-ifr-win-event';
+            }
+            if (iev.composedPath().length !== 0) {
+                return 'bad-ifr-post-path';
+            }
+
+            // 4. Iframe `load` event on document omits iframe window from composedPath
+            let ifrLoadPath = null;
+            idoc.addEventListener('load', (e) => {
+                ifrLoadPath = e.composedPath();
+            });
+            idoc.dispatchEvent(new iwin.Event('load'));
+            if (!ifrLoadPath || ifrLoadPath.length !== 1 || ifrLoadPath[0] !== idoc) {
+                return 'bad-ifr-load-path:' + (ifrLoadPath ? ifrLoadPath.length : -1);
+            }
+
+            // 5. Non-DOM EventTarget (first_override Global fallback)
+            const et = new EventTarget();
+            let nonDomPath = null;
+            et.addEventListener('ping', (e) => {
+                nonDomPath = e.composedPath();
+            });
+            const evPing = new Event('ping');
+            et.dispatchEvent(evPing);
+            if (!nonDomPath || nonDomPath.length !== 1 || nonDomPath[0] !== et) {
+                return 'bad-nondom-path';
+            }
+            if (evPing.composedPath().length !== 0) {
+                return 'bad-nondom-post-path';
+            }
+
             return 'ok';
         })()
         "#;

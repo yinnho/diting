@@ -98,77 +98,7 @@ pub(crate) fn click_dom_preflight_fast(
 ) -> Option<(bool, bool)> {
     crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let rv = h.0.read_view();
-        let id = diting_dom::NodeId::new(nid as u32);
-        let node = rv.get(id)?;
-        let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
-            return Some((false, false));
-        };
-        let loc = name.local.as_str();
-        let is_ctrl = loc.eq_ignore_ascii_case("input")
-            || loc.eq_ignore_ascii_case("button")
-            || loc.eq_ignore_ascii_case("select")
-            || loc.eq_ignore_ascii_case("textarea");
-        if !is_ctrl {
-            return Some((false, false));
-        }
-        let has_disabled = attrs
-            .iter()
-            .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled");
-        if has_disabled {
-            return Some((true, false));
-        }
-        // Check ancestor `<fieldset disabled>` excluding its first `<legend>` child.
-        let mut child_id = id;
-        let mut cur = node.parent;
-        let mut depth = 0usize;
-        while let Some(pid) = cur {
-            depth += 1;
-            if depth > 256 {
-                break;
-            }
-            let Some(pnode) = rv.get(pid) else {
-                break;
-            };
-            if let diting_dom::NodeData::Element {
-                name: pname,
-                attrs: pattrs,
-                ..
-            } = &pnode.data
-                && pname.local.as_str().eq_ignore_ascii_case("fieldset")
-                && pattrs
-                    .iter()
-                    .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
-            {
-                // Find first direct element child with localName == "legend".
-                let mut first_legend = None;
-                let mut fc = pnode.first_child;
-                while let Some(cid) = fc {
-                    if let Some(cn) = rv.get(cid) {
-                        if let diting_dom::NodeData::Element { name: cname, .. } = &cn.data
-                            && cname.local.as_str().eq_ignore_ascii_case("legend")
-                        {
-                            first_legend = Some(cid);
-                            break;
-                        }
-                        fc = cn.next_sibling;
-                    } else {
-                        break;
-                    }
-                }
-                if first_legend != Some(child_id) {
-                    return Some((true, false));
-                }
-            }
-            child_id = pid;
-            cur = pnode.parent;
-        }
-        let is_file = loc.eq_ignore_ascii_case("input")
-            && attrs.iter().any(|a| {
-                a.name.ns.is_empty()
-                    && a.name.local.as_str() == "type"
-                    && a.value.eq_ignore_ascii_case("file")
-            });
-        Some((false, is_file))
+        super::uievent_scroll::elem_is_disabled_in_view(&rv, nid)
     })
     .flatten()
 }
@@ -220,73 +150,79 @@ fn dispatch_el_click_event(
         Some(ev)
     });
     if let Some(ev) = ev_opt {
+        let _el_click_ev = super::uievent_scroll::enter_el_click_ev_guard(scope, ev);
         let _ = crate::native::event_target::dispatch_maybe_direct(scope, global, this, ev);
     }
 }
 
-webidl_cb!(fn cb_el_click(scope, args) {
-    let this = args.this();
-    let global = scope.get_current_context().global(scope);
-    // Fast-path for packed native DOM elements: skip DomTree preflight completely
-    // for known non-control HTML tags (div/span/a/li/label/etc.), and use pure-Rust
-    // disabled/file check + Hidden-Class-preserving `in_click_nids` RAII guard.
-    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-        && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
-        && nid >= 0
-    {
-        let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-        let preflight = if tag_id != 0 && !matches!(tag_id, 9 | 10 | 12 | 15) {
-            Some((false, false))
-        } else {
-            click_dom_preflight_fast(scope, nid)
-        };
-        if let Some((is_disabled, is_file)) = preflight {
-            if is_disabled {
+crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_el_click(
+    fast(iso, args) {
+        super::uievent_scroll::try_el_click_noop_zero_tls(iso, &args)
+    }
+    slow(scope, args) {
+        let this = args.this();
+        let global = scope.get_current_context().global(scope);
+        // Fast-path for packed native DOM elements: skip DomTree preflight completely
+        // for known non-control HTML tags (div/span/a/li/label/etc.), and use pure-Rust
+        // disabled/file check + Hidden-Class-preserving `in_click_nids` RAII guard.
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            && nid >= 0
+        {
+            let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+            let preflight = if tag_id != 0 && !matches!(tag_id, 9 | 10 | 12 | 15) {
+                Some((false, false))
+            } else {
+                click_dom_preflight_fast(scope, nid)
+            };
+            if let Some((is_disabled, is_file)) = preflight {
+                if is_disabled {
+                    return;
+                }
+                if is_file && handle_file_input_click(scope, global, this) {
+                    return;
+                }
+                let Some(_click_guard) = crate::dom_wrapper::try_push_in_click(scope, nid) else {
+                    return;
+                };
+                dispatch_el_click_event(scope, global, this);
                 return;
             }
+        }
+        // Slow fallback for non-packed / proxy / custom objects.
+        if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return;
+        }
+        let is_input = get_prop(scope, this, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "INPUT");
+        if is_input {
+            let tk = v8_str(scope, "type");
+            let is_file = call_method(scope, this, "getAttribute", &[tk.into()])
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
             if is_file && handle_file_input_click(scope, global, this) {
                 return;
             }
-            let Some(_click_guard) = crate::dom_wrapper::try_push_in_click(scope, nid) else {
-                return;
-            };
-            dispatch_el_click_event(scope, global, this);
+        }
+        if prop_bool(scope, this, "_ditingInClick") {
             return;
         }
-    }
-    // Slow fallback for non-packed / proxy / custom objects.
-    if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return;
-    }
-    let is_input = get_prop(scope, this, "tagName")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "INPUT");
-    if is_input {
-        let tk = v8_str(scope, "type");
-        let is_file = call_method(scope, this, "getAttribute", &[tk.into()])
-            .filter(|v| v.boolean_value(scope))
-            .and_then(|v| v.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
-        if is_file && handle_file_input_click(scope, global, this) {
-            return;
+        let bt = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, this, "_ditingInClick", bt.into());
+        {
+            v8::tc_scope!(let tc, scope);
+            dispatch_el_click_event(tc, global, this);
+            set_bool(tc, this, "_ditingInClick", false);
+            if tc.has_caught() {
+                tc.rethrow();
+            }
         }
     }
-    if prop_bool(scope, this, "_ditingInClick") {
-        return;
-    }
-    let bt = v8::Boolean::new(scope, true);
-    def_own_hidden(scope, this, "_ditingInClick", bt.into());
-    {
-        v8::tc_scope!(let tc, scope);
-        dispatch_el_click_event(tc, global, this);
-        set_bool(tc, this, "_ditingInClick", false);
-        if tc.has_caught() {
-            tc.rethrow();
-        }
-    }
-});
+));
 
 struct FocusPreflight {
     connected: bool,
