@@ -12,6 +12,7 @@ use crate::types::{
     BlurUniform, DownsampleUniform, GpuGradientStop, QuadInstance, TexturedUniform, ViewportUniform,
 };
 use crate::vk_dmabuf_export::VkDmaBufPool;
+use crate::webgl::WebGlPool;
 
 /// Minimum dynamic uniform buffer offset alignment guaranteed by WebGPU / GLES 3.1.
 pub(crate) const UNIFORM_ALIGN: usize = 256;
@@ -50,6 +51,8 @@ pub(crate) fn build_required_limits(
     required_limits.max_storage_buffers_in_fragment_stage = adapter_limits
         .max_storage_buffers_in_fragment_stage
         .clamp(2, required_limits.max_storage_buffers_per_shader_stage);
+    required_limits.max_vertex_buffers = adapter_limits.max_vertex_buffers.min(16);
+    required_limits.max_vertex_attributes = adapter_limits.max_vertex_attributes.min(16);
     Ok(required_limits)
 }
 
@@ -207,6 +210,7 @@ pub(crate) struct GpuRenderer {
     pub targets: RenderTargetPool,
     pub surfaces: GpuSurfacePool,
     pub canvases: GpuCanvasPool,
+    pub webgl: WebGlPool,
     pub tex_cache: GpuTextureCache,
     pub vk_dmabufs: VkDmaBufPool,
     pub scratch_u8: Vec<u8>,
@@ -569,6 +573,8 @@ impl GpuRenderer {
             size_of::<DownsampleUniform>() as u64,
         );
 
+        let webgl = WebGlPool::new(&device, &queue);
+
         Ok(Self {
             device,
             queue,
@@ -605,6 +611,7 @@ impl GpuRenderer {
             targets: RenderTargetPool::new(),
             surfaces: GpuSurfacePool::new(),
             canvases: GpuCanvasPool::new(),
+            webgl,
             tex_cache: GpuTextureCache::new(),
             vk_dmabufs: VkDmaBufPool::new(),
             scratch_u8: Vec::new(),
@@ -1093,6 +1100,7 @@ pub(crate) fn clear_caches() {
         // `destroy_gpu_surface` / `canvas2d_destroy`.
         r.tex_cache.clear();
         r.targets.clear();
+        r.webgl.caches.clear_transient();
         r.shrink_transient_buffers();
     }
 }

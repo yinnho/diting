@@ -343,11 +343,374 @@ pub(crate) fn canvas_gpu_host() -> diting_webidl::webidl::CanvasGpuHost {
     fn destroy(canvas_id: u64) {
         diting_gpu::canvas2d_destroy(canvas_id);
     }
+    diting_webidl::webidl::register_webgl_gpu_host(webgl_gpu_host());
     diting_webidl::webidl::CanvasGpuHost {
         is_available,
         is_ready,
         execute,
         readback,
+        destroy,
+    }
+}
+
+/// Host bridge registered into `diting_webidl::webidl::register_webgl_gpu_host`
+/// so WebGL1/WebGL2 contexts execute real GLSL ES 3.00/1.00 shaders on hardware
+/// GPU VRAM textures and composite zero-copy into the page compositor.
+#[cfg(feature = "gpu")]
+fn webgl_gpu_host() -> diting_webidl::webidl::WebGlGpuHost {
+    use diting_webidl::webidl::{
+        WebGlActiveInfo as SrcActive, WebGlAttribState as SrcAttrib, WebGlDrawState as SrcDraw,
+        WebGlGpuCmd as SrcCmd, WebGlLinkResult as SrcLink, WebGlUniformValue as SrcUni,
+        WebGlUnpackParams as SrcUnpack,
+    };
+
+    fn is_available() -> bool {
+        diting_gpu::gpu_enabled_nonblocking()
+    }
+
+    fn link_program(
+        ctx_id: u64,
+        prog_id: u32,
+        vs_src: &str,
+        fs_src: &str,
+        bound_attribs: &[(String, u32)],
+    ) -> Option<SrcLink> {
+        let mut map = diting_gpu::BoundAttribsMap::default();
+        for (k, v) in bound_attribs {
+            map.insert(k.clone(), *v);
+        }
+        let res = diting_gpu::webgl_link_program(ctx_id, prog_id, vs_src, fs_src, &map)?;
+        Some(SrcLink {
+            ok: res.ok,
+            info_log: res.info_log,
+            active_attribs: res
+                .active_attribs
+                .into_iter()
+                .map(|a| SrcActive {
+                    name: a.name,
+                    size: a.size,
+                    gl_type: a.gl_type,
+                })
+                .collect(),
+            attrib_locations: res.attrib_locations,
+            active_uniforms: res
+                .active_uniforms
+                .into_iter()
+                .map(|u| SrcActive {
+                    name: u.name,
+                    size: u.size,
+                    gl_type: u.gl_type,
+                })
+                .collect(),
+            uniform_locations: res.uniform_locations,
+        })
+    }
+
+    fn conv_unpack(u: SrcUnpack) -> diting_gpu::WebGlUnpackParams {
+        diting_gpu::WebGlUnpackParams {
+            flip_y: u.flip_y,
+            premultiply_alpha: u.premultiply_alpha,
+            alignment: u.alignment,
+            row_length: u.row_length,
+            skip_rows: u.skip_rows,
+            skip_pixels: u.skip_pixels,
+        }
+    }
+
+    fn conv_attrib(a: SrcAttrib) -> diting_gpu::WebGlAttribState {
+        diting_gpu::WebGlAttribState {
+            enabled: a.enabled,
+            buf_id: a.buf_id,
+            size: a.size,
+            gl_type: a.gl_type,
+            normalized: a.normalized,
+            integer: a.integer,
+            stride: a.stride,
+            offset: a.offset,
+            divisor: a.divisor,
+            fallback_val: a.fallback_val,
+        }
+    }
+
+    fn conv_draw_state(s: &SrcDraw) -> Box<diting_gpu::WebGlDrawState> {
+        let attribs = std::array::from_fn(|i| conv_attrib(s.attribs[i]));
+        Box::new(diting_gpu::WebGlDrawState {
+            prog_id: s.prog_id,
+            fbo_id: s.fbo_id,
+            viewport: s.viewport,
+            scissor_enabled: s.scissor_enabled,
+            scissor: s.scissor,
+            depth_test: s.depth_test,
+            depth_mask: s.depth_mask,
+            depth_func: s.depth_func,
+            cull_enabled: s.cull_enabled,
+            cull_face: s.cull_face,
+            front_face: s.front_face,
+            blend_enabled: s.blend_enabled,
+            blend_src_rgb: s.blend_src_rgb,
+            blend_dst_rgb: s.blend_dst_rgb,
+            blend_src_alpha: s.blend_src_alpha,
+            blend_dst_alpha: s.blend_dst_alpha,
+            blend_eq_rgb: s.blend_eq_rgb,
+            blend_eq_alpha: s.blend_eq_alpha,
+            blend_color: s.blend_color,
+            color_mask: s.color_mask,
+            polygon_offset_fill: s.polygon_offset_fill,
+            polygon_offset_factor: s.polygon_offset_factor,
+            polygon_offset_units: s.polygon_offset_units,
+            attribs,
+            ebo_id: s.ebo_id,
+            tex_units_2d: s.tex_units_2d,
+            tex_units_cube: s.tex_units_cube,
+        })
+    }
+
+    fn execute(ctx_id: u64, width: u32, height: u32, has_alpha: bool, cmds: &[SrcCmd]) -> bool {
+        let mapped: Vec<diting_gpu::WebGlCmd> = cmds
+            .iter()
+            .map(|c| match c {
+                SrcCmd::BufferData {
+                    buf_id,
+                    target,
+                    data,
+                } => diting_gpu::WebGlCmd::BufferData {
+                    buf_id: *buf_id,
+                    target: *target,
+                    data: data.clone(),
+                },
+                SrcCmd::BufferSubData {
+                    buf_id,
+                    offset,
+                    data,
+                } => diting_gpu::WebGlCmd::BufferSubData {
+                    buf_id: *buf_id,
+                    offset: *offset,
+                    data: data.clone(),
+                },
+                SrcCmd::DeleteBuffer { buf_id } => {
+                    diting_gpu::WebGlCmd::DeleteBuffer { buf_id: *buf_id }
+                }
+                SrcCmd::TexImage2D {
+                    tex_id,
+                    target,
+                    level,
+                    internal_format,
+                    width,
+                    height,
+                    format,
+                    gl_type,
+                    unpack,
+                    pixels,
+                } => diting_gpu::WebGlCmd::TexImage2D {
+                    tex_id: *tex_id,
+                    target: *target,
+                    level: *level,
+                    internal_format: *internal_format,
+                    width: *width,
+                    height: *height,
+                    format: *format,
+                    gl_type: *gl_type,
+                    unpack: conv_unpack(*unpack),
+                    pixels: pixels.clone(),
+                },
+                SrcCmd::TexSubImage2D {
+                    tex_id,
+                    target,
+                    level,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    gl_type,
+                    unpack,
+                    pixels,
+                } => diting_gpu::WebGlCmd::TexSubImage2D {
+                    tex_id: *tex_id,
+                    target: *target,
+                    level: *level,
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                    format: *format,
+                    gl_type: *gl_type,
+                    unpack: conv_unpack(*unpack),
+                    pixels: pixels.clone(),
+                },
+                SrcCmd::TexStorage2D {
+                    tex_id,
+                    target,
+                    levels,
+                    internal_format,
+                    width,
+                    height,
+                } => diting_gpu::WebGlCmd::TexStorage2D {
+                    tex_id: *tex_id,
+                    target: *target,
+                    levels: *levels,
+                    internal_format: *internal_format,
+                    width: *width,
+                    height: *height,
+                },
+                SrcCmd::TexParameter {
+                    tex_id,
+                    pname,
+                    param,
+                } => diting_gpu::WebGlCmd::TexParameter {
+                    tex_id: *tex_id,
+                    pname: *pname,
+                    param: *param,
+                },
+                SrcCmd::GenerateMipmap { tex_id } => {
+                    diting_gpu::WebGlCmd::GenerateMipmap { tex_id: *tex_id }
+                }
+                SrcCmd::DeleteTexture { tex_id } => {
+                    diting_gpu::WebGlCmd::DeleteTexture { tex_id: *tex_id }
+                }
+                SrcCmd::RenderbufferStorage {
+                    rb_id,
+                    internal_format,
+                    width,
+                    height,
+                } => diting_gpu::WebGlCmd::RenderbufferStorage {
+                    rb_id: *rb_id,
+                    internal_format: *internal_format,
+                    width: *width,
+                    height: *height,
+                },
+                SrcCmd::DeleteRenderbuffer { rb_id } => {
+                    diting_gpu::WebGlCmd::DeleteRenderbuffer { rb_id: *rb_id }
+                }
+                SrcCmd::FramebufferTexture2D {
+                    fbo_id,
+                    attachment,
+                    tex_id,
+                    level,
+                } => diting_gpu::WebGlCmd::FramebufferTexture2D {
+                    fbo_id: *fbo_id,
+                    attachment: *attachment,
+                    tex_id: *tex_id,
+                    level: *level,
+                },
+                SrcCmd::FramebufferRenderbuffer {
+                    fbo_id,
+                    attachment,
+                    rb_id,
+                } => diting_gpu::WebGlCmd::FramebufferRenderbuffer {
+                    fbo_id: *fbo_id,
+                    attachment: *attachment,
+                    rb_id: *rb_id,
+                },
+                SrcCmd::DeleteFramebuffer { fbo_id } => {
+                    diting_gpu::WebGlCmd::DeleteFramebuffer { fbo_id: *fbo_id }
+                }
+                SrcCmd::SetUniform {
+                    prog_id,
+                    uniform_id,
+                    value,
+                } => diting_gpu::WebGlCmd::SetUniform {
+                    prog_id: *prog_id,
+                    uniform_id: *uniform_id,
+                    value: match value {
+                        SrcUni::Floats { comps, data } => diting_gpu::WebGlUniformValue::Floats {
+                            comps: *comps,
+                            data: data.clone(),
+                        },
+                        SrcUni::Ints { comps, data } => diting_gpu::WebGlUniformValue::Ints {
+                            comps: *comps,
+                            data: data.clone(),
+                        },
+                        SrcUni::Uints { comps, data } => diting_gpu::WebGlUniformValue::Uints {
+                            comps: *comps,
+                            data: data.clone(),
+                        },
+                        SrcUni::Matrix {
+                            dim,
+                            transpose,
+                            data,
+                        } => diting_gpu::WebGlUniformValue::Matrix {
+                            dim: *dim,
+                            transpose: *transpose,
+                            data: data.clone(),
+                        },
+                    },
+                },
+                SrcCmd::DeleteProgram { prog_id } => {
+                    diting_gpu::WebGlCmd::DeleteProgram { prog_id: *prog_id }
+                }
+                SrcCmd::Clear {
+                    fbo_id,
+                    mask,
+                    color,
+                    depth,
+                    stencil,
+                    color_mask,
+                    depth_mask,
+                    scissor_enabled,
+                    scissor,
+                } => diting_gpu::WebGlCmd::Clear {
+                    fbo_id: *fbo_id,
+                    mask: *mask,
+                    color: *color,
+                    depth: *depth,
+                    stencil: *stencil,
+                    color_mask: *color_mask,
+                    depth_mask: *depth_mask,
+                    scissor_enabled: *scissor_enabled,
+                    scissor: *scissor,
+                },
+                SrcCmd::DrawArrays {
+                    state,
+                    mode,
+                    first,
+                    count,
+                    instance_count,
+                } => diting_gpu::WebGlCmd::DrawArrays {
+                    state: conv_draw_state(state),
+                    mode: *mode,
+                    first: *first,
+                    count: *count,
+                    instance_count: *instance_count,
+                },
+                SrcCmd::DrawElements {
+                    state,
+                    mode,
+                    count,
+                    index_type,
+                    offset,
+                    instance_count,
+                } => diting_gpu::WebGlCmd::DrawElements {
+                    state: conv_draw_state(state),
+                    mode: *mode,
+                    count: *count,
+                    index_type: *index_type,
+                    offset: *offset,
+                    instance_count: *instance_count,
+                },
+            })
+            .collect();
+        diting_gpu::webgl_execute(ctx_id, width, height, has_alpha, &mapped)
+    }
+
+    fn readback(ctx_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+        diting_gpu::webgl_readback(ctx_id)
+    }
+
+    fn read_pixels(ctx_id: u64, fbo_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        diting_gpu::webgl_read_pixels(ctx_id, fbo_id)
+    }
+
+    fn destroy(ctx_id: u64) {
+        diting_gpu::webgl_destroy(ctx_id);
+    }
+
+    diting_webidl::webidl::WebGlGpuHost {
+        is_available,
+        link_program,
+        execute,
+        readback,
+        read_pixels,
         destroy,
     }
 }
@@ -383,9 +746,13 @@ pub(crate) fn materialize_gpu_canvas_items(
             {
                 let cpu_img = cache
                     .entry(gid)
-                    .or_insert_with(|| match diting_gpu::canvas2d_readback(gid) {
-                        Some((w, h, rgba)) => diting_layout::DecodedImage::new(w, h, rgba),
-                        None => image.clone(),
+                    .or_insert_with(|| {
+                        match diting_gpu::canvas2d_readback(gid)
+                            .or_else(|| diting_gpu::webgl_readback(gid))
+                        {
+                            Some((w, h, rgba)) => diting_layout::DecodedImage::new(w, h, rgba),
+                            None => image.clone(),
+                        }
                     })
                     .clone();
                 return diting_layout::PaintItem::Image {

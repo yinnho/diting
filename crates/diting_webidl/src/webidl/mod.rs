@@ -39,6 +39,10 @@ pub use canvas::canvas2d_gpu::{Canvas2dGpuOp, CanvasGpuHost, register_canvas_gpu
 pub use canvas::canvas2d_text::{
     FontMeasureOut, FontMeasureReq, FontMetricsHost, register_font_metrics_host,
 };
+pub use canvas::webgl_gpu::{
+    WebGlActiveInfo, WebGlAttribState, WebGlDrawState, WebGlGpuCmd, WebGlGpuHost, WebGlLinkResult,
+    WebGlUniformValue, WebGlUnpackParams, register_webgl_gpu_host,
+};
 pub use core::desc::{
     CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey,
     MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,

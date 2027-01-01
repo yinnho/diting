@@ -36,7 +36,7 @@ pub(super) const PRIV_GL_PROG_UNIS: &[u8] = b"diting#gl_prog_unis";
 const PRIV_GL_PROG_ATTRS: &[u8] = b"diting#gl_prog_attrs";
 pub(super) const PRIV_GL_PROG_ATTR_NAMES: &[u8] = b"diting#gl_prog_attr_names";
 const PRIV_GL_UNI_NAME: &[u8] = b"diting#gl_uni_name";
-const PRIV_GL_UNI_PROG: &[u8] = b"diting#gl_uni_prog";
+pub(super) const PRIV_GL_UNI_PROG: &[u8] = b"diting#gl_uni_prog";
 const PRIV_GL_FBO_FB: &[u8] = b"diting#gl_fbo_fb";
 const PRIV_GL_VAO_VA: &[u8] = b"diting#gl_vao_va";
 const PRIV_GL_VAO_EBO: &[u8] = b"diting#gl_vao_ebo";
@@ -186,6 +186,9 @@ pub(crate) fn webgl_framebuffer_is_blank<'s>(
     let Some(xst) = priv_get_val_obj(scope, base, super::webgl_ext::PRIV_GL_XST) else {
         return true;
     };
+    if let Some(blank) = super::webgl_gpu::is_gpu_blank(scope, xst) {
+        return blank;
+    }
     !prop_bool(scope, xst, "_fbDirty")
 }
 
@@ -201,6 +204,14 @@ pub(crate) fn webgl_framebuffer_bytes<'s>(
         return None;
     }
     let xst = gl_x_state(scope, global, base)?;
+    if super::webgl_gpu::is_flushing_for_compositor()
+        && super::webgl_gpu::try_flush_for_compositor(scope, global, base, xst)
+    {
+        return None;
+    }
+    if let Some(res) = super::webgl_gpu::try_readback_to_ab(scope, base, xst) {
+        return Some(res);
+    }
     let (w, h) = canvas_dims(scope, base);
     let has_alpha = context_has_alpha(scope, base);
     ensure_fb_on(scope, xst, w, h, has_alpha)
@@ -293,20 +304,26 @@ pub(super) fn scissor_bounds_top_down(
 
 pub(crate) fn op_clear_color(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) {
     let arr = v8::Array::new(scope, 4);
+    let mut vals = [0.0f32; 4];
     for i in 0..4u32 {
         let v = args
             .get(i as i32)
             .number_value(scope)
             .filter(|n| n.is_finite())
             .unwrap_or(0.0) as f32;
+        vals[i as usize] = v;
         let nv = v8::Number::new(scope, f64::from(v));
         arr.set_index(scope, i, nv.into());
     }
     set_prop(scope, xst, "_clearColor", arr.into());
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.clear_color = vals);
+    }
 }
 
 fn clear_draw_fb_rgba(
@@ -364,6 +381,12 @@ pub(crate) fn op_clear(
     xst: Local<'_, v8::Object>,
     mask: u32,
 ) {
+    if let Some(default_fb) = super::webgl_gpu::try_gpu_clear(scope, base, xst, mask) {
+        if default_fb {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
+        return;
+    }
     if (mask & 0x4000) == 0 {
         return;
     }
@@ -400,11 +423,18 @@ pub(crate) fn op_clear_bufferfv(
             *slot = n;
         }
     }
+    if let Some(default_fb) = super::webgl_gpu::try_gpu_clear_bufferfv(scope, base, xst, vals) {
+        if default_fb {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
+        return;
+    }
     clear_draw_fb_rgba(scope, base, xst, vals);
 }
 
 pub(crate) fn op_bind_buffer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'s, v8::Object>,
     target: u32,
     buf_val: Local<'_, v8::Value>,
@@ -428,10 +458,19 @@ pub(crate) fn op_bind_buffer<'s>(
         0x8C8E => set_prop(scope, xst, "_tfBuf", val),
         _ => {}
     }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let bid = super::webgl_gpu::res_id_of(scope, buf_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| match target {
+            0x8892 => st.bound_arr_buf_id = bid,
+            0x8893 => st.active_vao_mut().ebo_id = bid,
+            _ => {}
+        });
+    }
 }
 
 pub(crate) fn op_bind_framebuffer(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     target: u32,
     fbo_val: Local<'_, v8::Value>,
@@ -450,10 +489,23 @@ pub(crate) fn op_bind_framebuffer(
         0x8CA8 => set_prop(scope, xst, "_readFbo", val),
         _ => {}
     }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let fid = super::webgl_gpu::res_id_of(scope, fbo_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| match target {
+            0x8D40 => {
+                st.draw_fbo_id = fid;
+                st.read_fbo_id = fid;
+            }
+            0x8CA9 => st.draw_fbo_id = fid,
+            0x8CA8 => st.read_fbo_id = fid,
+            _ => {}
+        });
+    }
 }
 
 pub(crate) fn op_bind_texture(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     target: u32,
     tex_val: Local<'_, v8::Value>,
@@ -470,10 +522,22 @@ pub(crate) fn op_bind_texture(
         0x8C1A => set_prop(scope, xst, "_tex2dArr", val),
         _ => {}
     }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let tid = super::webgl_gpu::res_id_of(scope, tex_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| {
+            let u = st.active_tex_unit.min(15);
+            match target {
+                0x0DE1 => st.tex_units_2d[u] = tid,
+                0x8513 => st.tex_units_cube[u] = tid,
+                _ => {}
+            }
+        });
+    }
 }
 
 pub(crate) fn op_bind_renderbuffer(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     target: u32,
     rb_val: Local<'_, v8::Value>,
@@ -487,20 +551,30 @@ pub(crate) fn op_bind_renderbuffer(
         v8::null(scope).into()
     };
     set_prop(scope, xst, "_rb", val);
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let rid = super::webgl_gpu::res_id_of(scope, rb_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.bound_rb_id = rid);
+    }
 }
 
 pub(crate) fn op_active_texture(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     unit: u32,
 ) {
     if (0x84C0..=0x84DF).contains(&unit) {
         set_prop_i32(scope, xst, "_activeTex", unit as i32);
+        if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+            let idx = (unit - 0x84C0) as usize;
+            let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.active_tex_unit = idx.min(15));
+        }
     }
 }
 
 pub(crate) fn op_bind_vertex_array(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     vao_val: Local<'_, v8::Value>,
 ) {
@@ -510,6 +584,10 @@ pub(crate) fn op_bind_vertex_array(
         v8::null(scope).into()
     };
     set_prop(scope, xst, "_boundVao", val);
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let vid = super::webgl_gpu::res_id_of(scope, vao_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.bound_vao_id = vid);
+    }
 }
 
 fn bound_buffer_for_target<'s>(
@@ -530,16 +608,39 @@ fn bound_buffer_for_target<'s>(
     }
 }
 
-fn copy_view_or_ab_bytes(
-    _scope: &mut v8::PinScope<'_, '_>,
+fn copy_view_or_ab_bytes_range(
+    scope: &mut v8::PinScope<'_, '_>,
     src: Local<'_, v8::Value>,
+    src_elem_off: usize,
+    src_elem_len: usize,
 ) -> Option<Vec<u8>> {
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(src) {
-        let len = view.byte_length().min(MAX_GL_BUFFER_BYTES);
-        let mut out = vec![0u8; len];
-        let copied = view.copy_contents(&mut out);
-        out.truncate(copied);
-        return Some(out);
+        let bpe = as_obj(src)
+            .and_then(|o| prop_u32(scope, o, "BYTES_PER_ELEMENT"))
+            .unwrap_or(1)
+            .max(1) as usize;
+        let total = view.byte_length();
+        let skip = src_elem_off.saturating_mul(bpe);
+        if skip >= total {
+            return Some(Vec::new());
+        }
+        let avail = total - skip;
+        let want = if src_elem_len > 0 {
+            src_elem_len.saturating_mul(bpe).min(avail)
+        } else {
+            avail
+        }
+        .min(MAX_GL_BUFFER_BYTES);
+        if let Some(ab) = view.buffer(scope) {
+            let store = ab.get_backing_store();
+            let base = view.byte_offset().saturating_add(skip);
+            let end = base.saturating_add(want).min(store.len());
+            let mut out = Vec::with_capacity(end.saturating_sub(base));
+            for c in &store[base..end] {
+                out.push(c.get());
+            }
+            return Some(out);
+        }
     }
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(src) {
         let len = ab.byte_length().min(MAX_GL_BUFFER_BYTES);
@@ -555,42 +656,82 @@ fn copy_view_or_ab_bytes(
 
 pub(crate) fn op_buffer_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'s, v8::Object>,
     target: u32,
-    data_or_size: Local<'_, v8::Value>,
+    args: &v8::FunctionCallbackArguments<'_>,
 ) {
+    let data_or_size = args.get(1);
+    let src_off = if args.length() >= 4 {
+        args.get(3).uint32_value(scope).unwrap_or(0) as usize
+    } else {
+        0
+    };
+    let src_len = if args.length() >= 5 {
+        args.get(4).uint32_value(scope).unwrap_or(0) as usize
+    } else {
+        0
+    };
     let Some(buf_obj) = bound_buffer_for_target(scope, xst, target) else {
         return;
     };
-    if let Some(bytes) = copy_view_or_ab_bytes(scope, data_or_size) {
-        let ab = v8::ArrayBuffer::new(scope, bytes.len());
-        let store = ab.get_backing_store();
-        for (dst, &b) in store.iter().zip(bytes.iter()) {
-            dst.set(b);
-        }
-        priv_set(scope, buf_obj, PRIV_GL_BUF_DATA, ab.into());
-    } else if data_or_size.is_number() {
-        let sz = data_or_size
-            .number_value(scope)
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|n| (n as usize).min(MAX_GL_BUFFER_BYTES))
-            .unwrap_or(0);
-        let ab = v8::ArrayBuffer::new(scope, sz);
-        priv_set(scope, buf_obj, PRIV_GL_BUF_DATA, ab.into());
+    let bytes_opt =
+        if let Some(bytes) = copy_view_or_ab_bytes_range(scope, data_or_size, src_off, src_len) {
+            Some(bytes)
+        } else if data_or_size.is_number() {
+            let sz = data_or_size
+                .number_value(scope)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| (n as usize).min(MAX_GL_BUFFER_BYTES))
+                .unwrap_or(0);
+            Some(vec![0u8; sz])
+        } else {
+            None
+        };
+    let Some(bytes) = bytes_opt else {
+        return;
+    };
+    let Some(bytes) =
+        super::webgl_gpu::try_gpu_buffer_data(scope, base, xst, buf_obj, target, bytes)
+    else {
+        return;
+    };
+    let ab = v8::ArrayBuffer::new(scope, bytes.len());
+    let store = ab.get_backing_store();
+    for (dst, &b) in store.iter().zip(bytes.iter()) {
+        dst.set(b);
     }
+    priv_set(scope, buf_obj, PRIV_GL_BUF_DATA, ab.into());
 }
 
 pub(crate) fn op_buffer_sub_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'s, v8::Object>,
     target: u32,
     offset: usize,
-    data: Local<'_, v8::Value>,
+    args: &v8::FunctionCallbackArguments<'_>,
 ) {
+    let data = args.get(2);
+    let src_off = if args.length() >= 4 {
+        args.get(3).uint32_value(scope).unwrap_or(0) as usize
+    } else {
+        0
+    };
+    let src_len = if args.length() >= 5 {
+        args.get(4).uint32_value(scope).unwrap_or(0) as usize
+    } else {
+        0
+    };
     let Some(buf_obj) = bound_buffer_for_target(scope, xst, target) else {
         return;
     };
-    let Some(bytes) = copy_view_or_ab_bytes(scope, data) else {
+    let Some(bytes) = copy_view_or_ab_bytes_range(scope, data, src_off, src_len) else {
+        return;
+    };
+    let Some(bytes) =
+        super::webgl_gpu::try_gpu_buffer_sub_data(scope, base, xst, buf_obj, offset, bytes)
+    else {
         return;
     };
     let Some(ab) = priv_get_val(scope, buf_obj.into(), PRIV_GL_BUF_DATA)
@@ -675,7 +816,12 @@ fn hash_shader_color(vs: &str, fs: &str) -> [f32; 4] {
     [r, g, b, 1.0]
 }
 
-pub(crate) fn op_link_program(scope: &mut v8::PinScope<'_, '_>, prog_val: Local<'_, v8::Value>) {
+pub(crate) fn op_link_program(
+    scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'_, v8::Object>,
+    prog_val: Local<'_, v8::Value>,
+) {
     let Some(prog) = as_obj(prog_val) else {
         return;
     };
@@ -687,6 +833,9 @@ pub(crate) fn op_link_program(scope: &mut v8::PinScope<'_, '_>, prog_val: Local<
         .and_then(|s| priv_get_val(scope, s, PRIV_GL_SH_SRC))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if super::webgl_gpu::link_program_gpu(scope, base, xst, prog_val, &vs_src, &fs_src).is_some() {
+        return;
+    }
     let lit = parse_glsl_vec4_literal(&fs_src);
     let has_lit = lit.is_some();
     let color = lit.unwrap_or_else(|| hash_shader_color(&vs_src, &fs_src));
@@ -706,6 +855,7 @@ pub(crate) fn op_link_program(scope: &mut v8::PinScope<'_, '_>, prog_val: Local<
 
 pub(crate) fn op_use_program(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     prog_val: Local<'_, v8::Value>,
 ) {
@@ -715,16 +865,34 @@ pub(crate) fn op_use_program(
         v8::null(scope).into()
     };
     set_prop(scope, xst, "_curProg", val);
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let pid = super::webgl_gpu::res_id_of(scope, prog_val);
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.cur_prog_id = pid);
+    }
 }
 
 pub(crate) fn op_get_attrib_location(
     scope: &mut v8::PinScope<'_, '_>,
+    xst: Local<'_, v8::Object>,
     prog_val: Local<'_, v8::Value>,
     name: &str,
 ) -> i32 {
     let Some(prog) = as_obj(prog_val) else {
         return -1;
     };
+    if let Some(cid) = super::webgl_gpu::existing_gpu_ctx_id(scope, xst) {
+        let pid = super::webgl_gpu::res_id_of(scope, prog_val);
+        let gpu_loc = super::webgl_gpu::with_ctx(cid, |st| {
+            st.programs
+                .get(&pid)
+                .filter(|p| p.linked)
+                .map(|p| p.attrib_locations.get(name).copied().unwrap_or(-1))
+        })
+        .flatten();
+        if let Some(loc) = gpu_loc {
+            return loc;
+        }
+    }
     let map = match priv_get_val_obj(scope, prog_val, PRIV_GL_PROG_ATTRS) {
         Some(m) => m,
         None => {
@@ -758,9 +926,27 @@ pub(crate) fn op_get_attrib_location(
 pub(crate) fn op_get_uniform_location<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    xst: Local<'_, v8::Object>,
     prog_val: Local<'_, v8::Value>,
     name: &str,
-) -> Local<'s, v8::Object> {
+) -> Local<'s, v8::Value> {
+    let mut gpu_uni_id: Option<u32> = None;
+    if let Some(cid) = super::webgl_gpu::existing_gpu_ctx_id(scope, xst) {
+        let pid = super::webgl_gpu::res_id_of(scope, prog_val);
+        let lookup = super::webgl_gpu::with_ctx(cid, |st| {
+            st.programs
+                .get(&pid)
+                .filter(|p| p.linked)
+                .map(|p| p.uniform_locations.get(name).copied())
+        })
+        .flatten();
+        if let Some(found) = lookup {
+            match found {
+                Some(uid) => gpu_uni_id = Some(uid),
+                None => return v8::null(scope).into(),
+            }
+        }
+    }
     let obj = prop_obj(scope, global, "WebGLUniformLocation")
         .and_then(|c| prop_obj(scope, c, "prototype"))
         .and_then(|p| object_create(scope, p))
@@ -770,7 +956,11 @@ pub(crate) fn op_get_uniform_location<'s>(
     if prog_val.is_object() {
         priv_set(scope, obj, PRIV_GL_UNI_PROG, prog_val);
     }
-    obj
+    if let Some(uid) = gpu_uni_id {
+        let uv = v8::Integer::new_from_unsigned(scope, uid);
+        priv_set(scope, obj, super::webgl_gpu::PRIV_GL_UNI_ID, uv.into());
+    }
+    obj.into()
 }
 
 pub(crate) fn op_set_uniform(
@@ -876,6 +1066,7 @@ fn ensure_va_slot<'s>(
 
 pub(crate) fn op_vertex_attrib_pointer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'s, v8::Object>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) {
@@ -885,6 +1076,21 @@ pub(crate) fn op_vertex_attrib_pointer<'s>(
     let norm = args.get(3).boolean_value(scope);
     let stride = args.get(4).int32_value(scope).unwrap_or(0).max(0);
     let offset = args.get(5).int32_value(scope).unwrap_or(0).max(0);
+    if (idx as usize) < 16
+        && let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+    {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| {
+            let buf_id = st.bound_arr_buf_id;
+            let a = &mut st.active_vao_mut().attribs[idx as usize];
+            a.buf_id = buf_id;
+            a.size = size as u8;
+            a.gl_type = ty as u32;
+            a.normalized = norm;
+            a.integer = false;
+            a.stride = stride as u32;
+            a.offset = offset as u32;
+        });
+    }
     let Some(slot) = ensure_va_slot(scope, xst, idx) else {
         return;
     };
@@ -900,10 +1106,18 @@ pub(crate) fn op_vertex_attrib_pointer<'s>(
 
 pub(crate) fn op_toggle_va<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'s, v8::Object>,
     index: u32,
     enabled: bool,
 ) {
+    if (index as usize) < 16
+        && let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+    {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| {
+            st.active_vao_mut().attribs[index as usize].enabled = enabled;
+        });
+    }
     if let Some(slot) = ensure_va_slot(scope, xst, index) {
         set_prop_bool(scope, slot, "enabled", enabled);
     }
@@ -911,30 +1125,48 @@ pub(crate) fn op_toggle_va<'s>(
 
 pub(crate) fn op_scissor(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) {
     let arr = v8::Array::new(scope, 4);
+    let mut vals = [0i32; 4];
     for i in 0..4u32 {
         let v = args.get(i as i32).int32_value(scope).unwrap_or(0);
+        vals[i as usize] = v;
         let iv = v8::Integer::new(scope, v);
         arr.set_index(scope, i, iv.into());
     }
     set_prop(scope, xst, "_scissor", arr.into());
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.scissor = vals);
+    }
 }
 
 pub(crate) fn op_set_cap(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     cap: u32,
     enabled: bool,
 ) {
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| match cap {
+            0x0C11 => st.scissor_enabled = enabled,
+            0x0BE2 => st.blend_enabled = enabled,
+            0x0B71 => st.depth_test = enabled,
+            0x0B44 => st.cull_enabled = enabled,
+            0x8037 => st.polygon_offset_fill = enabled,
+            _ => {}
+        });
+    }
     let key = match cap {
         0x0C11 => "_scissorOn",
         0x0BE2 => "_blendOn",
         0x0B71 => "_depthOn",
         0x0B44 => "_cullOn",
         0x0BD0 => "_ditherOn",
+        0x8037 => "_polyOffsetOn",
         _ => return,
     };
     set_prop_bool(scope, xst, key, enabled);
@@ -950,6 +1182,7 @@ pub(crate) fn op_is_enabled(
         0x0BE2 => prop_bool(scope, xst, "_blendOn"),
         0x0B71 => prop_bool(scope, xst, "_depthOn"),
         0x0B44 => prop_bool(scope, xst, "_cullOn"),
+        0x8037 => prop_bool(scope, xst, "_polyOffsetOn"),
         0x0BD0 => get_prop(scope, xst, "_ditherOn")
             .filter(|v| !v.is_undefined())
             .is_none_or(|v| v.boolean_value(scope)),
@@ -959,19 +1192,27 @@ pub(crate) fn op_is_enabled(
 
 pub(crate) fn op_color_mask(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) {
     let arr = v8::Array::new(scope, 4);
+    let mut vals = [true; 4];
     for i in 0..4u32 {
-        let bv = v8::Boolean::new(scope, args.get(i as i32).boolean_value(scope));
+        let b = args.get(i as i32).boolean_value(scope);
+        vals[i as usize] = b;
+        let bv = v8::Boolean::new(scope, b);
         arr.set_index(scope, i, bv.into());
     }
     set_prop(scope, xst, "_colorMask", arr.into());
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| st.color_mask = vals);
+    }
 }
 
 pub(crate) fn op_pixel_storei(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
     pname: u32,
     param: i32,
@@ -988,6 +1229,17 @@ pub(crate) fn op_pixel_storei(
         0x0D03 if param >= 0 => set_prop_i32(scope, xst, "_packSkipRows", param),
         0x0D04 if param >= 0 => set_prop_i32(scope, xst, "_packSkipPixels", param),
         _ => {}
+    }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst) {
+        let _ = super::webgl_gpu::with_ctx_mut(cid, |st| match pname {
+            0x0CF5 if matches!(param, 1 | 2 | 4 | 8) => st.unpack.alignment = param as u32,
+            0x9240 => st.unpack.flip_y = param != 0,
+            0x9241 => st.unpack.premultiply_alpha = param != 0,
+            0x0CF2 if param >= 0 => st.unpack.row_length = param as u32,
+            0x0CF3 if param >= 0 => st.unpack.skip_rows = param as u32,
+            0x0CF4 if param >= 0 => st.unpack.skip_pixels = param as u32,
+            _ => {}
+        });
     }
 }
 

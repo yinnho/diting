@@ -6,6 +6,8 @@ use super::webgl_ext::{
     PRIV_GL_XR, gl_base, gl_x_state, install_webgl_ext_and_event,
 };
 use super::webgl_fb;
+use super::webgl_gpu::{self, WebGlGpuCmd};
+use super::webgl_gpu_ops;
 use super::webgl_tables::{
     GL_CONSTS_SHARED, GL_CONSTS1_EXTRA, GL_CONSTS2_EXTRA, GL_EXTS1, GL_EXTS2, GL_METHODS1,
     GL_METHODS2,
@@ -26,8 +28,18 @@ const PRIV_GL_DELETED: &[u8] = b"diting#gl_deleted";
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_gl_method, cb_gl_ret, cb_gl_handle_creator, cb_gl_canvas_get, cb_gl_buf_width_get,
     cb_gl_buf_height_get, cb_gl_buf_format_get, cb_gl_cs_get, cb_gl_cs_set, cb_gl_make_xr,
-    cb_gl_tex_elem_sub, cb_gl_spf_get,
+    cb_gl_tex_elem_sub, cb_gl_spf_get, cb_flush_canvas_bitmaps_webgl_wrap,
 );
+
+webidl_cb!(fn cb_flush_canvas_bitmaps_webgl_wrap(scope, global, _args, mut rv) {
+    let guard = webgl_gpu::CompositorFlushGuard::enter();
+    let orig = priv_call(scope, global, b"diting#g:flush_canvas_bitmaps_c2d", &[])
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let gpu_gl = guard.take_count();
+    drop(guard);
+    rv.set_int32(orig.saturating_add(gpu_gl));
+});
 
 fn new_typed_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -525,6 +537,9 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
             vp_arr.set_index(scope, 2, vw.into());
             vp_arr.set_index(scope, 3, vh.into());
             set_prop(scope, xst, "vp", vp_arr.into());
+            if let Some(cid) = webgl_gpu::ensure_gpu_ctx(scope, b, xst) {
+                let _ = webgl_gpu::with_ctx_mut(cid, |st| st.viewport = [iv[0], iv[1], w, h]);
+            }
         }
         8..=38 => {
             let b = gl_base(scope, args.this().into());
@@ -546,44 +561,50 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             match op {
-                8 => webgl_fb::op_clear_color(scope, xst, &args),
+                8 => webgl_fb::op_clear_color(scope, b, xst, &args),
                 9 => {
                     let mask = args.get(0).uint32_value(scope).unwrap_or(0);
                     webgl_fb::op_clear(scope, b, xst, mask);
                 }
                 10 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_bind_buffer(scope, xst, target, args.get(1));
+                    webgl_fb::op_bind_buffer(scope, b, xst, target, args.get(1));
                 }
                 11 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_buffer_data(scope, xst, target, args.get(1));
+                    webgl_fb::op_buffer_data(scope, b, xst, target, &args);
                 }
                 12 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
                     let off = args.get(1).int32_value(scope).unwrap_or(0).max(0) as usize;
-                    webgl_fb::op_buffer_sub_data(scope, xst, target, off, args.get(2));
+                    webgl_fb::op_buffer_sub_data(scope, b, xst, target, off, &args);
                 }
                 13 => webgl_fb::op_attach_shader(scope, args.get(0), args.get(1)),
-                14 => webgl_fb::op_link_program(scope, args.get(0)),
-                15 => webgl_fb::op_use_program(scope, xst, args.get(0)),
+                14 => webgl_fb::op_link_program(scope, b, xst, args.get(0)),
+                15 => webgl_fb::op_use_program(scope, b, xst, args.get(0)),
                 16 => {
                     let name = args.get(1).to_rust_string_lossy(scope);
-                    rv.set_int32(webgl_fb::op_get_attrib_location(scope, args.get(0), &name));
+                    rv.set_int32(webgl_fb::op_get_attrib_location(
+                        scope,
+                        xst,
+                        args.get(0),
+                        &name,
+                    ));
                 }
-                17 => webgl_fb::op_vertex_attrib_pointer(scope, xst, &args),
+                17 => webgl_fb::op_vertex_attrib_pointer(scope, b, xst, &args),
                 18 => {
                     let idx = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_toggle_va(scope, xst, idx, true);
+                    webgl_fb::op_toggle_va(scope, b, xst, idx, true);
                 }
                 19 => {
                     let idx = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_toggle_va(scope, xst, idx, false);
+                    webgl_fb::op_toggle_va(scope, b, xst, idx, false);
                 }
                 20 => {
                     let name = args.get(1).to_rust_string_lossy(scope);
-                    let u = webgl_fb::op_get_uniform_location(scope, global, args.get(0), &name);
-                    rv.set(u.into());
+                    let u =
+                        webgl_fb::op_get_uniform_location(scope, global, xst, args.get(0), &name);
+                    rv.set(u);
                 }
                 21 => webgl_fb::op_set_uniform(scope, xst, &args),
                 22 => {
@@ -599,28 +620,28 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
                     let off = args.get(3).int32_value(scope).unwrap_or(0);
                     webgl_fb::op_draw_elements(scope, b, xst, mode, count, ty, off);
                 }
-                24 => webgl_fb::op_scissor(scope, xst, &args),
+                24 => webgl_fb::op_scissor(scope, b, xst, &args),
                 25 => {
                     let cap = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_set_cap(scope, xst, cap, true);
+                    webgl_fb::op_set_cap(scope, b, xst, cap, true);
                 }
                 26 => {
                     let cap = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_set_cap(scope, xst, cap, false);
+                    webgl_fb::op_set_cap(scope, b, xst, cap, false);
                 }
                 27 => {
                     let cap = args.get(0).uint32_value(scope).unwrap_or(0);
                     rv.set_bool(webgl_fb::op_is_enabled(scope, xst, cap));
                 }
-                28 => webgl_fb::op_color_mask(scope, xst, &args),
+                28 => webgl_fb::op_color_mask(scope, b, xst, &args),
                 29 => {
                     let pname = args.get(0).uint32_value(scope).unwrap_or(0);
                     let param = args.get(1).int32_value(scope).unwrap_or(0);
-                    webgl_fb::op_pixel_storei(scope, xst, pname, param);
+                    webgl_fb::op_pixel_storei(scope, b, xst, pname, param);
                 }
                 30 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_bind_framebuffer(scope, xst, target, args.get(1));
+                    webgl_fb::op_bind_framebuffer(scope, b, xst, target, args.get(1));
                 }
                 31 => {
                     let s = webgl_fb::op_get_shader_source(scope, args.get(0));
@@ -628,17 +649,17 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
                 }
                 32 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_bind_texture(scope, xst, target, args.get(1));
+                    webgl_fb::op_bind_texture(scope, b, xst, target, args.get(1));
                 }
                 33 => {
                     let target = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_bind_renderbuffer(scope, xst, target, args.get(1));
+                    webgl_fb::op_bind_renderbuffer(scope, b, xst, target, args.get(1));
                 }
                 34 => {
                     let unit = args.get(0).uint32_value(scope).unwrap_or(0);
-                    webgl_fb::op_active_texture(scope, xst, unit);
+                    webgl_fb::op_active_texture(scope, b, xst, unit);
                 }
-                35 => webgl_fb::op_bind_vertex_array(scope, xst, args.get(0)),
+                35 => webgl_fb::op_bind_vertex_array(scope, b, xst, args.get(0)),
                 36 => webgl_fb::op_clear_bufferfv(scope, b, xst, &args),
                 37 => {
                     let mode = args.get(0).uint32_value(scope).unwrap_or(4);
@@ -657,6 +678,21 @@ webidl_cb!(fn cb_gl_method(scope, global, args, mut rv) -> Option<()> {
                 }
                 _ => {}
             }
+        }
+        40..=83 => {
+            let b = gl_base(scope, args.this().into());
+            if !priv_has_val(scope, b, PRIV_GL_CANVAS) {
+                throw_type_error(scope, "Illegal invocation");
+                return None;
+            }
+            let xst = gl_x_state(scope, global, b)?;
+            if prop_bool(scope, xst, "lost") {
+                if matches!(op, 68..=70) {
+                    rv.set_null();
+                }
+                return None;
+            }
+            webgl_gpu_ops::dispatch_gl_gpu_op(scope, global, b, xst, op, &args, &mut rv);
         }
         _ => {}
     }
@@ -790,12 +826,29 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
             // getProgramParameter(program, pname)
             let prog = args.get(0);
             let pname = args.get(1).uint32_value(scope).unwrap_or(0);
+            let b = gl_base(scope, args.this().into());
+            let gpu_meta = gl_x_state(scope, global, b)
+                .and_then(|xst| webgl_gpu::existing_gpu_ctx_id(scope, xst))
+                .and_then(|cid| {
+                    let pid = webgl_gpu::res_id_of(scope, prog);
+                    webgl_gpu::with_ctx(cid, |st| {
+                        st.programs.get(&pid).filter(|p| p.linked).map(|p| {
+                            (
+                                p.ok,
+                                p.active_uniforms.len() as i32,
+                                p.active_attribs.len() as i32,
+                            )
+                        })
+                    })
+                    .flatten()
+                });
             let out: Local<v8::Value> = match pname {
                 0x8B80 => {
                     let del = priv_has_val(scope, prog, PRIV_GL_DELETED);
                     v8::Boolean::new(scope, del).into()
                 }
-                0x8B82 | 0x8B83 | 0x91B1 => v8::Boolean::new(scope, true).into(),
+                0x8B82 => v8::Boolean::new(scope, gpu_meta.is_none_or(|m| m.0)).into(),
+                0x8B83 | 0x91B1 => v8::Boolean::new(scope, true).into(),
                 0x8B85 => {
                     let vs_ok = priv_get_val(scope, prog, webgl_fb::PRIV_GL_PROG_VS)
                         .is_some_and(|v| !v.is_null_or_undefined());
@@ -803,7 +856,9 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
                         .is_some_and(|v| !v.is_null_or_undefined());
                     v8::Integer::new(scope, i32::from(vs_ok) + i32::from(fs_ok)).into()
                 }
-                0x8B86 | 0x8B89 | 0x8A36 | 0x8C83 => v8::Integer::new(scope, 0).into(),
+                0x8B86 => v8::Integer::new(scope, gpu_meta.map_or(0, |m| m.1)).into(),
+                0x8B89 => v8::Integer::new(scope, gpu_meta.map_or(0, |m| m.2)).into(),
+                0x8A36 | 0x8C83 => v8::Integer::new(scope, 0).into(),
                 0x8C7F => v8::Integer::new(scope, 0x8C8D).into(),
                 _ => v8::null(scope).into(),
             };
@@ -881,6 +936,51 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
             {
                 let tv = v8::Boolean::new(scope, true);
                 priv_set_val(scope, obj, PRIV_GL_DELETED, tv.into());
+                if let Some(xst) = gl_x_state(scope, global, b)
+                    && let Some(cid) = webgl_gpu::existing_gpu_ctx_id(scope, xst)
+                {
+                    let rid = webgl_gpu::res_id_of(scope, obj);
+                    if rid != 0 {
+                        match kind {
+                            20 => webgl_gpu::push_cmd(
+                                cid,
+                                WebGlGpuCmd::DeleteBuffer { buf_id: rid },
+                                false,
+                            ),
+                            21 => webgl_gpu::push_cmd(
+                                cid,
+                                WebGlGpuCmd::DeleteFramebuffer { fbo_id: rid },
+                                false,
+                            ),
+                            22 => {
+                                webgl_gpu::push_cmd(
+                                    cid,
+                                    WebGlGpuCmd::DeleteProgram { prog_id: rid },
+                                    false,
+                                );
+                                let _ = webgl_gpu::with_ctx_mut(cid, |st| {
+                                    st.programs.remove(&rid);
+                                });
+                            }
+                            23 => webgl_gpu::push_cmd(
+                                cid,
+                                WebGlGpuCmd::DeleteRenderbuffer { rb_id: rid },
+                                false,
+                            ),
+                            25 => webgl_gpu::push_cmd(
+                                cid,
+                                WebGlGpuCmd::DeleteTexture { tex_id: rid },
+                                false,
+                            ),
+                            26 => {
+                                let _ = webgl_gpu::with_ctx_mut(cid, |st| {
+                                    st.vaos.remove(&rid);
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -1243,22 +1343,6 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             ("enableVertexAttribArray", 18, 1),
             ("disableVertexAttribArray", 19, 1),
             ("getUniformLocation", 20, 2),
-            ("uniform1f", 21, 2),
-            ("uniform2f", 21, 3),
-            ("uniform3f", 21, 4),
-            ("uniform4f", 21, 5),
-            ("uniform1i", 21, 2),
-            ("uniform2i", 21, 3),
-            ("uniform3i", 21, 4),
-            ("uniform4i", 21, 5),
-            ("uniform1fv", 21, 2),
-            ("uniform2fv", 21, 2),
-            ("uniform3fv", 21, 2),
-            ("uniform4fv", 21, 2),
-            ("uniform1iv", 21, 2),
-            ("uniform2iv", 21, 2),
-            ("uniform3iv", 21, 2),
-            ("uniform4iv", 21, 2),
             ("drawArrays", 22, 3),
             ("drawElements", 23, 4),
             ("scissor", 24, 4),
@@ -1273,7 +1357,10 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             ("bindRenderbuffer", 33, 2),
             ("activeTexture", 34, 1),
         ];
-        for &(mname, mop, mlen) in fb_methods {
+        for &(mname, mop, mlen) in fb_methods
+            .iter()
+            .chain(webgl_gpu_ops::GPU_GL_METHODS_SHARED)
+        {
             if let Some(f) = make_gl_method(scope, is_gl2, mop, mname, mlen) {
                 set_prop(scope, proto, mname, f.into());
             }
@@ -1285,7 +1372,10 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
                 ("drawArraysInstanced", 37, 4),
                 ("drawElementsInstanced", 38, 5),
             ];
-            for &(mname, mop, mlen) in fb_methods2 {
+            for &(mname, mop, mlen) in fb_methods2
+                .iter()
+                .chain(webgl_gpu_ops::GPU_GL_METHODS_GL2_EXTRA)
+            {
                 if let Some(f) = make_gl_method(scope, true, mop, mname, mlen) {
                     set_prop(scope, proto, mname, f.into());
                 }
@@ -1374,6 +1464,29 @@ pub fn install_webgl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>
             }
         }
         seal_iface(scope, ctor, spf_proto);
+    }
+
+    if let Some(orig_flush) = priv_get_val(scope, global.into(), b"diting#g:flush_canvas_bitmaps")
+        && let Some(wrap_fn) = make_native_fn(
+            scope,
+            cb_flush_canvas_bitmaps_webgl_wrap,
+            "flush_canvas_bitmaps",
+            0,
+            None,
+        )
+    {
+        priv_set(
+            scope,
+            global,
+            b"diting#g:flush_canvas_bitmaps_c2d",
+            orig_flush,
+        );
+        priv_set(
+            scope,
+            global,
+            b"diting#g:flush_canvas_bitmaps",
+            wrap_fn.into(),
+        );
     }
 
     install_webgl_ext_and_event(scope, global);

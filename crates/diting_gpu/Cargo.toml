@@ -15,7 +15,8 @@ diting_layout = { path = "../diting_layout" }
 # Windows), GLES 3.1 (RK3566 Mali-G52 Panfrost / headless EGL), DX12 (Windows).
 # Disable default wasm/webgpu features and OS-gate backend features so native
 # builds only compile the target OS's backends.
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "glsl", "naga-ir"] }
+naga = { version = "31", default-features = false, features = ["glsl-in"] }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1"
 rustc-hash = "2"

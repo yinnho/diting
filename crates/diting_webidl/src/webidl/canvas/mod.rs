@@ -19,5 +19,7 @@ pub(crate) mod videoframe;
 pub(crate) mod webgl;
 pub(crate) mod webgl_ext;
 pub(crate) mod webgl_fb;
+pub(crate) mod webgl_gpu;
+pub(crate) mod webgl_gpu_ops;
 pub(crate) mod webgl_raster;
 pub(crate) mod webgl_tables;

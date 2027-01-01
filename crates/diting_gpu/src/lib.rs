@@ -17,6 +17,7 @@ mod tex_cache;
 mod types;
 mod vk_dmabuf;
 mod vk_dmabuf_export;
+mod webgl;
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,10 @@ pub use encoder::batch::DirtyRegionJob;
 pub use surface::GpuSurfaceId;
 pub use vk_dmabuf::VulkanDmaBufCaps;
 pub use vk_dmabuf_export::VkDmaBufId;
+pub use webgl::{
+    BoundAttribsMap, WebGlActiveInfo, WebGlAttribState, WebGlCacheStats, WebGlCmd, WebGlDrawState,
+    WebGlLinkResult, WebGlUniformValue, WebGlUnpackParams,
+};
 
 /// Minimum pixel area worth dispatching to the GPU (smaller tiny dirty rects
 /// like a 23×34 score badge finish in ~20 µs on CPU without GPU readback cost).
@@ -247,6 +252,62 @@ pub fn canvas2d_readback(canvas_id: u64) -> Option<(u32, u32, Vec<u8>)> {
 /// Destroy a GPU-resident Canvas 2D texture (called on canvas resize/reset).
 pub fn canvas2d_destroy(canvas_id: u64) {
     let _ = context::with_renderer_if_initialized(|r| r.canvases.remove(canvas_id));
+}
+
+/// Compile and link a WebGL1/WebGL2 GLSL shader program on the hardware GPU
+/// (with shader-module cache keyed by source + attribute-binding hashes).
+pub fn webgl_link_program(
+    ctx_id: u64,
+    prog_id: u32,
+    vs_src: &str,
+    fs_src: &str,
+    bound_attribs: &BoundAttribsMap,
+) -> Option<WebGlLinkResult> {
+    context::with_renderer(|r| {
+        r.webgl
+            .link_program(&r.device, ctx_id, prog_id, vs_src, fs_src, bound_attribs)
+    })
+}
+
+/// Execute a batch of WebGL2 3D GPU commands directly into persistent VRAM
+/// textures (zero CPU readback).
+pub fn webgl_execute(
+    ctx_id: u64,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    cmds: &[WebGlCmd],
+) -> bool {
+    context::with_renderer(|r| {
+        webgl::executor::execute_webgl_gpu(r, ctx_id, width, height, has_alpha, cmds)
+    })
+    .unwrap_or(false)
+}
+
+/// Read back a GPU-resident WebGL canvas default framebuffer into top-down
+/// CPU RGBA8 pixels on demand (`toDataURL`, `toBlob`, `drawImage`, CPU fallback).
+pub fn webgl_readback(ctx_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    context::with_renderer_if_initialized(|r| webgl::executor::readback_webgl_gpu(r, ctx_id))
+        .flatten()
+}
+
+/// Read back either the WebGL default framebuffer (`fbo_id == 0`) or an
+/// offscreen FBO's color attachment into CPU RGBA8 pixels on demand.
+pub fn webgl_read_pixels(ctx_id: u64, fbo_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+    context::with_renderer_if_initialized(|r| {
+        webgl::executor::read_pixels_webgl_gpu(r, ctx_id, fbo_id)
+    })
+    .flatten()
+}
+
+/// Release GPU resources belonging to a destroyed/resized WebGL context.
+pub fn webgl_destroy(ctx_id: u64) {
+    let _ = context::with_renderer_if_initialized(|r| r.webgl.remove(ctx_id));
+}
+
+/// Return WebGL shader & render pipeline cache hit/miss counters.
+pub fn webgl_cache_stats() -> WebGlCacheStats {
+    context::with_renderer_if_initialized(|r| r.webgl.caches.stats).unwrap_or_default()
 }
 
 /// Pin a persistent VRAM surface so it is never evicted by the LRU pool budget

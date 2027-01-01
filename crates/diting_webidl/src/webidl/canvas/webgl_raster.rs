@@ -537,6 +537,26 @@ pub(crate) fn op_draw_arrays<'s>(
     if first < 0 || count <= 0 {
         return;
     }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+        && let Some(state) = super::webgl_gpu::with_ctx(cid, |st| st.snapshot_draw_state())
+    {
+        let is_default = state.fbo_id == 0;
+        super::webgl_gpu::push_cmd(
+            cid,
+            super::webgl_gpu::WebGlGpuCmd::DrawArrays {
+                state: Box::new(state),
+                mode,
+                first: first as u32,
+                count: count as u32,
+                instance_count: 1,
+            },
+            is_default,
+        );
+        if is_default {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
+        return;
+    }
     let n = (count as usize).min(MAX_GL_DRAW_VERTS);
     let f = first as usize;
     let indices: Vec<usize> = (f..f.saturating_add(n)).collect();
@@ -552,7 +572,27 @@ pub(crate) fn op_draw_arrays_instanced<'s>(
     count: i32,
     instance_count: i32,
 ) {
-    if instance_count <= 0 {
+    if first < 0 || count <= 0 || instance_count <= 0 {
+        return;
+    }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+        && let Some(state) = super::webgl_gpu::with_ctx(cid, |st| st.snapshot_draw_state())
+    {
+        let is_default = state.fbo_id == 0;
+        super::webgl_gpu::push_cmd(
+            cid,
+            super::webgl_gpu::WebGlGpuCmd::DrawArrays {
+                state: Box::new(state),
+                mode,
+                first: first as u32,
+                count: count as u32,
+                instance_count: instance_count as u32,
+            },
+            is_default,
+        );
+        if is_default {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
         return;
     }
     op_draw_arrays(scope, base, xst, mode, first, count);
@@ -568,6 +608,27 @@ pub(crate) fn op_draw_elements<'s>(
     offset: i32,
 ) {
     if count <= 0 || offset < 0 {
+        return;
+    }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+        && let Some(state) = super::webgl_gpu::with_ctx(cid, |st| st.snapshot_draw_state())
+    {
+        let is_default = state.fbo_id == 0;
+        super::webgl_gpu::push_cmd(
+            cid,
+            super::webgl_gpu::WebGlGpuCmd::DrawElements {
+                state: Box::new(state),
+                mode,
+                count: count as u32,
+                index_type: idx_type,
+                offset: offset as u32,
+                instance_count: 1,
+            },
+            is_default,
+        );
+        if is_default {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
         return;
     }
     let Some(elem_buf) = active_elem_buf(scope, xst) else {
@@ -619,7 +680,28 @@ pub(crate) fn op_draw_elements_instanced<'s>(
     offset: i32,
     instance_count: i32,
 ) {
-    if instance_count <= 0 {
+    if count <= 0 || offset < 0 || instance_count <= 0 {
+        return;
+    }
+    if let Some(cid) = super::webgl_gpu::ensure_gpu_ctx(scope, base, xst)
+        && let Some(state) = super::webgl_gpu::with_ctx(cid, |st| st.snapshot_draw_state())
+    {
+        let is_default = state.fbo_id == 0;
+        super::webgl_gpu::push_cmd(
+            cid,
+            super::webgl_gpu::WebGlGpuCmd::DrawElements {
+                state: Box::new(state),
+                mode,
+                count: count as u32,
+                index_type: idx_type,
+                offset: offset as u32,
+                instance_count: instance_count as u32,
+            },
+            is_default,
+        );
+        if is_default {
+            set_prop_bool(scope, xst, "_fbDirty", true);
+        }
         return;
     }
     op_draw_elements(scope, base, xst, mode, count, idx_type, offset);
@@ -672,7 +754,12 @@ pub(crate) fn op_read_pixels(
     let row_bytes = row_elems.saturating_mul(comps).saturating_mul(bpe);
     let row_stride_bytes = row_bytes.saturating_add(align - 1) & !(align - 1);
     let row_stride_elems = row_stride_bytes / bpe;
-    let fb_opt = active_read_fb(scope, base, xst);
+    let gpu_px = super::webgl_gpu::try_read_pixels_gpu(scope, xst);
+    let fb_opt = if gpu_px.is_some() {
+        None
+    } else {
+        active_read_fb(scope, base, xst)
+    };
     let sample_rgba = |store: &[Cell<u8>], fb_w: i32, fb_h: i32, gx: i32, gy: i32| -> [u8; 4] {
         let src_y = fb_h - 1 - gy;
         if gx < 0 || gx >= fb_w || src_y < 0 || src_y >= fb_h {
@@ -689,6 +776,18 @@ pub(crate) fn op_read_pixels(
             store[idx + 3].get(),
         ]
     };
+    let sample_gpu =
+        |buf: &[u8], fb_w: i32, fb_h: i32, flip_y: bool, gx: i32, gy: i32| -> [u8; 4] {
+            let src_y = if flip_y { fb_h - 1 - gy } else { gy };
+            if gx < 0 || gx >= fb_w || src_y < 0 || src_y >= fb_h {
+                return [0, 0, 0, 0];
+            }
+            let idx = ((src_y as usize) * (fb_w as usize) + (gx as usize)) * 4;
+            if idx + 3 >= buf.len() {
+                return [0, 0, 0, 0];
+            }
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
 
     let is_u8_view = dst_val.is_uint8_array() || dst_val.is_uint8_clamped_array();
     if is_u8_view && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(dst_val) {
@@ -711,9 +810,12 @@ pub(crate) fn op_read_pixels(
                 let gy = ry.saturating_add(row as i32);
                 for col in 0..(rw as usize) {
                     let gx = rx.saturating_add(col as i32);
-                    let px = match &fb_meta {
-                        Some((fb_w, fb_h, fb_store)) => sample_rgba(fb_store, *fb_w, *fb_h, gx, gy),
-                        None => [0, 0, 0, 0],
+                    let px = if let Some((gw, gh, is_def, ref gbuf)) = gpu_px {
+                        sample_gpu(gbuf, gw as i32, gh as i32, is_def, gx, gy)
+                    } else if let Some((fb_w, fb_h, ref fb_store)) = fb_meta {
+                        sample_rgba(fb_store, fb_w, fb_h, gx, gy)
+                    } else {
+                        [0, 0, 0, 0]
                     };
                     let pix_base = dst_row_base.saturating_add(col.saturating_mul(comps));
                     for c in 0..comps {
@@ -748,9 +850,12 @@ pub(crate) fn op_read_pixels(
             let gy = ry.saturating_add(row as i32);
             for col in 0..(rw as usize) {
                 let gx = rx.saturating_add(col as i32);
-                let px = match &fb_meta {
-                    Some((fb_w, fb_h, fb_store)) => sample_rgba(fb_store, *fb_w, *fb_h, gx, gy),
-                    None => [0, 0, 0, 0],
+                let px = if let Some((gw, gh, is_def, ref gbuf)) = gpu_px {
+                    sample_gpu(gbuf, gw as i32, gh as i32, is_def, gx, gy)
+                } else if let Some((fb_w, fb_h, ref fb_store)) = fb_meta {
+                    sample_rgba(fb_store, fb_w, fb_h, gx, gy)
+                } else {
+                    [0, 0, 0, 0]
                 };
                 let pix_base = dst_row_base.saturating_add(col.saturating_mul(comps));
                 for c in 0..comps {

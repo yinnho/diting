@@ -522,9 +522,13 @@ pub(super) fn compile_band_into(
                     ])
                 };
                 if let Some(gpu_cid) = image.gpu_canvas_id() {
-                    // Zero-copy VRAM canvas binding: clone the initialized
-                    // BindGroup now so subsequent evictions never break draws.
-                    let bind_group = renderer.canvases.get_bind_group(gpu_cid)?;
+                    // Zero-copy VRAM canvas binding (2D Canvas or WebGL2 3D):
+                    // clone the initialized BindGroup now so subsequent
+                    // evictions never break draws.
+                    let bind_group = renderer
+                        .canvases
+                        .get_bind_group(gpu_cid)
+                        .or_else(|| renderer.webgl.get_bind_group(gpu_cid))?;
                     if let Some(u) = build_textured_uniform(
                         paint_rect,
                         alpha.clamp(0.0, 1.0),
