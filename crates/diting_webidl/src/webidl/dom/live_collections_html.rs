@@ -10,9 +10,10 @@ use v8::Local;
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::domcore_node::{nid_val, wrap_elem};
 use super::live_collections::{
-    is_html_document, is_html_ns, live_cache_stamp, live_children_of, owner_node_doc,
-    read_cached_array, store_cached_array, vec_to_v8_array,
+    is_html_ns, live_cache_stamp, live_children_of, read_cached_array, store_cached_array,
+    vec_to_v8_array,
 };
+use super::live_collections_native::{owner_is_html_doc_fast, owner_is_quirks_fast};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 
 /// Resolved `DomTree` root for a live collection or fragment query.
@@ -45,6 +46,12 @@ pub(crate) fn resolve_dom_query_root(
                 include_root: false,
             };
         }
+        if crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| md == owner) {
+            return DomQueryRoot::Direct {
+                nid,
+                include_root: false,
+            };
+        }
         let rk = crate::webidl::core::v8_util::istr(scope, b"_root");
         if owner.has_own_property(scope, rk.into()) != Some(true) {
             return DomQueryRoot::Direct {
@@ -54,6 +61,12 @@ pub(crate) fn resolve_dom_query_root(
         }
     }
     if !owner.is_proxy() {
+        if let Some(rnid) = crate::dom_wrapper::iframe_fast_doc_root_nid(scope, owner) {
+            return DomQueryRoot::Direct {
+                nid: rnid,
+                include_root: true,
+            };
+        }
         let rk = crate::webidl::core::v8_util::istr(scope, b"_root");
         if owner.has_own_property(scope, rk.into()) == Some(true) {
             let ck = crate::webidl::core::v8_util::istr(scope, b"_children");
@@ -97,9 +110,15 @@ pub(crate) fn resolve_dom_query_root(
     DomQueryRoot::Fallback
 }
 
-/// Zero-stack-allocation stackless preorder traversal over a `DomReadView`
-/// subtree (testing `root_nid` itself iff `include_root` is true), calling
-/// `visit` for every matching `Element`.
+#[cold]
+#[inline(never)]
+fn push_walk_sib_cold(v: &mut Vec<diting_dom::NodeId>, sib: diting_dom::NodeId) {
+    v.push(sib);
+}
+
+/// Stack-buffered preorder traversal over a `DomReadView` subtree (testing
+/// `root_nid` itself iff `include_root` is true), calling `visit` for every
+/// matching `Element` with zero parent re-fetches.
 #[inline]
 fn walk_elements_opt_root_in_view(
     rv: &diting_dom::tree::DomReadView<'_>,
@@ -125,15 +144,56 @@ fn walk_elements_opt_root_in_view(
     let Some(mut cur) = root_node.first_child.filter(|&c| c != root) else {
         return Some(());
     };
-    while let Some(node) = rv.get(cur) {
-        if let diting_dom::NodeData::Element { name, .. } = &node.data
-            && !visit(cur, node, name)
-        {
-            return Some(());
+    let nodes = rv.raw_nodes_slice();
+    let nodes_ptr = nodes.as_ptr();
+    let nodes_len = nodes.len();
+    let mut sib_inline = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 64];
+    let mut sib_len = 0usize;
+    let mut sib_overflow: Vec<diting_dom::NodeId> = Vec::new();
+    loop {
+        let idx = cur.index();
+        if idx >= nodes_len {
+            break;
         }
-        if let Some(child) = node.first_child
+        // SAFETY: `idx < nodes_len == nodes.len()`.
+        let Some(node) = (unsafe { &*nodes_ptr.add(idx) }).as_ref() else {
+            break;
+        };
+        if let diting_dom::NodeData::Element { name, .. } = &node.data {
+            if !visit(cur, node, name) {
+                return Some(());
+            }
+            if let Some(child) = node.first_child
+                && child != cur
+            {
+                if let Some(sib) = node.next_sibling
+                    && sib != cur
+                {
+                    if sib_len < sib_inline.len() {
+                        // SAFETY: `sib_len < sib_inline.len()`.
+                        unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
+                        sib_len += 1;
+                    } else {
+                        push_walk_sib_cold(&mut sib_overflow, sib);
+                    }
+                }
+                cur = child;
+                continue;
+            }
+        } else if let Some(child) = node.first_child
             && child != cur
         {
+            if let Some(sib) = node.next_sibling
+                && sib != cur
+            {
+                if sib_len < sib_inline.len() {
+                    // SAFETY: `sib_len < sib_inline.len()`.
+                    unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
+                    sib_len += 1;
+                } else {
+                    push_walk_sib_cold(&mut sib_overflow, sib);
+                }
+            }
             cur = child;
             continue;
         }
@@ -143,25 +203,13 @@ fn walk_elements_opt_root_in_view(
             cur = next;
             continue;
         }
-        let mut p = node.parent.filter(|&pid| pid != cur);
-        let mut resumed = false;
-        while let Some(pid) = p {
-            if pid == root {
-                break;
-            }
-            let Some(pn) = rv.get(pid) else {
-                break;
-            };
-            if let Some(next) = pn.next_sibling
-                && next != pid
-            {
-                cur = next;
-                resumed = true;
-                break;
-            }
-            p = pn.parent.filter(|&gp| gp != pid);
-        }
-        if !resumed {
+        if sib_len == sib_inline.len() && !sib_overflow.is_empty() {
+            cur = sib_overflow.pop().unwrap();
+        } else if sib_len > 0 {
+            sib_len -= 1;
+            // SAFETY: `sib_len` only increments after `sib_inline[sib_len].write(sib)`.
+            cur = unsafe { sib_inline.get_unchecked(sib_len).assume_init() };
+        } else {
             break;
         }
     }
@@ -534,11 +582,16 @@ pub(super) fn direct_dom_root_nid(
     let root_nid = if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(root)
     {
         if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0
+            && !crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| md == root)
             && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined())
         {
             return None;
         }
         nid
+    } else if !root.is_proxy()
+        && crate::dom_wrapper::iframe_fast_doc_root_nid(scope, root).is_some()
+    {
+        return None;
     } else {
         let nid = nid_val(scope, root);
         let root_nid = nid.is_number().then(|| nid.int32_value(scope)).flatten()?;
@@ -900,11 +953,7 @@ fn eval_live_spec_uncached<'s>(
             let is_html_doc = get_prop(scope, spec, "htmlDoc")
                 .filter(|v| v.is_boolean())
                 .map(|v| v.boolean_value(scope))
-                .unwrap_or_else(|| {
-                    owner_node_doc(scope, global, owner)
-                        .map(|d| is_html_document(scope, d))
-                        .unwrap_or(true)
-                });
+                .unwrap_or_else(|| owner_is_html_doc_fast(scope, global, owner));
             let qn_ascii_lower = qn.to_ascii_lowercase();
             if let Some(root_nid) = direct_dom_root_nid(scope, owner)
                 && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |_, el| {
@@ -995,9 +1044,7 @@ fn eval_live_spec_uncached<'s>(
             if tokens.is_empty() {
                 return Some(out);
             }
-            let quirks = owner_node_doc(scope, global, owner)
-                .and_then(|d| get_prop(scope, d, "compatMode"))
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+            let quirks = owner_is_quirks_fast(scope, global, owner);
             if let Some(root_nid) = direct_dom_root_nid(scope, owner)
                 && let Some(ids) = filter_descendant_elements_direct(scope, root_nid, |node, _| {
                     let Some(cls_str) = node.get_attribute("class") else {
@@ -1147,10 +1194,7 @@ pub(crate) fn make_live_html_collection<'s>(
         set_prop(scope, spec, "a1", v1);
     }
     if kind == "tagName" {
-        let owner_s = Local::new(scope, owner);
-        let html_doc = owner_node_doc(scope, global, owner_s)
-            .map(|d| is_html_document(scope, d))
-            .unwrap_or(true);
+        let html_doc = owner_is_html_doc_fast(scope, global, owner);
         let hv = v8::Boolean::new(scope, html_doc);
         set_prop(scope, spec, "htmlDoc", hv.into());
     }

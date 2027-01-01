@@ -753,10 +753,30 @@ fn record_unarmed_watch(
     view.note_watched_root(root_id);
 }
 
+#[cold]
+#[inline(never)]
+fn push_uwn_cold(v: &mut Vec<i32>, nid: i32) {
+    v.push(nid);
+}
+
+#[inline(always)]
+fn push_uwn_fast(v: &mut Vec<i32>, nid: i32) {
+    let len = v.len();
+    if len == v.capacity() {
+        push_uwn_cold(v, nid);
+    } else {
+        // SAFETY: `len < v.capacity()`.
+        unsafe {
+            v.as_mut_ptr().add(len).write(nid);
+            v.set_len(len + 1);
+        }
+    }
+}
+
 /// Specialized plain-subtree demotion & synchronous leaf/unwrapped reclamation
 /// when `!has_shadow && !has_tmpl && !has_overflow && !has_cr && has_wrappers`.
 ///
-/// Hoists `live_bits` and `dense` slices out of the per-node loop and uses a
+/// Hoists `live_bits` and `dense` slices out of the outer `roots` loop and uses a
 /// stack-allocated `[NodeId; 32]` DFS stack instead of `step_preorder` parent
 /// re-fetches, turning unwrapped nodes into a single bitmask check.
 #[allow(clippy::too_many_arguments)]
@@ -782,10 +802,12 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
     let mut any_watch_added = false;
     let mut dfs_buf = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 32];
     let mut dfs_overflow: Vec<diting_dom::NodeId> = Vec::new();
-    let live_words = t.live_bits.len();
+    let mut doc_roots_to_remove: Vec<i32> = Vec::new();
     let single_if = t.single_iframe_root;
     let single_doc = t.single_doc_root;
     let nodes = view.raw_nodes_slice();
+    let nodes_ptr = nodes.as_ptr();
+    let nodes_len = nodes.len();
     let mut u_vec = u_guard.as_deref_mut();
     let mut uw_vec = uw_guard.as_deref_mut();
     let mut uwn_vec = uwn_guard.as_deref_mut();
@@ -805,72 +827,78 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
         }
     }
 
-    for &r in roots {
-        if r < 0 {
-            continue;
-        }
-        let root_id = diting_dom::NodeId::new(r as u32);
-        let Some(root_node) = view.get(root_id) else {
-            continue;
-        };
-        let is_if_root = if single_if >= 0 {
-            r == single_if
-        } else {
-            single_if == -2 && t.iframe_roots.contains(&r)
-        };
-        let root_plain_no_st = r != doc_nid && !is_if_root && root_node.parent.is_none();
-        let root_plain_detached = can_reclaim && root_plain_no_st;
+    {
+        let d = &mut *t;
+        let dense = d.dense.as_mut_slice();
+        let live_bits = d.live_bits.as_mut_slice();
+        let live_words = live_bits.len();
+        let iframe_roots = &d.iframe_roots;
 
-        // Fast leaf bypass (all leaves — Text, Comment, void/empty Elements —
-        // since `!has_shadow && !has_tmpl`).
-        if root_node.first_child.is_none() {
-            let r_idx = (r as usize) & 0x00FF_FFFF;
-            let rw = r_idx >> 6;
-            let (live, unarmed) =
-                if rw < live_words && (t.live_bits[rw] & (1u64 << (r_idx & 63))) != 0 {
-                    demote_dense_slot_inline(scope, &mut t.dense, &mut t.live_bits, r_idx, r)
-                } else {
-                    (false, false)
-                };
-            if !live {
-                if root_plain_detached {
-                    if single_doc == r || single_doc == -2 {
-                        t.remove_doc_root_nid(r);
-                    }
-                    roots_to_free.push(root_id);
-                } else if let Some(q) = q_vec.as_deref_mut() {
-                    q.push(r);
-                }
-            } else if unarmed {
-                need_sentinel = true;
-                if root_plain_no_st && let Some(uw) = uw_vec.as_deref_mut() {
-                    record_unarmed_watch(uw, pg, view, r, root_id, 0, 0, wrap_epoch, attach_epoch);
-                    unarmed_pushed += 1;
-                    any_watch_added = true;
-                } else if let Some(u) = u_vec.as_deref_mut() {
-                    u.push(r);
-                    unarmed_pushed += 1;
-                }
+        for &r in roots {
+            if r < 0 {
+                continue;
             }
-            continue;
-        }
-
-        let mut root_has_live = false;
-        let mut root_needs_unarmed = false;
-        let mut steps = 1usize;
-        let watch_start = uwn_vec.as_deref().map_or(0, Vec::len);
-
-        // Split-borrow `dense` and `live_bits` across the entire subtree walk.
-        // Only strict live descendants are pushed into `uwn` (since `w.root` is
-        // already stored on `UnarmedRootWatch` and checked first on drain).
-        {
-            let dense = t.dense.as_mut_slice();
-            let live_bits = t.live_bits.as_mut_slice();
-            let mut uwn_push = if root_plain_no_st {
-                uwn_vec.as_deref_mut()
-            } else {
-                None
+            let root_id = diting_dom::NodeId::new(r as u32);
+            let Some(root_node) = view.get(root_id) else {
+                continue;
             };
+            let is_if_root = if single_if >= 0 {
+                r == single_if
+            } else {
+                single_if == -2 && iframe_roots.contains(&r)
+            };
+            let root_plain_no_st = r != doc_nid && !is_if_root && root_node.parent.is_none();
+            let root_plain_detached = can_reclaim && root_plain_no_st;
+
+            // Fast leaf bypass (all leaves — Text, Comment, void/empty Elements —
+            // since `!has_shadow && !has_tmpl`).
+            if root_node.first_child.is_none() {
+                let r_idx = (r as usize) & 0x00FF_FFFF;
+                let rw = r_idx >> 6;
+                let (live, unarmed) =
+                    if rw < live_words && (live_bits[rw] & (1u64 << (r_idx & 63))) != 0 {
+                        demote_dense_slot_inline(scope, dense, live_bits, r_idx, r)
+                    } else {
+                        (false, false)
+                    };
+                if !live {
+                    if root_plain_detached {
+                        if single_doc == r || single_doc == -2 {
+                            doc_roots_to_remove.push(r);
+                        }
+                        roots_to_free.push(root_id);
+                    } else if let Some(q) = q_vec.as_deref_mut() {
+                        q.push(r);
+                    }
+                } else if unarmed {
+                    need_sentinel = true;
+                    if root_plain_no_st && let Some(uw) = uw_vec.as_deref_mut() {
+                        record_unarmed_watch(
+                            uw,
+                            pg,
+                            view,
+                            r,
+                            root_id,
+                            0,
+                            0,
+                            wrap_epoch,
+                            attach_epoch,
+                        );
+                        unarmed_pushed += 1;
+                        any_watch_added = true;
+                    } else if let Some(u) = u_vec.as_deref_mut() {
+                        u.push(r);
+                        unarmed_pushed += 1;
+                    }
+                }
+                continue;
+            }
+
+            let mut root_has_live = false;
+            let mut root_needs_unarmed = false;
+            let mut steps = 1usize;
+            let watch_start = uwn_vec.as_deref().map_or(0, Vec::len);
+
             let r_idx = (r as usize) & 0x00FF_FFFF;
             let rw = r_idx >> 6;
             if rw < live_words && (live_bits[rw] & (1u64 << (r_idx & 63))) != 0 {
@@ -882,6 +910,11 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
             }
 
             if let Some(first_ch) = root_node.first_child.filter(|&c| c != root_id) {
+                let mut uwn_push = if root_plain_no_st {
+                    uwn_vec.as_deref_mut()
+                } else {
+                    None
+                };
                 let mut cur = first_ch;
                 let mut sp = 0usize;
                 dfs_overflow.clear();
@@ -895,18 +928,24 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                     let raw_u = cur.raw();
                     let idx = (raw_u as usize) & 0x00FF_FFFF;
                     let w = idx >> 6;
-                    if w < live_words && (live_bits[w] & (1u64 << (idx & 63))) != 0 {
+                    if w < live_words
+                        // SAFETY: `w < live_words == live_bits.len()`.
+                        && (unsafe { *live_bits.get_unchecked(w) } & (1u64 << (idx & 63))) != 0
+                    {
                         let (live, unarmed) =
                             demote_dense_slot_inline(scope, dense, live_bits, idx, raw_u as i32);
                         if live {
                             root_has_live = true;
                             root_needs_unarmed |= unarmed;
                             if let Some(uwn) = uwn_push.as_deref_mut() {
-                                uwn.push(raw_u as i32);
+                                push_uwn_fast(uwn, raw_u as i32);
                             }
                         }
                     }
-                    let next_opt = if let Some(Some(cn)) = nodes.get(idx) {
+                    let next_opt = if idx < nodes_len
+                        // SAFETY: `idx < nodes_len == nodes.len()`.
+                        && let Some(cn) = (unsafe { &*nodes_ptr.add(idx) }).as_ref()
+                    {
                         step_dfs_buf(cur, cn, &mut dfs_buf, &mut sp, &mut dfs_overflow)
                     } else {
                         pop_dfs_buf(&dfs_buf, &mut sp, &mut dfs_overflow)
@@ -915,48 +954,51 @@ pub(super) fn wrapper_demote_subtrees_plain_fast(
                     cur = next;
                 }
             }
-        }
 
-        let mut kept_watch = false;
-        if root_has_live {
-            let wn_len = uwn_vec.as_deref().map_or(0, |v| v.len() - watch_start);
-            if root_needs_unarmed {
-                need_sentinel = true;
-                if root_plain_no_st
-                    && steps <= cap
-                    && uwn_vec.is_some()
-                    && let Some(uw) = uw_vec.as_deref_mut()
-                {
-                    record_unarmed_watch(
-                        uw,
-                        pg,
-                        view,
-                        r,
-                        root_id,
-                        watch_start as u32,
-                        wn_len as u32,
-                        wrap_epoch,
-                        attach_epoch,
-                    );
-                    unarmed_pushed += 1;
-                    any_watch_added = true;
-                    kept_watch = true;
-                } else if let Some(u) = u_vec.as_deref_mut() {
-                    u.push(r);
-                    unarmed_pushed += 1;
+            let mut kept_watch = false;
+            if root_has_live {
+                let wn_len = uwn_vec.as_deref().map_or(0, |v| v.len() - watch_start);
+                if root_needs_unarmed {
+                    need_sentinel = true;
+                    if root_plain_no_st
+                        && steps <= cap
+                        && uwn_vec.is_some()
+                        && let Some(uw) = uw_vec.as_deref_mut()
+                    {
+                        record_unarmed_watch(
+                            uw,
+                            pg,
+                            view,
+                            r,
+                            root_id,
+                            watch_start as u32,
+                            wn_len as u32,
+                            wrap_epoch,
+                            attach_epoch,
+                        );
+                        unarmed_pushed += 1;
+                        any_watch_added = true;
+                        kept_watch = true;
+                    } else if let Some(u) = u_vec.as_deref_mut() {
+                        u.push(r);
+                        unarmed_pushed += 1;
+                    }
                 }
+            } else if root_plain_detached {
+                if single_doc == r || single_doc == -2 {
+                    doc_roots_to_remove.push(r);
+                }
+                roots_to_free.push(root_id);
+            } else if let Some(q) = q_vec.as_deref_mut() {
+                q.push(r);
             }
-        } else if root_plain_detached {
-            if single_doc == r || single_doc == -2 {
-                t.remove_doc_root_nid(r);
+            if !kept_watch && let Some(uwn) = uwn_vec.as_deref_mut() {
+                uwn.truncate(watch_start);
             }
-            roots_to_free.push(root_id);
-        } else if let Some(q) = q_vec.as_deref_mut() {
-            q.push(r);
         }
-        if !kept_watch && let Some(uwn) = uwn_vec.as_deref_mut() {
-            uwn.truncate(watch_start);
-        }
+    }
+    for r in doc_roots_to_remove {
+        t.remove_doc_root_nid(r);
     }
     if unarmed_pushed > 0 {
         pg.note_unarmed_pushed(unarmed_pushed);

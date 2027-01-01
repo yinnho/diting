@@ -20,16 +20,18 @@ mod event_state;
 
 pub(crate) use event_state::{
     EvProtoTmplCache, EventStateHandle, F_BUBBLES, F_CANCELABLE, F_COMPOSED, F_DISPATCHED,
-    F_IMMEDIATE, F_PASSIVE, F_PATH_DONE, F_PREVENTED, F_STOPPED, F_TRUSTED, F_UNINITIALIZED,
-    F_WAS_DISPATCHED, PATH_TOKEN_NONE, S_BUBBLES, S_CANCELABLE, S_COMPOSED, S_CURRENT, S_DETAIL,
-    S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH, S_PATH_DONE, S_PHASE, S_PREVENTED, S_STAMP,
-    S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED, S_WAS_DISPATCHED, new_event_wrapper,
-    push_event_fast_api_refs, state_of,
+    F_IMMEDIATE, F_NO_EVX, F_PASSIVE, F_PATH_DONE, F_PREVENTED, F_STOPPED, F_TRUSTED,
+    F_UNINITIALIZED, F_WAS_DISPATCHED, PATH_TOKEN_NONE, S_BUBBLES, S_CANCELABLE, S_COMPOSED,
+    S_CURRENT, S_DETAIL, S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH, S_PATH_DONE, S_PHASE,
+    S_PREVENTED, S_STAMP, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED,
+    S_WAS_DISPATCHED, new_event_wrapper, push_event_fast_api_refs, state_of,
 };
 
 use event_state::{
-    FAST_EV_IS_TRUSTED_GET, cached_ev_init_keys, fast_event_getter_cfunc, fast_event_method_cfunc,
-    fast_event_setter_cfunc, wrap_new_event,
+    FAST_EV_IS_TRUSTED_GET, cache_ctx_is_trusted_getter, cached_ctx_is_trusted_getter,
+    cached_ev_ctor_and_proto, cached_ev_init_keys, fast_event_getter_cfunc,
+    fast_event_method_cfunc, fast_event_setter_cfunc, is_direct_event_or_custom_ctor,
+    wrap_new_event,
 };
 use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
@@ -289,6 +291,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             return;
         }
     }
+    let no_evx = is_direct_event_or_custom_ctor(scope, ii, args.new_target());
     init_event_on_obj_with_ctx(
         scope,
         args.this(),
@@ -298,6 +301,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
         composed,
         detail,
         false,
+        no_evx,
         None,
     );
 });
@@ -341,7 +345,7 @@ pub(crate) fn init_event_on_obj<'a>(
     trusted: bool,
 ) -> Option<EventStateHandle<'a>> {
     init_event_on_obj_with_ctx(
-        scope, this, ty, bubbles, cancelable, composed, detail, trusted, None,
+        scope, this, ty, bubbles, cancelable, composed, detail, trusted, true, None,
     )
 }
 
@@ -355,6 +359,7 @@ fn init_event_on_obj_with_ctx<'a>(
     composed: bool,
     detail: Option<Local<'a, v8::Value>>,
     trusted: bool,
+    no_evx: bool,
     ctx_hint: Option<Local<'a, v8::Context>>,
 ) -> Option<EventStateHandle<'a>> {
     let now = event_timestamp_now(scope);
@@ -370,6 +375,9 @@ fn init_event_on_obj_with_ctx<'a>(
     }
     if trusted {
         flags |= F_TRUSTED;
+    }
+    if no_evx {
+        flags |= F_NO_EVX;
     }
     let st = wrap_new_event(scope, this, flags, now)?;
     let ev = st.as_ref();
@@ -426,6 +434,7 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
         composed,
         None,
         false,
+        true,
         view_ctx_hint,
     )
 }
@@ -443,11 +452,10 @@ pub(crate) fn create_native_event_direct<'a>(
 ) -> Option<Local<'a, v8::Object>> {
     let ck = crate::webidl::core::v8_util::istr(scope, b"Event");
     let live_ctor = global.get(scope, ck.into())?;
-    let stashed_ctor = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-ctor")?;
+    let (stashed_ctor, proto) = cached_ev_ctor_and_proto(scope, global)?;
     if !live_ctor.strict_equals(stashed_ctor) {
         return None;
     }
-    let proto = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-proto")?;
     let obj = new_event_wrapper(scope, proto)?;
     init_event_on_obj(scope, obj, ty, bubbles, cancelable, composed, None, trusted)?;
     Some(obj)
@@ -472,40 +480,40 @@ fn resolve_child_ctx_for_is_trusted<'s>(
         let g = ctx.global(sc);
         crate::webidl::iframe::iframe_context::top_global_for_child_global(sc, g).is_some()
     };
-    if let Some(cctx) = this.get_creation_context(scope)
-        && is_child_ctx(scope, cctx)
+    let cctx = this.get_creation_context(scope);
+    if let Some(c) = cctx
+        && is_child_ctx(scope, c)
     {
-        return Some(cctx);
+        return Some(c);
     }
-    let cur_g = {
-        let cur = scope.get_current_context();
-        v8::Global::new(scope, cur)
-    };
-    let cur = Local::new(scope, &cur_g);
-    if is_child_ctx(scope, cur) {
+    let cur = scope.get_current_context();
+    if cctx != Some(cur) && is_child_ctx(scope, cur) {
         return Some(cur);
     }
-    let entered_diff = {
-        let cur_now = scope.get_current_context();
+    let eg = {
         let entered = scope.get_entered_or_microtask_context();
-        (entered != cur_now).then(|| v8::Global::new(scope, entered))
-    };
-    if let Some(eg) = entered_diff {
-        let entered = Local::new(scope, &eg);
-        if is_child_ctx(scope, entered) {
-            return Some(entered);
+        if entered == cur || cctx == Some(entered) {
+            return None;
         }
+        v8::Global::new(scope, entered)
+    };
+    let entered = Local::new(scope, &eg);
+    if is_child_ctx(scope, entered) {
+        return Some(entered);
     }
     None
 }
 
 /// Get or lazily create a `get isTrusted` getter function owned by `target_ctx`
-/// (cached on `target_ctx.global()` so iframe disposal collects it cleanly with
-/// zero reference retained in `RealmState` or `top_global`).
+/// (cached on `target_ctx.global()` + unarmed `v8::Weak` Isolate-slot cache so
+/// iframe disposal collects it cleanly with zero reference retained).
 fn get_or_create_ctx_is_trusted_getter<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target_ctx: Local<'_, v8::Context>,
 ) -> Option<Local<'s, v8::Function>> {
+    if let Some(gf) = cached_ctx_is_trusted_getter(scope, target_ctx) {
+        return Some(gf);
+    }
     let cur = scope.get_current_context();
     if target_ctx == cur {
         let g = cur.global(scope);
@@ -514,6 +522,7 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
             .get_private(scope, pk)
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
+            cache_ctx_is_trusted_getter(scope, target_ctx, gf);
             return Some(gf);
         }
         let itg = FunctionTemplate::builder_raw(it_get)
@@ -524,25 +533,31 @@ fn get_or_create_ctx_is_trusted_getter<'s>(
         itg.set_class_name(s(scope, "get isTrusted"));
         let gf = itg.get_function(scope)?;
         g.set_private(scope, pk, gf.into());
+        cache_ctx_is_trusted_getter(scope, target_ctx, gf);
         return Some(gf);
     }
-    let cscope = &mut v8::ContextScope::new(scope, target_ctx);
-    let g = target_ctx.global(cscope);
-    let pk = crate::webidl::core::v8_util::priv_key_bytes(cscope, b"diting#ev-ctx-itget");
-    if let Some(gf) = g
-        .get_private(cscope, pk)
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        return Some(gf);
-    }
-    let itg = FunctionTemplate::builder_raw(it_get)
-        .length(0)
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build_fast(cscope, FAST_EV_IS_TRUSTED_GET.as_slice());
-    itg.remove_prototype();
-    itg.set_class_name(s(cscope, "get isTrusted"));
-    let gf = itg.get_function(cscope)?;
-    g.set_private(cscope, pk, gf.into());
+    let gf = {
+        let cscope = &mut v8::ContextScope::new(scope, target_ctx);
+        let g = target_ctx.global(cscope);
+        let pk = crate::webidl::core::v8_util::priv_key_bytes(cscope, b"diting#ev-ctx-itget");
+        if let Some(gf) = g
+            .get_private(cscope, pk)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        {
+            gf
+        } else {
+            let itg = FunctionTemplate::builder_raw(it_get)
+                .length(0)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build_fast(cscope, FAST_EV_IS_TRUSTED_GET.as_slice());
+            itg.remove_prototype();
+            itg.set_class_name(s(cscope, "get isTrusted"));
+            let gf = itg.get_function(cscope)?;
+            g.set_private(cscope, pk, gf.into());
+            gf
+        }
+    };
+    cache_ctx_is_trusted_getter(scope, target_ctx, gf);
     Some(gf)
 }
 

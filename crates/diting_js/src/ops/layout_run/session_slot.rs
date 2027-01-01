@@ -549,7 +549,7 @@ pub(super) type ResolvedIframeShadowGroup =
 struct IframeShadowGroupsKey {
     tree_id: u64,
     root: NodeId,
-    within_struct_epoch: u64,
+    shadow_topology_epoch: u64,
     within_ss_epoch: u64,
     shadow_adopted_epoch: u64,
     cs_rev: u64,
@@ -589,8 +589,9 @@ pub(super) fn purge_thread_shadow_groups_cache_for_root(old_root: NodeId) {
 
 /// O(1)-cached shadow-root stylesheet resolution for an iframe subtree: skips
 /// DOM shadow walks, `<style>` text extraction, and sheet-key hashing whenever
-/// `(within_struct_epoch, within_ss_epoch, cs_rev, ext_rev, viewport, media)`
-/// are unchanged.
+/// `(shadow_topology_epoch, within_ss_epoch, shadow_adopted_epoch, cs_rev,
+/// ext_rev, viewport, media)` are unchanged — immune to ordinary shadow-free
+/// DOM churn (`appendChild`/`removeChild`/text edits).
 #[cfg(feature = "screenshot")]
 pub(super) fn iframe_resolve_shadow_groups_cached(
     gs: &JsState,
@@ -606,7 +607,7 @@ pub(super) fn iframe_resolve_shadow_groups_cached(
     let key = IframeShadowGroupsKey {
         tree_id: dom.tree_id(),
         root,
-        within_struct_epoch: dom.within_structure_epoch(),
+        shadow_topology_epoch: dom.shadow_topology_epoch(),
         within_ss_epoch: dom.within_stylesheet_epoch(),
         shadow_adopted_epoch: dom.shadow_adopted_epoch(),
         cs_rev: gs.dom_core.constructed_sheets.borrow().rev(),

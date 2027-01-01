@@ -12,10 +12,11 @@ use super::event_target_dispatch::{
     DispatchCtx, EventView, InvokeStep, ListLookupCache, RunState, invoke_with_cache,
 };
 use super::event_target_dispatch_helpers::{
-    build_closed_visible_path_fast, dom_mutation_epoch_fast, is_legacy_anim_or_trans_event,
-    resolve_retargeted_obj, retarget_nid,
+    build_closed_visible_path_fast, build_fast_iframe_doc_event_path, build_fast_non_nid_fallback,
+    build_fast_single_target_path, dom_mutation_epoch_fast, fast_iframe_event_target,
+    is_legacy_anim_or_trans_event, resolve_retargeted_obj, retarget_nid,
 };
-use crate::webidl::core::v8_util::{as_obj, priv_get_val, prop_bool, prop_i32, prop_obj};
+use crate::webidl::core::v8_util::{as_obj, priv_get_val, prop_bool, prop_obj};
 use crate::webidl::dom::event_hooks;
 use crate::webidl::dom::events_handlers::{iframe_doc_is_fully_active, target_is_fully_active};
 use crate::webidl::fetch::blob_form::get_prop;
@@ -335,55 +336,6 @@ pub(crate) fn materialize_active_path<'s>(
         elems.push(global.into());
     }
     Some(v8::Array::new_with_elements(scope, &elems))
-}
-
-/// Fast zero-allocation same-origin `WindowProxy` resolution for direct child
-/// iframes in the main document, skipping `document_url` heap allocation,
-/// `is_same_origin_with_host`, and URL parsing on every iframe event dispatch.
-fn fast_iframe_event_target<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    _od: Local<'_, v8::Object>,
-    w: Local<'s, v8::Object>,
-) -> Local<'s, v8::Object> {
-    // fast-path: non-packed/proxy/detached/foreign iframes fall back to `event_target_for_iframe_win`.
-    if !el.is_proxy()
-        && crate::dom_wrapper::iframe_fast_is_win_xo_or_sb(scope, w) == Some(false)
-        && !crate::webidl::iframe::iframe_context::any_iframe_domain_set(scope)
-        && crate::dom_wrapper::dom_node_nid_and_brand_fast(el).is_some_and(|(el_nid, _)| {
-            el_nid >= 0
-                && crate::webidl::core::v8_util::owner_doc_get(scope, el.into()).is_none()
-                && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                    h.is_connected(el_nid) && !h.has_attribute_ns(el_nid, "", "sandbox")
-                }) == Some(true)
-        })
-    {
-        let pk_blk = crate::realm_state::cached_extra_priv(scope, 0, b"diting#iframeBlocked");
-        let blocked = el
-            .get_private(scope, pk_blk)
-            .is_some_and(|v| !v.is_undefined() && v.boolean_value(scope));
-        if !blocked {
-            let pk_win = crate::realm_state::cached_extra_priv(scope, 1, b"diting#iframeWin");
-            let win_ok = el
-                .get_private(scope, pk_win)
-                .and_then(as_obj)
-                .is_some_and(|ew| ew.strict_equals(w.into()));
-            let dom_ok = win_ok
-                && crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| {
-                    let dk = crate::realm_state::cached_ev_misc_key(scope, 1);
-                    md.has_own_property(scope, dk.into()) != Some(true)
-                });
-            if dom_ok {
-                let pk_prox =
-                    crate::realm_state::cached_extra_priv(scope, 2, b"diting#iframeWinProxy");
-                if let Some(p) = el.get_private(scope, pk_prox).and_then(as_obj) {
-                    return p;
-                }
-            }
-        }
-    }
-    crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, w)
 }
 
 /// Lazy `event.composedPath()` backing (`S_PATH`): never allocates a V8 Array
@@ -806,7 +758,38 @@ pub(super) fn build_fast_event_path<'s>(
     let fast_nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(target)
         .map(|(n, _)| n)
         .filter(|&n| n >= 0);
+    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
     if fast_nid.is_none() {
+        if target.strict_equals(global.into()) {
+            return Some(build_fast_single_target_path(
+                target,
+                event_hooks::PathTargetKind::MainWin,
+                true,
+                true,
+                None,
+            ));
+        }
+        if has_iframes {
+            if target.is_proxy()
+                && let Some((active, iwin)) =
+                    crate::webidl::iframe::iframe_proxy::fast_window_proxy_active_and_win(
+                        scope, target,
+                    )
+            {
+                let kind = iwin.map_or(
+                    event_hooks::PathTargetKind::Generic,
+                    event_hooks::PathTargetKind::IframeWin,
+                );
+                return Some(build_fast_single_target_path(
+                    target, kind, false, active, iwin,
+                ));
+            }
+            if !target.is_proxy()
+                && let Some(el) = crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, target)
+            {
+                return build_fast_iframe_doc_event_path(scope, global, target, el, ty_str);
+            }
+        }
         if priv_get_val(
             scope,
             target.into(),
@@ -816,101 +799,10 @@ pub(super) fn build_fast_event_path<'s>(
         {
             return None;
         }
-        if target.strict_equals(global.into()) {
-            return Some(FastEventPath {
-                path: Vec::new(),
-                lazy_objs: vec![Some(target)],
-                kinds: vec![event_hooks::PathTargetKind::MainWin],
-                raw_nids: Vec::new(),
-                append_global: true,
-                tail_objs: Vec::new(),
-                meta: Vec::new(),
-                shadow_links: Vec::new(),
-                has_shadow: false,
-                has_closed_shadow: false,
-                orig_target_in_shadow: false,
-                all_targets_fully_active: true,
-                iframe_win: None,
-                start_nid: None,
-                has_listener_mask: u64::MAX,
-                has_listener_overflow: Vec::new(),
-                path_listener_epoch: 0,
-                path_dom_mut_epoch: 0,
-            });
-        }
     }
-    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
     let Some(start_nid) = fast_nid.or_else(|| crate::dom_wrapper::dom_node_nid(scope, target))
     else {
-        if has_iframes {
-            if prop_i32(scope, target, "nodeType") == Some(9)
-                && get_prop(scope, target, "_iframeEl").is_some_and(|v| !v.is_undefined())
-            {
-                return None;
-            }
-            let active = target_is_fully_active(scope, global, target);
-            let iwin = event_hooks::iframe_win_for_target(scope, global, target);
-            let kind = match iwin {
-                Some(w) if target.is_proxy() || target.strict_equals(w.into()) => {
-                    event_hooks::PathTargetKind::IframeWin(w)
-                }
-                _ => event_hooks::PathTargetKind::Generic,
-            };
-            let meta = if !active {
-                vec![PathNodeMeta {
-                    nid: -1,
-                    scope_root_nid: -1,
-                    in_shadow: false,
-                    is_closed_sr: false,
-                }]
-            } else {
-                Vec::new()
-            };
-            return Some(FastEventPath {
-                path: if !active { vec![target] } else { Vec::new() },
-                lazy_objs: if active {
-                    vec![Some(target)]
-                } else {
-                    Vec::new()
-                },
-                kinds: vec![kind],
-                raw_nids: Vec::new(),
-                append_global: false,
-                tail_objs: Vec::new(),
-                meta,
-                shadow_links: Vec::new(),
-                has_shadow: !active,
-                has_closed_shadow: false,
-                orig_target_in_shadow: false,
-                all_targets_fully_active: active,
-                iframe_win: iwin,
-                start_nid: None,
-                has_listener_mask: u64::MAX,
-                has_listener_overflow: Vec::new(),
-                path_listener_epoch: 0,
-                path_dom_mut_epoch: 0,
-            });
-        }
-        return Some(FastEventPath {
-            path: Vec::new(),
-            lazy_objs: vec![Some(target)],
-            kinds: vec![event_hooks::PathTargetKind::Generic],
-            raw_nids: Vec::new(),
-            append_global: false,
-            tail_objs: Vec::new(),
-            meta: Vec::new(),
-            shadow_links: Vec::new(),
-            has_shadow: false,
-            has_closed_shadow: false,
-            orig_target_in_shadow: false,
-            all_targets_fully_active: true,
-            iframe_win: None,
-            start_nid: None,
-            has_listener_mask: u64::MAX,
-            has_listener_overflow: Vec::new(),
-            path_listener_epoch: 0,
-            path_dom_mut_epoch: 0,
-        });
+        return build_fast_non_nid_fallback(scope, global, target, has_iframes);
     };
 
     let mut raw = crate::dom_direct::with_dom_tree_ref(scope, |d| {
@@ -989,7 +881,9 @@ pub(super) fn build_fast_event_path<'s>(
                     let active = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, od)
                         .unwrap_or_else(|| iframe_doc_is_fully_active(scope, global, od));
                     all_targets_fully_active = active;
-                    let w_opt = crate::dom_wrapper::iframe_fast_doc_win(scope, od).or_else(|| {
+                    let w_from_fast = crate::dom_wrapper::iframe_fast_doc_win(scope, od);
+                    let win_verified = w_from_fast.is_some();
+                    let w_opt = w_from_fast.or_else(|| {
                         crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeWin")
                     });
                     if let Some(w) = w_opt {
@@ -1001,7 +895,8 @@ pub(super) fn build_fast_event_path<'s>(
                             iframe_win = Some(w);
                         }
                         if ty_str != "load" && active {
-                            let et = fast_iframe_event_target(scope, global, el, od, w);
+                            let et =
+                                fast_iframe_event_target(scope, global, el, od, w, win_verified);
                             if !et.strict_equals(global.into()) {
                                 lazy_objs.push(Some(et));
                                 kinds.push(event_hooks::PathTargetKind::IframeWin(w));
@@ -1044,14 +939,16 @@ pub(super) fn build_fast_event_path<'s>(
                 })
                 .or_else(|| prop_obj(scope, target, "ownerDocument"));
             if let Some(od) = foreign_od
-                && let Some(el) = prop_obj(scope, od, "_iframeEl")
+                && let Some(el) = crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, od)
+                    .or_else(|| prop_obj(scope, od, "_iframeEl"))
             {
                 all_targets_fully_active = iframe_doc_is_fully_active(scope, global, od);
                 if (all_targets_fully_active
                     || prop_bool(scope, el, "isConnected")
                     || prop_bool(scope, el, "_isAuxPopup")
                     || prop_bool(scope, el, "_iframeUnloading"))
-                    && let Some(w) = prop_obj(scope, el, "_iframeWin")
+                    && let Some(w) = crate::dom_wrapper::iframe_fast_doc_win(scope, od)
+                        .or_else(|| prop_obj(scope, el, "_iframeWin"))
                 {
                     iframe_win = Some(w);
                 }

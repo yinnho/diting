@@ -985,6 +985,7 @@ fn run_scan_edges(
     let mut py = py0;
     while py <= py1 {
         let yc = py as f64 + 0.5;
+        scratch.active.retain(|e| yc < e.y_max);
         while next_edge < scratch.edges.len() && scratch.edges[next_edge].y_min <= yc {
             let e = scratch.edges[next_edge];
             next_edge += 1;
@@ -992,7 +993,6 @@ fn run_scan_edges(
                 scratch.active.push(e);
             }
         }
-        scratch.active.retain(|e| yc < e.y_max);
         if scratch.active.is_empty() {
             if next_edge >= scratch.edges.len() {
                 break;

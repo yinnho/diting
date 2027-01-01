@@ -1146,6 +1146,21 @@ pub(crate) struct IncElemInspect<'a> {
 }
 
 #[inline]
+fn dir_share_bits(ns_empty: bool, v: &str) -> Option<u8> {
+    if !ns_empty {
+        return None;
+    }
+    let d = v.trim();
+    if d.eq_ignore_ascii_case("ltr") {
+        Some(1 << 4)
+    } else if d.eq_ignore_ascii_case("rtl") {
+        Some(2 << 4)
+    } else {
+        None
+    }
+}
+
+#[inline]
 pub(crate) fn inspect_inc_style_element<'a>(
     tag: &str,
     is_html_ns: bool,
@@ -1167,7 +1182,7 @@ pub(crate) fn inspect_inc_style_element<'a>(
     );
     let (mut extra_flags, mut inline_style) = (0u8, None);
     let (mut has_inline_inherit, mut has_inline_url, mut is_checkable_input) =
-        (false, false, false);
+        (false, false, is_input && node.first_child.is_none());
     let (mut seen_dir, mut seen_style, mut seen_no_ns_type) = (false, false, false);
     if let Some(attrs) = node.attrs() {
         for attr in attrs {
@@ -1176,9 +1191,15 @@ pub(crate) fn inspect_inc_style_element<'a>(
                 "dir" => {
                     if !seen_dir {
                         seen_dir = true;
-                        is_uncacheable |= attr.value.trim().eq_ignore_ascii_case("auto");
+                        if let Some(b) = dir_share_bits(attr.name.ns.is_empty(), &attr.value) {
+                            extra_flags |= b;
+                        } else {
+                            is_uncacheable |= attr.value.trim().eq_ignore_ascii_case("auto");
+                            shareable_ok = false;
+                        }
+                    } else {
+                        shareable_ok = false;
                     }
-                    shareable_ok = false;
                 }
                 "lang" | "xml:lang" => shareable_ok = false,
                 "hidden" if attr.value.trim().eq_ignore_ascii_case("until-found") => {
@@ -1188,9 +1209,14 @@ pub(crate) fn inspect_inc_style_element<'a>(
                 "type" if is_input => {
                     if !seen_no_ns_type && attr.name.ns.is_empty() {
                         seen_no_ns_type = true;
-                        is_checkable_input = node.first_child.is_none()
-                            && (attr.value.eq_ignore_ascii_case("checkbox")
-                                || attr.value.eq_ignore_ascii_case("radio"));
+                        let ty = attr.value.trim();
+                        if ty.eq_ignore_ascii_case("button")
+                            || ty.eq_ignore_ascii_case("submit")
+                            || ty.eq_ignore_ascii_case("reset")
+                            || ty.eq_ignore_ascii_case("image")
+                        {
+                            is_checkable_input = false;
+                        }
                     }
                     let t = attr.value.trim();
                     if t.eq_ignore_ascii_case("hidden") || t.eq_ignore_ascii_case("tel") {
@@ -1252,11 +1278,16 @@ pub(crate) fn shareable_element_flags<'a>(
         matches!(tag, "td" | "th"),
     );
     let is_td_th_tr = is_td_th || tag == "tr";
-    let (mut extra_flags, mut inline_style) = (0u8, None);
+    let (mut extra_flags, mut inline_style, mut seen_dir) = (0u8, None, false);
     if let Some(attrs) = attrs {
         for attr in attrs {
             match attr.name.local.as_str() {
-                "popover" | "lang" | "xml:lang" | "dir" => return None,
+                "popover" | "lang" | "xml:lang" => return None,
+                "dir" if !seen_dir => {
+                    seen_dir = true;
+                    extra_flags |= dir_share_bits(attr.name.ns.is_empty(), &attr.value)?;
+                }
+                "dir" => return None,
                 "hidden" if attr.value.trim().eq_ignore_ascii_case("until-found") => return None,
                 "hidden" => extra_flags |= 1 << 3,
                 "type" if is_input => {
@@ -1385,110 +1416,6 @@ impl LastSiblingStyle {
     }
 }
 
-/// Flat CSR-shaped rule buckets for one cascade pass, sized O(rows.len()) so
-/// orphan/iframe subtrees or sparse pseudo-element hits never allocate dense
-/// tables proportional to `DomTree::node_slot_count()`.
-pub(crate) struct RuleBuckets {
-    index: BucketIndex,
-    pub(crate) entries: Vec<(usize, u32)>,
-}
-
-enum BucketIndex {
-    Empty,
-    Dense { base: usize, offsets: Vec<u32> },
-    Sparse(FxHashMap<u32, (u32, u32)>),
-}
-
-impl RuleBuckets {
-    pub(crate) fn build(rows: &[(usize, usize, u32)]) -> Self {
-        if rows.is_empty() {
-            return Self {
-                index: BucketIndex::Empty,
-                entries: Vec::new(),
-            };
-        }
-        let mut min_slot = usize::MAX;
-        let mut max_slot = 0usize;
-        for &(slot, _, _) in rows {
-            if slot < min_slot {
-                min_slot = slot;
-            }
-            if slot > max_slot {
-                max_slot = slot;
-            }
-        }
-        let span = max_slot - min_slot + 1;
-        if span <= rows.len().saturating_mul(8).max(1024) {
-            let mut offsets = vec![0u32; span + 1];
-            for &(slot, _, _) in rows {
-                offsets[slot - min_slot + 1] += 1;
-            }
-            for i in 0..span {
-                offsets[i + 1] += offsets[i];
-            }
-            let mut entries = vec![(0usize, 0u32); rows.len()];
-            let mut cursor = offsets[..span].to_vec();
-            for &(slot, ri, spec) in rows {
-                let rel = slot - min_slot;
-                let at = cursor[rel] as usize;
-                entries[at] = (ri, spec);
-                cursor[rel] = (at + 1) as u32;
-            }
-            Self {
-                index: BucketIndex::Dense {
-                    base: min_slot,
-                    offsets,
-                },
-                entries,
-            }
-        } else {
-            let mut counts: FxHashMap<u32, u32> =
-                FxHashMap::with_capacity_and_hasher(rows.len().min(4096), Default::default());
-            for &(slot, _, _) in rows {
-                *counts.entry(slot as u32).or_insert(0) += 1;
-            }
-            let mut map: FxHashMap<u32, (u32, u32)> =
-                FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
-            let mut cursor: FxHashMap<u32, u32> =
-                FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
-            let mut running = 0u32;
-            for (slot, count) in counts {
-                map.insert(slot, (running, running + count));
-                cursor.insert(slot, running);
-                running += count;
-            }
-            let mut entries = vec![(0usize, 0u32); rows.len()];
-            for &(slot, ri, spec) in rows {
-                let cur = cursor.get_mut(&(slot as u32)).expect("slot counted");
-                let at = *cur as usize;
-                entries[at] = (ri, spec);
-                *cur = (at + 1) as u32;
-            }
-            Self {
-                index: BucketIndex::Sparse(map),
-                entries,
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, slot: usize) -> &[(usize, u32)] {
-        match &self.index {
-            BucketIndex::Empty => &[],
-            BucketIndex::Dense { base, offsets } => {
-                if slot < *base {
-                    return &[];
-                }
-                let rel = slot - *base;
-                if rel + 1 >= offsets.len() {
-                    return &[];
-                }
-                &self.entries[offsets[rel] as usize..offsets[rel + 1] as usize]
-            }
-            BucketIndex::Sparse(map) => match map.get(&(slot as u32)) {
-                Some(&(s, e)) => &self.entries[s as usize..e as usize],
-                None => &[],
-            },
-        }
-    }
-}
+#[path = "style_tree_buckets.rs"]
+mod rule_buckets;
+pub(crate) use rule_buckets::RuleBuckets;

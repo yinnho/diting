@@ -883,30 +883,24 @@ impl DomTree {
         let root_dirty =
             super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
         if top_roots_out.capacity() == 0 && n > 0 {
-            top_roots_out.reserve(n.min(128));
+            top_roots_out.reserve(n.min(256));
+        }
+        #[cold]
+        #[inline(never)]
+        fn push_top_root_cold(v: &mut Vec<NodeId>, id: NodeId) {
+            v.push(id);
         }
         #[inline(always)]
-        unsafe fn write_batch_node_into(
-            slot: *mut Option<Node>,
-            parent: Option<NodeId>,
-            first_child: Option<NodeId>,
-            last_child: Option<NodeId>,
-            prev_sibling: Option<NodeId>,
-            next_sibling: Option<NodeId>,
-            child_count: u32,
-            data: BatchNodeData,
-        ) {
-            // SAFETY: Caller guarantees `slot` points to a free/uninitialized arena slot.
-            unsafe {
-                slot.write(Some(Node {
-                    parent,
-                    first_child,
-                    last_child,
-                    prev_sibling,
-                    next_sibling,
-                    child_count,
-                    data: data.into_node_data(),
-                }));
+        fn push_top_root(v: &mut Vec<NodeId>, id: NodeId) {
+            let len = v.len();
+            if len == v.capacity() {
+                push_top_root_cold(v, id);
+            } else {
+                // SAFETY: `len < v.capacity()`.
+                unsafe {
+                    v.as_mut_ptr().add(len).write(id);
+                    v.set_len(len + 1);
+                }
             }
         }
         #[inline(always)]
@@ -917,6 +911,101 @@ impl DomTree {
                 Some(unsafe { *ids.get_unchecked(r) })
             } else {
                 None
+            }
+        }
+        #[cold]
+        #[inline(never)]
+        unsafe fn write_batch_node_cold(
+            slot: *mut Option<Node>,
+            ids: &[NodeId],
+            spec: &BatchNode,
+            parent: Option<NodeId>,
+            prev_sibling: Option<NodeId>,
+            next_sibling: Option<NodeId>,
+        ) {
+            let (first_child, last_child) = if spec.first_child == BATCH_NONE {
+                (None, None)
+            } else {
+                (
+                    map_rel_id(ids, spec.first_child),
+                    map_rel_id(ids, spec.last_child),
+                )
+            };
+            // SAFETY: Caller guarantees `slot` is uninitialized/free and `spec.data` is owned.
+            unsafe {
+                slot.write(Some(Node {
+                    parent,
+                    first_child,
+                    last_child,
+                    prev_sibling,
+                    next_sibling,
+                    child_count: spec.child_count,
+                    data: std::ptr::read(&spec.data).into_node_data(),
+                }));
+            }
+        }
+        #[inline(always)]
+        unsafe fn write_batch_spec_into(
+            slot: *mut Option<Node>,
+            ids: &[NodeId],
+            spec: &BatchNode,
+            parent: Option<NodeId>,
+        ) {
+            let prev_sibling = map_rel_id(ids, spec.prev_sibling);
+            let next_sibling = map_rel_id(ids, spec.next_sibling);
+            // SAFETY: Caller guarantees `slot` points to a free/uninitialized arena slot
+            // and advances `guard.consumed` immediately alongside moving `spec.data`.
+            unsafe {
+                match &spec.data {
+                    BatchNodeData::Text(contents) => {
+                        let contents = std::ptr::read(contents);
+                        slot.write(Some(Node {
+                            parent,
+                            first_child: None,
+                            last_child: None,
+                            prev_sibling,
+                            next_sibling,
+                            child_count: 0,
+                            data: NodeData::Text { contents },
+                        }));
+                    }
+                    BatchNodeData::HtmlElement { local, attrs } => {
+                        let (first_child, last_child) = if spec.first_child == BATCH_NONE {
+                            (None, None)
+                        } else {
+                            (
+                                map_rel_id(ids, spec.first_child),
+                                map_rel_id(ids, spec.last_child),
+                            )
+                        };
+                        let local = std::ptr::read(local);
+                        let attrs = std::ptr::read(attrs);
+                        slot.write(Some(Node {
+                            parent,
+                            first_child,
+                            last_child,
+                            prev_sibling,
+                            next_sibling,
+                            child_count: spec.child_count,
+                            data: NodeData::Element {
+                                name: diting_html5ever::QualName::new(
+                                    None,
+                                    diting_html5ever::ns!(html),
+                                    local,
+                                ),
+                                attrs,
+                                template_contents: None,
+                                mathml_annotation_xml_integration_point: false,
+                                live_value: None,
+                                live_checked: None,
+                                live_indeterminate: false,
+                            },
+                        }));
+                    }
+                    BatchNodeData::SvgElement { .. } | BatchNodeData::Comment(_) => {
+                        write_batch_node_cold(slot, ids, spec, parent, prev_sibling, next_sibling);
+                    }
+                }
             }
         }
         let ids = ids_out.as_slice();
@@ -938,48 +1027,31 @@ impl DomTree {
                 let dirty_bits = d.dirty_bits.as_mut_slice();
                 let arena_len = arena_nodes.len();
                 assert!(dirty_bits.len() >= arena_len);
+                let arena_ptr = arena_nodes.as_mut_ptr();
+                let dirty_ptr = dirty_bits.as_mut_ptr();
                 for (i, &id) in ids[..take].iter().enumerate() {
                     // SAFETY: `i < take <= n == guard.len`; element `i` has not been moved yet.
                     let spec = unsafe { &*guard.ptr.add(i) };
                     let slot_idx = id.index();
                     debug_assert!(slot_idx < arena_len);
                     let parent = if spec.parent == BATCH_NONE {
-                        top_roots_out.push(id);
+                        push_top_root(top_roots_out, id);
                         // SAFETY: `slot_idx < arena_len <= dirty_bits.len()` (popped from `free_list`).
                         unsafe {
-                            *dirty_bits.get_unchecked_mut(slot_idx) = root_dirty;
+                            *dirty_ptr.add(slot_idx) = root_dirty;
                         }
                         Some(target)
                     } else {
                         map_rel_id(ids, spec.parent)
                     };
-                    let (first_child, last_child) = if spec.first_child == BATCH_NONE {
-                        (None, None)
-                    } else {
-                        (
-                            map_rel_id(ids, spec.first_child),
-                            map_rel_id(ids, spec.last_child),
-                        )
-                    };
-                    let prev_sibling = map_rel_id(ids, spec.prev_sibling);
-                    let next_sibling = map_rel_id(ids, spec.next_sibling);
                     // SAFETY: Every slot popped from `free_list` is `< arena_len` and was
                     // cleared to `None` before pushing; `guard.consumed` accounts for moving
                     // `spec.data` out of `guard.ptr.add(i)`.
                     unsafe {
-                        let slot = arena_nodes.get_unchecked_mut(slot_idx);
-                        debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
+                        let slot = arena_ptr.add(slot_idx);
+                        debug_assert!((*slot).is_none(), "free_list popped non-empty arena slot");
                         guard.consumed = i + 1;
-                        write_batch_node_into(
-                            slot,
-                            parent,
-                            first_child,
-                            last_child,
-                            prev_sibling,
-                            next_sibling,
-                            spec.child_count,
-                            std::ptr::read(&spec.data),
-                        );
+                        write_batch_spec_into(slot, ids, spec, parent);
                     }
                 }
             }
@@ -1003,6 +1075,7 @@ impl DomTree {
                 let fresh = n - take;
                 assert!(dirty_bits.len() >= start_len + fresh);
                 assert!(d.nodes.capacity() - start_len >= fresh);
+                let dirty_ptr = dirty_bits.as_mut_ptr();
                 let mut tail = NodesTailGuard {
                     vec: &mut d.nodes,
                     base: start_len,
@@ -1013,42 +1086,25 @@ impl DomTree {
                     // SAFETY: `i < n == guard.len`; element `i` has not been moved yet.
                     let spec = unsafe { &*guard.ptr.add(i) };
                     let parent = if spec.parent == BATCH_NONE {
-                        top_roots_out.push(id);
+                        push_top_root(top_roots_out, id);
                         // SAFETY: `id.index() == start_len + offset < dirty_bits.len()`.
                         unsafe {
-                            *dirty_bits.get_unchecked_mut(id.index()) = root_dirty;
+                            *dirty_ptr.add(id.index()) = root_dirty;
                         }
                         Some(target)
                     } else {
                         map_rel_id(ids, spec.parent)
                     };
-                    let (first_child, last_child) = if spec.first_child == BATCH_NONE {
-                        (None, None)
-                    } else {
-                        (
-                            map_rel_id(ids, spec.first_child),
-                            map_rel_id(ids, spec.last_child),
-                        )
-                    };
-                    let prev_sibling = map_rel_id(ids, spec.prev_sibling);
-                    let next_sibling = map_rel_id(ids, spec.next_sibling);
                     guard.consumed = i + 1;
-                    // SAFETY: `tail.vec` has `>= start_len + fresh` capacity; `top_roots_out.push`
+                    // SAFETY: `tail.vec` has `>= start_len + fresh` capacity; `push_top_root`
                     // already ran before moving `spec.data`, so no unwind occurs after this read.
                     unsafe {
-                        let data = std::ptr::read(&spec.data).into_node_data();
-                        tail.vec
-                            .as_mut_ptr()
-                            .add(start_len + offset)
-                            .write(Some(Node {
-                                parent,
-                                first_child,
-                                last_child,
-                                prev_sibling,
-                                next_sibling,
-                                child_count: spec.child_count,
-                                data,
-                            }));
+                        write_batch_spec_into(
+                            tail.vec.as_mut_ptr().add(start_len + offset),
+                            ids,
+                            spec,
+                            parent,
+                        );
                     }
                     tail.written = offset + 1;
                 }

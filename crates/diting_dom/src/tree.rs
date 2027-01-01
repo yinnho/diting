@@ -944,6 +944,16 @@ impl DomTree {
         self.inner.borrow().within_stylesheet_epoch_gen
     }
 
+    /// Monotonic shadow-root topology epoch: bumps ONLY when a shadow root is
+    /// attached/cloned/freed or when a shadow host (or a subtree containing a
+    /// shadow host) is inserted, detached, moved, or spliced. Ordinary DOM
+    /// insertions/removals of shadow-free elements and text nodes leave it
+    /// unchanged.
+    #[inline]
+    pub fn shadow_topology_epoch(&self) -> u64 {
+        self.inner.borrow().fast_aux.shadow_topology_epoch_gen
+    }
+
     #[inline]
     pub fn attr_rev(&self, id: NodeId) -> u32 {
         let inner = self.inner.borrow();

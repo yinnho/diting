@@ -205,61 +205,61 @@ pub(super) fn drain_watches_batch(
     let fast_dense = watch_fast_ok && tbl.overflow.is_empty();
     let single_if = tbl.single_iframe_root;
     let wn_total = watch_nids.len();
-    let dense_live_words = tbl.live_bits.len();
 
-    for w in watches {
-        let is_if_root = if single_if >= 0 {
-            w.root == single_if
-        } else {
-            single_if == -2 && tbl.iframe_roots.contains(&w.root)
-        };
-        if w.root < 0 || w.root == doc_nid || is_if_root {
-            continue;
-        }
-        let root_id = diting_dom::NodeId::new(w.root as u32);
-        let start = w.start as usize;
-        let end = start.saturating_add(w.len as usize).min(wn_total);
-        let Some(root_node) = view.get(root_id) else {
-            if fast_dense {
-                let (dense, live_bits) = (tbl.dense.as_mut_slice(), tbl.live_bits.as_mut_slice());
-                let _ = check_dense_live_fast(dense, live_bits, dense_live_words, w.root);
-                if start < end {
-                    for &wnid in &watch_nids[start..end] {
-                        let _ = check_dense_live_fast(dense, live_bits, dense_live_words, wnid);
-                    }
-                }
-            } else {
-                tbl.clear_dead_weak(w.root);
-                if start < end {
-                    for &wnid in &watch_nids[start..end] {
-                        tbl.clear_dead_weak(wnid);
-                    }
-                }
-            }
-            checked_roots.insert(w.root);
-            continue;
-        };
-        let is_frag_or_doc = matches!(
-            root_node.data,
-            diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
-        );
-        if root_node.parent.is_some()
-            || (is_frag_or_doc
-                && ((has_shadow && view.shadow_host(root_id).is_some())
-                    || (has_tmpl && view.template_host(root_id).is_some())))
+    if fast_dense {
+        let sdoc = tbl.single_doc_root;
+        let mut doc_roots_to_remove: Vec<i32> = Vec::new();
+        let mut mismatch_watches: Vec<(usize, u8, bool)> = Vec::new();
         {
-            continue;
-        }
-        if !checked_roots.insert(w.root) {
-            continue;
-        }
-        let has_children = root_node.first_child.is_some();
-        let next_major_age = w.major_age.saturating_add(plan.major_delta);
-        let arm_w = !epochs_hooked || next_major_age >= 2;
-        if watch_fast_ok && w.wrap_epoch == cur_wrap_epoch && w.attach_epoch == cur_attach_epoch {
-            if fast_dense {
-                let live_words = tbl.live_bits.len();
-                let (dense, live_bits) = (tbl.dense.as_mut_slice(), tbl.live_bits.as_mut_slice());
+            let d = &mut *tbl;
+            let dense = d.dense.as_mut_slice();
+            let live_bits = d.live_bits.as_mut_slice();
+            let live_words = live_bits.len();
+            let iframe_roots = &d.iframe_roots;
+
+            for (w_idx, w) in watches.iter().enumerate() {
+                let is_if_root = if single_if >= 0 {
+                    w.root == single_if
+                } else {
+                    single_if == -2 && iframe_roots.contains(&w.root)
+                };
+                if w.root < 0 || w.root == doc_nid || is_if_root {
+                    continue;
+                }
+                let root_id = diting_dom::NodeId::new(w.root as u32);
+                let start = w.start as usize;
+                let end = start.saturating_add(w.len as usize).min(wn_total);
+                let Some(root_node) = view.get(root_id) else {
+                    let _ = check_dense_live_fast(dense, live_bits, live_words, w.root);
+                    if start < end {
+                        for &wnid in &watch_nids[start..end] {
+                            let _ = check_dense_live_fast(dense, live_bits, live_words, wnid);
+                        }
+                    }
+                    checked_roots.insert(w.root);
+                    continue;
+                };
+                let is_frag_or_doc = matches!(
+                    root_node.data,
+                    diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
+                );
+                if root_node.parent.is_some()
+                    || (is_frag_or_doc
+                        && ((has_shadow && view.shadow_host(root_id).is_some())
+                            || (has_tmpl && view.template_host(root_id).is_some())))
+                {
+                    continue;
+                }
+                if !checked_roots.insert(w.root) {
+                    continue;
+                }
+                let has_children = root_node.first_child.is_some();
+                let next_major_age = w.major_age.saturating_add(plan.major_delta);
+                let arm_w = !epochs_hooked || next_major_age >= 2;
+                if w.wrap_epoch != cur_wrap_epoch || w.attach_epoch != cur_attach_epoch {
+                    mismatch_watches.push((w_idx, next_major_age, has_children));
+                    continue;
+                }
                 let root_live = if arm_w {
                     check_dense_live_or_arm(dense, live_bits, live_words, pg, w.root)
                 } else {
@@ -312,9 +312,8 @@ pub(super) fn drain_watches_batch(
                     }
                 }
                 if !any_live {
-                    let sdoc = tbl.single_doc_root;
                     if sdoc == w.root || sdoc == -2 {
-                        tbl.remove_doc_root_nid(w.root);
+                        doc_roots_to_remove.push(w.root);
                     }
                     if has_cr {
                         collect_dead_watch_cr_nids(
@@ -331,8 +330,84 @@ pub(super) fn drain_watches_batch(
                     }
                     roots_to_free.push(root_id);
                 }
-                continue;
             }
+        }
+        for r in doc_roots_to_remove {
+            tbl.remove_doc_root_nid(r);
+        }
+        for (w_idx, next_major_age, has_children) in mismatch_watches {
+            let w = &watches[w_idx];
+            let arm_w = !epochs_hooked || next_major_age >= 2;
+            let before = roots_to_free.len();
+            let handled = check_subtree_and_queue_free(
+                tbl,
+                view,
+                w.root,
+                mo_pinned,
+                has_shadow,
+                has_tmpl,
+                shadow_check,
+                arm_w,
+                has_cr,
+                cr_buf,
+                roots_to_free,
+                deferred_mo,
+            );
+            if has_children && first_non_leaf_idx.is_none() && roots_to_free.len() > before {
+                *first_non_leaf_idx = Some(before);
+            }
+            if !handled && !arm_w {
+                if next_major_age >= 1 {
+                    requeue_major1.push(w.root);
+                } else {
+                    requeue_unarmed.push(w.root);
+                }
+            }
+        }
+        watch_requeue.finish();
+        return;
+    }
+
+    for w in watches {
+        let is_if_root = if single_if >= 0 {
+            w.root == single_if
+        } else {
+            single_if == -2 && tbl.iframe_roots.contains(&w.root)
+        };
+        if w.root < 0 || w.root == doc_nid || is_if_root {
+            continue;
+        }
+        let root_id = diting_dom::NodeId::new(w.root as u32);
+        let start = w.start as usize;
+        let end = start.saturating_add(w.len as usize).min(wn_total);
+        let Some(root_node) = view.get(root_id) else {
+            tbl.clear_dead_weak(w.root);
+            if start < end {
+                for &wnid in &watch_nids[start..end] {
+                    tbl.clear_dead_weak(wnid);
+                }
+            }
+            checked_roots.insert(w.root);
+            continue;
+        };
+        let is_frag_or_doc = matches!(
+            root_node.data,
+            diting_dom::NodeData::DocumentFragment | diting_dom::NodeData::Document
+        );
+        if root_node.parent.is_some()
+            || (is_frag_or_doc
+                && ((has_shadow && view.shadow_host(root_id).is_some())
+                    || (has_tmpl && view.template_host(root_id).is_some())))
+        {
+            continue;
+        }
+        if !checked_roots.insert(w.root) {
+            continue;
+        }
+        let has_children = root_node.first_child.is_some();
+        let next_major_age = w.major_age.saturating_add(plan.major_delta);
+        let arm_w = !epochs_hooked || next_major_age >= 2;
+        if watch_fast_ok && w.wrap_epoch == cur_wrap_epoch && w.attach_epoch == cur_attach_epoch {
             if tbl.is_live_or_arm(w.root, arm_w) {
                 if !arm_w {
                     watch_requeue.push(

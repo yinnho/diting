@@ -657,13 +657,13 @@ pub(super) fn c2d_fill_impl(
         return;
     };
     let store = ab.get_backing_store();
-    let touched = if let Some(owner) = path_opt {
+    if let Some(owner) = path_opt {
         let subs = extract_subs(scope, owner);
         if subs.is_empty() {
             return;
         }
         let style = BlendStyle::new(rgba, ga);
-        with_c2d_native(c2d_id, |ns| {
+        let touched = with_c2d_native(c2d_id, |ns| {
             fill_subs_clipped(&store, &ns.clip, w, h, &subs, m, evenodd, rgba, ga, &style)
         })
         .unwrap_or_else(|| {
@@ -679,15 +679,14 @@ pub(super) fn c2d_fill_impl(
                 ga,
                 &style,
             )
-        })
+        });
+        if touched {
+            mark_c2d_dirty_native(c2d_id);
+        }
     } else {
-        with_c2d_native_mut(c2d_id, |ns| {
+        let _ = with_c2d_native_mut(c2d_id, |ns| {
             fill_native_path_into(ns, &store, w, h, m, rgba, ga, evenodd)
-        })
-        .unwrap_or(false)
-    };
-    if touched {
-        mark_c2d_dirty_native(c2d_id);
+        });
     }
 }
 
@@ -724,24 +723,23 @@ pub(super) fn c2d_stroke_impl(
         return;
     };
     let store = ab.get_backing_store();
-    let touched = if let Some(owner) = path_opt {
+    if let Some(owner) = path_opt {
         let subs = extract_subs(scope, owner);
         let style = BlendStyle::new(rgba, ga);
         let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
-        with_c2d_native(c2d_id, |ns| {
+        let touched = with_c2d_native(c2d_id, |ns| {
             stroke_subs_ref(&store, &ns.clip, w, h, m, &subs, rad, style.as_ref())
         })
         .unwrap_or_else(|| {
             stroke_subs_ref(&store, &C2dClip::None, w, h, m, &subs, rad, style.as_ref())
-        })
+        });
+        if touched {
+            mark_c2d_dirty_native(c2d_id);
+        }
     } else {
-        with_c2d_native_mut(c2d_id, |ns| {
+        let _ = with_c2d_native_mut(c2d_id, |ns| {
             stroke_native_path_into(ns, &store, w, h, m, rgba, ga, lw)
-        })
-        .unwrap_or(false)
-    };
-    if touched {
-        mark_c2d_dirty_native(c2d_id);
+        });
     }
 }
 

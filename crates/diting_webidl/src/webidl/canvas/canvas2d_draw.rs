@@ -333,7 +333,7 @@ webidl_cb!(@entry pub(super) fn cb_c2d_draw_op(info) {
     C2D_DRAW_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let parts = info.get_parts();
     let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    if super::canvas2d_path_fast::try_draw_op_no_scope(&args) {
+    if super::canvas2d_path_fast::try_draw_op_no_scope(&parts, &args) {
         return;
     }
     let mut rv = v8::ReturnValue::<v8::Value>::from_function_callback_info(info);
@@ -1441,7 +1441,7 @@ pub(super) fn push_native_style_snap(
         line_join: ns.line_join,
     };
     let v = &mut ns.style_stack;
-    if depth == 1 || v.last().is_some_and(|last| last.depth >= depth) {
+    if !v.is_empty() && (depth == 1 || v.last().is_some_and(|last| last.depth >= depth)) {
         v.retain(|e| e.depth < depth);
     }
     v.push(entry);

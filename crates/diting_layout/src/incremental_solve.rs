@@ -1373,11 +1373,13 @@ impl PersistentLayoutSession {
             }
         }
         // Verify disjoint external `static_pos` OOF parents did not resize or
-        // drift subpixel-wise, applying exact rigid integer shifts in-place.
+        // drift unexpectedly, applying exact rigid/subpixel shifts in-place.
         if !all_oof_hide
             && !ext::verify_or_shift_external_oofs(
+                tree,
                 styles,
                 solved_mut,
+                &self.dom_to_taffy,
                 icb_node,
                 &external_oof_checks,
                 &mut dirty_taffy,
@@ -2103,8 +2105,8 @@ mod tests {
         );
         assert!(!session.output().rects.contains_key(&badge));
 
-        // Fractional shift of #top (+0.4px) inside #top-wrap falls back cleanly
-        // to cold solve so subpixel rounding of disjoint #pop stays exact.
+        // Fractional shift of #top (+0.4px) inside #top-wrap shifts disjoint
+        // #pop incrementally with bit-exact subpixel rounding parity.
         tree.set_attribute_noted(top, "style", "height: 120.4px");
         assert_matches_cold(
             &mut session,
@@ -2115,11 +2117,42 @@ mod tests {
             vp,
             &img_cache,
             Some(1),
-            "oof-shift-fractional-fallback",
+            "oof-shift-fractional-exact",
+        );
+        assert!(
+            session.last_used_incremental_solve(),
+            "fractional shift of external ICB OOF in plain block must stay incremental"
+        );
+
+        // Fractional shift with a flex parent falls back cleanly to cold solve.
+        let anchor = tree.query_selector(".anchor").unwrap().unwrap();
+        tree.set_attribute_noted(anchor, "style", "display: flex; align-items: center;");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(1),
+            "oof-flex-anchor-setup",
+        );
+        tree.set_attribute_noted(top, "style", "height: 120.8px");
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(1),
+            "oof-shift-flex-fractional-fallback",
         );
         assert!(
             !session.last_used_incremental_solve(),
-            "fractional shift of external ICB OOF must fall back"
+            "fractional shift of external ICB OOF in flex parent must fall back"
         );
     }
 
@@ -5626,5 +5659,311 @@ mod tests {
             assert_eq!(uniq_ti.len(), 1);
             assert_eq!(uniq_wrap.len(), 1);
         });
+    }
+
+    #[test]
+    fn todomvc_backbone_incremental_layout_parity() {
+        let css = r#"
+            body { font: 14px Arial, sans-serif; line-height: 1.4em; max-width: 550px; margin: 0 auto; }
+            .hidden { display: none; }
+            .todoapp { background: #fff; margin: 130px 0 40px 0; position: relative; }
+            .todoapp h1 { position: absolute; top: -140px; width: 100%; font-size: 80px; text-align: center; }
+            .new-todo, .edit { position: relative; margin: 0; width: 100%; font-size: 24px; line-height: 1.4em; padding: 6px; border: 1px solid #999; box-sizing: border-box; }
+            .new-todo { padding: 16px 16px 16px 60px; height: 65px; border: none; }
+            .main { position: relative; z-index: 2; border-top: 1px solid #e6e6e6; }
+            .toggle-all { width: 1px; height: 1px; border: none; opacity: 0; position: absolute; right: 100%; bottom: 100%; }
+            .toggle-all + label { display: flex; align-items: center; justify-content: center; width: 45px; height: 65px; font-size: 0; position: absolute; top: -65px; left: 0; }
+            .toggle-all + label:before { content: '>'; display: inline-block; font-size: 22px; padding: 10px 27px; }
+            .todo-list { margin: 0; padding: 0; list-style: none; }
+            .todo-list li { position: relative; font-size: 24px; border-bottom: 1px solid #ededed; }
+            .todo-list li:last-child { border-bottom: none; }
+            .todo-list li .toggle { text-align: center; width: 40px; height: 40px; position: absolute; top: 0; bottom: 0; margin: auto 0; border: none; opacity: 0; }
+            .todo-list li label { word-break: break-all; padding: 15px 15px 15px 60px; display: block; line-height: 1.2; }
+            .todo-list li.completed label { color: #949494; text-decoration: line-through; }
+            .todo-list li .destroy { display: none; position: absolute; top: 0; right: 10px; bottom: 0; width: 40px; height: 40px; margin: auto 0; }
+            .todo-list li .edit { display: none; }
+            .footer { padding: 10px 15px; height: 20px; text-align: center; font-size: 15px; border-top: 1px solid #e6e6e6; }
+            .footer:before { content: ''; position: absolute; right: 0; bottom: 0; left: 0; height: 50px; overflow: hidden; }
+            .todo-count { float: left; text-align: left; }
+            .filters { margin: 0; padding: 0; list-style: none; position: absolute; right: 0; left: 0; }
+            .filters li { display: inline; }
+            .filters li a { margin: 3px; padding: 3px 7px; border: 1px solid transparent; }
+            .filters li a.selected { border-color: #CE4646; }
+            .clear-completed { float: right; position: relative; line-height: 19px; }
+            .info { margin: 65px auto 0; font-size: 11px; text-align: center; }
+            "#;
+
+        let tree = parse_html(
+            r#"<!DOCTYPE html><html><body>
+            <section class="todoapp">
+                <header class="header">
+                    <h1>todos</h1>
+                    <input class="new-todo" placeholder="What needs to be done?">
+                </header>
+                <main class="main">
+                    <div class="toggle-all-container">
+                        <input class="toggle-all" id="toggle-all" type="checkbox">
+                        <label for="toggle-all">Mark all as complete</label>
+                    </div>
+                    <ul class="todo-list show-priority" id="list"></ul>
+                </main>
+                <footer class="footer" id="footer"></footer>
+            </section>
+            <footer class="info">
+                <p>Click on input field to write your todo.</p>
+                <p>Double-click to edit a todo</p>
+            </footer>
+            </body></html>"#,
+        );
+        let root = tree.query_selector("html").unwrap().unwrap();
+        let ul = tree.get_element_by_id("list").unwrap();
+        let footer = tree.get_element_by_id("footer").unwrap();
+        tree.detach(root);
+        tree.set_subdoc_root(root, true);
+
+        let make_li = |tree: &DomTree, title: &str, completed: bool| -> NodeId {
+            let li = tree.new_plain_html_element(LocalName::from("li"), false);
+            if completed {
+                tree.set_attribute_noted(li, "class", "completed");
+            }
+            let view = tree.new_plain_html_element(LocalName::from("div"), false);
+            tree.set_attribute_noted(view, "class", "view");
+            let toggle = tree.new_plain_html_element(LocalName::from("input"), false);
+            tree.set_attribute_noted(toggle, "class", "toggle");
+            tree.set_attribute_noted(toggle, "type", "checkbox");
+            let lbl = tree.new_plain_html_element(LocalName::from("label"), false);
+            tree.append_text(lbl, title);
+            let btn = tree.new_plain_html_element(LocalName::from("button"), false);
+            tree.set_attribute_noted(btn, "class", "destroy");
+            tree.append_child(view, toggle);
+            tree.append_child(view, lbl);
+            tree.append_child(view, btn);
+            let edit = tree.new_plain_html_element(LocalName::from("input"), false);
+            tree.set_attribute_noted(edit, "class", "edit");
+            tree.append_child(li, view);
+            tree.append_child(li, edit);
+            li
+        };
+        let fill_footer = |tree: &DomTree, footer: NodeId, remaining: usize, completed: usize| {
+            let old = tree.children(footer);
+            for c in old {
+                tree.remove(c);
+            }
+            let tc = tree.new_plain_html_element(LocalName::from("span"), false);
+            tree.set_attribute_noted(tc, "class", "todo-count");
+            let st = tree.new_plain_html_element(LocalName::from("strong"), false);
+            tree.append_text(st, &remaining.to_string());
+            tree.append_child(tc, st);
+            tree.append_text(
+                tc,
+                if remaining == 1 {
+                    " item left"
+                } else {
+                    " items left"
+                },
+            );
+            let fl = tree.new_plain_html_element(LocalName::from("ul"), false);
+            tree.set_attribute_noted(fl, "class", "filters");
+            for (href, label, sel) in [
+                ("#/", "All", true),
+                ("#/active", "Active", false),
+                ("#/completed", "Completed", false),
+            ] {
+                let fli = tree.new_plain_html_element(LocalName::from("li"), false);
+                let fa = tree.new_plain_html_element(LocalName::from("a"), false);
+                tree.set_attribute_noted(fa, "href", href);
+                if sel {
+                    tree.set_attribute_noted(fa, "class", "selected");
+                }
+                tree.append_text(fa, label);
+                tree.append_child(fli, fa);
+                tree.append_child(fl, fli);
+            }
+            tree.append_child(footer, tc);
+            tree.append_child(footer, fl);
+            if completed > 0 {
+                let cb = tree.new_plain_html_element(LocalName::from("button"), false);
+                tree.set_attribute_noted(cb, "class", "clear-completed");
+                tree.append_text(cb, "Clear completed");
+                tree.append_child(footer, cb);
+            }
+        };
+
+        let mut lis = Vec::new();
+        for i in 0..100 {
+            let li = make_li(&tree, &format!("Something to do {i}"), false);
+            tree.append_child(ul, li);
+            lis.push(li);
+        }
+        fill_footer(&tree, footer, 100, 0);
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        for hidden_sb in [true, false] {
+            let mut session = PersistentLayoutSession::new(Some(root));
+            crate::with_scrollbars_hidden(hidden_sb, || {
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-cold",
+                );
+
+                // 1. Add 1 item to ul.todo-list (simulates addOne, shifts footer by ~59.8px)
+                let li_extra = make_li(&tree, "Something extra", false);
+                tree.append_child(ul, li_extra);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-add1",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone ADD1 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                // 2. Update footer only (0 -> 1 completed adds float:right button.clear-completed)
+                fill_footer(&tree, footer, 100, 1);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-footer-html-1",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone FOOTER 0->1 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                // 3. Add another item while footer has BOTH float:left and float:right rows!
+                let li_extra2 = make_li(&tree, "Something extra 2", false);
+                tree.append_child(ul, li_extra2);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-add2-both-floats",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone ADD2 with both footer floats (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                // 4. Toggle 1 item's completed class + replace children (simulates TodoView.render)
+                let target_li = lis[50];
+                for c in tree.children(target_li) {
+                    tree.remove(c);
+                }
+                let view = tree.new_plain_html_element(LocalName::from("div"), false);
+                tree.set_attribute_noted(view, "class", "view");
+                let toggle = tree.new_plain_html_element(LocalName::from("input"), false);
+                tree.set_attribute_noted(toggle, "class", "toggle");
+                tree.set_attribute_noted(toggle, "type", "checkbox");
+                let lbl = tree.new_plain_html_element(LocalName::from("label"), false);
+                tree.append_text(lbl, "Something to do 50");
+                let btn = tree.new_plain_html_element(LocalName::from("button"), false);
+                tree.set_attribute_noted(btn, "class", "destroy");
+                tree.append_child(view, toggle);
+                tree.append_child(view, lbl);
+                tree.append_child(view, btn);
+                let edit = tree.new_plain_html_element(LocalName::from("input"), false);
+                tree.set_attribute_noted(edit, "class", "edit");
+                tree.append_child(target_li, view);
+                tree.append_child(target_li, edit);
+                tree.set_attribute_noted(target_li, "class", "completed");
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-toggle1",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone TOGGLE1 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                // 5. Delete both extra items (shifts footer back up by 2 * ~59.8px)
+                tree.remove(li_extra2);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-del2",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone DEL2 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                tree.remove(li_extra);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-del1",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone DEL1 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+
+                // 6. Reset footer to 0 completed for the next scrollbar-mode iteration
+                fill_footer(&tree, footer, 100, 0);
+                assert_matches_cold(
+                    &mut session,
+                    &tree,
+                    &rules,
+                    &kf,
+                    &fonts,
+                    vp,
+                    &img_cache,
+                    Some(2401),
+                    "bb-footer-reset",
+                );
+                assert!(
+                    session.last_used_incremental_solve(),
+                    "Backbone FOOTER 1->0 (hidden_sb={hidden_sb}) must stay incremental"
+                );
+            });
+        }
     }
 }

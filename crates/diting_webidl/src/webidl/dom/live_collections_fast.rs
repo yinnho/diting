@@ -46,13 +46,38 @@ fn fast_hc_tag_id(name: &diting_dom::diting_html5ever::QualName) -> u8 {
         return 0;
     }
     match name.local {
+        local_name!("input") => 9,
         local_name!("div") => 1,
         local_name!("li") => 5,
-        local_name!("input") => 9,
         local_name!("label") => 16,
         local_name!("button") => 10,
         local_name!("span") => 2,
         _ => fast_hc_tag_id_rest(name),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_hc_items_cold(items: &mut Vec<(i32, u8)>) {
+    items.reserve(items.len().max(64));
+}
+
+#[cold]
+#[inline(never)]
+fn push_sib_overflow_cold(v: &mut Vec<diting_dom::NodeId>, sib: diting_dom::NodeId) {
+    v.push(sib);
+}
+
+#[inline(always)]
+fn push_hc_item(items: &mut Vec<(i32, u8)>, item: (i32, u8)) {
+    let len = items.len();
+    if len == items.capacity() {
+        grow_hc_items_cold(items);
+    }
+    // SAFETY: `len < items.capacity()` after `grow_hc_items_cold`.
+    unsafe {
+        items.as_mut_ptr().add(len).write(item);
+        items.set_len(len + 1);
     }
 }
 
@@ -139,6 +164,8 @@ fn populate_hc_fast_entry(
         entry.items = items;
         return Some(());
     };
+    let nodes_ptr = nodes.as_ptr();
+    let nodes_len = nodes.len();
     if kind_tag != 0 {
         let est = (owner_node.child_count as usize)
             .saturating_mul(8)
@@ -150,9 +177,17 @@ fn populate_hc_fast_entry(
         let mut sib_inline = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 64];
         let mut sib_len = 0usize;
         let mut sib_overflow: Vec<diting_dom::NodeId> = Vec::new();
-        while let Some(Some(node)) = nodes.get(cur.index()) {
+        loop {
+            let idx = cur.index();
+            if idx >= nodes_len {
+                break;
+            }
+            // SAFETY: `idx < nodes_len == nodes.len()`.
+            let Some(node) = (unsafe { &*nodes_ptr.add(idx) }).as_ref() else {
+                break;
+            };
             if let diting_dom::NodeData::Element { name, .. } = &node.data {
-                items.push((cur.raw() as i32, fast_hc_tag_id(name)));
+                push_hc_item(&mut items, (cur.raw() as i32, fast_hc_tag_id(name)));
                 if let Some(child) = node.first_child
                     && child != cur
                 {
@@ -166,7 +201,7 @@ fn populate_hc_fast_entry(
                             unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
                             sib_len += 1;
                         } else {
-                            sib_overflow.push(sib);
+                            push_sib_overflow_cold(&mut sib_overflow, sib);
                         }
                     }
                     cur = child;
@@ -196,11 +231,16 @@ fn populate_hc_fast_entry(
         }
         let mut cur = Some(first_child);
         while let Some(cid) = cur {
-            let Some(Some(cn)) = nodes.get(cid.index()) else {
+            let idx = cid.index();
+            if idx >= nodes_len {
+                break;
+            }
+            // SAFETY: `idx < nodes_len == nodes.len()`.
+            let Some(cn) = (unsafe { &*nodes_ptr.add(idx) }).as_ref() else {
                 break;
             };
             if let diting_dom::NodeData::Element { name, .. } = &cn.data {
-                items.push((cid.raw() as i32, fast_hc_tag_id(name)));
+                push_hc_item(&mut items, (cid.raw() as i32, fast_hc_tag_id(name)));
             }
             cur = cn.next_sibling;
         }
@@ -325,6 +365,48 @@ fn hc_idx_simple_resolve_overrides<'s>(
     Some(Some(el.into()))
 }
 
+#[cold]
+#[inline(never)]
+fn hc_idx_store_cold(
+    scope: &mut v8::PinScope<'_, '_>,
+    t: &mut crate::dom_wrapper::DomWrapperTable,
+    nid: i32,
+    dense_idx: Option<usize>,
+    is_strong: bool,
+    el: Local<'_, v8::Object>,
+) {
+    if is_strong {
+        if let Some(idx) = dense_idx {
+            t.insert_strong_absent_dense(scope, nid, idx, el);
+        } else {
+            t.insert_strong(scope, nid, el);
+        }
+    } else {
+        t.insert_weak(scope, nid, el);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn hc_idx_overflow_get_cold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    t: &mut crate::dom_wrapper::DomWrapperTable,
+    nid: i32,
+    tag_id: u8,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    match t.get_ref(scope, nid) {
+        Ok(Some(obj)) => Some(Some(obj.into())),
+        Ok(None) => None,
+        Err(()) => {
+            if tag_id == 0 {
+                return Some(None);
+            }
+            let _ = t.get(scope, nid);
+            None
+        }
+    }
+}
+
 /// Single-field zero-`ArrayBuffer` fast path for `HTMLCollection` indexed reads
 /// on `.children` and `getElementsByTagName("*")` in iframes / detached subtrees.
 #[inline]
@@ -397,8 +479,11 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
     };
 
     let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
+    let mut slot_unoccupied = false;
     if let Some(idx) = dense_idx {
-        if t.has_live_bit(idx) {
+        if !t.has_live_bit(idx) {
+            slot_unoccupied = true;
+        } else {
             match t.get_ref_dense_live(scope, idx, nid) {
                 Ok(Some(obj)) => return Some(Some(obj.into())),
                 Ok(None) => {}
@@ -407,20 +492,12 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
                         return None;
                     }
                     let _ = t.get(scope, nid);
+                    slot_unoccupied = true;
                 }
             }
         }
-    } else {
-        match t.get_ref(scope, nid) {
-            Ok(Some(obj)) => return Some(Some(obj.into())),
-            Ok(None) => {}
-            Err(()) => {
-                if tag_id == 0 {
-                    return None;
-                }
-                let _ = t.get(scope, nid);
-            }
-        }
+    } else if let Some(res) = hc_idx_overflow_get_cold(scope, &mut t, nid, tag_id) {
+        return res.map(Some);
     }
     if tag_id == 0 {
         return None;
@@ -440,14 +517,14 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
     let el = unsafe {
         crate::dom_wrapper::alloc_dom_node_from_template_ptr(scope, tmpl_ptr, nid, brand)?
     };
-    if is_strong {
+    if is_strong && slot_unoccupied {
         if let Some(idx) = dense_idx {
-            t.insert_strong_absent_dense(scope, nid, idx, el);
+            t.insert_strong_unoccupied_dense(scope, nid, idx, el);
         } else {
-            t.insert_strong(scope, nid, el);
+            hc_idx_store_cold(scope, &mut t, nid, dense_idx, true, el);
         }
     } else {
-        t.insert_weak(scope, nid, el);
+        hc_idx_store_cold(scope, &mut t, nid, dense_idx, is_strong, el);
     }
     Some(Some(el.into()))
 }
@@ -749,6 +826,169 @@ mod tests {
             eprintln!(
                 "wave21b_200k_reads: cppgc_unwrap={:?} vs aligned_ptr_if={:?}",
                 d_unwrap, d_if
+            );
+        });
+    }
+
+    #[test]
+    fn wave24d_owner_doc_fast_parity_and_proxy_fallback() {
+        use super::super::cache::{owner_is_html_doc_fast, owner_is_quirks_fast};
+        use crate::dom_wrapper::{
+            DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_PACKED_FIELD_COUNT,
+            iframe_fast_register_doc, iframe_fast_set_doc_realm, iframe_fast_set_doc_root_nid,
+            set_cached_foreign_doc_state, set_cached_main_doc_is_html, set_iframe_doc_root_flag,
+            store_cached_main_doc, write_dom_fields_unchecked,
+        };
+        use crate::webidl::fetch::blob_form::v8_str;
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc_nid = dom.document();
+        let body = mk_el(&dom, "body");
+        let main_div = mk_el(&dom, "div");
+        dom.append_child(doc_nid, body);
+        dom.append_child(body, main_div);
+
+        // HTML iframe subtree (`ihtml -> ibody -> idiv`).
+        let ihtml = mk_el(&dom, "html");
+        let ibody = mk_el(&dom, "body");
+        let idiv = mk_el(&dom, "div");
+        dom.append_child(ihtml, ibody);
+        dom.append_child(ibody, idiv);
+
+        // XML iframe subtree (`xroot -> xel`).
+        let xroot = mk_el(&dom, "root");
+        let xel = mk_el(&dom, "item");
+        dom.append_child(xroot, xel);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+
+            let ot = v8::ObjectTemplate::new(scope);
+            ot.set_internal_field_count(DOM_PACKED_FIELD_COUNT);
+            fn make_packed<'s>(
+                scope: &mut v8::PinScope<'s, '_>,
+                ot: Local<'_, v8::ObjectTemplate>,
+                nid: i32,
+                brand: i32,
+            ) -> Local<'s, v8::Object> {
+                let o = ot.new_instance(scope).unwrap();
+                write_dom_fields_unchecked(scope, o, nid, brand);
+                o
+            }
+
+            let main_doc = make_packed(scope, ot, doc_nid.raw() as i32, DOM_BRAND_DOCUMENT);
+            let main_el = make_packed(
+                scope,
+                ot,
+                main_div.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            let cm_key = v8_str(scope, "compatMode");
+            let back = v8_str(scope, "BackCompat");
+            let css1 = v8_str(scope, "CSS1Compat");
+            main_doc.set(scope, cm_key.into(), css1.into());
+            store_cached_main_doc(scope, main_doc);
+            set_cached_main_doc_is_html(scope, true);
+            set_cached_foreign_doc_state(scope, 0);
+
+            // 1. Main HTML doc (standard mode).
+            assert!(owner_is_html_doc_fast(scope, global, main_doc));
+            assert!(owner_is_html_doc_fast(scope, global, main_el));
+            assert!(!owner_is_quirks_fast(scope, global, main_doc));
+            assert!(!owner_is_quirks_fast(scope, global, main_el));
+
+            // 2. Main HTML doc flipped to quirks mode.
+            dom.set_quirks(true);
+            main_doc.set(scope, cm_key.into(), back.into());
+            assert!(owner_is_quirks_fast(scope, global, main_doc));
+            assert!(owner_is_quirks_fast(scope, global, main_el));
+            dom.set_quirks(false);
+            main_doc.set(scope, cm_key.into(), css1.into());
+
+            // 3. HTML _IframeDocument (CSS1Compat -> BackCompat) & its packed element.
+            let iframe_doc = v8::Object::new(scope);
+            let icm_key = v8_str(scope, "_compatMode");
+            iframe_doc.set(scope, icm_key.into(), css1.into());
+            let ihtml_obj = make_packed(
+                scope,
+                ot,
+                ihtml.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            set_cached_foreign_doc_state(scope, 1);
+            set_iframe_doc_root_flag(scope, ihtml_obj, true);
+            iframe_fast_register_doc(scope, iframe_doc, None, -1, true, false);
+            iframe_fast_set_doc_realm(scope, iframe_doc, 1);
+            iframe_fast_set_doc_root_nid(scope, iframe_doc, ihtml.raw() as i32);
+            let iel = make_packed(
+                scope,
+                ot,
+                idiv.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+
+            assert!(owner_is_html_doc_fast(scope, global, iframe_doc));
+            assert!(owner_is_html_doc_fast(scope, global, iel));
+            assert!(!owner_is_quirks_fast(scope, global, iframe_doc));
+            assert!(!owner_is_quirks_fast(scope, global, iel));
+
+            iframe_doc.set(scope, icm_key.into(), back.into());
+            assert!(owner_is_quirks_fast(scope, global, iframe_doc));
+            assert!(owner_is_quirks_fast(scope, global, iel));
+            // Main doc element must stay non-quirks!
+            assert!(!owner_is_quirks_fast(scope, global, main_el));
+
+            // 4. XML _IframeDocument (`is_html = false`) must disable all-HTML shortcut & return false.
+            let xml_doc = v8::Object::new(scope);
+            xml_doc.set(scope, icm_key.into(), back.into());
+            let xroot_obj = make_packed(scope, ot, xroot.raw() as i32, DOM_BRAND_ELEMENT);
+            set_iframe_doc_root_flag(scope, xroot_obj, true);
+            iframe_fast_register_doc(scope, xml_doc, None, -1, false, false);
+            iframe_fast_set_doc_realm(scope, xml_doc, 2);
+            iframe_fast_set_doc_root_nid(scope, xml_doc, xroot.raw() as i32);
+            let x_el = make_packed(scope, ot, xel.raw() as i32, DOM_BRAND_ELEMENT);
+
+            assert!(!owner_is_html_doc_fast(scope, global, xml_doc));
+            assert!(!owner_is_html_doc_fast(scope, global, x_el));
+            assert!(owner_is_html_doc_fast(scope, global, iframe_doc));
+            assert!(owner_is_html_doc_fast(scope, global, iel));
+            assert!(owner_is_html_doc_fast(scope, global, main_el));
+            assert!(!owner_is_quirks_fast(scope, global, xml_doc));
+            assert!(!owner_is_quirks_fast(scope, global, x_el));
+
+            // 5. Proxy fallback (R-FAST-FALLBACK): Proxy wrapping a packed element must hit its trap!
+            let k_el = v8_str(scope, "__w24d_el");
+            global.set(scope, k_el.into(), main_el.into());
+            let code = v8_str(
+                scope,
+                "(() => {\
+                    globalThis.__w24d_trap_hits = 0;\
+                    const fakeDoc = { nodeType: 9, contentType: 'application/xml', compatMode: 'BackCompat' };\
+                    return new Proxy(globalThis.__w24d_el, {\
+                        get(t, p, r) {\
+                            if (p === 'ownerDocument') { globalThis.__w24d_trap_hits++; return fakeDoc; }\
+                            if (p === 'nodeType') return 1;\
+                            return Reflect.get(t, p, r);\
+                        }\
+                    });\
+                })()",
+            );
+            let script = v8::Script::compile(scope, code, None).unwrap();
+            let proxy = Local::<v8::Object>::try_from(script.run(scope).unwrap()).unwrap();
+            assert!(!owner_is_html_doc_fast(scope, global, proxy));
+            assert!(owner_is_quirks_fast(scope, global, proxy));
+            let hits_k = v8_str(scope, "__w24d_trap_hits");
+            let hits = global
+                .get(scope, hits_k.into())
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            assert!(
+                hits >= 2,
+                "Proxy fallback must invoke ownerDocument trap (hits={hits})"
             );
         });
     }

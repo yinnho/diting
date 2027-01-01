@@ -18,6 +18,7 @@ use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn,
 use nodelevel::{
     cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, install_owner_docs_hook_and_nodelevel,
 };
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -224,18 +225,155 @@ fn resolve_ce_attr_entry<'s>(
     lookup_ce_proto_entry_slow(scope, defs_map, proto_v)
 }
 
+const CE_ATTR_NAME_CACHE_CAP: usize = 32;
+
+/// Per-isolate cache of observed custom-element attribute names and common
+/// short attribute values (`"true"`, `"false"`, `"0"`, `"1"`), eliminating
+/// repeated `v8::String::NewFromOneByte` / `InternalizeString` calls on hot
+/// `setAttribute` -> `attributeChangedCallback` invocations.
+#[derive(Default)]
+struct CeAttrStrCache {
+    names: RefCell<Vec<(Box<str>, v8::Global<v8::String>)>>,
+    common_vals: RefCell<[Option<v8::Global<v8::String>>; 4]>,
+}
+
 #[inline]
-fn ce_opt_str_to_v8<'s>(
+fn ce_attr_name_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    local: &str,
+    name_v8: Option<Local<'s, v8::String>>,
+) -> Local<'s, v8::Value> {
+    if let Some(nv) = name_v8 {
+        return nv.into();
+    }
+    if local.len() <= 32 && local.is_ascii() {
+        if let Some(cache) = scope.get_slot::<CeAttrStrCache>() {
+            let hit = {
+                let list = cache.names.borrow();
+                list.iter()
+                    .find(|(k, _)| k.as_ref() == local)
+                    .map(|(_, g)| Local::new(scope, g))
+            };
+            if let Some(s) = hit {
+                return s.into();
+            }
+        }
+        let s =
+            v8::String::new_from_one_byte(scope, local.as_bytes(), v8::NewStringType::Internalized)
+                .unwrap_or_else(|| v8::String::empty(scope));
+        if crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some() {
+            let g = v8::Global::new(scope, s);
+            if let Some(cache) = scope.get_slot::<CeAttrStrCache>() {
+                let mut list = cache.names.borrow_mut();
+                if list.len() < CE_ATTR_NAME_CACHE_CAP
+                    && !list.iter().any(|(k, _)| k.as_ref() == local)
+                {
+                    list.push((Box::<str>::from(local), g));
+                }
+            } else {
+                let cache = CeAttrStrCache::default();
+                cache.names.borrow_mut().push((Box::<str>::from(local), g));
+                scope.set_slot(cache);
+            }
+        }
+        return s.into();
+    }
+    v8::String::new(scope, local)
+        .map(Into::into)
+        .unwrap_or_else(|| v8::String::empty(scope).into())
+}
+
+#[inline]
+fn ce_common_val_slot(s: &str) -> Option<(usize, &'static [u8])> {
+    match s {
+        "true" => Some((0, b"true")),
+        "false" => Some((1, b"false")),
+        "0" => Some((2, b"0")),
+        "1" => Some((3, b"1")),
+        _ => None,
+    }
+}
+
+#[inline]
+fn ce_opt_str_to_v8_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Option<&str>,
+    v8_hint: Option<Local<'s, v8::String>>,
 ) -> Local<'s, v8::Value> {
+    if let Some(hv) = v8_hint {
+        return hv.into();
+    }
     match val {
         None => v8::null(scope).into(),
         Some("") => v8::String::empty(scope).into(),
+        Some(s) => {
+            if let Some((idx, bytes)) = ce_common_val_slot(s) {
+                if let Some(cache) = scope.get_slot::<CeAttrStrCache>() {
+                    let hit = {
+                        let arr = cache.common_vals.borrow();
+                        arr[idx].as_ref().map(|g| Local::new(scope, g))
+                    };
+                    if let Some(v) = hit {
+                        return v.into();
+                    }
+                }
+                let v = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal)
+                    .unwrap_or_else(|| v8::String::empty(scope));
+                if crate::dom_wrapper::fast_ptrs_from_iso(scope).is_some() {
+                    let g = v8::Global::new(scope, v);
+                    if let Some(cache) = scope.get_slot::<CeAttrStrCache>() {
+                        cache.common_vals.borrow_mut()[idx] = Some(g);
+                    } else {
+                        let cache = CeAttrStrCache::default();
+                        cache.common_vals.borrow_mut()[idx] = Some(g);
+                        scope.set_slot(cache);
+                    }
+                }
+                return v.into();
+            }
+            if s.is_ascii() {
+                v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Normal)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::String::empty(scope).into())
+            } else {
+                v8::String::new(scope, s)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::String::empty(scope).into())
+            }
+        }
+    }
+}
+
+/// Direct invocation of an already-resolved `attributeChangedCallback`,
+/// reusing caller-owned V8 string handles (`name_v8`, `new_v8`) when available.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_ce_attr_cb_direct_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'s, v8::Object>,
+    acc: Local<'s, v8::Function>,
+    local: &str,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+    ns: Option<&str>,
+    name_v8: Option<Local<'s, v8::String>>,
+    new_v8: Option<Local<'s, v8::String>>,
+) {
+    let name_v = ce_attr_name_to_v8(scope, local, name_v8);
+    let new_v = ce_opt_str_to_v8_fast(scope, new_val, new_val.and(new_v8));
+    let old_v = if old_val.is_some() && old_val == new_val && new_v8.is_some() {
+        new_v
+    } else {
+        ce_opt_str_to_v8_fast(scope, old_val, None)
+    };
+    let ns_v: Local<v8::Value> = match ns {
+        None | Some("") => v8::null(scope).into(),
         Some(s) => v8::String::new(scope, s)
             .map(Into::into)
             .unwrap_or_else(|| v8::String::empty(scope).into()),
-    }
+    };
+    v8::tc_scope!(let tc, scope);
+    let _ = acc.call(tc, el.into(), &[name_v, old_v, new_v, ns_v]);
 }
 
 /// Direct invocation of an already-resolved `attributeChangedCallback`.
@@ -249,15 +387,89 @@ pub(crate) fn call_ce_attr_cb_direct(
     new_val: Option<&str>,
     ns: Option<&str>,
 ) {
-    let name_v: Local<v8::Value> = if local.len() <= 32 && local.is_ascii() {
-        istr(scope, local.as_bytes()).into()
+    call_ce_attr_cb_direct_v8(
+        scope,
+        Local::new(scope, el),
+        Local::new(scope, acc),
+        local,
+        old_val,
+        new_val,
+        ns,
+        None,
+        None,
+    );
+}
+
+/// Direct O(1) Rust invocation of a custom element's `attributeChangedCallback`
+/// with optional pre-unpacked `nid_hint` and caller-owned V8 string handles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_ce_attr_changed_direct_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global_opt: Option<Local<'s, v8::Object>>,
+    el: Local<'s, v8::Object>,
+    nid_hint: Option<i32>,
+    local: &str,
+    old_val: Option<&str>,
+    new_val: Option<&str>,
+    ns: Option<&str>,
+    known_upgraded: bool,
+    name_v8: Option<Local<'s, v8::String>>,
+    new_v8: Option<Local<'s, v8::String>>,
+) {
+    let (el_obj, nid_opt) = if let Some(nid_i) = nid_hint.filter(|&n| n >= 0) {
+        (el, Some(nid_i))
     } else {
-        v8::String::new(scope, local)
-            .map(Into::into)
-            .unwrap_or_else(|| v8::String::empty(scope).into())
+        let obj = if el.internal_field_count() == 0 && el.is_proxy() {
+            let Some(u) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el) else {
+                return;
+            };
+            u
+        } else {
+            el
+        };
+        let nid = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, obj))
+            .filter(|&n| n >= 0);
+        (obj, nid)
     };
-    let old_v = ce_opt_str_to_v8(scope, old_val);
-    let new_v = ce_opt_str_to_v8(scope, new_val);
+    if let Some(nid_i) = nid_opt {
+        use super::custom_elements::ce_registry_store::{
+            CeAttrCallbackLookup, ce_lookup_attr_changed_cb,
+        };
+        match ce_lookup_attr_changed_cb(scope, nid_i, local, Some(el_obj), known_upgraded) {
+            CeAttrCallbackLookup::Skip => return,
+            CeAttrCallbackLookup::Call(acc) => {
+                call_ce_attr_cb_direct_v8(
+                    scope, el, acc, local, old_val, new_val, ns, name_v8, new_v8,
+                );
+                return;
+            }
+            CeAttrCallbackLookup::UnknownDef => {}
+        }
+    }
+    if !known_upgraded && !ce_el_is_upgraded_fast(scope, el_obj) {
+        return;
+    }
+    let Some(proto_v) = el_obj.get_prototype(scope) else {
+        return;
+    };
+    let Some(entry) = resolve_ce_attr_entry(scope, proto_v, None, global_opt) else {
+        return;
+    };
+    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
+        return;
+    };
+    let name_v = ce_attr_name_to_v8(scope, local, name_v8);
+    if !obs_set.has(scope, name_v).unwrap_or(false) {
+        return;
+    }
+    let new_v = ce_opt_str_to_v8_fast(scope, new_val, new_val.and(new_v8));
+    let old_v = if old_val.is_some() && old_val == new_val && new_v8.is_some() {
+        new_v
+    } else {
+        ce_opt_str_to_v8_fast(scope, old_val, None)
+    };
     let ns_v: Local<v8::Value> = match ns {
         None | Some("") => v8::null(scope).into(),
         Some(s) => v8::String::new(scope, s)
@@ -284,63 +496,19 @@ pub(crate) fn invoke_ce_attr_changed_direct(
     ns: Option<&str>,
     known_upgraded: bool,
 ) {
-    let el_obj = if el.internal_field_count() == 0 && el.is_proxy() {
-        let Some(u) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el) else {
-            return;
-        };
-        u
-    } else {
-        el
-    };
-    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
-        .map(|(n, _)| n)
-        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el_obj))
-        .filter(|&n| n >= 0);
-    if let Some(nid_i) = nid_opt {
-        use super::custom_elements::ce_registry_store::{
-            CeAttrCallbackLookup, ce_lookup_attr_changed_cb,
-        };
-        match ce_lookup_attr_changed_cb(scope, nid_i, local, Some(el_obj), known_upgraded) {
-            CeAttrCallbackLookup::Skip => return,
-            CeAttrCallbackLookup::Call(acc) => {
-                call_ce_attr_cb_direct(scope, el, acc, local, old_val, new_val, ns);
-                return;
-            }
-            CeAttrCallbackLookup::UnknownDef => {}
-        }
-    }
-    if !known_upgraded && !ce_el_is_upgraded_fast(scope, el_obj) {
-        return;
-    }
-    let Some(proto_v) = el_obj.get_prototype(scope) else {
-        return;
-    };
-    let Some(entry) = resolve_ce_attr_entry(scope, proto_v, None, global_opt) else {
-        return;
-    };
-    let (Some(acc), Some(obs_set)) = (idx_fn(scope, entry, 0), idx_set(scope, entry, 1)) else {
-        return;
-    };
-    let name_v: Local<v8::Value> = if local.len() <= 32 && local.is_ascii() {
-        istr(scope, local.as_bytes()).into()
-    } else {
-        v8::String::new(scope, local)
-            .map(Into::into)
-            .unwrap_or_else(|| v8::String::empty(scope).into())
-    };
-    if !obs_set.has(scope, name_v).unwrap_or(false) {
-        return;
-    }
-    let old_v = ce_opt_str_to_v8(scope, old_val);
-    let new_v = ce_opt_str_to_v8(scope, new_val);
-    let ns_v: Local<v8::Value> = match ns {
-        None | Some("") => v8::null(scope).into(),
-        Some(s) => v8::String::new(scope, s)
-            .map(Into::into)
-            .unwrap_or_else(|| v8::String::empty(scope).into()),
-    };
-    v8::tc_scope!(let tc, scope);
-    let _ = acc.call(tc, el.into(), &[name_v, old_v, new_v, ns_v]);
+    invoke_ce_attr_changed_direct_v8(
+        scope,
+        global_opt.map(|g| Local::new(scope, g)),
+        Local::new(scope, el),
+        None,
+        local,
+        old_val,
+        new_val,
+        ns,
+        known_upgraded,
+        None,
+        None,
+    );
 }
 
 webidl_cb!(fn cb_ce_attr_invoke(scope, args) -> Option<()> {

@@ -480,7 +480,10 @@ pub(super) fn try_path_fwd_no_scope(args: &v8::FunctionCallbackArguments<'_>) ->
 /// `scale`, `rotate`, `transform`, `setTransform`, `resetTransform`, `fill`, `stroke`,
 /// `clip`, `save`, `restore`).
 #[cfg_attr(not(debug_assertions), inline(always))]
-pub(super) fn try_draw_op_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> bool {
+pub(super) fn try_draw_op_no_scope(
+    parts: &v8::FunctionCallbackInfoParts<'_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+) -> bool {
     let Ok(raw_i) = Local::<v8::Int32>::try_from(args.data()) else {
         return false;
     };
@@ -515,17 +518,29 @@ pub(super) fn try_draw_op_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> 
                 _ => try_fast_stroke_rect_native(c2d_id, x, y, rw, rh),
             }
         }
-        7 | 8 if argc >= 2 => {
+        7 if argc >= 2 => {
             let (Some(x), Some(y)) = (num(args, 0), num(args, 1)) else {
                 return false;
             };
             if x.is_finite() && y.is_finite() {
-                let m = if op == 7 {
-                    [1.0, 0.0, 0.0, 1.0, x, y]
-                } else {
-                    [x, 0.0, 0.0, y, 0.0, 0.0]
-                };
-                let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = mul_mat(ns.mat, m));
+                let _ = with_c2d_native_mut(c2d_id, |ns| {
+                    ns.mat[4] += ns.mat[0] * x + ns.mat[2] * y;
+                    ns.mat[5] += ns.mat[1] * x + ns.mat[3] * y;
+                });
+            }
+            true
+        }
+        8 if argc >= 2 => {
+            let (Some(x), Some(y)) = (num(args, 0), num(args, 1)) else {
+                return false;
+            };
+            if x.is_finite() && y.is_finite() {
+                let _ = with_c2d_native_mut(c2d_id, |ns| {
+                    ns.mat[0] *= x;
+                    ns.mat[1] *= x;
+                    ns.mat[2] *= y;
+                    ns.mat[3] *= y;
+                });
             }
             true
         }
@@ -574,18 +589,52 @@ pub(super) fn try_draw_op_no_scope(args: &v8::FunctionCallbackArguments<'_>) -> 
             let _ = with_c2d_native_mut(c2d_id, |ns| ns.mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
             true
         }
-        14 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
-            try_fast_fill_native(c2d_id)
+        14 if argc == 0 => try_fast_fill_native(c2d_id),
+        14 if argc == 1 => {
+            let a0 = args.get(0);
+            if a0.is_undefined() {
+                try_fast_fill_native(c2d_id)
+            } else if let Ok(s) = Local::<v8::String>::try_from(a0) {
+                // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+                let isolate =
+                    unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+                let mut buf = [0u8; 16];
+                let evenodd = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                    .is_some_and(|r| r == "evenodd");
+                try_fast_fill_native_rule(c2d_id, evenodd)
+            } else {
+                false
+            }
         }
         15 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
             try_fast_stroke_native(c2d_id)
         }
-        16 if argc == 0 || (argc == 1 && args.get(0).is_undefined()) => {
+        16 if argc == 0 => with_c2d_native_mut(c2d_id, |ns| {
+            if ns.p2d_deferred {
+                materialize_deferred_p2d_native(ns);
+            }
+            c2d_clip_native(ns, None, false);
+        })
+        .is_some(),
+        16 if argc == 1 => {
+            let a0 = args.get(0);
+            let evenodd = if a0.is_undefined() {
+                false
+            } else if let Ok(s) = Local::<v8::String>::try_from(a0) {
+                // SAFETY: `parts.isolate` is the active V8 isolate for this callback.
+                let isolate =
+                    unsafe { v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+                let mut buf = [0u8; 16];
+                crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                    .is_some_and(|r| r == "evenodd")
+            } else {
+                return false;
+            };
             with_c2d_native_mut(c2d_id, |ns| {
                 if ns.p2d_deferred {
                     materialize_deferred_p2d_native(ns);
                 }
-                c2d_clip_native(ns, None, false);
+                c2d_clip_native(ns, None, evenodd);
             })
             .is_some()
         }
@@ -1503,8 +1552,11 @@ mod wave16b_tests {
         vm
     }
 
+    static C2D_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn wave16b_iframe_42_canvases_turbofan_fast_api_and_semantics() {
+        let _guard = C2D_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut vm = boot_full_vm();
 
         // Warmup 42 canvases inside an iframe (`Perf-Dashboard` TimeSeriesChart shape),
@@ -2064,5 +2116,155 @@ mod wave16b_tests {
             )
             .unwrap();
         assert!(res.starts_with("ok:"), "unexpected result: {res}");
+    }
+
+    #[test]
+    fn wave24b_iframe_shadow_template_canvas_fast_api_clear_rect_scale_and_fill_rule() {
+        let _guard = C2D_COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = boot_full_vm();
+
+        let setup = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const fr = document.createElement('iframe');
+                    document.body.appendChild(fr);
+                    globalThis.__w24b_fr = fr;
+                    return fr.contentWindow.eval(`
+                        (() => {
+                            const tmpl = document.createElement('template');
+                            tmpl.innerHTML = '<canvas width="200" height="120"></canvas>';
+                            const hosts = [];
+                            const ctxs = [];
+                            for (let i = 0; i < 8; i++) {
+                                const host = document.createElement('div');
+                                const sr = host.attachShadow({ mode: 'open' });
+                                sr.appendChild(tmpl.content.cloneNode(true));
+                                document.body.appendChild(host);
+                                const cv = sr.querySelector('canvas');
+                                const ctx = cv.getContext('2d');
+                                hosts.push(host);
+                                ctxs.push(ctx);
+                            }
+                            if (!(ctxs[0] instanceof CanvasRenderingContext2D)) {
+                                throw new Error('shadow iframe ctx instanceof failed');
+                            }
+                            // Test fill('evenodd') + clip('evenodd') + clearRect under scale(2, 2)
+                            const c0 = ctxs[0];
+                            c0.save();
+                            c0.beginPath();
+                            c0.rect(0, 0, 100, 60);
+                            c0.rect(20, 10, 60, 40);
+                            c0.fillStyle = 'rgb(255, 0, 0)';
+                            c0.fill('evenodd');
+                            const hole = c0.getImageData(50, 30, 1, 1).data;
+                            const ring = c0.getImageData(10, 30, 1, 1).data;
+                            if (hole[3] !== 0 || ring[0] !== 255 || ring[3] !== 255) {
+                                throw new Error('fill evenodd mismatch: hole=' + hole[3] + ' ring=' + ring[0]);
+                            }
+                            c0.restore();
+
+                            c0.save();
+                            c0.scale(2, 2);
+                            c0.clearRect(0, 0, 100, 60);
+                            c0.restore();
+                            const cleared = c0.getImageData(10, 30, 1, 1).data;
+                            if (cleared[3] !== 0) {
+                                throw new Error('scale(2,2) clearRect did not clear pixel');
+                            }
+
+                            function drawSeries(ctx) {
+                                ctx.save();
+                                ctx.scale(2, 2);
+                                ctx.clearRect(0, 0, 100, 60);
+                                ctx.strokeStyle = '#336699';
+                                ctx.fillStyle = 'rgba(51, 102, 153, 0.25)';
+                                ctx.lineWidth = 1;
+                                ctx.beginPath();
+                                ctx.moveTo(2, 30);
+                                for (let p = 1; p < 60; p++) {
+                                    ctx.lineTo(2 + p * 1.5, 30 + ((p * 7) % 13) - 6);
+                                }
+                                ctx.stroke();
+                                ctx.beginPath();
+                                ctx.rect(4, 10, 90, 40);
+                                ctx.clip('nonzero');
+                                ctx.fill('evenodd');
+                                ctx.restore();
+                            }
+                            globalThis.__w24b_ctxs = ctxs;
+                            globalThis.__w24b_draw = drawSeries;
+                            for (let it = 0; it < 200; it++) {
+                                for (let i = 0; i < ctxs.length; i++) drawSeries(ctxs[i]);
+                            }
+                            return 'ready';
+                        })()
+                    `);
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(setup, "ready");
+
+        C2D_PATH_FAST_HITS.store(0, Ordering::Relaxed);
+        C2D_PATH_SLOW_HITS.store(0, Ordering::Relaxed);
+        C2D_DRAW_FAST_HITS.store(0, Ordering::Relaxed);
+        C2D_DRAW_SLOW_HITS.store(0, Ordering::Relaxed);
+        let run = vm
+            .eval_string(
+                r#"
+                __w24b_fr.contentWindow.eval(`
+                    (() => {
+                        for (let it = 0; it < 40; it++) {
+                            for (let i = 0; i < __w24b_ctxs.length; i++) __w24b_draw(__w24b_ctxs[i]);
+                        }
+                        return 'done';
+                    })()
+                `)
+                "#,
+            )
+            .unwrap();
+        let pf = C2D_PATH_FAST_HITS.load(Ordering::Relaxed);
+        let ps = C2D_PATH_SLOW_HITS.load(Ordering::Relaxed);
+        let df = C2D_DRAW_FAST_HITS.load(Ordering::Relaxed);
+        let ds = C2D_DRAW_SLOW_HITS.load(Ordering::Relaxed);
+        let verify = vm
+            .eval_string(
+                r#"
+                __w24b_fr.contentWindow.eval(`
+                    (() => {
+                        const d = __w24b_ctxs[0].getImageData(0, 0, 200, 120).data;
+                        let lit = 0;
+                        for (let i = 3; i < d.length; i += 4) if (d[i] > 0) lit++;
+                        return 'ok:' + lit;
+                    })()
+                `)
+                "#,
+            )
+            .unwrap();
+        eprintln!(
+            "[W24B Shadow+Template Iframe Canvas] run={run} verify={verify} path_fast={pf} path_slow={ps} draw_fast={df} draw_slow={ds}"
+        );
+        assert_eq!(run, "done");
+        assert!(
+            verify.starts_with("ok:") && verify != "ok:0",
+            "unexpected {verify}"
+        );
+        assert!(
+            pf > 10_000,
+            "expected shadow+template iframe path Fast API hits, got pf={pf} ps={ps}"
+        );
+        assert_eq!(
+            ps, 0,
+            "expected 0 path slow hits on shadow+template iframe canvas, got {ps}"
+        );
+        assert!(
+            df > 1_000,
+            "expected shadow+template iframe draw Fast API hits, got df={df} ds={ds}"
+        );
+        assert_eq!(
+            ds, 0,
+            "expected 0 draw slow hits on shadow+template iframe canvas, got {ds}"
+        );
     }
 }

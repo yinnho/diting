@@ -977,15 +977,30 @@ pub(super) fn set_element_attr_impl(
                     && w.sc.is_empty()
                     && !w.sh
                 {
-                    super::dom_patches_api::invoke_ce_attr_changed_direct(
+                    let name_h = (!has_upper && ce.local.as_str() == n_s)
+                        .then(|| Local::<v8::String>::try_from(name_arg).ok())
+                        .flatten();
+                    let new_h = ce
+                        .new
+                        .is_some()
+                        .then(|| {
+                            Local::<v8::String>::try_from(val_arg)
+                                .ok()
+                                .filter(|s| s.is_onebyte() || !any_surrogate_attr_ever())
+                        })
+                        .flatten();
+                    super::dom_patches_api::invoke_ce_attr_changed_direct_v8(
                         scope,
-                        global_opt,
-                        this,
+                        global_opt.map(|g| Local::new(scope, g)),
+                        Local::new(scope, this),
+                        Some(nid),
                         &ce.local,
                         ce.old.as_deref(),
                         ce.new.as_deref(),
                         ce.ns.as_deref(),
                         true,
+                        name_h.map(|s| Local::new(scope, s)),
+                        new_h.map(|s| Local::new(scope, s)),
                     );
                 } else {
                     let global = resolve_elem_global_opt(scope, global_opt, this);

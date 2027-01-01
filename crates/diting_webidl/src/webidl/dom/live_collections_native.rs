@@ -13,6 +13,7 @@ mod cache;
 #[path = "live_collections_fast.rs"]
 mod fast_cache;
 
+pub(super) use self::cache::{owner_is_html_doc_fast, owner_is_quirks_fast};
 pub(crate) use self::fast_cache::HcFastEntry;
 use self::fast_cache::{hc_idx_simple_fast_keyed, hc_simple_len_fast_keyed};
 
@@ -24,8 +25,8 @@ use self::cache::{
 };
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
-    collect_descendant_nids_stackless, hc_cache_stamp_for_nid, is_html_document, is_html_ns,
-    live_children_of, owner_node_doc, vec_to_v8_array,
+    collect_descendant_nids_stackless, hc_cache_stamp_for_nid, is_html_ns, live_children_of,
+    vec_to_v8_array,
 };
 use super::live_collections_html::{
     DomQueryRoot, collect_descendant_elements, collect_descendant_elements_sel,
@@ -278,19 +279,7 @@ fn try_eval_hc_lazy_nids(
             if tokens.is_empty() {
                 return Some(Vec::new());
             }
-            let owner_s = Local::new(scope, owner);
-            let quirks = owner_node_doc(scope, global, owner_s)
-                .and_then(|d| get_prop(scope, d, "compatMode"))
-                .is_some_and(|v| {
-                    let mut cm_buf = [0u8; 16];
-                    if let Ok(s) = Local::<v8::String>::try_from(v)
-                        && let Some(a) = v8_str_ascii_fast(scope, s, &mut cm_buf)
-                    {
-                        a == "BackCompat"
-                    } else {
-                        v.to_rust_string_lossy(scope) == "BackCompat"
-                    }
-                });
+            let quirks = owner_is_quirks_fast(scope, global, owner);
             if tokens.len() == 1 && !quirks {
                 let want = tokens[0];
                 return collect_nids_opt_root_stackless(scope, rnid, inc_root, |node, _| {
@@ -485,9 +474,7 @@ fn eval_hc_uncached<'s>(
             if tokens.is_empty() {
                 return v8::Array::new(scope, 0);
             }
-            let quirks = owner_node_doc(scope, global, owner)
-                .and_then(|d| get_prop(scope, d, "compatMode"))
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+            let quirks = owner_is_quirks_fast(scope, global, owner);
             let root_nid = fast_nid.or_else(|| direct_dom_root_nid(scope, owner));
             if let Some(rnid) = root_nid
                 && let Some(ids) = collect_descendant_nids_stackless(scope, rnid, |node, _| {
@@ -625,21 +612,31 @@ fn native_hc_cached<'s>(
         .then(|| hc_cache_stamp_fast(scope, global, fast_nid))
         .flatten();
     if let Some(st) = fast_stamp
-        && let Some(cached) = read_hc_cached(scope, holder, st)
+        && let Some(cached) = read_hc_cached(scope, holder, st, -1)
     {
         return cached;
     }
     let Some(owner) = hc_owner(scope, holder) else {
         return HcCached::Array(v8::Array::new(scope, 0));
     };
+    let iframe_rnid = if fast_nid.is_none() && !owner.is_proxy() {
+        crate::dom_wrapper::iframe_fast_doc_root_nid(scope, owner)
+    } else {
+        None
+    };
+    let cache_root_nid = iframe_rnid.unwrap_or(-1);
     let stamp = fast_stamp.or_else(|| {
-        native_hc_can_cache(scope, owner, packed)
-            .then(|| hc_cache_stamp_fast(scope, global, fast_nid))
-            .flatten()
+        if let Some(rnid) = iframe_rnid {
+            hc_cache_stamp_fast(scope, global, Some(rnid))
+        } else {
+            native_hc_can_cache(scope, owner, packed)
+                .then(|| hc_cache_stamp_fast(scope, global, fast_nid))
+                .flatten()
+        }
     });
     if fast_stamp.is_none()
         && let Some(st) = stamp
-        && let Some(cached) = read_hc_cached(scope, holder, st)
+        && let Some(cached) = read_hc_cached(scope, holder, st, cache_root_nid)
     {
         return cached;
     }
@@ -659,7 +656,7 @@ fn native_hc_cached<'s>(
     if let Some(st) = stamp
         && !scope.is_execution_terminating()
     {
-        store_hc_cached(scope, holder, st, &cached);
+        store_hc_cached(scope, holder, st, cache_root_nid, &cached);
     }
     cached
 }
@@ -869,6 +866,39 @@ fn hc_idx_fast_single_hop<'s>(
     None
 }
 
+#[cold]
+#[inline(never)]
+fn hc_idx_getter_slow(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    packed: usize,
+    index: u32,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    let mut missed_nid: i32 = -1;
+    let hit = with_hc_holder_realm(scope, holder, |rscope, global| {
+        let cached = native_hc_cached(rscope, global, holder, packed);
+        if let Some(v) = cached.get_index(rscope, global, index) {
+            if let Ok(el_obj) = Local::<v8::Object>::try_from(v)
+                && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
+            {
+                missed_nid = nid;
+            }
+            rv.set(v);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    });
+    if missed_nid >= 0
+        && !crate::dom_wrapper::has_membrane_objects(scope)
+        && let Some(el_obj) = crate::dom_wrapper::wrapper_get_fast(scope, missed_nid)
+    {
+        // fast-path: cache per-ctx realm template so subsequent `try_hc_idx_fast` calls skip ContextScope.
+        crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, missed_nid, el_obj);
+    }
+    hit
+}
+
 fn hc_idx_getter(
     scope: &mut v8::PinScope<'_, '_>,
     index: u32,
@@ -880,30 +910,22 @@ fn hc_idx_getter(
         let Some(meta_ptr) = unwrap_hc_holder_meta(scope, holder) else {
             return v8::Intercepted::kNo;
         };
-        let (packed, fast_res) = {
-            // SAFETY: `meta_ptr` is stack-pinned and `holder` is rooted in `args`.
-            let m = unsafe { meta_ptr.as_ref() };
-            let packed = m.packed;
-            if (packed & HC_SIMPLE_FAST_BIT) != 0 {
-                let owner_key = m.owner_key;
-                let fast_slot = m.fast_slot as usize;
+        // SAFETY: `meta_ptr` is stack-pinned and `holder` is rooted in `args`.
+        let m = unsafe { meta_ptr.as_ref() };
+        let packed = m.packed;
+        let fast_res = if (packed & HC_SIMPLE_FAST_BIT) != 0 {
+            let owner_key = m.owner_key;
+            let fast_slot = m.fast_slot as usize;
+            hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, index)
+        } else {
+            let st = m.cache_valid.get().then(|| {
                 (
-                    packed,
-                    hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, index),
+                    m.cache_dom_ep.get(),
+                    m.cache_js_ep.get(),
+                    m.cache_ceil.get(),
                 )
-            } else {
-                let st = m.cache_valid.get().then(|| {
-                    (
-                        m.cache_dom_ep.get(),
-                        m.cache_js_ep.get(),
-                        m.cache_ceil.get(),
-                    )
-                });
-                (
-                    packed,
-                    hc_idx_fast_single_hop(scope, holder, packed, st, index),
-                )
-            }
+            });
+            hc_idx_fast_single_hop(scope, holder, packed, st, index)
         };
         if let Some(fast_res) = fast_res {
             if let Some(v) = fast_res {
@@ -912,28 +934,7 @@ fn hc_idx_getter(
             }
             return v8::Intercepted::kNo;
         }
-        let mut missed_nid: i32 = -1;
-        let hit = with_hc_holder_realm(scope, holder, |rscope, global| {
-            let cached = native_hc_cached(rscope, global, holder, packed);
-            if let Some(v) = cached.get_index(rscope, global, index) {
-                if let Ok(el_obj) = Local::<v8::Object>::try_from(v)
-                    && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el_obj)
-                {
-                    missed_nid = nid;
-                }
-                rv.set(v);
-                return v8::Intercepted::kYes;
-            }
-            v8::Intercepted::kNo
-        });
-        if missed_nid >= 0
-            && !crate::dom_wrapper::has_membrane_objects(scope)
-            && let Some(el_obj) = crate::dom_wrapper::wrapper_get_fast(scope, missed_nid)
-        {
-            // fast-path: cache per-ctx realm template so subsequent `try_hc_idx_fast` calls skip ContextScope.
-            crate::dom_wrapper::maybe_cache_realm_template_from_obj(scope, missed_nid, el_obj);
-        }
-        hit
+        hc_idx_getter_slow(scope, holder, packed, index, rv)
     })
 }
 
@@ -1375,10 +1376,7 @@ pub(crate) fn try_make_native_html_collection<'s>(
                 v8_str_ascii_fast(scope, s, &mut b) == Some("*")
             });
     let html_doc = if kind_code == HC_KIND_TAG_NAME && !star_tag {
-        let owner_s = Local::new(scope, owner);
-        owner_node_doc(scope, global, owner_s)
-            .map(|d| is_html_document(scope, d))
-            .unwrap_or(true)
+        owner_is_html_doc_fast(scope, global, owner)
     } else {
         true
     };

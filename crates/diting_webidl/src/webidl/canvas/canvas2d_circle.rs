@@ -1043,10 +1043,9 @@ pub(super) fn stroke_native_path_into(
         if let Some((y0, y1)) = rows {
             if y0 < y1 {
                 ns.bump_dirty_rows(y0, y1);
-            } else {
-                ns.bump_dirty();
+                return true;
             }
-            return true;
+            return false;
         }
         return false;
     }
@@ -1261,7 +1260,11 @@ pub(super) fn try_fast_fill_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, rh
             let m = ns.mat;
             if m[1] == 0.0 && m[2] == 0.0 {
                 let (_, py0, _, py1) = axis_aligned_rect_bounds(m, ns.w, ns.h, x, y, rw, rh);
-                ns.bump_dirty_rows(py0, py1);
+                let (dy0, dy1) = ns
+                    .clip
+                    .rect_bounds(ns.w, ns.h)
+                    .map_or((py0, py1), |(_, cy0, _, cy1)| (py0.max(cy0), py1.min(cy1)));
+                ns.bump_dirty_rows(dy0, dy1);
             } else {
                 ns.bump_dirty();
             }
@@ -1390,8 +1393,6 @@ pub(super) fn try_fast_stroke_rect_native(c2d_id: u64, x: f64, y: f64, rw: f64, 
         ns.backing_store = Some(store);
         if dy0 < dy1 {
             ns.bump_dirty_rows(dy0, dy1);
-        } else {
-            ns.bump_dirty();
         }
         true
     })

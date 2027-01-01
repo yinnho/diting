@@ -556,12 +556,18 @@ pub(crate) fn set_inner_html_impl(
         let (is_html_elem, is_style_elem, safe_fast_ctx) =
             target_node.map_or((false, false, false), |node| {
                 let (ih, is) = match &node.data {
-                    NodeData::Element { name, .. } => (
-                        !is_contextual
-                            && name.local.as_str().eq_ignore_ascii_case("html")
-                            && &*name.ns == "http://www.w3.org/1999/xhtml",
-                        name.local.as_str().eq_ignore_ascii_case("style"),
-                    ),
+                    NodeData::Element { name, .. } => {
+                        use diting_dom::diting_html5ever::{local_name, ns};
+                        let ih = !is_contextual
+                            && name.ns == ns!(html)
+                            && (name.local == local_name!("html")
+                                || (name.local.len() == 4
+                                    && name.local.as_str().eq_ignore_ascii_case("html")));
+                        let is = name.local == local_name!("style")
+                            || (name.local.len() == 5
+                                && name.local.as_str().eq_ignore_ascii_case("style"));
+                        (ih, is)
+                    }
                     _ => (false, false),
                 };
                 (

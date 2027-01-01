@@ -142,7 +142,7 @@ thread_local! {
 }
 
 const MAX_MEASURE_CACHE: usize = 512;
-const MAX_GLYPH_TILES: usize = 192;
+const MAX_GLYPH_TILES: usize = 512;
 const MAX_GLYPH_TILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SINGLE_GLYPH_TILE_BYTES: usize = 65_536;
 
@@ -1099,7 +1099,9 @@ pub(super) fn fill_text_core(
                         })
                 });
                 if wrote {
-                    mark_c2d_dirty_native(c2d_id);
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        ns.bump_dirty_rows(y0 as i32, (y0 + i64::from(th)) as i32);
+                    });
                 }
             }
             return;
@@ -1213,7 +1215,9 @@ pub(super) fn fill_text_core(
                 super::canvas2d_gpu::ensure_cpu_synced(scope, st);
                 let store = ab.get_backing_store();
                 if c2d_blit_rgba_tile(&store, &clip, w, h, td, tw, th, x0, y0, g_alpha) {
-                    mark_c2d_dirty_native(c2d_id);
+                    let _ = with_c2d_native_mut(c2d_id, |ns| {
+                        ns.bump_dirty_rows(y0 as i32, (y0 + i64::from(th)) as i32);
+                    });
                 }
             }
             return;

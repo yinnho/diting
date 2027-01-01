@@ -16,6 +16,8 @@
 
 #[path = "fast_html_attrs.rs"]
 mod attrs;
+#[path = "fast_html_parse_tags.rs"]
+mod cold_tags;
 #[path = "fast_html_parse_pool.rs"]
 mod pool_attrs;
 // `pool_attrs::parse_tag_attrs_pooled` supersedes `simd::parse_tag_attrs_{fast,cold}`
@@ -32,96 +34,27 @@ use diting_dom::tree::{Attribute, BATCH_NONE, BatchNode, BatchNodeData};
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use self::attrs::{match_hot_start_tag, read_u64_le_at};
+use self::cold_tags::{
+    CLOSE_MASKS, OpenEntry, TABLE_CTX_NONE, has_implicit_close_conflict,
+    parse_comment_or_bogus_cold, parse_end_tag_slow, parse_general_start_tag,
+};
 use self::pool_attrs::{
-    ParseBufPool, contains_amp_cr_or_nul_fast, find_stop_swar2_neon, parse_quoted_attr_val,
-    parse_tag_attrs_cold_masked, parse_tag_attrs_masked,
+    FastStopScanner, ParseBufPool, contains_amp_cr_or_nul_fast, find_stop_swar2_neon,
+    parse_quoted_attr_val, parse_tag_attrs_masked,
 };
 use self::simd::{HoistedByteScanner, find_special_lemire};
 use super::fast_html_tables::{
-    SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
-    TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
-    TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, copy_str_fast,
-    decode_html_text_known_special, find_bogus_comment_end, find_comment_end, find_stop_or_nul,
-    is_safe_context_tag, lookup_start_tag, lookup_svg_start_tag,
+    TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT, TAG_FLAG_FORM, TAG_FLAG_HEADING,
+    TAG_FLAG_INPUT, TAG_FLAG_LI, TAG_FLAG_P, copy_str_fast, decode_html_text_known_special,
+    find_stop_or_nul, is_safe_context_tag,
 };
 use crate::dom_wrapper::{
-    HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
-    HTML_HAS_SELECT_OPT, HTML_HAS_STYLE,
+    HTML_HAS_ANY_TAG, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT, HTML_HAS_STYLE,
 };
 use crate::layout_host::DomDetachedHtmlResult;
 
 const HTML_NS_STR: &str = "http://www.w3.org/1999/xhtml";
 const MAX_NESTING_DEPTH: usize = 128;
-
-const TABLE_CTX_NONE: u8 = 0;
-const TABLE_CTX_TABLE: u8 = 1;
-const TABLE_CTX_SECTION: u8 = 2;
-const TABLE_CTX_ROW: u8 = 3;
-
-const OPEN_META_UPPER: u8 = 1 << 0;
-const OPEN_META_SVG_ROOT: u8 = 1 << 1;
-const OPEN_META_TABLE_SHIFT: u8 = 2;
-
-/// Byte masks for matching `tag>` packed in little-endian `u64` (`len` in `1..=7`).
-const CLOSE_MASKS: [u64; 8] = [
-    0,
-    0x0000_0000_0000_FFFF,
-    0x0000_0000_00FF_FFFF,
-    0x0000_0000_FFFF_FFFF,
-    0x0000_00FF_FFFF_FFFF,
-    0x0000_FFFF_FFFF_FFFF,
-    0x00FF_FFFF_FFFF_FFFF,
-    0xFFFF_FFFF_FFFF_FFFF,
-];
-
-/// Compact 32-byte open-element stack entry storing saved parent child-list
-/// cursors (flushed to `scratch.nodes` once on close) and a packed `tag>` word
-/// for lowercase tags of length `<= 7` so closing tags avoid `bcmp` calls.
-#[derive(Clone, Copy)]
-struct OpenEntry {
-    node_idx: u32,
-    start: u32,
-    parent_first_child: u32,
-    parent_last_child: u32,
-    parent_child_count: u32,
-    len: u8,
-    flags: u8,
-    meta: u8,
-    close_word: u64,
-}
-
-impl OpenEntry {
-    #[inline(always)]
-    fn is_upper(&self) -> bool {
-        (self.meta & OPEN_META_UPPER) != 0
-    }
-
-    #[inline(always)]
-    fn is_svg_root(&self) -> bool {
-        (self.meta & OPEN_META_SVG_ROOT) != 0
-    }
-
-    #[inline(always)]
-    fn saved_table_ctx(&self) -> u8 {
-        (self.meta >> OPEN_META_TABLE_SHIFT) & 0x3
-    }
-
-    #[inline(always)]
-    fn raw<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
-        let s = self.start as usize;
-        &bytes[s..s + self.len as usize]
-    }
-
-    #[inline(always)]
-    fn eq_lower(&self, bytes: &[u8], lower: &[u8]) -> bool {
-        let r = self.raw(bytes);
-        if !self.is_upper() {
-            r == lower
-        } else {
-            r.eq_ignore_ascii_case(lower)
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FastParseStats {
@@ -138,60 +71,6 @@ pub(crate) struct FastParseStats {
 #[inline]
 fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
-}
-
-/// Check HTML5 implicit-close conflicts against currently open ancestor tags.
-/// Called only when `(tag_flags as u8) & active_conflicts != 0`.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn has_implicit_close_conflict(
-    bytes: &[u8],
-    open_stack: &[OpenEntry],
-    tag_flags: u16,
-    open_p: u32,
-    open_a: u32,
-    open_btn: u32,
-    open_heading: u32,
-    open_form: u32,
-) -> bool {
-    if open_p > 0 && (tag_flags & TAG_FLAG_CLOSES_P) != 0 {
-        return true;
-    }
-    if open_form > 0 && (tag_flags & TAG_FLAG_FORM) != 0 {
-        return true;
-    }
-    if (tag_flags & TAG_FLAG_A) != 0 {
-        return open_a > 0;
-    }
-    if (tag_flags & TAG_FLAG_BTN) != 0 {
-        return open_btn > 0;
-    }
-    if (tag_flags & TAG_FLAG_HEADING) != 0 {
-        return open_heading > 0;
-    }
-    if (tag_flags & TAG_FLAG_LI) != 0 {
-        for t in open_stack.iter().rev() {
-            if t.eq_lower(bytes, b"li") {
-                return true;
-            }
-            if t.eq_lower(bytes, b"ul") || t.eq_lower(bytes, b"ol") || t.eq_lower(bytes, b"menu") {
-                break;
-            }
-        }
-        return false;
-    }
-    if (tag_flags & TAG_FLAG_DD_DT) != 0 {
-        for t in open_stack.iter().rev() {
-            if t.eq_lower(bytes, b"dd") || t.eq_lower(bytes, b"dt") {
-                return true;
-            }
-            if t.eq_lower(bytes, b"dl") {
-                break;
-            }
-        }
-    }
-    false
 }
 
 /// Slice `&html[start..end]` without redundant UTF-8 char-boundary checks when
@@ -486,7 +365,8 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
     let mut open_dd_dt: u32 = 0;
     let mut open_form: u32 = 0;
     let mut active_conflicts: u8 = 0;
-    let scanner = HoistedByteScanner::new();
+    let fast_scan = FastStopScanner::new();
+    let slow_scanner = (!NO_SPECIAL).then(HoistedByteScanner::new);
     let mut table_ctx: u8 = TABLE_CTX_NONE;
     let mut svg_depth: u32 = 0;
 
@@ -494,14 +374,14 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         if bytes[pos] != b'<' {
             let start = pos;
             let contents = if NO_SPECIAL {
-                pos = find_stop_swar2_neon::<b'<'>(bytes, pos, scanner);
+                pos = find_stop_swar2_neon::<b'<'>(bytes, pos, fast_scan);
                 if table_ctx != TABLE_CTX_NONE && !bytes[start..pos].iter().all(|&b| is_ascii_ws(b))
                 {
                     return None;
                 }
                 scratch.pool.alloc_str(ascii_bounded_str(html, start, pos))
             } else {
-                let hit = scanner.find_special_lt(bytes, pos);
+                let hit = slow_scanner.as_ref().unwrap().find_special_lt(bytes, pos);
                 let (end_pos, has_special) = if hit < len {
                     let b = bytes[hit];
                     if b == b'<' {
@@ -550,51 +430,18 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             return None;
         }
         let b1 = bytes[after_lt];
-        if b1 == b'!' {
-            if after_lt + 2 >= len || bytes[after_lt + 1] != b'-' || bytes[after_lt + 2] != b'-' {
-                return None;
-            }
-            let body_start = after_lt + 3;
-            if body_start >= len
-                || bytes[body_start] == b'>'
-                || (bytes[body_start] == b'-'
-                    && body_start + 1 < len
-                    && bytes[body_start + 1] == b'>')
-            {
-                return None;
-            }
-            let end = find_comment_end::<NO_SPECIAL>(bytes, body_start)?;
-            let contents = scratch
-                .pool
-                .alloc_str(ascii_bounded_str(html, body_start, end));
-            push_batch_node(
-                &mut scratch.nodes,
-                BatchNodeData::Comment(contents),
+        if b1 == b'!' || b1 == b'?' {
+            pos = parse_comment_or_bogus_cold::<NO_SPECIAL>(
+                scratch,
+                html,
+                bytes,
+                after_lt,
+                b1,
                 cur_parent,
                 &mut cur_first_child,
                 &mut cur_last_child,
                 &mut cur_child_count,
-            );
-            pos = end + 3;
-            continue;
-        }
-        if b1 == b'?' {
-            let end = find_bogus_comment_end::<NO_SPECIAL>(bytes, after_lt + 1)?;
-            if end > after_lt + 1 && bytes[end - 1] == b'?' {
-                return None;
-            }
-            let contents = scratch
-                .pool
-                .alloc_str(ascii_bounded_str(html, after_lt, end));
-            push_batch_node(
-                &mut scratch.nodes,
-                BatchNodeData::Comment(contents),
-                cur_parent,
-                &mut cur_first_child,
-                &mut cur_last_child,
-                &mut cur_child_count,
-            );
-            pos = end + 1;
+            )?;
             continue;
         }
 
@@ -618,42 +465,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             {
                 start + (top.len as usize) + 1
             } else {
-                let mut i = start;
-                if i >= len || !bytes[i].is_ascii_alphabetic() {
-                    return None;
-                }
-                let mut tag_bits = if bytes[i] < b'a' { 2u8 } else { 0u8 };
-                let mut tlen = 1usize;
-                for &b in &bytes[start + 1..] {
-                    let c = TAG_CHAR_TABLE[b as usize];
-                    if c == 0 {
-                        break;
-                    }
-                    tag_bits |= c;
-                    tlen += 1;
-                }
-                i = start + tlen;
-                if tlen == 0 || tlen > name_buf.len() {
-                    return None;
-                }
-                let close_bytes = if (tag_bits & 2) == 0 {
-                    &bytes[start..i]
-                } else {
-                    for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..i]) {
-                        *dst = src.to_ascii_lowercase();
-                    }
-                    &name_buf[..tlen]
-                };
-                while i < len && is_ascii_ws(bytes[i]) {
-                    i += 1;
-                }
-                if i >= len || bytes[i] != b'>' {
-                    return None;
-                }
-                if !top.eq_lower(bytes, close_bytes) {
-                    return None;
-                }
-                i + 1
+                parse_end_tag_slow(bytes, start, top, &mut name_buf)?
             };
             open_len -= 1;
             if cur_child_count != 0
@@ -777,7 +589,8 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     bytes,
                     i,
                     is_input_tag,
-                    scanner,
+                    fast_scan,
+                    slow_scanner.as_ref(),
                     &mut scratch.pool,
                     &mut stats,
                     &mut name_buf,
@@ -820,9 +633,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 let mut lead_text: Option<(usize, usize)> = None;
                 if i < len && bytes[i] != b'<' {
                     let hit = if NO_SPECIAL {
-                        find_stop_swar2_neon::<b'<'>(bytes, i, scanner)
+                        find_stop_swar2_neon::<b'<'>(bytes, i, fast_scan)
                     } else {
-                        scanner.find_special_lt(bytes, i)
+                        slow_scanner.as_ref().unwrap().find_special_lt(bytes, i)
                     };
                     if NO_SPECIAL || (hit < len && bytes[hit] == b'<') {
                         if hit + 10 <= len
@@ -890,263 +703,33 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         }
 
         // General start tag path (non-hot HTML tags, uppercase, custom elements, SVG, tables).
-        let mut tag_bits = if b1 < b'a' { 2u8 } else { 0u8 };
-        let mut tlen = 1usize;
-        for &b in &bytes[start + 1..] {
-            let c = TAG_CHAR_TABLE[b as usize];
-            if c == 0 {
-                break;
-            }
-            tag_bits |= c;
-            tlen += 1;
-        }
-        let has_upper = (tag_bits & 2) != 0;
-        let has_hyphen = (tag_bits & 4) != 0;
-        let end_i = start + tlen;
-        if tlen > 30 || end_i >= len {
-            return None;
-        }
-        let delim = bytes[end_i];
-        if delim != b' ' && delim != b'>' && delim != b'/' && !is_ascii_ws(delim) {
-            return None;
-        }
-        let tag_str = if !has_upper {
-            ascii_bounded_str(html, start, end_i)
-        } else {
-            for (dst, &src) in name_buf[..tlen].iter_mut().zip(&bytes[start..end_i]) {
-                *dst = src.to_ascii_lowercase();
-            }
-            std::str::from_utf8(&name_buf[..tlen]).ok()?
-        };
-        let (local_name, tag_flags, is_void, in_svg, is_svg_root, next_table_ctx) = if svg_depth > 0
-        {
-            let (svg_kind, ln) = lookup_svg_start_tag(tag_str);
-            match svg_kind {
-                SvgTagKind::Reject => return None,
-                SvgTagKind::Style => {
-                    stats.html_flags |= HTML_HAS_STYLE;
-                    (ln, 0u16, false, true, false, TABLE_CTX_NONE)
-                }
-                SvgTagKind::Svg => (ln, 0u16, false, true, true, TABLE_CTX_NONE),
-                SvgTagKind::Normal => (ln, 0u16, false, true, false, TABLE_CTX_NONE),
-            }
-        } else {
-            let (cls, ln, tflags) = lookup_start_tag(tag_str);
-            let next_tctx = if table_ctx != TABLE_CTX_NONE {
-                match (table_ctx, cls) {
-                    (TABLE_CTX_TABLE, TagClass::TableSection) => TABLE_CTX_SECTION,
-                    (TABLE_CTX_SECTION, TagClass::TableRow) => TABLE_CTX_ROW,
-                    (TABLE_CTX_ROW, TagClass::TableCell) => TABLE_CTX_NONE,
-                    _ => return None,
-                }
-            } else {
-                match cls {
-                    TagClass::Normal | TagClass::Void | TagClass::SvgRoot => TABLE_CTX_NONE,
-                    TagClass::Table => TABLE_CTX_TABLE,
-                    TagClass::TableSection
-                    | TagClass::TableRow
-                    | TagClass::TableCell
-                    | TagClass::Reject => return None,
-                }
-            };
-            if ((tflags as u8) & active_conflicts) != 0 {
-                // SAFETY: `open_stack[..open_len]` are initialized `OpenEntry` values.
-                let open_slice = unsafe {
-                    std::slice::from_raw_parts(open_stack.as_ptr() as *const OpenEntry, open_len)
-                };
-                if has_implicit_close_conflict(
-                    bytes,
-                    open_slice,
-                    tflags,
-                    open_p,
-                    open_a,
-                    open_btn,
-                    open_heading,
-                    open_form,
-                ) {
-                    return None;
-                }
-            }
-            let is_svg_r = cls == TagClass::SvgRoot;
-            (
-                ln,
-                tflags,
-                cls == TagClass::Void,
-                is_svg_r,
-                is_svg_r,
-                next_tctx,
-            )
-        };
-        let precomputed_cw = if !has_upper && tlen <= 7 && start + 8 <= len {
-            let shift = (tlen as u32) * 8;
-            let name_mask = (1u64 << shift) - 1;
-            (read_u64_le_at(bytes, start) & name_mask) | ((b'>' as u64) << shift)
-        } else {
-            0
-        };
-        let mut i = start + tlen;
-
-        stats.html_flags |= HTML_HAS_ANY_TAG;
-        if !in_svg && has_hyphen {
-            stats.html_flags |= HTML_HAS_CUSTOM_ELEM;
-        }
-        let is_input_tag = (tag_flags & TAG_FLAG_INPUT) != 0;
-        if (tag_flags & TAG_HTML_FLAG_MASK) != 0 {
-            if is_input_tag {
-                stats.html_flags |= HTML_HAS_INPUT;
-            } else if (tag_flags & TAG_FLAG_IMG) != 0 {
-                stats.html_flags |= HTML_HAS_IMG;
-            } else if (tag_flags & TAG_FLAG_DETAILS) != 0 {
-                stats.html_flags |= HTML_HAS_DETAILS;
-            } else if (tag_flags & TAG_FLAG_SELECT_OPT) != 0 {
-                stats.html_flags |= HTML_HAS_SELECT_OPT;
-            }
-        }
-        if (tag_flags & TAG_FLAG_FORM) != 0 {
-            stats.has_form_tag = true;
-        }
-
-        let (attrs, self_closing) = if delim == b'>' {
-            i += 1;
-            (Vec::new(), false)
-        } else {
-            if delim == b' ' {
-                i += 1;
-            }
-            let (v, next_i, sc) = if in_svg {
-                parse_tag_attrs_cold_masked::<NO_SPECIAL, true>(
-                    html,
-                    bytes,
-                    i,
-                    is_input_tag,
-                    scanner,
-                    &mut scratch.pool,
-                    &mut stats,
-                    &mut name_buf,
-                    &mut scratch.attrs_buf,
-                    &scratch.atom_data_id,
-                    &scratch.atom_data_priority,
-                    &scratch.atom_focusable,
-                )?
-            } else {
-                parse_tag_attrs_cold_masked::<NO_SPECIAL, false>(
-                    html,
-                    bytes,
-                    i,
-                    is_input_tag,
-                    scanner,
-                    &mut scratch.pool,
-                    &mut stats,
-                    &mut name_buf,
-                    &mut scratch.attrs_buf,
-                    &scratch.atom_data_id,
-                    &scratch.atom_data_priority,
-                    &scratch.atom_focusable,
-                )?
-            };
-            i = next_i;
-            (v, sc)
-        };
-
-        if self_closing && !is_void && !in_svg {
-            return None;
-        }
-        let push_open = !is_void && !(in_svg && self_closing);
-        if push_open && open_len >= MAX_NESTING_DEPTH {
-            return None;
-        }
-
-        let elem_data = if in_svg {
-            BatchNodeData::SvgElement {
-                local: local_name,
-                attrs,
-            }
-        } else {
-            BatchNodeData::HtmlElement {
-                local: local_name,
-                attrs,
-            }
-        };
-        let elem_idx = push_batch_node(
-            &mut scratch.nodes,
-            elem_data,
-            cur_parent,
+        pos = parse_general_start_tag::<NO_SPECIAL>(
+            scratch,
+            html,
+            bytes,
+            start,
+            b1,
+            fast_scan,
+            slow_scanner.as_ref(),
+            &mut stats,
+            &mut name_buf,
+            &mut open_stack,
+            &mut open_len,
+            &mut cur_parent,
             &mut cur_first_child,
             &mut cur_last_child,
             &mut cur_child_count,
-        );
-        if push_open {
-            if precomputed_cw != 0
-                && i + 10 <= len
-                && bytes[i] == b'<'
-                && bytes[i + 1] == b'/'
-                && (read_u64_le_at(bytes, i + 2) & unsafe { *CLOSE_MASKS.get_unchecked(tlen & 7) })
-                    == precomputed_cw
-            {
-                pos = i + 2 + tlen + 1;
-                continue;
-            }
-            if (tag_flags
-                & (TAG_FLAG_P
-                    | TAG_FLAG_A
-                    | TAG_FLAG_BTN
-                    | TAG_FLAG_HEADING
-                    | TAG_FLAG_LI
-                    | TAG_FLAG_DD_DT
-                    | TAG_FLAG_FORM))
-                != 0
-            {
-                if (tag_flags & TAG_FLAG_LI) != 0 {
-                    open_li += 1;
-                    active_conflicts |= TAG_FLAG_LI as u8;
-                } else if (tag_flags & TAG_FLAG_BTN) != 0 {
-                    open_btn += 1;
-                    active_conflicts |= TAG_FLAG_BTN as u8;
-                } else if (tag_flags & TAG_FLAG_P) != 0 {
-                    open_p += 1;
-                    active_conflicts |= TAG_FLAG_CLOSES_P as u8;
-                } else if (tag_flags & TAG_FLAG_A) != 0 {
-                    open_a += 1;
-                    active_conflicts |= TAG_FLAG_A as u8;
-                } else if (tag_flags & TAG_FLAG_HEADING) != 0 {
-                    open_heading += 1;
-                    active_conflicts |= TAG_FLAG_HEADING as u8;
-                } else if (tag_flags & TAG_FLAG_FORM) != 0 {
-                    open_form += 1;
-                    active_conflicts |= TAG_FLAG_FORM as u8;
-                } else {
-                    open_dd_dt += 1;
-                    active_conflicts |= TAG_FLAG_DD_DT as u8;
-                }
-            }
-            if is_svg_root {
-                svg_depth += 1;
-            }
-            let meta = (u8::from(has_upper) * OPEN_META_UPPER)
-                | (u8::from(is_svg_root) * OPEN_META_SVG_ROOT)
-                | (table_ctx << OPEN_META_TABLE_SHIFT);
-            // SAFETY: `open_len < MAX_NESTING_DEPTH`.
-            unsafe {
-                open_stack.get_unchecked_mut(open_len).write(OpenEntry {
-                    node_idx: elem_idx,
-                    start: start as u32,
-                    parent_first_child: cur_first_child,
-                    parent_last_child: cur_last_child,
-                    parent_child_count: cur_child_count,
-                    len: tlen as u8,
-                    flags: tag_flags as u8,
-                    meta,
-                    close_word: precomputed_cw,
-                });
-            }
-            open_len += 1;
-            cur_parent = elem_idx;
-            cur_first_child = NONE_IDX;
-            cur_last_child = NONE_IDX;
-            cur_child_count = 0;
-            table_ctx = next_table_ctx;
-        }
-        pos = i;
+            &mut open_p,
+            &mut open_a,
+            &mut open_btn,
+            &mut open_heading,
+            &mut open_li,
+            &mut open_dd_dt,
+            &mut open_form,
+            &mut active_conflicts,
+            &mut table_ctx,
+            &mut svg_depth,
+        )?;
     }
 
     if open_len != 0 {
@@ -1420,7 +1003,9 @@ pub(crate) fn try_fast_parse_detached_html(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
+    use crate::dom_wrapper::{
+        HTML_HAS_CUSTOM_ELEM, HTML_HAS_RADIO_INPUT, HTML_HAS_SELECT_OPT, HTML_HAS_STYLE_ATTR,
+    };
     use diting_dom::diting_html5ever::{QualName, ns};
 
     fn serialize_children(dom: &DomTree, parent: NodeId) -> String {

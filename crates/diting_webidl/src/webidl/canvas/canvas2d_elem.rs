@@ -112,9 +112,14 @@ fn mint_c2d<'s>(
             .and_then(as_obj)?;
         let target_p = if crate::dom_wrapper::has_child_iframes(scope) {
             let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, canvas);
-            if rid != 0
-                && let Some((_, Some(win))) = crate::dom_wrapper::lookup_creation_realm(scope, rid)
-            {
+            let child_win = if rid != 0 {
+                crate::dom_wrapper::lookup_creation_realm(scope, rid).and_then(|(_, w)| w)
+            } else if !global.strict_equals(top_global.into()) {
+                Some(Local::new(scope, global))
+            } else {
+                None
+            };
+            if let Some(win) = child_win {
                 let cp = crate::webidl::iframe::iframe_proto::win_child_proto(
                     scope, top_global, win, host_p,
                 );

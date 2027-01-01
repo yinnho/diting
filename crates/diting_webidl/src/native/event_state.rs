@@ -66,6 +66,10 @@ const F_HAS_TARGET: u32 = 1 << 16;
 const F_HAS_CURRENT: u32 = 1 << 17;
 const F_HAS_DETAIL: u32 = 1 << 18;
 const F_HAS_PATH_VAL: u32 = 1 << 19;
+/// Set when an `Event` / `CustomEvent` / `UIEvent` instance is constructed via
+/// native paths that never attach a legacy `diting#evx` bag, letting Shadow DOM
+/// dispatch skip `priv_get("diting#evx")` on every event.
+pub(crate) const F_NO_EVX: u32 = 1 << 20;
 
 pub(crate) const PATH_TOKEN_NONE: i32 = i32::MIN;
 
@@ -697,6 +701,139 @@ pub(crate) fn cached_ev_init_keys<'a>(
         ]);
     });
     keys
+}
+
+/// Context-embedder slot storing a 4-element `v8::Array` per `v8::Context`:
+/// `[ev_ctor, ev_proto, custom_ev_ctor, ctx_is_trusted_getter]`.
+/// Eliminates `priv_get("diting#ev-ctor")`, `priv_get("diting#ev-proto")`, and
+/// `g.get_private("diting#ev-ctx-itget")` on hot event construction paths;
+/// traced directly by V8 GC (zero `v8::Weak`, zero GC cycle, automatic
+/// reclamation when child iframe contexts die).
+const CTX_EMBEDDER_SLOT_EV_CACHE: i32 = 1;
+
+struct EvCtxCacheMarker;
+
+#[inline]
+fn ctx_for_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Context>> {
+    let cur = scope.get_current_context();
+    if cur.global(scope).strict_equals(global.into()) {
+        return Some(cur);
+    }
+    let ctx = global.get_creation_context(scope)?;
+    ctx.global(scope)
+        .strict_equals(global.into())
+        .then_some(ctx)
+}
+
+#[inline]
+fn get_ev_ctx_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Context>,
+) -> Option<Local<'s, v8::Array>> {
+    ctx.get_slot::<EvCtxCacheMarker>()?;
+    ctx.get_embedder_data(scope, CTX_EMBEDDER_SLOT_EV_CACHE)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+fn ensure_ev_ctx_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Context>,
+) -> Option<Local<'s, v8::Array>> {
+    if let Some(arr) = get_ev_ctx_arr(scope, ctx) {
+        return Some(arr);
+    }
+    crate::dom_wrapper::fast_ptrs_from_iso(scope)?;
+    if ctx == scope.get_current_context() {
+        let arr = v8::Array::new(scope, 4);
+        ctx.set_embedder_data(CTX_EMBEDDER_SLOT_EV_CACHE, arr.into());
+        ctx.set_slot(std::rc::Rc::new(EvCtxCacheMarker));
+        return Some(arr);
+    }
+    {
+        let cs = &mut v8::ContextScope::new(scope, ctx);
+        let arr = v8::Array::new(cs, 4);
+        ctx.set_embedder_data(CTX_EMBEDDER_SLOT_EV_CACHE, arr.into());
+    }
+    ctx.set_slot(std::rc::Rc::new(EvCtxCacheMarker));
+    ctx.get_embedder_data(scope, CTX_EMBEDDER_SLOT_EV_CACHE)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+#[inline]
+pub(super) fn cached_ev_ctor_and_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Value>)> {
+    let ctx_opt = ctx_for_global(scope, global);
+    if let Some(ctx) = ctx_opt
+        && let Some(arr) = get_ev_ctx_arr(scope, ctx)
+        && let Some(c) = arr.get_index(scope, 0).filter(|v| !v.is_undefined())
+        && let Some(p) = arr.get_index(scope, 1).filter(|v| !v.is_undefined())
+    {
+        return Some((c, p));
+    }
+    let ctor = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-ctor")?;
+    let proto = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#ev-proto")?;
+    if let Some(ctx) = ctx_opt
+        && let Some(arr) = ensure_ev_ctx_arr(scope, ctx)
+    {
+        arr.set_index(scope, 0, ctor);
+        arr.set_index(scope, 1, proto);
+    }
+    Some((ctor, proto))
+}
+
+#[inline]
+pub(super) fn is_direct_event_or_custom_ctor(
+    scope: &mut v8::PinScope<'_, '_>,
+    ii: usize,
+    new_target: Local<'_, v8::Value>,
+) -> bool {
+    let cur = scope.get_current_context();
+    let global = cur.global(scope);
+    if ii == 0 {
+        return cached_ev_ctor_and_proto(scope, global)
+            .is_some_and(|(c, _)| new_target.strict_equals(c));
+    }
+    if ii == 1 {
+        if let Some(arr) = get_ev_ctx_arr(scope, cur)
+            && let Some(c) = arr.get_index(scope, 2).filter(|v| !v.is_undefined())
+        {
+            return new_target.strict_equals(c);
+        }
+        let ck = crate::webidl::core::v8_util::istr(scope, b"CustomEvent");
+        if let Some(c) = global.get(scope, ck.into()).filter(|v| v.is_function()) {
+            if let Some(arr) = ensure_ev_ctx_arr(scope, cur) {
+                arr.set_index(scope, 2, c);
+            }
+            return new_target.strict_equals(c);
+        }
+    }
+    false
+}
+
+#[inline]
+pub(super) fn cached_ctx_is_trusted_getter<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    ctx: Local<'_, v8::Context>,
+) -> Option<Local<'s, v8::Function>> {
+    let arr = get_ev_ctx_arr(scope, ctx)?;
+    arr.get_index(scope, 3)
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+}
+
+#[inline]
+pub(super) fn cache_ctx_is_trusted_getter(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx: Local<'_, v8::Context>,
+    gf: Local<'_, v8::Function>,
+) {
+    if let Some(arr) = ensure_ev_ctx_arr(scope, ctx) {
+        arr.set_index(scope, 3, gf.into());
+    }
 }
 
 // ---- V8 158 Fast API callbacks (Event.prototype) -------------------------

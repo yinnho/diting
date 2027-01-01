@@ -17,17 +17,130 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop};
 use crate::webidl::finalize::finalize_window::{make_native_fn, read_patch_slot};
+use std::rc::Rc;
 use v8::Local;
 
-const PRIV_WIN_PROXY_EL: &[u8] = b"diting#winProxyEl";
-const PRIV_WIN_PROXY_HOLDER: &[u8] = b"diting#winProxyHolder";
+const WIN_PROXY_TARGET_MAGIC: i32 = 0x5750_5859;
+const CTX_EMBEDDER_SLOT_WIN_PROXY: i32 = 3;
+
+struct WinProxyCtxMarker;
+
+#[inline]
+fn win_proxy_dummy_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let p = Local::<v8::Proxy>::try_from(obj).ok()?;
+    if p.is_revoked() {
+        return None;
+    }
+    let target = as_obj(p.get_target(scope))?;
+    if target.internal_field_count() != 3 {
+        return None;
+    }
+    let tag_v: Local<v8::Value> = target.get_internal_field(scope, 0)?.try_into().ok()?;
+    (tag_v.int32_value(scope) == Some(WIN_PROXY_TARGET_MAGIC)).then_some(target)
+}
+
+#[inline]
+fn win_proxy_field<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'_, v8::Object>,
+    slot: usize,
+) -> Option<Local<'s, v8::Value>> {
+    target.get_internal_field(scope, slot)?.try_into().ok()
+}
+
+/// Zero-`LookupIterator` lookup of `el`'s `WindowProxy` stored on the active
+/// child iframe `v8::Context`'s embedder data (V8-GC-traced, zero `v8::Weak`).
+#[inline]
+pub(crate) fn cached_window_proxy_for_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let cur = scope.get_current_context();
+    cur.get_slot::<WinProxyCtxMarker>()?;
+    let pair = cur
+        .get_embedder_data(scope, CTX_EMBEDDER_SLOT_WIN_PROXY)
+        .and_then(as_arr)?;
+    pair.get_index(scope, 0)
+        .is_some_and(|e| e.strict_equals(el.into()))
+        .then(|| idx_obj(scope, pair, 1))
+        .flatten()
+}
+
+/// Store `(el, proxy)` on `w`'s own active child `v8::Context` embedder data
+/// so subsequent iframe dispatches skip `el.get_private(diting#iframeWinProxy)`
+/// without retaining any external root across iframe disposal.
+#[inline]
+pub(crate) fn cache_window_proxy_in_child_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    w: Local<'_, v8::Object>,
+    proxy: Local<'_, v8::Object>,
+) {
+    if crate::dom_wrapper::fast_ptrs_from_iso(scope).is_none() {
+        return;
+    }
+    let cur = scope.get_current_context();
+    let cur_g = cur.global(scope);
+    if !cur_g.strict_equals(top_global.into())
+        && matches!(
+            crate::dom_wrapper::iframe_fast_unwrap_win(scope, cur_g),
+            crate::dom_wrapper::UnwrapWinLookup::Unwrapped(cw) if cw.strict_equals(w.into())
+        )
+    {
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, el.into());
+        pair.set_index(scope, 1, proxy.into());
+        cur.set_embedder_data(CTX_EMBEDDER_SLOT_WIN_PROXY, pair.into());
+        cur.set_slot(Rc::new(WinProxyCtxMarker));
+    }
+}
+
+/// Zero-trap, zero-`priv_get` active check & backing `_IframeWindow` for a `WindowProxy`.
+#[inline]
+pub(crate) fn fast_window_proxy_active_and_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proxy: Local<'_, v8::Object>,
+) -> Option<(bool, Option<Local<'s, v8::Object>>)> {
+    let target = win_proxy_dummy_target(scope, proxy)?;
+    let el = win_proxy_field(scope, target, 2).and_then(as_obj)?;
+    let holder = win_proxy_field(scope, target, 1).and_then(as_arr)?;
+    let live_w = idx_obj(scope, holder, 2)?;
+    let rid = crate::dom_wrapper::iframe_fast_win_realm_id(scope, live_w)?;
+    let doc = crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)?;
+    let ok = crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, doc)
+        .is_some_and(|del| del.strict_equals(el.into()))
+        && crate::dom_wrapper::iframe_fast_doc_win(scope, doc)
+            .is_some_and(|dw| dw.strict_equals(live_w.into()))
+        && crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, doc) == Some(true);
+    ok.then_some((true, Some(live_w)))
+}
+
+#[inline]
+fn el_extra_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+    slot: usize,
+    key: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    if !el.is_proxy() {
+        let pk = crate::realm_state::cached_extra_priv(scope, slot, key);
+        el.get_private(scope, pk)
+    } else {
+        crate::webidl::core::v8_util::priv_get(scope, el, key)
+    }
+}
 
 fn live_win_from_holder<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: Local<'_, v8::Array>,
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(el) = idx_obj(scope, holder, 1)
-        && let Some(w) = priv_get_obj(scope, el, b"diting#iframeWin")
+        && let Some(w) = el_extra_priv(scope, el, 1, b"diting#iframeWin")
+            .and_then(as_obj)
             .or_else(|| prop_obj(scope, el, "_iframeWin"))
     {
         return Some(w);
@@ -51,11 +164,12 @@ fn holder_is_same_origin_with_win(
     cur_win: Option<Local<'_, v8::Object>>,
 ) -> bool {
     if let Some(el) = idx_obj(scope, holder, 1) {
-        if crate::webidl::core::v8_util::priv_get_bool(scope, el, b"diting#iframeBlocked") {
+        if el_extra_priv(scope, el, 0, b"diting#iframeBlocked")
+            .is_some_and(|v| !v.is_undefined() && v.boolean_value(scope))
+        {
             return false;
         }
-        let inc = super::iframe_nav::active_incumbent_window(scope, global);
-        if let Some(inc) = inc {
+        if let Some(inc) = super::iframe_nav::active_incumbent_window(scope, global) {
             if holder
                 .get_index(scope, 0)
                 .is_some_and(|p| inc.strict_equals(p))
@@ -66,17 +180,14 @@ fn holder_is_same_origin_with_win(
         } else if let Some(w) = cur_win
             && crate::dom_wrapper::iframe_fast_is_win_xo_or_sb(scope, w) == Some(false)
             && !super::iframe_context::any_iframe_domain_set(scope)
-            && priv_get_obj(scope, el, b"diting#iframeWin")
+            && el_extra_priv(scope, el, 1, b"diting#iframeWin")
+                .and_then(as_obj)
                 .is_some_and(|ew| ew.strict_equals(w.into()))
             && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
             && nid >= 0
             && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
                 h.is_connected(nid) && !h.has_attribute(nid, "sandbox")
             }) == Some(true)
-            && crate::dom_wrapper::cached_main_doc_fast(scope).is_some_and(|md| {
-                let dk = crate::webidl::core::v8_util::istr(scope, b"_domainSet");
-                md.has_own_property(scope, dk.into()) != Some(true)
-            })
         {
             return true;
         }
@@ -88,31 +199,20 @@ fn holder_is_same_origin_with_win(
     let caller_win = super::iframe_nav::active_incumbent_window(scope, global)
         .and_then(as_obj)
         .unwrap_or(global);
-    if caller_win.strict_equals(target_win.into()) {
-        return true;
-    }
-    super::iframe_nav::is_same_origin_domain_windows(
-        scope,
-        global,
-        Some(caller_win),
-        Some(target_win),
-    )
+    caller_win.strict_equals(target_win.into())
+        || super::iframe_nav::is_same_origin_domain_windows(
+            scope,
+            global,
+            Some(caller_win),
+            Some(target_win),
+        )
 }
 
 pub(crate) fn is_window_proxy(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> bool {
-    let Ok(p) = Local::<v8::Proxy>::try_from(obj) else {
-        return false;
-    };
-    if p.is_revoked() {
-        return false;
-    }
-    let Some(target) = as_obj(p.get_target(scope)) else {
-        return false;
-    };
-    crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER).is_some()
+    win_proxy_dummy_target(scope, obj).is_some()
 }
 
 pub(crate) fn is_same_origin_window_proxy(
@@ -120,21 +220,12 @@ pub(crate) fn is_same_origin_window_proxy(
     global: Local<'_, v8::Object>,
     proxy: Local<'_, v8::Object>,
 ) -> bool {
-    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
+    let Some(target) = win_proxy_dummy_target(scope, proxy) else {
         return false;
     };
-    if p.is_revoked() {
-        return false;
-    }
-    let Some(target) = as_obj(p.get_target(scope)) else {
-        return false;
-    };
-    let Some(holder) =
-        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
-    else {
-        return false;
-    };
-    holder_is_same_origin(scope, global, holder)
+    win_proxy_field(scope, target, 1)
+        .and_then(as_arr)
+        .is_some_and(|h| holder_is_same_origin(scope, global, h))
 }
 
 pub(crate) fn unwrap_window_proxy_el<'s>(
@@ -142,11 +233,8 @@ pub(crate) fn unwrap_window_proxy_el<'s>(
     _global: Local<'_, v8::Object>,
     proxy: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let target = Local::<v8::Proxy>::try_from(proxy)
-        .ok()
-        .and_then(|p| as_obj(p.get_target(scope)))
-        .unwrap_or(proxy);
-    priv_get_obj(scope, target, PRIV_WIN_PROXY_EL)
+    let target = win_proxy_dummy_target(scope, proxy)?;
+    win_proxy_field(scope, target, 2).and_then(as_obj)
 }
 
 #[rustfmt::skip]
@@ -1035,13 +1123,18 @@ pub(crate) fn ensure_xo_window_proxy<'s>(
     {
         set_prop(scope, win_handler, "ownKeys", ok_fn.into());
     }
-    let dummy_target = v8::Object::new(scope);
-    priv_set(scope, dummy_target, PRIV_WIN_PROXY_HOLDER, holder.into());
+    let ot = v8::ObjectTemplate::new(scope);
+    ot.set_internal_field_count(3);
+    let dummy_target = ot.new_instance(scope)?;
+    let magic: Local<v8::Value> = v8::Integer::new(scope, WIN_PROXY_TARGET_MAGIC).into();
+    dummy_target.set_internal_field(0, magic.into());
+    dummy_target.set_internal_field(1, Local::<v8::Value>::from(holder).into());
+    let el_val: Local<v8::Value> = el.map_or_else(|| v8::null(scope).into(), Into::into);
+    dummy_target.set_internal_field(2, el_val.into());
     let proxy = v8::Proxy::new(scope, dummy_target, win_handler)?;
     holder.set_index(scope, 0, proxy.into());
     if let Some(el) = el {
         def_own_val(scope, global, el, "_iframeWinProxy", proxy.into());
-        priv_set(scope, dummy_target, PRIV_WIN_PROXY_EL, el.into());
     }
     Some(proxy.into())
 }
@@ -1063,17 +1156,8 @@ pub(crate) fn update_window_proxy_target(
     proxy: Local<'_, v8::Object>,
     new_win: Local<'_, v8::Object>,
 ) {
-    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
-        return;
-    };
-    if p.is_revoked() {
-        return;
-    }
-    let Some(target) = as_obj(p.get_target(scope)) else {
-        return;
-    };
-    if let Some(holder) =
-        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
+    if let Some(target) = win_proxy_dummy_target(scope, proxy)
+        && let Some(holder) = win_proxy_field(scope, target, 1).and_then(as_arr)
     {
         holder.set_index(scope, 2, new_win.into());
     }

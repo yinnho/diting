@@ -219,9 +219,19 @@ pub(crate) struct DomFastAux {
     /// Monotonic generation bumped when any `ShadowRoot::adoptedStyleSheets`
     /// changes without touching `within_stylesheet_epoch_gen`.
     pub(crate) shadow_adopted_epoch_gen: u64,
+    /// Monotonic generation bumped ONLY when shadow-root topology changes:
+    /// `attach_shadow_root`, cloning a shadow root, inserting/removing/moving/
+    /// freeing a shadow host or a subtree containing shadow hosts. Ordinary
+    /// shadow-free `appendChild` / `removeChild` / text edits leave it unchanged.
+    pub(crate) shadow_topology_epoch_gen: u64,
 }
 
 impl DomFastAux {
+    #[inline(always)]
+    pub(crate) fn bump_shadow_topology_epoch(&mut self) {
+        self.shadow_topology_epoch_gen = self.shadow_topology_epoch_gen.wrapping_add(1);
+    }
+
     #[inline(always)]
     pub(crate) fn bump_link_topo(&mut self) {
         self.link_topo_gen.bump(&self.parent_root_cache);

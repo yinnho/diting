@@ -672,12 +672,76 @@ fn check_subtree_and_queue_free(
 }
 
 pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealmState) -> bool {
-    drain_pending_gc_for_state_with_extra(state, &mut Vec::new())
+    let Some(dom_tree) = state.dom_tree.borrow().clone() else {
+        let dead_c2d = crate::webidl::canvas::canvas2d_raster::take_dead_c2d_ids();
+        if !dead_c2d.is_empty() {
+            crate::webidl::canvas::canvas2d_raster::remove_c2d_native_batch(&dead_c2d);
+            let mut tbl = state.dom_wrappers.borrow_mut();
+            for id in dead_c2d {
+                tbl.c2d_weaks.remove(&id);
+            }
+        }
+        return false;
+    };
+    let mut roots_to_free_pool = PooledNodeIds::take(&state.demote_free_pool, 256);
+    let roots_to_free = &mut roots_to_free_pool.vec;
+    let mut first_non_leaf_idx: Option<usize> = None;
+    let mut deferred_mo: Vec<i32> = Vec::new();
+    let drained = drain_pending_gc_into_roots(
+        state,
+        &dom_tree,
+        roots_to_free,
+        &mut first_non_leaf_idx,
+        &mut deferred_mo,
+    );
+    if !drained {
+        return false;
+    }
+    finish_drained_roots(
+        state,
+        &dom_tree,
+        roots_to_free,
+        first_non_leaf_idx,
+        deferred_mo,
+    )
 }
 
-fn drain_pending_gc_for_state_with_extra(
+fn finish_drained_roots(
     state: &crate::realm_state::WebidlRealmState,
-    extra_roots: &mut Vec<diting_dom::NodeId>,
+    dom_tree: &diting_dom::DomTree,
+    roots_to_free: &mut [diting_dom::NodeId],
+    first_non_leaf_idx: Option<usize>,
+    deferred_mo: Vec<i32>,
+) -> bool {
+    if roots_to_free.len() >= 2
+        && roots_to_free.len() < 4
+        && let Some(idx) = first_non_leaf_idx
+        && idx > 0
+        && idx < roots_to_free.len()
+    {
+        roots_to_free.swap(0, idx);
+    }
+    let freed_any = finish_bulk_free_and_cleanup(state, dom_tree, roots_to_free);
+    if !deferred_mo.is_empty() {
+        let tbl = state.dom_wrappers.borrow();
+        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {
+            mo_q.extend(deferred_mo);
+        };
+    }
+    freed_any
+}
+
+/// Drain pending GC queues & watches into `roots_to_free` without running
+/// `finish_bulk_free_and_cleanup` yet so callers (such as
+/// `wrapper_demote_subtrees_inner`) can pre-drain BEFORE demoting newly
+/// detached roots (preventing false `scav_age`/`major_age` inflation and
+/// wasted requeue copies) and fuse all freeing into a single bulk-free call.
+fn drain_pending_gc_into_roots(
+    state: &crate::realm_state::WebidlRealmState,
+    dom_tree: &diting_dom::DomTree,
+    roots_to_free: &mut Vec<diting_dom::NodeId>,
+    first_non_leaf_idx: &mut Option<usize>,
+    deferred_mo: &mut Vec<i32>,
 ) -> bool {
     let dead_c2d = crate::webidl::canvas::canvas2d_raster::take_dead_c2d_ids();
     if !dead_c2d.is_empty() {
@@ -698,9 +762,6 @@ fn drain_pending_gc_for_state_with_extra(
     if pending.is_empty() && watches.is_empty() {
         return false;
     }
-    let Some(dom_tree) = state.dom_tree.borrow().clone() else {
-        return false;
-    };
     let mo_pinned = {
         let core = state.dom_core.borrow();
         if core.mo_has_pending_records() {
@@ -728,18 +789,15 @@ fn drain_pending_gc_for_state_with_extra(
             pending.extend(mo_q.drain(..));
         };
     }
-    let mut deferred_mo: Vec<i32> = Vec::new();
     let mut checked_roots_pool = fast::PooledCheckedRoots::take(
         &state.checked_roots_pool,
         (pending.len() + watches.len()).min(4096),
     );
     let checked_roots = &mut checked_roots_pool.set;
-    let mut roots_to_free_pool = PooledNodeIds::take(
-        &state.demote_free_pool,
-        (pending.len() + watches.len()).min(2048),
-    );
-    let roots_to_free = &mut roots_to_free_pool.vec;
-    let mut first_non_leaf_idx: Option<usize> = None;
+    let extra_cap = (pending.len() + watches.len()).min(2048);
+    if roots_to_free.capacity() < roots_to_free.len() + extra_cap {
+        roots_to_free.reserve(extra_cap);
+    }
     let mut cr_buf: Vec<i32> = Vec::new();
     {
         let view = dom_tree.read_view();
@@ -780,9 +838,9 @@ fn drain_pending_gc_for_state_with_extra(
                 mo_pinned.as_ref(),
                 checked_roots,
                 roots_to_free,
-                &mut first_non_leaf_idx,
+                first_non_leaf_idx,
                 &mut cr_buf,
-                &mut deferred_mo,
+                deferred_mo,
                 &mut requeue_unarmed,
                 &mut requeue_major1,
             );
@@ -886,7 +944,7 @@ fn drain_pending_gc_for_state_with_extra(
                 has_cr,
                 &mut cr_buf,
                 roots_to_free,
-                &mut deferred_mo,
+                deferred_mo,
             );
             if first_non_leaf_idx.is_none()
                 && roots_to_free.len() > before
@@ -894,7 +952,7 @@ fn drain_pending_gc_for_state_with_extra(
                     .get(diting_dom::NodeId::new(root as u32))
                     .is_some_and(|n| n.first_child.is_some())
             {
-                first_non_leaf_idx = Some(before);
+                *first_non_leaf_idx = Some(before);
             }
             if !handled && !arm_p {
                 if plan.major_delta > 0 {
@@ -921,25 +979,7 @@ fn drain_pending_gc_for_state_with_extra(
             tbl.creation_realms.purge_nids_slice(&cr_buf);
         }
     }
-    if !extra_roots.is_empty() {
-        roots_to_free.append(extra_roots);
-    }
-    if roots_to_free.len() >= 2
-        && roots_to_free.len() < 4
-        && let Some(idx) = first_non_leaf_idx
-        && idx > 0
-        && idx < roots_to_free.len()
-    {
-        roots_to_free.swap(0, idx);
-    }
-    let freed_any = finish_bulk_free_and_cleanup(state, &dom_tree, roots_to_free);
-    if !deferred_mo.is_empty() {
-        let tbl = state.dom_wrappers.borrow();
-        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {
-            mo_q.extend(deferred_mo);
-        };
-    }
-    freed_any
+    true
 }
 
 /// Sweep `DomWrapperTable` after an iframe document unloads and demote any
@@ -1041,12 +1081,45 @@ fn wrapper_demote_subtrees_inner(
             },
         );
         let roots_to_free = &mut roots_to_free_pool.vec;
-        let should_drain = {
+        let mut first_non_leaf_idx: Option<usize> = None;
+        let mut deferred_mo: Vec<i32> = Vec::new();
+        // Pre-drain prior-GC watches BEFORE demoting `roots` so newly-detached
+        // wrappers (which were Strong during that GC) are never scanned,
+        // copied/requeued, or falsely aged (`scav_age`/`major_age`) on a GC
+        // cycle they did not even witness while Weak.
+        if reclaim_now && !mo_busy {
+            let should_predrain = {
+                let t = st.dom_wrappers.borrow();
+                t.gc_defer_depth.get() == 0
+                    && (t.pending_gc.has_auto_drain_work_with_incoming(roots.len())
+                        || crate::webidl::canvas::canvas2d_raster::has_dead_c2d_ids())
+            };
+            if should_predrain {
+                let _ = drain_pending_gc_into_roots(
+                    st,
+                    &dom,
+                    roots_to_free,
+                    &mut first_non_leaf_idx,
+                    &mut deferred_mo,
+                );
+            }
+        }
+        let should_post_drain = {
             let mut t = st.dom_wrappers.borrow_mut();
             let pg = Rc::clone(&t.pending_gc);
             let can_reclaim = reclaim_now && !mo_busy && t.gc_defer_depth.get() == 0;
             if t.dense.is_empty() && t.overflow.is_empty() && !can_reclaim {
                 push_pending_roots(&pg, roots, None);
+                drop(t);
+                if !roots_to_free.is_empty() || !deferred_mo.is_empty() {
+                    let _ = finish_drained_roots(
+                        st,
+                        &dom,
+                        roots_to_free,
+                        first_non_leaf_idx,
+                        deferred_mo,
+                    );
+                }
                 return true;
             }
             let view = dom.read_view();
@@ -1133,17 +1206,19 @@ fn wrapper_demote_subtrees_inner(
             if need_sentinel {
                 t.ensure_gc_sentinel(scope);
             }
-            reclaim_now
-                && (crate::webidl::canvas::canvas2d_raster::has_dead_c2d_ids()
-                    || t.has_pending_gc_auto())
+            reclaim_now && q_after > q_before && t.has_pending_gc_auto()
         };
-        if should_drain {
-            let _ = drain_pending_gc_for_state_with_extra(st, roots_to_free);
-            if !roots_to_free.is_empty() {
-                let _ = finish_bulk_free_and_cleanup(st, &dom, roots_to_free);
-            }
-        } else if !roots_to_free.is_empty() {
-            let _ = finish_bulk_free_and_cleanup(st, &dom, roots_to_free);
+        if should_post_drain {
+            let _ = drain_pending_gc_into_roots(
+                st,
+                &dom,
+                roots_to_free,
+                &mut first_non_leaf_idx,
+                &mut deferred_mo,
+            );
+        }
+        if !roots_to_free.is_empty() || !deferred_mo.is_empty() {
+            let _ = finish_drained_roots(st, &dom, roots_to_free, first_non_leaf_idx, deferred_mo);
         }
         true
     });
@@ -1195,6 +1270,15 @@ pub(crate) fn alloc_and_store_hc_elem<'s>(
         t.insert_weak(scope, nid, el);
     }
     Some(el)
+}
+
+#[inline(always)]
+pub(crate) fn realm_all_docs_html_fast(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
+    with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        (t.foreign_doc_state == 0 && t.main_doc_is_html >= 0).then_some(t.main_doc_is_html != 0)
+    })
+    .flatten()
 }
 
 #[inline(always)]
@@ -1850,5 +1934,90 @@ mod wave7_gc_tests {
         assert!(dom.get_node(div_young).is_none());
         assert!(dom.get_node(li_cr).is_none());
         assert!(dom.get_node(span_cr).is_none());
+    }
+
+    #[test]
+    fn wave24d_pre_drain_reclaims_prior_gc_dead_without_aging_newly_detached_roots() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc = dom.document();
+        let body = mk_el(&dom, "body");
+        dom.append_child(doc, body);
+
+        // Batch 1 (prior render): detached and left for GC to collect.
+        let old_li = mk_el(&dom, "li");
+        let old_div = mk_el(&dom, "div");
+        dom.append_child(old_li, old_div);
+        dom.append_child(body, old_li);
+
+        // Batch 2 (current render): will be detached right AFTER GC fires.
+        let new_li = mk_el(&dom, "li");
+        let new_div = mk_el(&dom, "div");
+        dom.append_child(new_li, new_div);
+        dom.append_child(body, new_li);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        let mut keep_new: Option<v8::Global<v8::Object>> = None;
+
+        vm.with_scope(|scope| {
+            super::super::table::sync_isolate_fast_ptrs(scope);
+            {
+                v8::scope!(let inner, scope);
+                let w_old = v8::Object::new(inner);
+                super::super::table::wrapper_insert_strong(inner, old_li.raw() as i32, w_old);
+
+                let w_new = v8::Object::new(inner);
+                keep_new = Some(v8::Global::new(inner, w_new));
+                super::super::table::wrapper_insert_strong(inner, new_li.raw() as i32, w_new);
+
+                dom.detach(old_li);
+                wrapper_demote_and_reclaim_subtrees(inner, &[old_li.raw() as i32]);
+            }
+
+            // Full GC kills `w_old` and advances both scavenge_gen and major_gc_gen.
+            for _ in 0..3 {
+                scope.low_memory_notification();
+            }
+
+            // Now detach `new_li` and call `wrapper_demote_and_reclaim_subtrees`:
+            // pre-drain must reclaim `old_li` (via fused bulk_free) BEFORE demoting `new_li`,
+            // so `new_li` enters unarmed_watches at scav_age==0, major_age==0 (NOT prematurely
+            // scanned, aged, or promoted to WeakArmed by the GC that happened before its detach!).
+            dom.detach(new_li);
+            wrapper_demote_and_reclaim_subtrees(scope, &[new_li.raw() as i32]);
+
+            // Verify `old_li` + `old_div` were reclaimed immediately in the fused bulk_free!
+            assert!(dom.get_node(old_li).is_none());
+            assert!(dom.get_node(old_div).is_none());
+            // Verify `new_li` + `new_div` remain alive and at zero age (unarmed).
+            assert!(dom.get_node(new_li).is_some());
+            assert!(dom.get_node(new_div).is_some());
+            let (new_watch_ages, armed_count) = with_wrappers_ref(scope, |t| {
+                let tbl = t.borrow();
+                let ages: Vec<(u8, u8)> = tbl
+                    .pending_gc
+                    .unarmed_watches
+                    .borrow()
+                    .iter()
+                    .filter(|w| w.root == new_li.raw() as i32)
+                    .map(|w| (w.scav_age, w.major_age))
+                    .collect();
+                (ages, tbl.diag_summary().4)
+            })
+            .unwrap();
+            assert_eq!(new_watch_ages, vec![(0, 0)]);
+            assert_eq!(armed_count, 0);
+        });
+
+        // Dropping `keep_new` + GC + drain must still reclaim `new_li` + `new_div` with zero leak.
+        drop(keep_new);
+        vm.with_scope(|scope| {
+            for _ in 0..3 {
+                scope.low_memory_notification();
+                let _ = super::super::table::drain_pending_gc(scope);
+            }
+        });
+        assert!(dom.get_node(new_li).is_none());
+        assert!(dom.get_node(new_div).is_none());
     }
 }

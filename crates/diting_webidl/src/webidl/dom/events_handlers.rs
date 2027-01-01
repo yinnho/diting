@@ -5,7 +5,10 @@
 //! - `pointer_touch.js`
 
 use crate::webidl::core::v8_util::{priv_call, priv_get_map, priv_get_obj, priv_set};
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{self, Local, Name};
+
+static ANY_PTR_CAPTURE_EVER: AtomicBool = AtomicBool::new(false);
 
 use super::dom_shims_core::install_hidden_val;
 use crate::webidl::core::convert::{long, throw_dom_exception, throw_type_error, unsigned_long};
@@ -569,6 +572,7 @@ webidl_cb!(fn cb_el_set_ptr_cap(scope, args) -> Option<()> {
         dispatch_pointer_capture_ev(scope, top, prev, "lostpointercapture", id);
     }
     let _ = map.set(scope, id, this.into());
+    ANY_PTR_CAPTURE_EVER.store(true, Ordering::Relaxed);
     dispatch_pointer_capture_ev(scope, top, this, "gotpointercapture", id);
 });
 
@@ -818,6 +822,9 @@ webidl_cb!(fn cb_touch_event_ctor(scope, args, mut rv) -> Option<()> {
         let b = prop_bool(scope, opts, key);
         set_prop_bool(scope, rec, key, b);
     }
+    if let Some(st) = crate::native::event::state_of(scope, inst) {
+        st.set_flag(crate::native::event::F_NO_EVX, false);
+    }
     evx_set(scope, inst.into(), rec);
     rv.set(inst.into());
 });
@@ -1055,6 +1062,9 @@ pub(crate) fn has_active_pointer_captures(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
+    if !ANY_PTR_CAPTURE_EVER.load(Ordering::Relaxed) {
+        return false;
+    }
     let g_loc = Local::new(scope, global);
     let top = ptr_cap_top_global(scope, g_loc);
     priv_get_map(scope, top, b"diting#s:ptr_caps").is_some_and(|m| m.size() > 0)
@@ -1088,6 +1098,9 @@ pub(crate) fn release_pointer_capture_for_doc(
     top_global: Local<'_, v8::Object>,
     old_doc: Local<'_, v8::Object>,
 ) {
+    if !ANY_PTR_CAPTURE_EVER.load(Ordering::Relaxed) {
+        return;
+    }
     v8::tc_scope!(let tc, scope);
     let Some(map) = priv_get_map(tc, top_global, b"diting#s:ptr_caps") else {
         return;
@@ -1123,6 +1136,9 @@ pub(crate) fn release_pointer_capture_subtree(
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
+    if !ANY_PTR_CAPTURE_EVER.load(Ordering::Relaxed) {
+        return;
+    }
     let g_loc = Local::new(scope, global);
     let top = ptr_cap_top_global(scope, g_loc);
     let Some(map) = priv_get_map(scope, top, b"diting#s:ptr_caps") else {
@@ -1154,23 +1170,63 @@ pub(crate) fn release_pointer_capture_subtree(
     }
 }
 
+/// Pure-Rust zero-`Object::Get` / zero-`priv_get` fully-active check for
+/// `WindowProxy`, `_IframeWindow`, and child `v8::Context` globals (`JSGlobalProxy`).
+/// Returns `Some(true)` only when provably live & connected to main document;
+/// returns `None` to fall back to the full JS/DOM slow path.
+#[inline]
+fn iframe_win_is_fully_active_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) -> Option<bool> {
+    if win.strict_equals(global.into()) {
+        return Some(true);
+    }
+    if win.is_proxy() {
+        return crate::webidl::iframe::iframe_proxy::fast_window_proxy_active_and_win(scope, win)
+            .map(|(active, _)| active);
+    }
+    let backing = match crate::dom_wrapper::iframe_fast_unwrap_win(scope, win) {
+        crate::dom_wrapper::UnwrapWinLookup::Unwrapped(w) => w,
+        crate::dom_wrapper::UnwrapWinLookup::AlreadyBackingWin => Local::new(scope, win),
+        crate::dom_wrapper::UnwrapWinLookup::Fallback => return None,
+    };
+    if backing.strict_equals(global.into()) {
+        return Some(true);
+    }
+    let rid = crate::dom_wrapper::iframe_fast_win_realm_id(scope, backing)?;
+    let doc = crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)?;
+    if crate::dom_wrapper::iframe_fast_doc_win(scope, doc)
+        .is_some_and(|dw| dw.strict_equals(backing.into()))
+        && crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, doc) == Some(true)
+    {
+        return Some(true);
+    }
+    None
+}
+
 pub(crate) fn iframe_win_is_fully_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) -> bool {
-    let win =
-        crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
-    if win.strict_equals(global.into()) {
-        return true;
+    if let Some(active) = iframe_win_is_fully_active_fast(scope, global, win) {
+        return active;
     }
-    if let Some(el) =
-        crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, win)
+    if win.is_proxy()
+        && let Some(el) =
+            crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, win)
     {
         if let Some(doc) = prop_obj(scope, el, "_iframeDoc") {
             return iframe_doc_is_fully_active(scope, global, doc);
         }
         return prop_bool(scope, el, "isConnected") || prop_bool(scope, el, "_iframeUnloading");
+    }
+    let win =
+        crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    if win.strict_equals(global.into()) {
+        return true;
     }
     if prop_bool(scope, win, "closed") {
         return false;
@@ -1204,17 +1260,59 @@ pub(crate) fn target_is_fully_active(
     if target.strict_equals(global.into()) {
         return true;
     }
-    // fast-path: packed DOM wrappers & registered `_IframeDocument` bypass JS `nodeType`/`ownerDocument`,
-    // falling back to `prop_i32("nodeType")` for non-packed / detached / cross-frame nodes.
-    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target) {
-        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) == 0
-            && let Some(active) = crate::dom_wrapper::iframe_fast_node_is_fully_active(scope, nid)
+    if target.is_proxy() {
+        if let Some((active, _)) =
+            crate::webidl::iframe::iframe_proxy::fast_window_proxy_active_and_win(scope, target)
         {
             return active;
         }
-    } else if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target)
-    {
-        return active;
+    } else if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(target) {
+        // fast-path: packed DOM wrappers bypass JS `nodeType`/`ownerDocument`,
+        // falling back to `ownerDocument` / `prop_i32("nodeType")` for proxies or detached docs.
+        if (brand & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0 {
+            if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target)
+            {
+                return active;
+            }
+        } else {
+            if let Some(active) = crate::dom_wrapper::iframe_fast_node_is_fully_active(scope, nid) {
+                return active;
+            }
+            let pk = crate::webidl::core::v8_util::priv_key_bytes(
+                scope,
+                crate::webidl::core::v8_util::PRIV_OWNER_DOC,
+            );
+            if let Some(d) = target.get_private(scope, pk).and_then(as_obj) {
+                if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, d)
+                {
+                    return active;
+                }
+                if priv_get_obj(scope, d, b"diting#iframeEl").is_some() {
+                    return iframe_doc_is_fully_active(scope, global, d);
+                }
+                return true;
+            }
+            let rid = crate::dom_wrapper::node_creation_realm(scope, nid);
+            if rid != 0
+                && let Some(d) = crate::dom_wrapper::iframe_fast_doc_for_rid(scope, rid)
+                && let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, d)
+            {
+                return active;
+            }
+            if let Some(d) = prop_obj(scope, target, "ownerDocument")
+                && get_prop(scope, d, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+            {
+                return iframe_doc_is_fully_active(scope, global, d);
+            }
+            return true;
+        }
+    } else {
+        if let Some(active) = crate::dom_wrapper::iframe_fast_doc_is_fully_active(scope, target) {
+            return active;
+        }
+        if let Some(active) = iframe_win_is_fully_active_fast(scope, global, target) {
+            return active;
+        }
     }
     let nt = prop_i32(scope, target, "nodeType").unwrap_or(0);
     if nt > 0 {

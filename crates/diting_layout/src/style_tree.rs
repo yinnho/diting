@@ -1129,9 +1129,11 @@ impl StyleTree {
                 let sr_bits = view.dirty_bits(sr);
                 sr_force_subtree = (sr_bits & (DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE)) != 0;
                 sr_descendant_dirty = (sr_bits & DIRTY_STYLE_MASK) != 0;
-                if is_present || view.get(frame.nid).is_some_and(|n| n.first_child.is_some()) {
+                if view.get(frame.nid).is_some_and(|n| n.first_child.is_some())
+                    || (is_present && self.tree_has_slots)
+                {
                     prepare_shadow_host_for_walk(
-                        tree,
+                        &view,
                         frame.nid,
                         sr,
                         &self.styles,

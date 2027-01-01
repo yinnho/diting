@@ -28,6 +28,8 @@ use crate::tree::{DomTree, DomTreeInner, NodeData, NodeId};
 
 #[path = "probe_scratch.rs"]
 mod probe_scratch;
+#[path = "probe/shadow_batch.rs"]
+mod shadow_batch;
 #[path = "sibling_share.rs"]
 mod sibling_share;
 

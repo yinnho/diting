@@ -540,6 +540,11 @@ impl PendingGcQueue {
 
     #[inline(always)]
     pub(in super::super) fn has_auto_drain_work(&self) -> bool {
+        self.has_auto_drain_work_with_incoming(0)
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn has_auto_drain_work_with_incoming(&self, incoming: usize) -> bool {
         if self.auto_drain_ready.get() {
             return true;
         }
@@ -552,7 +557,8 @@ impl PendingGcQueue {
             return true;
         }
         ep.scavenge_gen.get() != self.last_scavenge_gen.get()
-            && self.unarmed_count.get() >= PENDING_GC_AUTO_BATCH
+            && self.has_unarmed.get()
+            && self.unarmed_count.get().saturating_add(incoming) >= PENDING_GC_AUTO_BATCH
     }
 
     #[inline(always)]
@@ -1049,6 +1055,33 @@ impl super::DomWrapperTable {
         // SAFETY: `idx < self.dense.len()` and `(idx >> 6) < self.live_bits.len()`.
         unsafe {
             *self.dense.get_unchecked_mut(idx) = Some((nid, super::WrapperSlot::Strong(g)));
+            *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
+        }
+    }
+
+    /// Faster variant of [`Self::insert_strong_absent_dense`] when caller proved
+    /// `!self.has_live_bit(idx)` (so `self.dense[idx]` is guaranteed `None`),
+    /// writing the slot directly without emitting `drop_in_place` on `WrapperSlot`.
+    #[inline(always)]
+    pub(crate) fn insert_strong_unoccupied_dense(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        nid: i32,
+        idx: usize,
+        obj: v8::Local<'_, v8::Object>,
+    ) {
+        debug_assert!(!self.has_live_bit(idx));
+        let g = v8::Global::new(scope, obj);
+        if idx >= self.dense.len() {
+            self.grow_dense_cold(idx);
+        }
+        self.clear_listener_bit_if_set(idx);
+        // SAFETY: `idx < self.dense.len()`, `(idx >> 6) < self.live_bits.len()`, and
+        // `!self.has_live_bit(idx)` guarantees `self.dense[idx]` is `None`.
+        unsafe {
+            let slot = self.dense.get_unchecked_mut(idx);
+            debug_assert!(slot.is_none());
+            std::ptr::write(slot, Some((nid, super::WrapperSlot::Strong(g))));
             *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
         }
     }

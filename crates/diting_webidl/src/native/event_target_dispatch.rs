@@ -12,12 +12,12 @@ use super::event_target_dispatch_helpers::{
     activate_window_user_activation, apply_on_prop_return, call_hook_noarg, call_on_error_5args,
     cb_iframe_win_and_ctx, dom_mutation_epoch_fast, fast_dispatch_realm_info,
     has_click_in_progress, has_stamped_incumbent_now, inline_handler_key_fast, is_error_event_obj,
-    is_legacy_anim_or_trans_event, legacy_event_type_alias, lookup_iframe_win_fallback_fast,
-    mql_owner_type_error, push_cb_win_event, push_incumbent_override, report_listener_exc,
-    resolve_dispatch_hooks, resolve_parent_hook, restore_cb_win_event, restore_incumbent_override,
-    stamp_caught_err_loc,
+    is_legacy_anim_or_trans_event, is_reporting_error_fast, legacy_event_type_alias,
+    lookup_iframe_win_fallback_fast, mql_owner_type_error, push_cb_win_event,
+    push_incumbent_override, report_listener_exc, resolve_dispatch_hooks, resolve_parent_hook,
+    restore_cb_win_event, restore_incumbent_override, stamp_caught_err_loc,
 };
-use crate::webidl::core::v8_util::{as_fn, istr, priv_get_bool};
+use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
@@ -25,10 +25,10 @@ use v8::Local;
 // ---- Event access (the only place dispatch touches event state) ---------
 
 use super::event::{
-    EventStateHandle, F_DISPATCHED, F_IMMEDIATE, F_PATH_DONE, F_PREVENTED, F_STOPPED, F_TRUSTED,
-    F_UNINITIALIZED, F_WAS_DISPATCHED, S_BUBBLES, S_CANCELABLE, S_COMPOSED, S_DISPATCHED,
-    S_IMMEDIATE, S_PASSIVE, S_PATH_DONE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE,
-    S_UNINITIALIZED, S_WAS_DISPATCHED, state_of,
+    EventStateHandle, F_DISPATCHED, F_IMMEDIATE, F_NO_EVX, F_PATH_DONE, F_PREVENTED, F_STOPPED,
+    F_TRUSTED, F_UNINITIALIZED, F_WAS_DISPATCHED, S_BUBBLES, S_CANCELABLE, S_COMPOSED,
+    S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH_DONE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED,
+    S_TYPE, S_UNINITIALIZED, S_WAS_DISPATCHED, state_of,
 };
 use super::event_target_shadow::{
     ActiveCheckCache, ActivePathGuard, FastEventPath, LazyPath, build_fast_event_path,
@@ -116,6 +116,16 @@ impl<'a> EventView<'a> {
         let f = ev.flags.get();
         ev.flags
             .set((f & !(F_STOPPED | F_IMMEDIATE | F_DISPATCHED)) | F_PATH_DONE);
+    }
+    #[inline]
+    fn ui_ptr(
+        &self,
+    ) -> Option<v8::cppgc::UnsafePtr<crate::webidl::dom::uievent_defs::UiEventCppObj>> {
+        self.st.ui_ptr()
+    }
+    #[inline]
+    fn has_no_evx(&self) -> bool {
+        self.st.flag(F_NO_EVX)
     }
 }
 
@@ -622,8 +632,8 @@ fn invoke_for_type<'a>(
         }
         if need_host_mt_checkpoint
             && !scope.is_execution_terminating()
-            && !priv_get_bool(scope, global, b"diting#g:reporting")
-            && !priv_get_bool(scope, global, b"diting#in_w_onerror")
+            && !is_reporting_error_fast(scope, global)
+            && (ctx.has_win_event || !priv_get_bool(scope, global, b"diting#in_w_onerror"))
         {
             let u: Local<v8::Value> = v8::undefined(scope).into();
             let prev_mt = push_incumbent_override(scope, global, &mut inc_priv, Some(u));
@@ -815,7 +825,36 @@ pub(super) fn dispatch_direct<'a>(
         let any_sr = crate::dom_wrapper::with_fast_dom_tree(scope, |d| d.0.has_shadow_roots())
             .unwrap_or_else(|| event_hooks::any_shadow_roots(scope));
         let rel_obj = if any_sr {
-            crate::webidl::dom::event_hooks::raw_event_related_target(scope, global, evo)
+            if let Some(ui_ptr) = ev.ui_ptr() {
+                // SAFETY: `evo` is rooted in this scope, keeping `EventCppObj` & `UiEventCppObj` alive.
+                let ui = unsafe { ui_ptr.as_ref() };
+                if ui.has_related_target() {
+                    ui.related_target
+                        .get(scope)
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(as_obj)
+                } else {
+                    let rk = istr(scope, b"relatedTarget");
+                    if evo.has_own_property(scope, rk.into()) == Some(true) {
+                        evo.get(scope, rk.into())
+                            .filter(|v| !v.is_null_or_undefined())
+                            .and_then(as_obj)
+                    } else {
+                        None
+                    }
+                }
+            } else if ev.has_no_evx() {
+                let rk = istr(scope, b"relatedTarget");
+                if evo.has_own_property(scope, rk.into()) == Some(true) {
+                    evo.get(scope, rk.into())
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(as_obj)
+                } else {
+                    None
+                }
+            } else {
+                crate::webidl::dom::event_hooks::raw_event_related_target(scope, global, evo)
+            }
         } else {
             None
         };
@@ -1364,6 +1403,225 @@ mod tests {
         })()
         "#;
         assert_eq!(vm.eval_string(js_react).unwrap(), "ok");
+    }
+
+    #[test]
+    fn wave24c_iframe_active_evx_ce_attr_and_append_parity() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                std::rc::Rc::new(NoopEvHost),
+            );
+        let js = r#"
+        (() => {
+            // 1. Iframe WindowProxy / _IframeDocument / ShadowRoot / F_NO_EVX dispatch parity
+            const ifr = document.createElement('iframe');
+            document.body.appendChild(ifr);
+            const iw = ifr.contentWindow;
+            const idoc = ifr.contentDocument;
+
+            const host = idoc.createElement('div');
+            idoc.body.appendChild(host);
+            const sr = host.attachShadow({ mode: 'open' });
+            const leaf = idoc.createElement('button');
+            const peer = idoc.createElement('span');
+            sr.appendChild(leaf);
+            sr.appendChild(peer);
+
+            // Verify `isTrusted` getter identity & non-configurable descriptor on iframe events
+            const me1 = new iw.MouseEvent('click', { view: iw });
+            const me2 = new iw.MouseEvent('click', { view: iw });
+            const d1 = Object.getOwnPropertyDescriptor(me1, 'isTrusted');
+            const d2 = Object.getOwnPropertyDescriptor(me2, 'isTrusted');
+            if (
+                !d1 || !d2 || d1.configurable !== false || d1.get !== d2.get
+                || typeof d1.get !== 'function' || me1.isTrusted !== false
+            ) {
+                return 'bad-child-itget';
+            }
+            const seen = [];
+            iw.addEventListener('w24-ping', (e) => {
+                const itDesc = Object.getOwnPropertyDescriptor(e, 'isTrusted');
+                const descOk = !!(itDesc && typeof itDesc.get === 'function' && itDesc.configurable === false);
+                seen.push('win:' + (e.currentTarget === iw) + ':' + e.isTrusted + ':' + descOk);
+            });
+            idoc.addEventListener('w24-ping', (e) => {
+                seen.push('doc:' + (e.currentTarget === idoc));
+            });
+            sr.addEventListener('w24-ping', (e) => {
+                seen.push('sr:' + (e.currentTarget === sr));
+            });
+            // Dispatch from inside iframe realm (exercises ctx embedder data caches + F_NO_EVX)
+            iw.eval(`
+                const btn = document.body.firstChild.shadowRoot.firstChild;
+                btn.dispatchEvent(new Event('w24-ping', { bubbles: true, composed: true }));
+                document.dispatchEvent(new CustomEvent('w24-ping', { bubbles: true, detail: 9 }));
+                window.dispatchEvent(new Event('w24-ping'));
+            `);
+            if (seen.join('|') !== 'sr:true|doc:true|win:true:false:true|doc:true|win:true:false:true|win:true:false:true') {
+                return 'bad-iframe-dispatch:' + seen.join('|');
+            }
+
+            // MouseEvent & FocusEvent relatedTarget retargeting across ShadowRoot (F_NO_EVX path)
+            let mouseRelOk = false;
+            let focusRelOk = false;
+            idoc.body.addEventListener('mouseover', (e) => {
+                mouseRelOk = (e.relatedTarget === host);
+            });
+            idoc.body.addEventListener('focusin', (e) => {
+                focusRelOk = (e.relatedTarget === host);
+            });
+            const other = idoc.createElement('p');
+            idoc.body.appendChild(other);
+            other.dispatchEvent(new iw.MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: peer }));
+            other.dispatchEvent(new iw.FocusEvent('focusin', { bubbles: true, composed: true, relatedTarget: peer }));
+            if (!mouseRelOk || !focusRelOk) {
+                return 'bad-related-target:' + mouseRelOk + ':' + focusRelOk;
+            }
+
+            // TouchEvent clears F_NO_EVX cleanly
+            if (typeof iw.TouchEvent === 'function') {
+                let touchFired = false;
+                leaf.addEventListener('touchstart', () => { touchFired = true; });
+                leaf.dispatchEvent(new iw.TouchEvent('touchstart', { bubbles: true, composed: true }));
+                if (!touchFired) return 'bad-touch-event';
+            }
+
+            // Custom Event subclass still works cleanly
+            let subFired = false;
+            iw.eval(`
+                class SubEv extends Event { constructor(t) { super(t, { bubbles: true, composed: true }); } }
+                window.__subEv = new SubEv('w24-sub');
+            `);
+            iw.addEventListener('w24-sub', () => { subFired = true; });
+            leaf.dispatchEvent(iw.__subEv);
+            if (!subFired) return 'bad-sub-ev';
+
+            // 2. Custom element setAttribute -> attributeChangedCallback V8 string reuse + cache
+            const ceRes = iw.eval(`(() => {
+                const log = [];
+                class W24Item extends HTMLElement {
+                    static get observedAttributes() {
+                        return ['completed', 'label', 'count', 'data-id'];
+                    }
+                    attributeChangedCallback(name, oldVal, newVal) {
+                        log.push([name, oldVal, newVal]);
+                    }
+                }
+                customElements.define('w24-item', W24Item);
+                const el = document.createElement('w24-item');
+                document.body.appendChild(el);
+                el.setAttribute('completed', 'true');
+                el.setAttribute('completed', 'true'); // oldVal === newVal reuse
+                el.setAttribute('completed', 'false');
+                el.setAttribute('label', 'café 🚀'); // non-ASCII
+                el.setAttribute('count', 42);          // numeric coercion
+                el.setAttribute('data-id', null);      // null -> "null"
+                el.setAttribute('unobserved', 'x');    // must not fire
+                const expected = JSON.stringify([
+                    ['completed', null, 'true'],
+                    ['completed', 'true', 'true'],
+                    ['completed', 'true', 'false'],
+                    ['label', null, 'café 🚀'],
+                    ['count', null, '42'],
+                    ['data-id', null, 'null'],
+                ]);
+                if (JSON.stringify(log) !== expected) {
+                    return 'bad-ce-log:' + JSON.stringify(log);
+                }
+                // TurboFan 15k loop parity
+                let hits = 0;
+                let lastPair = '';
+                class W24Hot extends HTMLElement {
+                    static get observedAttributes() { return ['completed']; }
+                    attributeChangedCallback(n, o, v) {
+                        hits++;
+                        if (hits === 15000) lastPair = n + ':' + o + '->' + v;
+                    }
+                }
+                customElements.define('w24-hot', W24Hot);
+                const hot = document.createElement('w24-hot');
+                document.body.appendChild(hot);
+                for (let i = 0; i < 15000; i++) {
+                    hot.setAttribute('completed', (i & 1) ? 'true' : 'false');
+                }
+                if (hits !== 15000 || lastPair !== 'completed:false->true') {
+                    return 'bad-ce-hot:' + hits + ':' + lastPair;
+                }
+                return 'ok';
+            })()`);
+            if (ceRes !== 'ok') return ceRes;
+
+            // 3. Fused try_fast_tt_node_append_child inside iframe:
+            //    innerHTML-parsed parent + createElement child, SVG, detached->connected,
+            //    live Range update, and cross-document move.
+            const appRes = iw.eval(`(() => {
+                const box = document.createElement('div');
+                box.innerHTML = '<ul class="list"></ul>';
+                document.body.appendChild(box);
+                const ul = box.firstChild;
+                const rng = document.createRange();
+                rng.setStart(ul, 0);
+                rng.setEnd(ul, 0);
+                for (let i = 0; i < 10; i++) {
+                    const li = document.createElement('li');
+                    li.textContent = 'row-' + i;
+                    ul.appendChild(li);
+                }
+                if (ul.childNodes.length !== 10 || ul.firstChild.ownerDocument !== document) {
+                    return 'bad-ul:' + ul.childNodes.length;
+                }
+                if (rng.startOffset !== 0 || rng.endOffset !== 0) {
+                    return 'bad-rng:' + rng.startOffset + ':' + rng.endOffset;
+                }
+                // Re-appending child 0 to the end of ul shifts a live Range spanning [0, 3) -> [0, 2)
+                const rng2 = document.createRange();
+                rng2.setStart(ul, 0);
+                rng2.setEnd(ul, 3);
+                ul.appendChild(ul.firstChild);
+                if (rng2.endOffset !== 2) {
+                    return 'bad-rng2:' + rng2.endOffset;
+                }
+                // SVG append inside iframe
+                const svgNS = 'http://www.w3.org/2000/svg';
+                const svg = document.createElementNS(svgNS, 'svg');
+                const g = document.createElementNS(svgNS, 'g');
+                const rect = document.createElementNS(svgNS, 'rect');
+                g.appendChild(rect);
+                svg.appendChild(g);
+                document.body.appendChild(svg);
+                if (svg.firstChild !== g || g.firstChild !== rect) {
+                    return 'bad-svg';
+                }
+                return 'ok';
+            })()`);
+            if (appRes !== 'ok') return appRes;
+
+            // Cross-document move: main-doc element appended into iframe doc adopts ownerDocument
+            const foreign = document.createElement('div');
+            idoc.body.appendChild(foreign);
+            if (foreign.ownerDocument !== idoc) {
+                return 'bad-cross-doc-adopt';
+            }
+
+            // 4. Detached iframe active-frame check: listeners on detached iframe
+            //    WindowProxy / _IframeDocument / ShadowRoot / elements must NOT fire!
+            let detachedHits = 0;
+            const bump = () => { detachedHits++; };
+            iw.addEventListener('w24-dead', bump);
+            idoc.addEventListener('w24-dead', bump);
+            sr.addEventListener('w24-dead', bump);
+            leaf.addEventListener('w24-dead', bump);
+            ifr.remove();
+            leaf.dispatchEvent(new iw.Event('w24-dead', { bubbles: true, composed: true }));
+            idoc.dispatchEvent(new iw.Event('w24-dead', { bubbles: true }));
+            iw.dispatchEvent(new iw.Event('w24-dead'));
+            if (detachedHits !== 0) {
+                return 'bad-detached-active:' + detachedHits;
+            }
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js).unwrap(), "ok");
     }
 
     #[test]

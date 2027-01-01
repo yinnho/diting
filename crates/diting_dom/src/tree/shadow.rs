@@ -8,7 +8,192 @@ use super::{DomTree, DomTreeInner, Node, NodeData, NodeId};
 
 #[path = "shadow_anc.rs"]
 mod anc;
-pub(crate) use anc::*;
+pub(crate) use anc::{
+    ShadowAncestorsCache, sac_contains_if_valid, sac_direct_sr_delta,
+    sac_note_detached_shadow_root_removed, sac_remove_freed_detached_node,
+    sac_subtree_has_shadow_roots,
+};
+
+/// O(1) conservative predicate: true iff `id` is a shadow host or its subtree
+/// may contain at least one shadow host (exact via `ShadowAncestorsCache` once
+/// valid; O(1) false on shadow-free leaves even before cache warmup).
+#[inline]
+fn node_may_have_shadow_roots(inner: &DomTreeInner, id: NodeId) -> bool {
+    if inner.shadow_roots.is_empty() {
+        return false;
+    }
+    if inner.shadow_roots_by_host.contains_key(&id) {
+        return true;
+    }
+    let has_child = inner
+        .nodes
+        .get(id.index())
+        .and_then(Option::as_ref)
+        .is_some_and(|n| n.first_child.is_some());
+    if !has_child {
+        return false;
+    }
+    let sac = inner.fast_aux.shadow_anc.borrow();
+    if sac.valid && sac.shadow_count == inner.shadow_roots.len() {
+        sac.ancestors.contains_key(&id)
+    } else {
+        true
+    }
+}
+
+#[inline]
+pub(crate) fn bump_shadow_topo(inner: &mut DomTreeInner) {
+    inner.fast_aux.bump_shadow_topology_epoch();
+    anc::bump_shadow_topo(inner);
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn invalidate_shadow_anc_all(inner: &mut DomTreeInner) {
+    inner.fast_aux.bump_shadow_topology_epoch();
+    anc::invalidate_shadow_anc_all(inner);
+}
+
+#[inline]
+pub(crate) fn on_shadow_root_added(inner: &mut DomTreeInner, host: NodeId, root: NodeId) {
+    inner.fast_aux.bump_shadow_topology_epoch();
+    anc::on_shadow_root_added(inner, host, root);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_node_attached(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    child_id: NodeId,
+) {
+    if !inner.shadow_roots.is_empty()
+        && !inner.shadow_roots.contains_key(&child_id)
+        && (inner.template_hosts_by_contents.is_empty()
+            || !inner.template_hosts_by_contents.contains_key(&child_id))
+        && node_may_have_shadow_roots(inner, child_id)
+    {
+        inner.fast_aux.bump_shadow_topology_epoch();
+    }
+    anc::on_shadow_anc_node_attached(inner, parent_id, child_id);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_nodes_attached(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    children: &[NodeId],
+) {
+    if !children.is_empty() && !inner.shadow_roots.is_empty() {
+        let has_tmpl = !inner.template_hosts_by_contents.is_empty();
+        if children.iter().any(|&cid| {
+            !inner.shadow_roots.contains_key(&cid)
+                && (!has_tmpl || !inner.template_hosts_by_contents.contains_key(&cid))
+                && node_may_have_shadow_roots(inner, cid)
+        }) {
+            inner.fast_aux.bump_shadow_topology_epoch();
+        }
+    }
+    anc::on_shadow_anc_nodes_attached(inner, parent_id, children);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_node_detached(
+    inner: &mut DomTreeInner,
+    old_parent_id: NodeId,
+    node_id: NodeId,
+) {
+    if !inner.shadow_roots.is_empty()
+        && !inner.shadow_roots.contains_key(&node_id)
+        && node_may_have_shadow_roots(inner, node_id)
+    {
+        inner.fast_aux.bump_shadow_topology_epoch();
+    }
+    anc::on_shadow_anc_node_detached(inner, old_parent_id, node_id);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_nodes_detached(
+    inner: &mut DomTreeInner,
+    old_parent_id: NodeId,
+    nodes: &[NodeId],
+) {
+    if !nodes.is_empty()
+        && !inner.shadow_roots.is_empty()
+        && nodes.iter().any(|&id| {
+            !inner.shadow_roots.contains_key(&id) && node_may_have_shadow_roots(inner, id)
+        })
+    {
+        inner.fast_aux.bump_shadow_topology_epoch();
+    }
+    anc::on_shadow_anc_nodes_detached(inner, old_parent_id, nodes);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_fragment_spliced(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    frag_id: NodeId,
+) {
+    if !inner.shadow_roots.is_empty() {
+        let may_have = {
+            let sac = inner.fast_aux.shadow_anc.borrow();
+            if sac.valid && sac.shadow_count == inner.shadow_roots.len() {
+                sac.ancestors.contains_key(&frag_id)
+            } else {
+                true
+            }
+        };
+        if may_have {
+            inner.fast_aux.bump_shadow_topology_epoch();
+        }
+    }
+    anc::on_shadow_anc_fragment_spliced(inner, parent_id, frag_id);
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_all_children_detached(inner: &mut DomTreeInner, target: NodeId) {
+    if !inner.shadow_roots.is_empty() {
+        let may_have = {
+            let sac = inner.fast_aux.shadow_anc.borrow();
+            if sac.valid && sac.shadow_count == inner.shadow_roots.len() {
+                sac.ancestors.contains_key(&target)
+            } else {
+                true
+            }
+        };
+        if may_have {
+            inner.fast_aux.bump_shadow_topology_epoch();
+        }
+    }
+    anc::on_shadow_anc_all_children_detached(inner, target);
+}
+
+pub(crate) fn on_shadow_anc_detached_nodes_freed(
+    inner: &mut DomTreeInner,
+    root_node: NodeId,
+    nodes_to_remove: &[NodeId],
+    direct_sr_host: Option<(NodeId, u32)>,
+    removed_shadow_count: usize,
+) {
+    if removed_shadow_count > 0 || direct_sr_host.is_some() {
+        inner.fast_aux.bump_shadow_topology_epoch();
+    }
+    anc::on_shadow_anc_detached_nodes_freed(
+        inner,
+        root_node,
+        nodes_to_remove,
+        direct_sr_host,
+        removed_shadow_count,
+    );
+}
+
+#[inline]
+pub(crate) fn on_shadow_anc_node_moved(inner: &mut DomTreeInner, id: NodeId) {
+    if !inner.shadow_roots.is_empty() && node_may_have_shadow_roots(inner, id) {
+        inner.fast_aux.bump_shadow_topology_epoch();
+    }
+    anc::on_shadow_anc_node_moved(inner, id);
+}
 
 type SlotEntry = (NodeId, Vec<NodeId>);
 type ShadowSlotSnapshot = Vec<(NodeId, Vec<SlotEntry>)>;
@@ -1148,6 +1333,20 @@ impl DomTree {
     }
 }
 
+impl<'a> super::read_view::DomReadView<'a> {
+    /// Return the live generation-tagged [`NodeId`] occupying arena `slot` under
+    /// an already-held [`DomReadView`] borrow (zero extra `RefCell::borrow`).
+    #[inline]
+    pub fn live_node_id_at_slot(&self, slot: usize) -> Option<NodeId> {
+        if self.0.nodes.get(slot).and_then(Option::as_ref).is_some() {
+            let gen_u8 = self.0.generations.get(slot).copied().unwrap_or(0);
+            Some(NodeId::from_slot(slot as u32, gen_u8))
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod template_hierarchy_tests {
     #[test]
@@ -1721,6 +1920,126 @@ mod template_hierarchy_tests {
             "=== WAVE14D T1 SHADOW_ANC (2000x non-shadow churn, 50 sibling shadow roots) === rebuilds={} elapsed={:?}",
             end_rebuilds - start_rebuilds,
             dt
+        );
+    }
+
+    #[test]
+    fn shadow_topology_epoch_skips_plain_dom_churn_and_bumps_on_all_shadow_moves() {
+        use super::{DomTree, ShadowRootMode};
+        use diting_html5ever::LocalName;
+
+        let tree = DomTree::new();
+        let mk = |tag: &str| tree.new_plain_html_element(LocalName::from(tag), false);
+
+        let iframe_root = mk("html");
+        let body = mk("body");
+        let pane = mk("div");
+        tree.append_child(iframe_root, body);
+        tree.append_child(body, pane);
+
+        // Attach an initial shadow host and prime ShadowAncestorsCache.
+        let host0 = mk("x-chart");
+        let sr0 = tree
+            .attach_shadow_root(host0, ShadowRootMode::Closed)
+            .unwrap();
+        let inner_box = mk("div");
+        tree.append_child(sr0, inner_box);
+        tree.append_child(pane, host0);
+        assert!(tree.subtree_has_shadow_roots(iframe_root));
+
+        let topo0 = tree.shadow_topology_epoch();
+        let wss0 = tree.within_stylesheet_epoch();
+
+        // 1. Plain appendChild/removeChild/detach/text edits (both in light DOM
+        //    and inside a ShadowRoot, including non-leaf wrappers!) must NOT bump
+        //    shadow_topology_epoch.
+        let tooltip = mk("div");
+        let sp = mk("span");
+        tree.append_text(sp, "42.3 ms");
+        tree.append_child(tooltip, sp);
+        tree.append_child(inner_box, tooltip);
+        assert_eq!(
+            tree.shadow_topology_epoch(),
+            topo0,
+            "appending shadow-free wrapper inside ShadowRoot must not bump shadow_topology_epoch"
+        );
+        let light_leaf = mk("span");
+        tree.append_text(light_leaf, "status");
+        tree.append_child(body, light_leaf);
+        tree.remove_child(light_leaf);
+        tree.remove_child(tooltip);
+        tree.remove(light_leaf);
+        assert_eq!(
+            tree.shadow_topology_epoch(),
+            topo0,
+            "plain shadow-free append/remove/free must not bump shadow_topology_epoch"
+        );
+        assert_eq!(tree.within_stylesheet_epoch(), wss0);
+
+        // 2. attach_shadow_root MUST bump shadow_topology_epoch.
+        let host1 = mk("x-badge");
+        let sr1 = tree
+            .attach_shadow_root(host1, ShadowRootMode::Open)
+            .unwrap();
+        let topo1 = tree.shadow_topology_epoch();
+        assert!(
+            topo1 > topo0,
+            "attach_shadow_root must bump shadow_topology_epoch"
+        );
+
+        // 3. Inserting a shadow host into a parent that ALREADY has shadow roots
+        //    MUST bump shadow_topology_epoch.
+        tree.append_child(pane, host1);
+        let topo2 = tree.shadow_topology_epoch();
+        assert!(
+            topo2 > topo1,
+            "inserting shadow host must bump shadow_topology_epoch"
+        );
+
+        // 4. Removing a shadow host MUST bump shadow_topology_epoch.
+        tree.remove_child(host1);
+        let topo3 = tree.shadow_topology_epoch();
+        assert!(
+            topo3 > topo2,
+            "removing shadow host must bump shadow_topology_epoch"
+        );
+
+        // 5. Inserting and removing a wrapper containing a shadow host MUST bump.
+        let wrapper = mk("section");
+        tree.append_child(wrapper, host1);
+        let topo4 = tree.shadow_topology_epoch();
+        assert!(topo4 > topo3);
+        tree.append_child(body, wrapper);
+        let topo5 = tree.shadow_topology_epoch();
+        assert!(
+            topo5 > topo4,
+            "inserting wrapper with shadow host must bump"
+        );
+        tree.remove_child(wrapper);
+        let topo6 = tree.shadow_topology_epoch();
+        assert!(topo6 > topo5, "removing wrapper with shadow host must bump");
+
+        // 6. Bulk-freeing a detached shadow host MUST bump shadow_topology_epoch.
+        assert!(tree.free_detached_subtrees_bulk(&[wrapper]));
+        let topo7 = tree.shadow_topology_epoch();
+        assert!(topo7 > topo6, "bulk-freeing shadow host must bump");
+        assert!(!tree.is_shadow_root(sr1));
+
+        // 7. Adding/removing <style> inside an existing ShadowRoot bumps
+        //    within_stylesheet_epoch (so IframeShadowGroupsKey still invalidates!).
+        let st = mk("style");
+        tree.append_text(st, "div { color: red; }");
+        tree.append_child(sr0, st);
+        let wss1 = tree.within_stylesheet_epoch();
+        assert!(
+            wss1 > wss0,
+            "adding <style> in ShadowRoot must bump within_stylesheet_epoch"
+        );
+        tree.remove_child(st);
+        let wss2 = tree.within_stylesheet_epoch();
+        assert!(
+            wss2 > wss1,
+            "removing <style> in ShadowRoot must bump within_stylesheet_epoch"
         );
     }
 }

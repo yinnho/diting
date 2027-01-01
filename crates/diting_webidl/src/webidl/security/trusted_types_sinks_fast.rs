@@ -1,6 +1,13 @@
 //! Fast-path Trusted Types / CSP DOM insertion helpers split out of
 //! `trusted_types_sinks_ext.rs` to keep both files well under the 1,500-line cap.
 
+#[path = "trusted_types_sinks_append.rs"]
+mod append;
+
+pub(crate) use append::same_iframe_realm_no_cross_doc;
+pub(super) use append::try_fast_tt_node_append_child;
+use append::{cached_sr_and_ranges, try_append_child_detached_svg_packed};
+
 use crate::dom_wrapper::{
     DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG,
     DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_INPUT, HTML_TAG_LINK,
@@ -9,8 +16,7 @@ use crate::dom_wrapper::{
     dom_node_nid_and_brand_fast, drain_pending_gc, with_fast_dom_tree,
 };
 use crate::webidl::core::v8_util::{
-    PRIV_OWNER_DOC, as_arr, as_obj, idx_fn, idx_obj, istr, owner_doc_get, priv_get_obj,
-    priv_key_bytes, prop_u32,
+    as_arr, as_obj, idx_fn, idx_obj, istr, owner_doc_get, priv_get_obj, prop_u32,
 };
 use crate::webidl::dom::dom_tokens_life::{
     run_scan_op_native, try_append_child_detached_packed, with_dom_core_tree_host_fast,
@@ -18,9 +24,9 @@ use crate::webidl::dom::dom_tokens_life::{
 };
 use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
 use crate::webidl::dom::domcore_move_before::finish_single_insert_native;
-use crate::webidl::dom::domcore_node::{ops_obj, sr_slot_arr};
+use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::dom::domcore_node_tree::{node_append_child_packed, node_insert_before_direct};
-use crate::webidl::dom::domcore_scan::{has_live_range_entries, note_cross_doc_move_fast};
+use crate::webidl::dom::domcore_scan::note_cross_doc_move_fast;
 use crate::webidl::dom::named_access::sync_node_non_main_doc_for_children;
 use crate::webidl::dom::selection_text::has_live_ranges;
 use crate::webidl::fetch::blob_form::v8_str;
@@ -135,32 +141,6 @@ pub(super) fn tt_slow_parent_may_be_head(
     }
     let tid = dom_brand_tag_id(brand);
     tid == 0 || tid == HTML_TAG_HEAD
-}
-
-#[inline]
-fn same_owner_doc_pair_fast(
-    scope: &mut v8::PinScope<'_, '_>,
-    a: Local<'_, v8::Object>,
-    b: Local<'_, v8::Object>,
-) -> bool {
-    if !a.is_proxy() && !b.is_proxy() {
-        let pk = priv_key_bytes(scope, PRIV_OWNER_DOC);
-        let oa = a.get_private(scope, pk).filter(|v| !v.is_undefined());
-        let ob = b.get_private(scope, pk).filter(|v| !v.is_undefined());
-        return match (oa, ob) {
-            (None, None) => true,
-            (Some(va), Some(vb)) => va.strict_equals(vb),
-            _ => false,
-        };
-    }
-    match (
-        owner_doc_get(scope, a.into()),
-        owner_doc_get(scope, b.into()),
-    ) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => va.strict_equals(vb),
-        _ => false,
-    }
 }
 
 #[inline]
@@ -319,98 +299,6 @@ fn is_plain_parent_for_fast_insert(pbrand: i32) -> bool {
     }
 }
 
-/// Detached-tree fast path for appends involving `DOM_BRAND_SVG` elements
-/// (whose packed HTML `tag_id == 0`, so `try_append_child_detached_packed`
-/// skips them). Supports both main-document (`doc_flags == 0`) and same-iframe
-/// (`doc_flags == 1`) detached trees. Caller must verify `tt_zero_tid_pair_clean`.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn try_append_child_detached_svg_packed(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    pnid: i32,
-    pbrand: i32,
-    child: Local<'_, v8::Object>,
-    cnid: i32,
-    cbrand: i32,
-) -> bool {
-    if pnid < 0
-        || cnid < 0
-        || pnid == cnid
-        || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0
-        || !is_plain_parent_for_fast_insert(pbrand)
-    {
-        return false;
-    }
-    let child_is_svg = (cbrand & DOM_BRAND_SVG) != 0;
-    let child_ok = if child_is_svg {
-        true
-    } else if (cbrand & DOM_BRAND_ELEMENT) != 0 {
-        is_plain_html_detached_child_tag(dom_brand_tag_id(cbrand))
-    } else {
-        (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) != 0
-    };
-    if !child_ok {
-        return false;
-    }
-    let Some((fstate, _)) = cached_realm_doc_flags(scope) else {
-        return false;
-    };
-    let has_gc = if fstate == 0 {
-        let Some(gc) = detached_append_realm_ready(scope) else {
-            return false;
-        };
-        gc
-    } else if fstate == 1 {
-        let Some(gc) = crate::dom_core::mutate::check_detached_iframe_fast(scope, pnid, cnid)
-        else {
-            return false;
-        };
-        if !same_owner_doc_pair_fast(scope, this, child) {
-            return false;
-        }
-        gc
-    } else {
-        return false;
-    };
-    let ok = with_dom_core_tree_host_fast(scope, |c, dom, h| {
-        if child_is_svg
-            && dom.with_node(diting_dom::NodeId::new(cnid as u32), |n| {
-                matches!(
-                    &n.data,
-                    diting_dom::NodeData::Element { name, .. }
-                        if name.local.as_str().eq_ignore_ascii_case("style")
-                )
-            }) == Some(true)
-        {
-            return false;
-        }
-        c.append_child_detached_fast(dom, h, pnid, cnid, false)
-    }) == Some(true);
-    if ok {
-        if has_gc {
-            drain_pending_gc(scope);
-        }
-        return true;
-    }
-    false
-}
-
-#[inline]
-pub(crate) fn same_iframe_realm_no_cross_doc(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<'_, v8::Object>,
-    pnid: i32,
-    child: Local<'_, v8::Object>,
-    cnid: i32,
-) -> bool {
-    let p_rid = crate::dom_wrapper::node_creation_realm(scope, pnid);
-    if p_rid == 0 || p_rid != crate::dom_wrapper::node_creation_realm(scope, cnid) {
-        return false;
-    }
-    same_owner_doc_pair_fast(scope, this, child)
-}
-
 /// Classify a clean parent node `(pnid, pbrand)` for Trusted Types / CSP hooks.
 /// Returns `Some(p_zero_nid)` when `this` is a non-`<script>` / non-`<head>`
 /// Element or DocumentFragment/ShadowRoot; `p_zero_nid` is `Some(pnid)` when
@@ -487,80 +375,6 @@ fn zero_tid_child_clean(rv: &diting_dom::DomReadView<'_>, cnid: i32) -> bool {
                         && !name.local.as_str().eq_ignore_ascii_case("link")
             )
         })
-}
-
-/// Fast path for `Node.prototype.appendChild(child)`: handles packed nodes,
-/// platform proxies (`<form>`, `<select>`), and `<link>` inserted into a clean
-/// non-`<head>`/`<script>` parent (e.g. ShadowRoot stylesheet) without bouncing
-/// through `tt_head_insert_slow` (`orig.call` + 4x `proto_matches`).
-pub(super) fn try_fast_tt_node_append_child<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    args: &v8::FunctionCallbackArguments<'s>,
-    rv: &mut v8::ReturnValue<'_, v8::Value>,
-) -> bool {
-    let this = args.this();
-    let nargs = args.length();
-    if !(nargs == 1 || (nargs == 2 && !args.get(1).is_object())) {
-        return false;
-    }
-    let arg0 = args.get(0);
-    let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) else {
-        return false;
-    };
-    let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
-        dom_node_nid_and_brand_fast(this).or_else(|| dom_node_nid_and_brand(scope, this)),
-        dom_node_nid_and_brand_fast(child_obj).or_else(|| dom_node_nid_and_brand(scope, child_obj)),
-    ) else {
-        return false;
-    };
-    let Some(p_zero_nid) = classify_tt_clean_parent(pnid, pbrand) else {
-        return false;
-    };
-    let mut c_zero_nid = None;
-    let mut c_is_link = false;
-    let clean_child = if cnid < 0 || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0 {
-        false
-    } else if (cbrand & DOM_BRAND_ELEMENT) != 0 {
-        let tid = dom_brand_tag_id(cbrand);
-        if tid != 0 {
-            if tid == HTML_TAG_LINK {
-                c_is_link = true;
-                true
-            } else {
-                tid != HTML_TAG_SCRIPT && tid != HTML_TAG_IFRAME
-            }
-        } else {
-            c_zero_nid = Some(cnid);
-            true
-        }
-    } else {
-        (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT | DOM_BRAND_FRAGMENT)) != 0
-    };
-    if !clean_child
-        || ((p_zero_nid.is_some() || c_zero_nid.is_some())
-            && !tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid))
-    {
-        return false;
-    }
-    if c_is_link {
-        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-        crate::webidl::security::csp_report::record_inserted_subresource_meta(scope, global, arg0);
-    } else {
-        if try_append_child_detached_packed(scope, this, pnid, pbrand, child_obj, cnid, cbrand) {
-            rv.set(arg0);
-            return true;
-        }
-        if (p_zero_nid.is_some() || c_zero_nid.is_some())
-            && try_append_child_detached_svg_packed(
-                scope, this, pnid, pbrand, child_obj, cnid, cbrand,
-            )
-        {
-            rv.set(arg0);
-            return true;
-        }
-    }
-    node_append_child_packed(scope, args, this, pnid, pbrand, child_obj, cnid, cbrand, rv);
-    true
 }
 
 /// Fast path for `Node.prototype.insertBefore(newNode, refNode)` (`cb_tt_head_insert_wrap` tag 2):
@@ -807,8 +621,8 @@ fn try_insert_prim_text_direct(
     }
 
     let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    let sr_arr = sr_slot_arr(scope, global);
-    if has_live_range_entries(scope, sr_arr) {
+    let (sr_arr, ranges_map) = cached_sr_and_ranges(scope, global);
+    if ranges_map.is_some_and(|m| m.size() > 0) {
         return false;
     }
     let Some(cnid) = with_dom_tree_fast(scope, |h| h.create_text_node(&s_cow)) else {
@@ -1123,11 +937,11 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
         Some((0, _, _, _)) | None => return false,
         Some((2, parent_conn, fc, any_reparent)) => {
             let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-            let sr_arr = sr_slot_arr(scope, global);
+            let (sr_arr, ranges_map) = cached_sr_and_ranges(scope, global);
             let ranges_clear = if any_reparent {
                 !has_live_ranges(scope, global)
             } else {
-                !has_live_range_entries(scope, sr_arr)
+                !ranges_map.is_some_and(|m| m.size() > 0)
             };
             if ranges_clear {
                 let use_ib = is_prepend && fc >= 0;

@@ -155,14 +155,14 @@ fn prune_detached_subtree_view(
 }
 
 /// Collect all live elements under `root_id` (including nested shadow trees)
-/// that currently have an entry in `styles`, appending them to `staged_removed`.
-pub(crate) fn collect_styled_subtree(
-    tree: &DomTree,
+/// that currently have an entry in `styles`, appending them to `staged_removed`
+/// using an already-held [`DomReadView`].
+pub(crate) fn collect_styled_subtree_view(
+    view: &DomReadView<'_>,
     root_id: NodeId,
     styles: &SharedStyleMap,
     staged_removed: &mut Vec<NodeId>,
 ) {
-    let view = tree.read_view();
     let cap = view.node_slot_count().saturating_add(16);
     let mut stack = vec![root_id];
     let mut steps = 0usize;
@@ -192,7 +192,20 @@ pub(crate) fn collect_styled_subtree(
     }
 }
 
-/// Inspect a visited shadow host `host_id` (owning `sr`) before descending:
+/// Collect all live elements under `root_id` (including nested shadow trees)
+/// that currently have an entry in `styles`, appending them to `staged_removed`.
+pub(crate) fn collect_styled_subtree(
+    tree: &DomTree,
+    root_id: NodeId,
+    styles: &SharedStyleMap,
+    staged_removed: &mut Vec<NodeId>,
+) {
+    let view = tree.read_view();
+    collect_styled_subtree_view(&view, root_id, styles, staged_removed);
+}
+
+/// Inspect a visited shadow host `host_id` (owning `sr`) before descending,
+/// reusing the caller's already-held [`DomReadView`]:
 /// 1. Forces descent to any `<slot>` inside `sr` whose assigned light children
 ///    are dirty/missing, whose fallback visibility flipped, or whose own attrs
 ///    changed.
@@ -200,7 +213,7 @@ pub(crate) fn collect_styled_subtree(
 ///    `host_id` so `self.styles` stays identical to a cold shadow walk.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_shadow_host_for_walk(
-    tree: &DomTree,
+    view: &DomReadView<'_>,
     host_id: NodeId,
     sr: NodeId,
     styles: &SharedStyleMap,
@@ -209,7 +222,6 @@ pub(crate) fn prepare_shadow_host_for_walk(
     staged_removed: &mut Vec<NodeId>,
     staged_structural: &mut bool,
 ) {
-    let view = tree.read_view();
     let cap = view.node_slot_count().saturating_add(16);
     let mut light_elem_kids = Vec::new();
     let mut cur = view.get(host_id).and_then(|n| n.first_child);
@@ -327,16 +339,11 @@ pub(crate) fn prepare_shadow_host_for_walk(
     }
 
     // Prune any light children of `host_id` that are no longer slotted.
-    let mut to_prune = Vec::new();
     for lc in light_elem_kids {
         if !assigned_elems.contains(&lc) && styles.contains_key(&lc) {
-            to_prune.push(lc);
+            collect_styled_subtree_view(view, lc, styles, staged_removed);
+            *staged_structural = true;
         }
-    }
-    drop(view);
-    for lc in to_prune {
-        collect_styled_subtree(tree, lc, styles, staged_removed);
-        *staged_structural = true;
     }
 }
 

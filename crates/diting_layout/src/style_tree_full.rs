@@ -356,8 +356,12 @@ pub(super) fn is_checkable_input_node(n: &Node) -> bool {
     n.first_child.is_none()
         && n.as_element().is_some_and(|e| {
             e.local.as_str().eq_ignore_ascii_case("input")
-                && n.get_attribute_ns("", "type").is_some_and(|ty| {
-                    ty.eq_ignore_ascii_case("checkbox") || ty.eq_ignore_ascii_case("radio")
+                && !n.get_attribute_ns("", "type").is_some_and(|ty| {
+                    let t = ty.trim();
+                    t.eq_ignore_ascii_case("button")
+                        || t.eq_ignore_ascii_case("submit")
+                        || t.eq_ignore_ascii_case("reset")
+                        || t.eq_ignore_ascii_case("image")
                 })
         })
 }

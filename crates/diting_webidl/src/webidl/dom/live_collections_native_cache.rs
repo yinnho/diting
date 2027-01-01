@@ -8,9 +8,16 @@ use std::ffi::CStr;
 use diting_runtime::vm::cppgc_bridge;
 use v8::Local;
 
-use crate::webidl::core::v8_util::as_arr;
+use crate::dom_wrapper::{
+    DOM_BRAND_DOCUMENT, FastOwnerDocResult, cached_main_doc_fast, cached_realm_doc_flags,
+    dom_node_nid_and_brand_fast, iframe_fast_doc_is_html_and_rid, iframe_fast_resolve_owner_doc,
+    realm_all_docs_html_fast, v8_str_ascii_fast, with_fast_dom_tree,
+};
+use crate::webidl::core::v8_util::{as_arr, istr};
 use crate::webidl::dom::collections_api::{lookup_single, supported_names};
 use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
+use crate::webidl::dom::live_collections::{is_html_document, owner_node_doc};
+use crate::webidl::fetch::blob_form::get_prop;
 
 use super::fast_cache::{HcFastEntry, hc_fast_cache_slot};
 use super::{HC_KIND_TAG_NAME, hc_fast_nid, hc_kind, hc_slot_val};
@@ -35,6 +42,7 @@ pub(super) struct HcMetaCppObj {
     pub(super) cache_dom_ep: Cell<u64>,
     pub(super) cache_js_ep: Cell<u64>,
     pub(super) cache_ceil: Cell<i32>,
+    pub(super) cache_root_nid: Cell<i32>,
 }
 
 // SAFETY: `HcMetaCppObj` holds only plain primitive scalars (zero V8/Oilpan handles).
@@ -64,6 +72,7 @@ pub(super) fn wrap_hc_meta(
         cache_dom_ep: Cell::new(0),
         cache_js_ep: Cell::new(0),
         cache_ceil: Cell::new(0),
+        cache_root_nid: Cell::new(-1),
     };
     cppgc_bridge::alloc_and_wrap::<TAG_HC_META, HcMetaCppObj>(scope, hc, meta).is_some()
 }
@@ -347,10 +356,172 @@ impl<'s> HcCached<'s> {
 }
 
 #[inline]
+fn val_is_back_compat(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    let mut cm_buf = [0u8; 16];
+    if let Ok(s) = Local::<v8::String>::try_from(v)
+        && let Some(a) = v8_str_ascii_fast(scope, s, &mut cm_buf)
+    {
+        return a == "BackCompat";
+    }
+    v.to_rust_string_lossy(scope) == "BackCompat"
+}
+
+#[inline]
+fn iframe_doc_compat_is_quirks(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+) -> bool {
+    let cmk = istr(scope, b"_compatMode");
+    doc.get(scope, cmk.into())
+        .filter(|v| v.is_string())
+        .is_some_and(|v| val_is_back_compat(scope, v))
+}
+
+/// Zero-`LookupIterator` check for whether `owner`'s node document is an HTML
+/// document (`is_html_document(owner_node_doc(owner))`), avoiding
+/// `v8::Object::Get("nodeType")` + `v8::Object::Get("ownerDocument")` on
+/// packed DOM elements/documents and registered `_IframeDocument`s, with full
+/// proxy fallback via `owner_node_doc`.
+#[inline]
+pub(crate) fn owner_is_html_doc_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> bool {
+    // fast-path: proxies and non-packed JS objects fall through to `owner_node_doc` below.
+    if let Some((nid, brand)) = dom_node_nid_and_brand_fast(owner) {
+        if let Some(all_html) = realm_all_docs_html_fast(scope) {
+            return all_html;
+        }
+        if (brand & DOM_BRAND_DOCUMENT) != 0 {
+            if let Some((_, main_html)) = cached_realm_doc_flags(scope)
+                && main_html >= 0
+                && cached_main_doc_fast(scope).is_some_and(|md| md == owner)
+            {
+                return main_html != 0;
+            }
+            return is_html_document(scope, owner);
+        }
+        if nid >= 0
+            && let Some((fstate, main_html)) = cached_realm_doc_flags(scope)
+        {
+            match iframe_fast_resolve_owner_doc(scope, nid, (fstate >= 0).then_some(fstate as i32))
+            {
+                FastOwnerDocResult::MainDoc => {
+                    if main_html >= 0 {
+                        return main_html != 0;
+                    }
+                    if let Some(md) = cached_main_doc_fast(scope) {
+                        return is_html_document(scope, md);
+                    }
+                }
+                FastOwnerDocResult::ForeignDoc(doc) => {
+                    if let Some((is_html, _)) = iframe_fast_doc_is_html_and_rid(scope, doc) {
+                        return is_html;
+                    }
+                    return is_html_document(scope, doc);
+                }
+                FastOwnerDocResult::Slow { .. } | FastOwnerDocResult::Unavailable => {}
+            }
+        }
+    } else if !owner.is_proxy()
+        && let Some((is_html, _)) = iframe_fast_doc_is_html_and_rid(scope, owner)
+    {
+        return is_html;
+    }
+    let owner_s = Local::new(scope, owner);
+    owner_node_doc(scope, global, owner_s)
+        .map(|d| is_html_document(scope, d))
+        .unwrap_or(true)
+}
+
+/// Zero-`ownerDocument`-lookup check for whether `owner`'s node document is in
+/// quirks mode (`compatMode === "BackCompat"`), replacing `owner_node_doc`
+/// (`v8::Object::Get("nodeType")` + `v8::Object::Get("ownerDocument")`) on
+/// packed DOM elements/documents and registered `_IframeDocument`s, with full
+/// proxy fallback via `owner_node_doc`.
+#[inline]
+pub(crate) fn owner_is_quirks_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner: Local<'_, v8::Object>,
+) -> bool {
+    // fast-path: proxies and non-packed JS objects fall through to `owner_node_doc` below.
+    if let Some((nid, brand)) = dom_node_nid_and_brand_fast(owner) {
+        if (brand & DOM_BRAND_DOCUMENT) != 0 {
+            if cached_main_doc_fast(scope).is_some_and(|md| md == owner) {
+                if with_fast_dom_tree(scope, |h| h.document_is_quirks()) == Some(false) {
+                    return false;
+                }
+                if cached_realm_doc_flags(scope).is_some_and(|(_, mh)| mh == 0) {
+                    return false;
+                }
+            }
+            return get_prop(scope, owner, "compatMode")
+                .is_some_and(|v| val_is_back_compat(scope, v));
+        }
+        if nid >= 0
+            && let Some((fstate, main_html)) = cached_realm_doc_flags(scope)
+        {
+            if fstate == 0 {
+                if main_html == 0
+                    || with_fast_dom_tree(scope, |h| h.document_is_quirks()) == Some(false)
+                {
+                    return false;
+                }
+                if let Some(md) = cached_main_doc_fast(scope) {
+                    return get_prop(scope, md, "compatMode")
+                        .is_some_and(|v| val_is_back_compat(scope, v));
+                }
+            } else {
+                match iframe_fast_resolve_owner_doc(
+                    scope,
+                    nid,
+                    (fstate >= 0).then_some(fstate as i32),
+                ) {
+                    FastOwnerDocResult::MainDoc => {
+                        if main_html == 0
+                            || with_fast_dom_tree(scope, |h| h.document_is_quirks()) == Some(false)
+                        {
+                            return false;
+                        }
+                        if let Some(md) = cached_main_doc_fast(scope) {
+                            return get_prop(scope, md, "compatMode")
+                                .is_some_and(|v| val_is_back_compat(scope, v));
+                        }
+                    }
+                    FastOwnerDocResult::ForeignDoc(doc) => {
+                        if iframe_fast_doc_is_html_and_rid(scope, doc)
+                            .is_some_and(|(is_html, _)| !is_html)
+                        {
+                            return false;
+                        }
+                        return iframe_doc_compat_is_quirks(scope, doc);
+                    }
+                    FastOwnerDocResult::Slow { .. } | FastOwnerDocResult::Unavailable => {}
+                }
+            }
+        }
+    } else if !owner.is_proxy()
+        && let Some((is_html, _)) = iframe_fast_doc_is_html_and_rid(scope, owner)
+    {
+        if !is_html {
+            return false;
+        }
+        return iframe_doc_compat_is_quirks(scope, owner);
+    }
+    let owner_s = Local::new(scope, owner);
+    owner_node_doc(scope, global, owner_s)
+        .and_then(|d| get_prop(scope, d, "compatMode"))
+        .is_some_and(|v| val_is_back_compat(scope, v))
+}
+
+#[inline]
 pub(super) fn read_hc_cached<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     holder: Local<'_, v8::Object>,
     stamp: (u64, u64, i32),
+    root_nid: i32,
 ) -> Option<HcCached<'s>> {
     let ptr = unwrap_hc_holder_meta(scope, holder)?;
     // SAFETY: `ptr` is stack-pinned and `holder` is rooted for this call.
@@ -359,6 +530,7 @@ pub(super) fn read_hc_cached<'s>(
         || m.cache_dom_ep.get() != stamp.0
         || m.cache_js_ep.get() != stamp.1
         || m.cache_ceil.get() != stamp.2
+        || m.cache_root_nid.get() != root_nid
     {
         return None;
     }
@@ -374,6 +546,7 @@ pub(super) fn store_hc_cached(
     scope: &mut v8::PinScope<'_, '_>,
     holder: Local<'_, v8::Object>,
     stamp: (u64, u64, i32),
+    root_nid: i32,
     cached: &HcCached<'_>,
 ) {
     let val: Local<v8::Value> = match cached {
@@ -387,6 +560,7 @@ pub(super) fn store_hc_cached(
         m.cache_dom_ep.set(stamp.0);
         m.cache_js_ep.set(stamp.1);
         m.cache_ceil.set(stamp.2);
+        m.cache_root_nid.set(root_nid);
         m.cache_valid.set(true);
     }
 }
@@ -417,7 +591,7 @@ pub(super) fn try_hc_idx_fast<'s>(
     else {
         return None;
     };
-    match read_hc_cached(scope, holder, (dom_ep, js_ep, -1))? {
+    match read_hc_cached(scope, holder, (dom_ep, js_ep, -1), -1)? {
         HcCached::Array(arr) => Some(
             (index < arr.length())
                 .then(|| arr.get_index(scope, index))

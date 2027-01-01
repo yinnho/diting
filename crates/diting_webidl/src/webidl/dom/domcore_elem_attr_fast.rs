@@ -124,30 +124,23 @@ pub(crate) fn try_fast_plain_attr_write_iso(
                 c.set_attribute(dom, Some(h), nid, n_s, val_str, ""),
             );
         }
-        let (existed, root_info) = if has_cr {
+        let (need_cr_cold, root_info) = if has_cr {
             let view = dom.read_view();
             let node_id = diting_dom::NodeId::new(nid as u32);
             let ex = view
                 .get(node_id)
                 .and_then(|n| n.get_attribute(n_s))
                 .is_some();
-            let rinfo = if !ex {
-                walk_root_info_in_view(&view, nid)
+            if !ex {
+                let rinfo = walk_root_info_in_view(&view, nid);
+                let need = !same_realm_as_root_in_view(isolate, &view, node_id, rinfo);
+                (need, rinfo)
             } else {
-                None
-            };
-            (ex, rinfo)
+                (false, None)
+            }
         } else {
-            (true, None)
+            (false, None)
         };
-        let need_cr_cold = has_cr
-            && !existed
-            && !same_realm_as_root_iso(
-                isolate,
-                dom,
-                diting_dom::NodeId::new(nid as u32),
-                root_info,
-            );
         (
             need_cr_cold,
             root_info,
@@ -197,16 +190,15 @@ fn same_realm_as_root_iso_known(
 }
 
 #[inline]
-fn same_realm_as_root_iso(
+fn same_realm_as_root_in_view(
     isolate: &v8::Isolate,
-    dom: &diting_dom::DomTree,
+    view: &diting_dom::DomReadView<'_>,
     node_id: diting_dom::NodeId,
     root_info: Option<i32>,
 ) -> bool {
     let Some(rnid) = root_info else {
         return false;
     };
-    let view = dom.read_view();
     if rnid == 0 {
         let tbl_rid = fast_ptrs_from_iso(isolate)
             .filter(|fp| !fp.wrappers.get().is_null())
@@ -242,6 +234,20 @@ fn same_realm_as_root_iso(
         }
     }
     false
+}
+
+#[inline]
+fn same_realm_as_root_iso(
+    isolate: &v8::Isolate,
+    dom: &diting_dom::DomTree,
+    node_id: diting_dom::NodeId,
+    root_info: Option<i32>,
+) -> bool {
+    if root_info.is_none() {
+        return false;
+    }
+    let view = dom.read_view();
+    same_realm_as_root_in_view(isolate, &view, node_id, root_info)
 }
 
 /// Single-deref ASCII reader on an already-dereferenced `&v8::String`, avoiding
@@ -438,24 +444,22 @@ pub(super) fn write_plain_attr_str_with_realm(
             );
         }
         let node_id = diting_dom::NodeId::new(nid as u32);
-        let (existed, root_info) = if check_realm || can_noop {
+        let (need_cr, root_info) = if check_realm || can_noop {
             let view = dom.read_view();
             let old_opt = view.get(node_id).and_then(|n| n.get_attribute(n_s));
             if can_noop && old_opt == Some(val_str) {
                 return (false, None, DomAttrWrite::default());
             }
-            let ex = old_opt.is_some();
-            let rinfo = if check_realm && !ex {
-                walk_root_info_in_view(&view, nid)
+            if check_realm && old_opt.is_none() {
+                let rinfo = walk_root_info_in_view(&view, nid);
+                let need = !same_realm_as_root_in_view(scope, &view, node_id, rinfo);
+                (need, rinfo)
             } else {
-                None
-            };
-            (ex, rinfo)
+                (false, None)
+            }
         } else {
-            (true, None)
+            (false, None)
         };
-        let need_cr =
-            check_realm && !existed && !same_realm_as_root_iso(scope, dom, node_id, root_info);
         (
             need_cr,
             root_info,
@@ -649,6 +653,7 @@ fn finish_fast_set_attr_cold(
     recv: Local<v8::Object>,
     nid: i32,
     bytes: &[u8],
+    val: Local<v8::Value>,
     is_class: bool,
     need_cr_cold: bool,
     root_info: Option<i32>,
@@ -674,15 +679,23 @@ fn finish_fast_set_attr_cold(
             && w.sc.is_empty()
             && !w.sh
         {
-            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct(
+            let new_v8 = ce
+                .new
+                .is_some()
+                .then(|| Local::<v8::String>::try_from(val).ok())
+                .flatten();
+            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct_v8(
                 scope,
                 None,
                 recv,
+                Some(nid),
                 &ce.local,
                 ce.old.as_deref(),
                 ce.new.as_deref(),
                 ce.ns.as_deref(),
                 true,
+                None,
+                new_v8,
             );
             return;
         }
@@ -873,6 +886,7 @@ unsafe extern "C" fn fast_el_set_attr(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
+        // fast-path: non-packed/proxy/special receivers fall back to `fast_el_set_attr_slow` below.
         if !bytes.is_empty()
             && bytes.is_ascii()
             && let Some((nid, brand)) = dom_node_nid_and_brand_fast(recv)
@@ -914,6 +928,7 @@ unsafe extern "C" fn fast_el_set_attr(
                             recv,
                             nid,
                             bytes,
+                            val,
                             is_class,
                             need_cr_cold,
                             root_info,
@@ -971,6 +986,8 @@ fn finish_cb_el_set_attr_cold(
     recv: Local<v8::Object>,
     nid: i32,
     n_s: &str,
+    name_v8: Option<Local<v8::String>>,
+    val_arg: Local<v8::Value>,
     is_class: bool,
     need_cr_cold: bool,
     root_info: Option<i32>,
@@ -993,15 +1010,24 @@ fn finish_cb_el_set_attr_cold(
             && w.sc.is_empty()
             && !w.sh
         {
-            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct(
+            let name_h = name_v8.filter(|_| ce.local.as_str() == n_s);
+            let new_h = ce
+                .new
+                .is_some()
+                .then(|| Local::<v8::String>::try_from(val_arg).ok())
+                .flatten();
+            crate::webidl::dom::dom_patches_api::invoke_ce_attr_changed_direct_v8(
                 scope,
                 None,
                 recv,
+                Some(nid),
                 &ce.local,
                 ce.old.as_deref(),
                 ce.new.as_deref(),
                 ce.ns.as_deref(),
                 true,
+                name_h,
+                new_h,
             );
             return;
         }
@@ -1072,8 +1098,9 @@ pub(super) fn cb_el_set_attr_fast_entry(info: *const v8::FunctionCallbackInfo) {
             return false;
         }
         let is_class = n_s == "class";
+        let val_arg = args.get(1);
         let Some((need_cr_cold, root_info, w)) =
-            try_fast_set_attr_exec_v2(isolate, nid, n_s, args.get(1), is_class)
+            try_fast_set_attr_exec_v2(isolate, nid, n_s, val_arg, is_class)
         else {
             return false;
         };
@@ -1083,6 +1110,8 @@ pub(super) fn cb_el_set_attr_fast_entry(info: *const v8::FunctionCallbackInfo) {
                 recv,
                 nid,
                 n_s,
+                (!has_upper).then_some(name_s),
+                val_arg,
                 is_class,
                 need_cr_cold,
                 root_info,

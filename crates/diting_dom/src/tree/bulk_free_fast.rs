@@ -748,55 +748,119 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
             if idx < slot_cap
                 // SAFETY: `idx < slot_cap` covers `generations`, `nodes`, `dirty_bits`, `attr_revs`, and `free_list`.
                 && unsafe { *gens_ptr.add(idx) } == cur_gen
-                && let Some(node) = (unsafe { &*nodes_ptr.add(idx) }).as_ref()
+                && let Some(node) = (unsafe { &mut *nodes_ptr.add(idx) }).as_mut()
             {
                 let first_child = node.first_child;
                 let next_sibling = node.next_sibling;
-                let (kind, check_id, tc_opt) = match &node.data {
+                let (kind, tc_opt) = match &mut node.data {
+                    NodeData::Text { contents } => {
+                        // Single-dispatch direct move + clear: skips `canvas`,
+                        // `id_index`, `template_contents`, and `drop_in_place::<Option<Node>>`.
+                        // SAFETY: `contents` is read out and `nodes_ptr.add(idx)` is
+                        // immediately overwritten with `None` before recycling/dropping `s`.
+                        unsafe {
+                            let s = std::ptr::read(contents);
+                            std::ptr::write(nodes_ptr.add(idx), None);
+                            if recycle_bufs && s.capacity() >= 32 {
+                                buf_pool.recycle_string(s);
+                                if buf_pool.is_primary_full() {
+                                    recycle_bufs = false;
+                                }
+                            } else {
+                                drop(s);
+                            }
+                        }
+                        (FreedNodeKind::Text, None)
+                    }
                     NodeData::Element {
                         name,
                         attrs,
                         template_contents,
+                        live_value,
                         ..
                     } => {
                         if !freed_canvas && name.local == diting_html5ever::local_name!("canvas") {
                             freed_canvas = true;
                         }
-                        if NO_SPECIAL_OR_ID {
-                            (FreedNodeKind::Element, false, None)
+                        let (check_id, tc) = if NO_SPECIAL_OR_ID {
+                            (false, None)
                         } else {
                             let may_id = (idx as u32).wrapping_sub(id_min) <= id_span
                                 && !attrs.is_empty()
                                 && IdIndexFilter::bloom_bits_hit(&id_bits, cur);
-                            (FreedNodeKind::Element, may_id, *template_contents)
+                            (may_id, *template_contents)
+                        };
+                        if !NO_SPECIAL_OR_ID && check_id {
+                            // `free_taken_node_cold_id` reads `inner.nodes[idx]` before drop.
+                            free_taken_node_cold_id(inner, st, cur, idx);
+                            (id_min, id_span, id_bits) = st.id_filter.flatten();
+                            nodes_ptr = inner.nodes.as_mut_ptr();
+                            gens_ptr = inner.generations.as_mut_ptr();
+                            dirty_ptr = inner.dirty_bits.as_mut_ptr();
+                            attr_revs_ptr = inner.attr_revs.as_mut_ptr();
+                            free_words_ptr = inner.free_list.words_mut_ptr();
+                            // SAFETY: `idx < slot_cap` verified above; cold helper never shrinks `nodes`.
+                            unsafe {
+                                if recycle_bufs
+                                    && let Some(node_mut) = (&mut *nodes_ptr.add(idx)).as_mut()
+                                {
+                                    buf_pool.recycle_node_data(&mut node_mut.data);
+                                    if buf_pool.is_primary_full() {
+                                        recycle_bufs = false;
+                                    }
+                                }
+                                *nodes_ptr.add(idx) = None;
+                            }
+                        } else {
+                            // Recycle `Vec<Attribute>` + `String` buffers in place, then
+                            // skip `drop_in_place::<Option<Node>>` when no owned fields remain.
+                            if recycle_bufs && attrs.capacity() != 0 {
+                                buf_pool.recycle_attrs_mut(attrs);
+                                if buf_pool.is_primary_full() {
+                                    recycle_bufs = false;
+                                }
+                            }
+                            if attrs.capacity() == 0 && live_value.is_none() {
+                                // SAFETY: `attrs` has 0 capacity/len and `live_value` is `None`;
+                                // `name` is the only remaining field with `Drop`, moved out and
+                                // dropped after overwriting the slot with `None`.
+                                unsafe {
+                                    let name_moved = std::ptr::read(name);
+                                    std::ptr::write(nodes_ptr.add(idx), None);
+                                    drop(name_moved);
+                                }
+                            } else {
+                                // SAFETY: `idx < slot_cap`.
+                                unsafe {
+                                    *nodes_ptr.add(idx) = None;
+                                }
+                            }
                         }
+                        (FreedNodeKind::Element, tc)
                     }
-                    NodeData::Text { .. } => (FreedNodeKind::Text, false, None),
-                    NodeData::DocumentFragment => (FreedNodeKind::DocFrag, false, None),
-                    _ => (FreedNodeKind::Other, false, None),
+                    NodeData::DocumentFragment => {
+                        // SAFETY: `DocumentFragment` has no `Drop` fields.
+                        unsafe {
+                            std::ptr::write(nodes_ptr.add(idx), None);
+                        }
+                        (FreedNodeKind::DocFrag, None)
+                    }
+                    other => {
+                        if recycle_bufs {
+                            buf_pool.recycle_node_data(other);
+                            if buf_pool.is_primary_full() {
+                                recycle_bufs = false;
+                            }
+                        }
+                        // SAFETY: `idx < slot_cap`.
+                        unsafe {
+                            *nodes_ptr.add(idx) = None;
+                        }
+                        (FreedNodeKind::Other, None)
+                    }
                 };
-                if !NO_SPECIAL_OR_ID && check_id {
-                    free_taken_node_cold_id(inner, st, cur, idx);
-                    (id_min, id_span, id_bits) = st.id_filter.flatten();
-                    nodes_ptr = inner.nodes.as_mut_ptr();
-                    gens_ptr = inner.generations.as_mut_ptr();
-                    dirty_ptr = inner.dirty_bits.as_mut_ptr();
-                    attr_revs_ptr = inner.attr_revs.as_mut_ptr();
-                    free_words_ptr = inner.free_list.words_mut_ptr();
-                }
-                // Recycle `String` / `Vec<Attribute>` buffers into the bounded
-                // per-tree pool before dropping `Node` in place so repeated
-                // `innerHTML` replacement cycles avoid mimalloc `mi_free` +
-                // `madvise` churn while keeping all 5 base pointers in registers.
                 // SAFETY: `idx < slot_cap` verified above; cold helpers never shrink dense tables.
                 unsafe {
-                    if recycle_bufs && let Some(node_mut) = (&mut *nodes_ptr.add(idx)).as_mut() {
-                        buf_pool.recycle_node_data(&mut node_mut.data);
-                        if buf_pool.is_primary_full() {
-                            recycle_bufs = false;
-                        }
-                    }
-                    *nodes_ptr.add(idx) = None;
                     *dirty_ptr.add(idx) = 0;
                     *gens_ptr.add(idx) = cur_gen.wrapping_add(1) & crate::tree::GEN_MASK_U8;
                     let r = attr_revs_ptr.add(idx);
