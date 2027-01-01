@@ -92,17 +92,8 @@ pub(super) fn state_anchor_within(inner: &DomTreeInner, root: NodeId) -> bool {
         .into_iter()
         .flatten()
     {
-        let mut cur = Some(anchor);
-        for _ in 0..=inner.nodes.len() {
-            let Some(c) = cur else { break };
-            if c == root {
-                return true;
-            }
-            cur = inner
-                .nodes
-                .get(c.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.parent);
+        if super::dirty_bits::node_in_subtree(inner, anchor, root, false) {
+            return true;
         }
     }
     false

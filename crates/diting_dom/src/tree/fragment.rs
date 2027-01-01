@@ -497,6 +497,9 @@ impl DomTree {
         }
 
         let has_match_cache = inner.has_any_match_cache();
+        if target_first_child.is_some() && has_match_cache {
+            super::dirty_bits::preserve_state_ancestors_on_unlink(&mut inner, target, target, true);
+        }
         // Check if any hover/focus/active state anchor lies strictly inside
         // `target` BEFORE unlinking old children (O(depth), 0ns when no anchors).
         let mut has_state_anchor = false;
@@ -1286,6 +1289,9 @@ impl DomTree {
             }
         }
         let has_match_cache = inner.has_any_match_cache();
+        if has_match_cache {
+            super::dirty_bits::preserve_state_ancestors_on_unlink(&mut inner, target, target, true);
+        }
         let mut has_state_anchor = false;
         if has_match_cache
             && (inner.hovered_node.is_some()

@@ -1122,6 +1122,12 @@ fn lookup_more_shorthands(
     }
 
     if let Some(alias) = match kebab {
+        "-webkit-transform" => Some("transform"),
+        "-webkit-transform-origin" => Some("transform-origin"),
+        "-webkit-transform-style" => Some("transform-style"),
+        "-webkit-backface-visibility" => Some("backface-visibility"),
+        "-webkit-perspective" => Some("perspective"),
+        "-webkit-perspective-origin" => Some("perspective-origin"),
         "grid-column-gap" => Some("column-gap"),
         "grid-row-gap" => Some("row-gap"),
         "grid-gap" => Some("gap"),

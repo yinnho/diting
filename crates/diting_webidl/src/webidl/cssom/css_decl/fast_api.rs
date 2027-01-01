@@ -318,13 +318,17 @@ pub(super) fn pull_style_attr_with_handle(
                     if decl_attr_rev_matches(raw, tree_id, cur_rev) {
                         return Some((tree_id, cur_rev, None));
                     }
-                    let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+                    let cur_attr = view
+                        .get(node_id)
+                        .and_then(|n| n.get_attribute_ns("", "style"));
                     if st.last_attr.as_deref() == cur_attr {
                         return Some((tree_id, cur_rev, None));
                     }
                     return Some((tree_id, cur_rev, Some(cur_attr.map(str::to_string))));
                 }
-                let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+                let cur_attr = view
+                    .get(node_id)
+                    .and_then(|n| n.get_attribute_ns("", "style"));
                 Some((tree_id, cur_rev, Some(cur_attr.map(str::to_string))))
             })
             .flatten();
@@ -443,17 +447,36 @@ pub(super) fn push_style_attr_with_handle(
                 let dom_g = realm.dom_tree.borrow();
                 let dom = dom_g.as_ref()?;
                 let node_id = diting_dom::NodeId::new(nid as u32);
-                let existed = !has_cr
-                    || dom
-                        .with_node(node_id, |n| n.get_attribute("style").is_some())
-                        .unwrap_or(false);
+                let (existed, has_ns_style) = dom
+                    .with_node(node_id, |n| {
+                        let ex = !has_cr || n.get_attribute_ns("", "style").is_some();
+                        let ns_s = n.attrs().is_some_and(|attrs| {
+                            attrs
+                                .iter()
+                                .any(|a| !a.name.ns.is_empty() && a.name.local.as_str() == "style")
+                        });
+                        (ex, ns_s)
+                    })
+                    .unwrap_or((!has_cr, false));
                 let host_g = realm.layout_host.borrow();
                 let doc_has_csp = host_g.as_deref().is_some_and(|h| h.csp_meta(None));
                 let paint_only_stop = PAINT_ONLY_PROP_HINT
                     .with(Cell::get)
                     .then(|| dom.snapshot_paint_only_layout_dirty(node_id))
                     .flatten();
-                let w = c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+                let w = if has_ns_style {
+                    c.set_attribute_ns_strict(
+                        dom,
+                        host_g.as_deref(),
+                        nid,
+                        "style",
+                        &text,
+                        "",
+                        false,
+                    )
+                } else {
+                    c.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "")
+                };
                 if let Some(stop_hops) = paint_only_stop {
                     dom.restore_paint_only_layout_dirty(node_id, stop_hops);
                 }

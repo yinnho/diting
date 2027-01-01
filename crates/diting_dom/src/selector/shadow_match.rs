@@ -27,18 +27,28 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-fn component_has_host(comp: &Component<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn component_host_desc_flags(
+    comp: &Component<DitingSelector>,
+    past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     match comp {
         Component::Host(_)
         | Component::NonTSPseudoClass(PseudoClass::HostContext(_) | PseudoClass::HostHas(_)) => {
-            (true, in_negation)
+            if past_subject {
+                (true, in_negation)
+            } else {
+                (false, false)
+            }
         }
-        Component::Negation(list) => list_has_host(list, true),
-        Component::Is(list) | Component::Where(list) => list_has_host(list, in_negation),
+        Component::Negation(list) => list_host_desc_flags(list, past_subject, true),
+        Component::Is(list) | Component::Where(list) => {
+            list_host_desc_flags(list, past_subject, in_negation)
+        }
         Component::Has(rel) => {
             let (mut any, mut neg) = (false, false);
             for r in rel.iter() {
-                let (a, n) = selector_has_host_any(&r.selector, in_negation);
+                let (a, n) = selector_host_desc_flags(&r.selector, true, in_negation);
                 any |= a;
                 neg |= n;
             }
@@ -48,20 +58,32 @@ fn component_has_host(comp: &Component<DitingSelector>, in_negation: bool) -> (b
     }
 }
 
-fn list_has_host(list: &SelectorList<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn list_host_desc_flags(
+    list: &SelectorList<DitingSelector>,
+    past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     let (mut any, mut neg) = (false, false);
     for s in list.slice() {
-        let (a, n) = selector_has_host_any(s, in_negation);
+        let (a, n) = selector_host_desc_flags(s, past_subject, in_negation);
         any |= a;
         neg |= n;
     }
     (any, neg)
 }
 
-fn selector_has_host_any(sel: &Selector<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn selector_host_desc_flags(
+    sel: &Selector<DitingSelector>,
+    mut past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     let (mut any, mut neg) = (false, false);
-    for c in sel.iter_raw_match_order() {
-        let (a, n) = component_has_host(c, in_negation);
+    for comp in sel.iter_raw_match_order() {
+        if matches!(comp, Component::Combinator(_)) {
+            past_subject = true;
+            continue;
+        }
+        let (a, n) = component_host_desc_flags(comp, past_subject, in_negation);
         any |= a;
         neg |= n;
     }
@@ -70,26 +92,16 @@ fn selector_has_host_any(sel: &Selector<DitingSelector>, in_negation: bool) -> (
 
 /// Inspect a compiled rule to determine whether any of its selectors contains
 /// `:host` / `:host-context` / `:host-has` in a non-subject compound (after a
-/// combinator, so it can match shadow descendants differently with
-/// `with_shadow_host`), and whether any such occurrence sits inside `:not(...)`.
+/// combinator, inside `:has(...)`, or after a combinator inside `:is(...)` /
+/// `:where(...)` / `:not(...)`, so it can match shadow descendants differently
+/// with `with_shadow_host`), and whether any such occurrence sits inside `:not(...)`.
 fn rule_host_desc_flags(rule: &CompiledRule) -> (bool, bool) {
     let mut has_desc_host = false;
     let mut has_neg_desc_host = false;
     rule.for_each_selector_list(|list| {
-        for sel in list.slice() {
-            let mut past_subject = false;
-            for comp in sel.iter_raw_match_order() {
-                if matches!(comp, Component::Combinator(_)) {
-                    past_subject = true;
-                    continue;
-                }
-                if past_subject {
-                    let (a, n) = component_has_host(comp, false);
-                    has_desc_host |= a;
-                    has_neg_desc_host |= n;
-                }
-            }
-        }
+        let (a, n) = list_host_desc_flags(list, false, false);
+        has_desc_host |= a;
+        has_neg_desc_host |= n;
     });
     (has_desc_host, has_neg_desc_host)
 }
@@ -674,5 +686,120 @@ mod tests {
         assert_eq!(s_sets.hits.get(&1).map(|v| v[0].0), Some(p.index()));
         assert_eq!(s_sets.hits.get(&2).map(|v| v[0].0), Some(slotted.index()));
         assert!(!s_sets.hits.contains_key(&3));
+    }
+
+    #[test]
+    fn shadow_host_and_host_context_inside_has_match_descendants_and_batch_fast() {
+        use diting_html5ever::LocalName;
+
+        let dom = parse_html(
+            r#"<html><body><div id="host_parent"><div id="host"></div></div></body></html>"#,
+        );
+        let host_parent = dom.query_selector("#host_parent").unwrap().unwrap();
+        let host = dom.query_selector("#host").unwrap().unwrap();
+        let sr = dom.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+
+        let mk_div = |cls: Option<&str>, id: Option<&str>| {
+            let n = dom.new_plain_html_element(LocalName::from("div"), false);
+            if let Some(c) = cls {
+                dom.set_attribute_noted(n, "class", c);
+            }
+            if let Some(i) = id {
+                dom.set_attribute_noted(n, "id", i);
+            }
+            n
+        };
+        let foo1 = mk_div(Some("foo"), None);
+        let s1 = mk_div(Some("subject"), Some("subject1"));
+        let bar1 = mk_div(Some("bar"), None);
+        dom.append_child(s1, bar1);
+        dom.append_child(foo1, s1);
+        dom.append_child(sr, foo1);
+
+        let wrap = mk_div(None, None);
+        let foo2 = mk_div(Some("foo"), None);
+        let s2 = mk_div(Some("subject"), Some("subject2"));
+        let bar2 = mk_div(Some("bar"), None);
+        dom.append_child(s2, bar2);
+        dom.append_child(foo2, s2);
+        dom.append_child(wrap, foo2);
+        dom.append_child(sr, wrap);
+
+        let host_rules = [
+            ".subject",
+            ".subject:has(:is(:host(.a) > .foo .bar))",
+            ".subject:has(:is(:host(.a) .bar))",
+        ];
+        let ctx_rules = [
+            ".subject",
+            ".subject:has(:is(:host-context(.a) > .foo .bar))",
+            ".subject:has(:is(:host-context(.a) .bar))",
+        ];
+
+        // 1. `:host(.a)` inside `:has(:is(...))` before and after adding class `a` on `#host`.
+        let before_host = dom.rule_match_sets_for_shadow_roots(&[sr], &host_rules);
+        assert!(!before_host.hits.contains_key(&1));
+        assert!(!before_host.hits.contains_key(&2));
+
+        dom.set_attribute_noted(host, "class", "a");
+        let after_host = dom.rule_match_sets_for_shadow_roots(&[sr], &host_rules);
+        assert_eq!(
+            after_host
+                .hits
+                .get(&1)
+                .map(|v| v.iter().map(|&(i, _)| i).collect::<Vec<_>>()),
+            Some(vec![s1.index()])
+        );
+        assert_eq!(
+            after_host
+                .hits
+                .get(&2)
+                .map(|v| v.iter().map(|&(i, _)| i).collect::<Vec<_>>()),
+            Some(vec![s1.index(), s2.index()])
+        );
+        let mut batch_host_r1 = Vec::new();
+        let mut batch_host_r2 = Vec::new();
+        dom.probe_shadow_roots_batch_fast(
+            &[sr],
+            9901,
+            host_rules.len(),
+            host_rules[0],
+            host_rules[2],
+            || host_rules.to_vec(),
+            |_sr, _host, hits, _pseudo| {
+                if let Some(v) = hits.get(&1) {
+                    batch_host_r1.extend(v.iter().map(|&(i, _)| i));
+                }
+                if let Some(v) = hits.get(&2) {
+                    batch_host_r2.extend(v.iter().map(|&(i, _)| i));
+                }
+            },
+        );
+        assert_eq!(batch_host_r1, vec![s1.index()]);
+        assert_eq!(batch_host_r2, vec![s1.index(), s2.index()]);
+
+        // 2. `:host-context(.a)` inside `:has(:is(...))` on `#host_parent`.
+        dom.set_attribute_noted(host, "class", "");
+        dom.set_attribute_noted(host_parent, "class", "a");
+        let mut batch_ctx_r1 = Vec::new();
+        let mut batch_ctx_r2 = Vec::new();
+        dom.probe_shadow_roots_batch_fast(
+            &[sr],
+            9902,
+            ctx_rules.len(),
+            ctx_rules[0],
+            ctx_rules[2],
+            || ctx_rules.to_vec(),
+            |_sr, _host, hits, _pseudo| {
+                if let Some(v) = hits.get(&1) {
+                    batch_ctx_r1.extend(v.iter().map(|&(i, _)| i));
+                }
+                if let Some(v) = hits.get(&2) {
+                    batch_ctx_r2.extend(v.iter().map(|&(i, _)| i));
+                }
+            },
+        );
+        assert_eq!(batch_ctx_r1, vec![s1.index()]);
+        assert_eq!(batch_ctx_r2, vec![s1.index(), s2.index()]);
     }
 }

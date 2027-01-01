@@ -461,6 +461,9 @@ impl DomTree {
                 super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
             );
             if inner.has_any_match_cache() {
+                super::dirty_bits::preserve_state_ancestors_on_unlink(
+                    &mut inner, parent_id, node_id, false,
+                );
                 let has_state = super::state::state_anchor_within(&inner, node_id);
                 super::dirty_bits::stamp_match_dirty_scoped(&mut inner, detach_connected, |d| {
                     if has_state {

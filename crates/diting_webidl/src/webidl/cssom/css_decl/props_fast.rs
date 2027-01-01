@@ -560,12 +560,20 @@ fn try_hot_prop_set_no_scope(
     let has_cr = fast_style_attr_realm_state(isolate, nid)?;
     let node_id = diting_dom::NodeId::new(nid as u32);
 
-    let (existed, tree_id, attr_text_opt): (bool, u64, Option<String>) = {
+    let (existed, has_ns_style, tree_id, attr_text_opt): (bool, bool, u64, Option<String>) = {
         let dom_b = realm.dom_tree.borrow();
         let dom = dom_b.as_ref()?;
         let tree_id = dom.tree_id();
         let view = dom.read_view();
         let cur_rev = view.attr_rev(node_id);
+        let node_ref = view.get(node_id);
+        let has_ns_style = node_ref.is_some_and(|n| {
+            n.attrs().is_some_and(|attrs| {
+                attrs
+                    .iter()
+                    .any(|a| !a.name.ns.is_empty() && a.name.local.as_str() == "style")
+            })
+        });
 
         let mut decls = realm.css_decls.borrow_mut();
         let st = decls.get_mut(meta.handle)?;
@@ -573,7 +581,7 @@ fn try_hot_prop_set_no_scope(
         let existed = if synced_fast {
             !has_cr || st.last_attr.is_some()
         } else {
-            let cur_attr = view.get(node_id).and_then(|n| n.get_attribute("style"));
+            let cur_attr = node_ref.and_then(|n| n.get_attribute_ns("", "style"));
             let ex = !has_cr || cur_attr.is_some();
             if !(st.last_attr_dom_synced && st.last_attr.as_deref() == cur_attr) {
                 if cur_attr.is_some_and(|a| contains_ascii_ci(a, b"url(")) {
@@ -598,6 +606,7 @@ fn try_hot_prop_set_no_scope(
         }
         (
             existed,
+            has_ns_style,
             tree_id,
             Some(serialize_css_props_fast(&st.entries)),
         )
@@ -614,7 +623,11 @@ fn try_hot_prop_set_no_scope(
         let paint_only_stop = paint_only
             .then(|| dom.snapshot_paint_only_layout_dirty(node_id))
             .flatten();
-        let w = core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "");
+        let w = if has_ns_style {
+            core.set_attribute_ns_strict(dom, host_g.as_deref(), nid, "style", &text, "", false)
+        } else {
+            core.set_attribute(dom, host_g.as_deref(), nid, "style", &text, "")
+        };
         if let Some(stop_hops) = paint_only_stop {
             dom.restore_paint_only_layout_dirty(node_id, stop_hops);
         }
@@ -1483,5 +1496,54 @@ mod tests {
                 "layout write `{js}` MUST stamp DIRTY_LAYOUT_MASK"
             );
         }
+
+        // 3. `font-variant` longhands (including `font-variant-alternates`,
+        //    `font-variant-east-asian`, `font-variant-position`, `font-variant-emoji`)
+        //    must be exposed as dashed & camelCase properties on `CSSStyleDeclaration`.
+        let fv_ok = vm
+            .eval_string(
+                "(() => { \
+                    __elStyle.cssText = ''; \
+                    __elStyle.fontVariant = 'normal'; \
+                    return [ \
+                        __elStyle['font-variant-alternates'], \
+                        __elStyle['font-variant-east-asian'], \
+                        __elStyle['font-variant-position'], \
+                        __elStyle['font-variant-emoji'], \
+                        __elStyle.fontVariantAlternates \
+                    ].join('|'); \
+                })()",
+            )
+            .unwrap();
+        assert_eq!(fv_ok, "normal|normal|normal|normal|normal");
+
+        // 4. Namespaced `style` attribute placed BEFORE the null-namespace `style`
+        //    attribute must never clobber CSSOM reads or writes on `el.style`.
+        dom_ref.with_node_mut(div, |n| n.remove_attribute_ns("", "style"));
+        dom_ref.note_attr_change(div, "style", None, None);
+        dom_ref.set_attribute_ns_noted(div, "https://example.com/attributes", "style", "before");
+        dom_ref.set_attribute_ns_noted(div, "", "style", "color: green");
+        dom_ref.set_attribute_ns_noted(div, "https://example.com/attributes", "style", "after");
+        let ns_color = vm
+            .eval_string("(() => { return __elStyle.color; })()")
+            .unwrap();
+        assert_eq!(ns_color, "green");
+        let _ = vm
+            .eval_string("(() => { __elStyle.backgroundColor = 'blue'; })()")
+            .unwrap();
+        let ns_attr_val = dom_ref
+            .with_node(div, |n| {
+                n.get_attribute_ns("https://example.com/attributes", "style")
+                    .map(str::to_string)
+            })
+            .flatten();
+        let null_attr_val = dom_ref
+            .with_node(div, |n| n.get_attribute_ns("", "style").map(str::to_string))
+            .flatten();
+        assert_eq!(ns_attr_val.as_deref(), Some("after"));
+        assert_eq!(
+            null_attr_val.as_deref(),
+            Some("color: green; background-color: blue;")
+        );
     }
 }

@@ -64,18 +64,28 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-fn component_has_host(comp: &Component<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn component_host_desc_flags(
+    comp: &Component<DitingSelector>,
+    past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     match comp {
         Component::Host(_)
         | Component::NonTSPseudoClass(PseudoClass::HostContext(_) | PseudoClass::HostHas(_)) => {
-            (true, in_negation)
+            if past_subject {
+                (true, in_negation)
+            } else {
+                (false, false)
+            }
         }
-        Component::Negation(list) => list_has_host(list, true),
-        Component::Is(list) | Component::Where(list) => list_has_host(list, in_negation),
+        Component::Negation(list) => list_host_desc_flags(list, past_subject, true),
+        Component::Is(list) | Component::Where(list) => {
+            list_host_desc_flags(list, past_subject, in_negation)
+        }
         Component::Has(rel) => {
             let (mut any, mut neg) = (false, false);
             for r in rel.iter() {
-                let (a, n) = selector_has_host_any(&r.selector, in_negation);
+                let (a, n) = selector_host_desc_flags(&r.selector, true, in_negation);
                 any |= a;
                 neg |= n;
             }
@@ -85,20 +95,32 @@ fn component_has_host(comp: &Component<DitingSelector>, in_negation: bool) -> (b
     }
 }
 
-fn list_has_host(list: &SelectorList<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn list_host_desc_flags(
+    list: &SelectorList<DitingSelector>,
+    past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     let (mut any, mut neg) = (false, false);
     for s in list.slice() {
-        let (a, n) = selector_has_host_any(s, in_negation);
+        let (a, n) = selector_host_desc_flags(s, past_subject, in_negation);
         any |= a;
         neg |= n;
     }
     (any, neg)
 }
 
-fn selector_has_host_any(sel: &Selector<DitingSelector>, in_negation: bool) -> (bool, bool) {
+fn selector_host_desc_flags(
+    sel: &Selector<DitingSelector>,
+    mut past_subject: bool,
+    in_negation: bool,
+) -> (bool, bool) {
     let (mut any, mut neg) = (false, false);
-    for c in sel.iter_raw_match_order() {
-        let (a, n) = component_has_host(c, in_negation);
+    for comp in sel.iter_raw_match_order() {
+        if matches!(comp, Component::Combinator(_)) {
+            past_subject = true;
+            continue;
+        }
+        let (a, n) = component_host_desc_flags(comp, past_subject, in_negation);
         any |= a;
         neg |= n;
     }
@@ -109,20 +131,9 @@ fn rule_host_desc_flags(rule: &CompiledRule) -> (bool, bool) {
     let mut has_desc_host = false;
     let mut has_neg_desc_host = false;
     rule.for_each_selector_list(|list| {
-        for sel in list.slice() {
-            let mut past_subject = false;
-            for comp in sel.iter_raw_match_order() {
-                if matches!(comp, Component::Combinator(_)) {
-                    past_subject = true;
-                    continue;
-                }
-                if past_subject {
-                    let (a, n) = component_has_host(comp, false);
-                    has_desc_host |= a;
-                    has_neg_desc_host |= n;
-                }
-            }
-        }
+        let (a, n) = list_host_desc_flags(list, false, false);
+        has_desc_host |= a;
+        has_neg_desc_host |= n;
     });
     (has_desc_host, has_neg_desc_host)
 }

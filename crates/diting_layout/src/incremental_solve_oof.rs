@@ -11,7 +11,7 @@ use diting_dom::tree::{DIRTY_LAYOUT_MASK, DomTree, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::composed::render_children;
-use crate::layout_collect::SubtreeCollectCache;
+use crate::layout_collect::{FlattenedOwners, SubtreeCollectCache};
 use crate::layout_solve::SolvedGeometry;
 use crate::style_map::side_px;
 use crate::style_tree::SharedStyleMap;
@@ -991,7 +991,51 @@ pub(crate) fn purge_taffy_subtree_side_maps(
     let has_images = !solved.images.is_empty();
     let has_baseline_shifts = !solved.baseline_shifts.is_empty();
     let has_run_wrappers = !solved.run_wrappers.is_empty();
+    if has_flattened && !collect_cache.flattened_index_ready {
+        let old_set: FxHashSet<diting_taffy::tree::NodeId> = old_nodes.iter().copied().collect();
+        let stale_owners: Vec<NodeId> = solved
+            .flattened
+            .iter()
+            .filter_map(|(&dom, kids)| kids.iter().any(|k| old_set.contains(k)).then_some(dom))
+            .collect();
+        for owner_dom in stale_owners {
+            solved.flattened.remove(&owner_dom);
+            stale_cands.push(owner_dom);
+        }
+    }
+    let mut flat_owner_vec: Vec<NodeId> = Vec::new();
     for old_t in old_nodes {
+        // Purge flattened inline wrappers (e.g. `<span>` moved into a
+        // `display: none` parent or hidden shadow `<slot>`) whose hoisted word
+        // leaves lived inside `old_t` and are absent from `solved.node_map`.
+        if has_flattened
+            && collect_cache.flattened_index_ready
+            && let Some(owners) = collect_cache.kid_to_flattened.get(&old_t)
+        {
+            let mut owner_buf = [NodeId::new(0); 2];
+            let owners_slice: &[NodeId] = match owners {
+                FlattenedOwners::One(a) => {
+                    owner_buf[0] = *a;
+                    &owner_buf[..1]
+                }
+                FlattenedOwners::Two(a, b) => {
+                    owner_buf[0] = *a;
+                    owner_buf[1] = *b;
+                    &owner_buf[..2]
+                }
+                FlattenedOwners::Many(v) => {
+                    flat_owner_vec.clear();
+                    flat_owner_vec.extend_from_slice(v);
+                    &flat_owner_vec
+                }
+            };
+            for &owner_dom in owners_slice {
+                stale_cands.push(owner_dom);
+                if let Some(old_kids) = solved.flattened.remove(&owner_dom) {
+                    collect_cache.unregister_flattened(owner_dom, &old_kids);
+                }
+            }
+        }
         if let Some(old_dom) = solved.node_map.remove(&old_t) {
             if dom_to_taffy.get(&old_dom) == Some(&old_t) {
                 dom_to_taffy.remove(&old_dom);

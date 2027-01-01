@@ -417,7 +417,7 @@ pub(crate) fn inspect_style_node_flags(node: &Node) -> (bool, bool) {
                     }
                 }
                 "popover" => is_uncacheable = true,
-                "style" if !seen_style => {
+                "style" if attr.name.ns.is_empty() && !seen_style => {
                     seen_style = true;
                     if contains_inherit_ascii_ci(&attr.value) {
                         has_inline_inherit = true;
@@ -1226,7 +1226,7 @@ pub(crate) fn inspect_inc_style_element<'a>(
                 "height" if is_td_th_tr => shareable_ok = false,
                 "width" | "valign" | "nowrap" if is_td_th => shareable_ok = false,
                 "clip-path" if !is_html_ns => shareable_ok = false,
-                "style" if !seen_style => {
+                "style" if attr.name.ns.is_empty() && !seen_style => {
                     seen_style = true;
                     let s = attr.value.as_str();
                     inline_style = Some(s);
@@ -1299,7 +1299,7 @@ pub(crate) fn shareable_element_flags<'a>(
                 "height" if is_td_th_tr => return None,
                 "width" | "valign" | "nowrap" if is_td_th => return None,
                 "clip-path" if !is_html_ns => return None,
-                "style" if inline_style.is_none() => {
+                "style" if attr.name.ns.is_empty() && inline_style.is_none() => {
                     if attr.value.len() > MAX_SHARED_INLINE_STYLE_LEN {
                         return None;
                     }
@@ -1367,7 +1367,7 @@ impl LastSiblingStyle {
         if normal_cur != normal_prev {
             return false;
         }
-        if self.has_inline && inline_opt != pnode.get_attribute("style") {
+        if self.has_inline && inline_opt != pnode.get_attribute_ns("", "style") {
             return false;
         }
         pseudo_ok()

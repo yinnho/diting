@@ -743,6 +743,20 @@ impl DomTree {
         }
 
         let has_match_cache = inner.has_any_match_cache();
+        if has_match_cache {
+            if !old_children.is_empty() {
+                dirty_bits::preserve_state_ancestors_on_unlink(
+                    &mut inner, parent_id, parent_id, true,
+                );
+            }
+            if let Some((op_id, _)) = contiguous_single_prior {
+                dirty_bits::preserve_state_ancestors_on_unlink(&mut inner, op_id, op_id, true);
+            } else {
+                for &op_id in &prior_parents {
+                    dirty_bits::preserve_state_ancestors_on_unlink(&mut inner, op_id, op_id, true);
+                }
+            }
+        }
         let has_any_state = inner.hovered_node.is_some()
             || inner.focused_node.is_some()
             || inner.active_node.is_some();

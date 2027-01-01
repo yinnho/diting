@@ -6043,4 +6043,129 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn moving_flattened_inline_into_display_none_and_hidden_shadow_slot_clears_rect() {
+        let fonts = font_book();
+        let img_cache = PersistentImageCache::new();
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+
+        // 1. Move flattened `<span>` into a pre-existing `display: none` parent.
+        let tree = parse_html(
+            r#"<!doctype html><html><body><div id="hidden" style="display: none"></div><span id="span">Text in light DOM</span></body></html>"#,
+        );
+        let hidden = tree.get_element_by_id("hidden").unwrap();
+        let span = tree.get_element_by_id("span").unwrap();
+        let mut session = PersistentLayoutSession::new(None);
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(9101),
+            "move-dn-init",
+        );
+        assert!(
+            session
+                .output()
+                .rects
+                .get(&span)
+                .is_some_and(|r| r.width > 0.0),
+            "span must have positive width before move"
+        );
+        tree.append_child(hidden, span);
+        assert_matches_cold(
+            &mut session,
+            &tree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(9101),
+            "move-dn-after",
+        );
+        assert!(
+            !session.output().rects.contains_key(&span),
+            "moving flattened inline span into display:none parent must clear its rect"
+        );
+
+        // 2. Move flattened `<span>` from light DOM into a shadow host whose
+        //    `<slot>` sits inside a `display: none` shadow container.
+        let stree = parse_html(
+            r#"<!doctype html><html><body><div id="host"></div><span id="span">Text in light DOM</span></body></html>"#,
+        );
+        let host = stree.get_element_by_id("host").unwrap();
+        let sspan = stree.get_element_by_id("span").unwrap();
+        let sr = stree
+            .attach_shadow_root(host, ShadowRootMode::Open)
+            .unwrap();
+        let wrap = stree.new_plain_html_element(LocalName::from("div"), false);
+        let hide_div = stree.new_plain_html_element(LocalName::from("div"), false);
+        stree.set_attribute_noted(hide_div, "style", "display: none;");
+        let slot = stree.new_plain_html_element(LocalName::from("slot"), false);
+        stree.append_child(hide_div, slot);
+        stree.append_child(wrap, hide_div);
+        stree.append_child(sr, wrap);
+
+        let mut ssession = PersistentLayoutSession::new(None);
+        assert_matches_cold(
+            &mut ssession,
+            &stree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(9102),
+            "move-shadow-init",
+        );
+        assert!(
+            ssession
+                .output()
+                .rects
+                .get(&sspan)
+                .is_some_and(|r| r.width > 0.0)
+        );
+        stree.append_child(host, sspan);
+        assert_matches_cold(
+            &mut ssession,
+            &stree,
+            &rules,
+            &kf,
+            &fonts,
+            vp,
+            &img_cache,
+            Some(9102),
+            "move-shadow-after",
+        );
+        assert!(
+            !ssession.output().rects.contains_key(&sspan),
+            "moving flattened inline span into hidden shadow slot must clear its rect"
+        );
+    }
+
+    #[test]
+    fn namespaced_style_attr_does_not_clobber_null_ns_inline_style() {
+        let tree = parse_html(r#"<!doctype html><html><body><div id="d">hi</div></body></html>"#);
+        let div = tree.get_element_by_id("d").unwrap();
+        tree.set_attribute_ns_noted(div, "https://example.com/attributes", "style", "after");
+        tree.set_attribute_ns_noted(div, "", "style", "color: rgb(0, 128, 0)");
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full("", vp, CssMediaType::Screen, &Default::default());
+        let mut st = crate::style_tree::StyleTree::new(None);
+        let styles = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(9103));
+        assert_eq!(
+            styles[&div].color,
+            Some(diting_css::Color(0, 128, 0, 255)),
+            "null-namespace style attribute must win over namespaced style attribute"
+        );
+    }
 }

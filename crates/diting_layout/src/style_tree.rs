@@ -722,7 +722,7 @@ impl StyleTree {
                         old_cs: existing_cs.expect("checked is_present"),
                         old_meta: existing_meta.expect("checked is_present"),
                         parent_cs: p_cs,
-                        inline_opt: node.get_attribute("style"),
+                        inline_opt: node.get_attribute_ns("", "style"),
                         live_attr_rev: view.attr_rev(frame.nid),
                         root_fs: frame.root_fs,
                         zoom_accum: frame.zoom_accum,
@@ -1316,7 +1316,7 @@ impl StyleTree {
                                         rules,
                                         storage_for_pseudo.get_normal(cid.index()),
                                         parent_has_var_inh
-                                            .then(|| cn.get_attribute("style"))
+                                            .then(|| cn.get_attribute_ns("", "style"))
                                             .flatten(),
                                         parent_has_var_inh,
                                     );
@@ -1754,7 +1754,7 @@ mod tests {
                     .parent
                     .and_then(|p| fresh_nomemo.get(&p))
                     .map(Arc::as_ref);
-                let inline = node.get_attribute("style");
+                let inline = node.get_attribute_ns("", "style");
                 let tc = Instant::now();
                 let _ = diting_css::cascade_element_indexed(
                     el.local.as_str(),

@@ -832,3 +832,59 @@ fn defined_pseudo_class_tracks_custom_element_upgrade_and_invalidation() {
             .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index()))
     );
 }
+
+#[test]
+fn focus_within_cleared_on_detach_and_reparent_after_blur() {
+    let html = r#"<!doctype html><html id="html"><body id="body"><div id="test">
+        <div id="container1"><div id="sibling2"><input id="target1"></div></div>
+        <div id="container2"><div id="sibling5"><textarea id="target2"></textarea></div></div>
+    </div></body></html>"#;
+    let tree = parse_html(html);
+    let sels = ["*", ":focus-within"];
+    let html_id = tree.get_element_by_id("html").unwrap();
+    let body_id = tree.get_element_by_id("body").unwrap();
+    let test_id = tree.get_element_by_id("test").unwrap();
+    let c1 = tree.get_element_by_id("container1").unwrap();
+    let c2 = tree.get_element_by_id("container2").unwrap();
+    let s2 = tree.get_element_by_id("sibling2").unwrap();
+    let t1 = tree.get_element_by_id("target1").unwrap();
+
+    // Prime cache, then focus target1.
+    let _ = tree.rule_match_sets_incremental(&sels, 1);
+    tree.set_focused_node(Some(t1));
+    let inc_foc = tree.rule_match_sets_incremental(&sels, 1);
+    assert_eq!(*inc_foc, tree.rule_match_sets(&sels));
+    let fw = inc_foc.hits.get(&1).expect(":focus-within hits");
+    for anc in [html_id, body_id, test_id, c1, s2, t1] {
+        assert!(fw.iter().any(|&(slot, _)| slot == anc.index()));
+    }
+
+    // 1. Blur then detach `container1` in the same sync window (exact DOM
+    //    `removeChild` sequence): former ancestors `html`/`body`/`test` must
+    //    all drop `:focus-within`.
+    tree.set_focused_node(None);
+    tree.remove_child(c1);
+    let inc_det = tree.rule_match_sets_incremental(&sels, 1);
+    assert_eq!(*inc_det, tree.rule_match_sets(&sels));
+    assert!(
+        inc_det.hits.get(&1).is_none_or(Vec::is_empty),
+        "detaching container1 after blur must clear :focus-within on former ancestors"
+    );
+
+    // 2. Reattach `container1` under `container2`, focus `target1`, then blur
+    //    and reparent `target1` directly into `container2` (exact DOM
+    //    `container2.appendChild(target1)` sequence): `container1` and
+    //    `sibling2` must both drop `:focus-within`.
+    tree.append_child(c2, c1);
+    tree.set_focused_node(Some(t1));
+    let _ = tree.rule_match_sets_incremental(&sels, 1);
+
+    tree.set_focused_node(None);
+    tree.append_child(c2, t1);
+    let inc_move = tree.rule_match_sets_incremental(&sels, 1);
+    assert_eq!(*inc_move, tree.rule_match_sets(&sels));
+    assert!(
+        inc_move.hits.get(&1).is_none_or(Vec::is_empty),
+        "reparenting target1 into container2 after blur must clear :focus-within on container1/sibling2"
+    );
+}

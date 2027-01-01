@@ -334,6 +334,91 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
     }
 }
 
+#[inline]
+pub(super) fn node_in_subtree(
+    inner: &DomTreeInner,
+    node: NodeId,
+    root: NodeId,
+    strict: bool,
+) -> bool {
+    let has_shadow = !inner.shadow_roots.is_empty();
+    let step = |id: NodeId| {
+        inner
+            .nodes
+            .get(id.index())
+            .and_then(|n| n.as_ref())
+            .and_then(|n| n.parent)
+            .or_else(|| {
+                has_shadow
+                    .then(|| inner.shadow_roots.get(&id).map(|sr| sr.host))
+                    .flatten()
+            })
+    };
+    let mut cur = if strict { step(node) } else { Some(node) };
+    for _ in 0..=inner.nodes.len() {
+        let Some(c) = cur else { break };
+        if c == root {
+            return true;
+        }
+        cur = step(c);
+    }
+    false
+}
+
+/// Preserve former-ancestor coverage for pending ancestor-propagating state
+/// seeds (`:focus-within`, `:hover`, `:active`) when unlinking `root` (or all
+/// strict descendants of `root` when `strict` is true) from `parent_id`.
+///
+/// When a state transition records only the leaf node in
+/// `match_dirty.state_nodes` and that leaf's subtree is then detached or
+/// reparented before the next style sync, walking ancestors from the leaf at
+/// sync time can no longer reach `parent_id` or its ancestors. Recording
+/// `parent_id` into `state_nodes` preserves the exact old ancestor chain in
+/// O(depth) with a single branch when `state_nodes` is empty.
+#[inline]
+pub(super) fn preserve_state_ancestors_on_unlink(
+    inner: &mut DomTreeInner,
+    parent_id: NodeId,
+    root: NodeId,
+    strict: bool,
+) {
+    let check_main = inner.match_cache.is_some()
+        && !inner.match_dirty.state
+        && inner.match_dirty.state_ancestors
+        && !inner.match_dirty.state_nodes.is_empty();
+    let check_within = inner.within_match_cache.is_some()
+        && !inner.within_match_dirty.state
+        && inner.within_match_dirty.state_ancestors
+        && !inner.within_match_dirty.state_nodes.is_empty();
+    if !check_main && !check_within {
+        return;
+    }
+    if check_main
+        && inner
+            .match_dirty
+            .state_nodes
+            .iter()
+            .any(|&sn| node_in_subtree(inner, sn, root, strict))
+    {
+        let kinds = inner.match_dirty.state_kinds;
+        inner
+            .match_dirty
+            .note_state_nodes(&[parent_id], kinds, true);
+    }
+    if check_within
+        && inner
+            .within_match_dirty
+            .state_nodes
+            .iter()
+            .any(|&sn| node_in_subtree(inner, sn, root, strict))
+    {
+        let kinds = inner.within_match_dirty.state_kinds;
+        inner
+            .within_match_dirty
+            .note_state_nodes(&[parent_id], kinds, true);
+    }
+}
+
 /// Strictly route a `MatchDirty` update to the main-document registry and/or
 /// detached/within registry using a known `connected` flag:
 /// - Connected main-document mutations update `match_dirty`, and NEVER touch a

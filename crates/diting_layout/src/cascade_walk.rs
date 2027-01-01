@@ -533,7 +533,7 @@ fn cascade_enter<S: StyleSink>(
                     shared
                 }
             } else {
-                let inline = node.get_attribute("style");
+                let inline = node.get_attribute_ns("", "style");
                 inline_cached = Some(inline);
                 let mut computed = diting_css::cascade_element_indexed(
                     tag_str,
@@ -634,7 +634,7 @@ fn cascade_enter<S: StyleSink>(
                     }
                 }
             }
-            let inline_ref = inline_cached.unwrap_or_else(|| node.get_attribute("style"));
+            let inline_ref = inline_cached.unwrap_or_else(|| node.get_attribute_ns("", "style"));
             diting_css::reapply_var_decls(
                 cs_mut,
                 ctx.rules,
