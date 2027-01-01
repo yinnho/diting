@@ -207,10 +207,27 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
+      - name: Resolve diting_ref (expand short SHAs for actions/checkout)
+        id: resolve-ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_REF: ${{ inputs.diting_ref || 'main' }}
+        run: |
+          if [[ "$RAW_REF" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
+            FULL_SHA=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.sha" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${RAW_REF}")
+            echo "Resolved short SHA ${RAW_REF} -> ${FULL_SHA}"
+            echo "ref=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${RAW_REF}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout diting
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ inputs.diting_ref || 'main' }}
+          ref: ${{ steps.resolve-ref.outputs.ref }}
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
         with:
