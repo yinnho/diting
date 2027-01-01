@@ -4,7 +4,9 @@
 
 pub(crate) use super::audio_ctx_live::install_audio_contexts;
 use super::audio_ctx_live::{cb_ac_acc_method, cb_ac_ctor, cb_oac_ctor_method};
-use super::audio_nodes::{ctx_bag, make_audio_listener, make_audio_node, make_audio_param};
+use super::audio_nodes::{
+    ctx_bag, ctx_dsp_engine, make_audio_listener, make_audio_node, make_audio_param,
+};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
@@ -155,7 +157,14 @@ webidl_cb!(pub(crate) fn cb_bac_ctor(scope, global, args, mut rv) -> Option<()> 
 // 0=destination, 1=sampleRate, 2=currentTime, 3=listener, 4=state, 5=get onstatechange, 6=set onstatechange
 webidl_cb!(pub(crate) fn cb_bac_acc(scope, args, mut rv) -> Option<()> {
     let op = args.data().int32_value(scope).unwrap_or(-1);
-    let b = ctx_bag(scope, args.this().into())?;
+    let this = args.this();
+    let b = ctx_bag(scope, this.into())?;
+    if op == 2
+        && let Some(eng) = ctx_dsp_engine(scope, this.into())
+    {
+        rv.set_double(eng.current_time());
+        return None;
+    }
     if op == 6 {
         set_prop(scope, b, "onstatechange", args.get(0));
         return None;
@@ -400,7 +409,7 @@ webidl_cb!(pub(crate) fn cb_bac_method(scope, global, args, mut rv) {
             }
         }
         6 => {
-            let off = make_audio_param(scope, global, 0.0, None, None);
+            let off = make_audio_param(scope, global, 1.0, None, None);
             let start = make_native_fn(scope, crate::webidl::core::v8_util::cb_noop, "start", 0, None).unwrap();
             let stop = make_native_fn(scope, crate::webidl::core::v8_util::cb_noop, "stop", 0, None).unwrap();
             let nl = v8::null(scope);
@@ -620,3 +629,421 @@ webidl_cb!(pub(crate) fn cb_bac_method(scope, global, args, mut rv) {
         _ => {}
     }
 });
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Web Audio DSP parameter types and W3C `AudioParam` automation track
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OscillatorType {
+    Sine,
+    Triangle,
+    Square,
+    Sawtooth,
+}
+
+impl OscillatorType {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "sine" => Some(Self::Sine),
+            "triangle" => Some(Self::Triangle),
+            "square" => Some(Self::Square),
+            "sawtooth" => Some(Self::Sawtooth),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Sine => "sine",
+            Self::Triangle => "triangle",
+            Self::Square => "square",
+            Self::Sawtooth => "sawtooth",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BiquadFilterType {
+    Lowpass,
+    Highpass,
+    Bandpass,
+    Lowshelf,
+    Highshelf,
+    Peaking,
+    Notch,
+    Allpass,
+}
+
+impl BiquadFilterType {
+    pub(crate) fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "lowpass" => Some(Self::Lowpass),
+            "highpass" => Some(Self::Highpass),
+            "bandpass" => Some(Self::Bandpass),
+            "lowshelf" => Some(Self::Lowshelf),
+            "highshelf" => Some(Self::Highshelf),
+            "peaking" => Some(Self::Peaking),
+            "notch" => Some(Self::Notch),
+            "allpass" => Some(Self::Allpass),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lowpass => "lowpass",
+            Self::Highpass => "highpass",
+            Self::Bandpass => "bandpass",
+            Self::Lowshelf => "lowshelf",
+            Self::Highshelf => "highshelf",
+            Self::Peaking => "peaking",
+            Self::Notch => "notch",
+            Self::Allpass => "allpass",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ParamSlot {
+    Gain = 0,
+    Frequency = 1,
+    Detune = 2,
+    Q = 3,
+    PlaybackRate = 4,
+    Offset = 5,
+    Threshold = 6,
+    Knee = 7,
+    Ratio = 8,
+    Attack = 9,
+    Release = 10,
+    Pan = 11,
+}
+
+impl ParamSlot {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
+        const ALL: [ParamSlot; 12] = [
+            ParamSlot::Gain,
+            ParamSlot::Frequency,
+            ParamSlot::Detune,
+            ParamSlot::Q,
+            ParamSlot::PlaybackRate,
+            ParamSlot::Offset,
+            ParamSlot::Threshold,
+            ParamSlot::Knee,
+            ParamSlot::Ratio,
+            ParamSlot::Attack,
+            ParamSlot::Release,
+            ParamSlot::Pan,
+        ];
+        ALL.get(v as usize).copied()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParamEvent {
+    SetValue {
+        time: f64,
+        value: f64,
+    },
+    LinearRamp {
+        time: f64,
+        value: f64,
+    },
+    ExponentialRamp {
+        time: f64,
+        value: f64,
+    },
+    SetTarget {
+        time: f64,
+        target: f64,
+        time_constant: f64,
+    },
+    SetValueCurve {
+        time: f64,
+        duration: f64,
+        values: Vec<f32>,
+    },
+}
+
+impl ParamEvent {
+    #[inline]
+    fn time(&self) -> f64 {
+        match self {
+            Self::SetValue { time, .. }
+            | Self::LinearRamp { time, .. }
+            | Self::ExponentialRamp { time, .. }
+            | Self::SetTarget { time, .. }
+            | Self::SetValueCurve { time, .. } => *time,
+        }
+    }
+}
+
+/// W3C Web Audio `AudioParam` automation timeline.
+#[derive(Clone, Debug)]
+pub(crate) struct AudioParamTrack {
+    value: f64,
+    min: f64,
+    max: f64,
+    events: Vec<ParamEvent>,
+}
+
+impl AudioParamTrack {
+    pub(crate) fn new(default: f64, min: f64, max: f64) -> Self {
+        Self {
+            value: default.clamp(min, max),
+            min,
+            max,
+            events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clamp(&self, v: f64) -> f64 {
+        if v.is_finite() {
+            v.clamp(self.min, self.max)
+        } else {
+            self.value
+        }
+    }
+
+    pub(crate) fn set_value(&mut self, v: f64) {
+        if v.is_finite() {
+            self.value = self.clamp(v);
+        }
+    }
+
+    fn insert_sorted(&mut self, ev: ParamEvent) {
+        let t = ev.time();
+        let pos = self.events.partition_point(|e| e.time() <= t);
+        self.events.insert(pos, ev);
+    }
+
+    pub(crate) fn set_value_at_time(&mut self, value: f64, start_time: f64) {
+        if value.is_finite() && start_time.is_finite() {
+            let v = self.clamp(value);
+            self.insert_sorted(ParamEvent::SetValue {
+                time: start_time.max(0.0),
+                value: v,
+            });
+        }
+    }
+
+    pub(crate) fn linear_ramp_to_value_at_time(&mut self, value: f64, end_time: f64, now: f64) {
+        if value.is_finite() && end_time.is_finite() {
+            let end_t = end_time.max(0.0);
+            if self.events.is_empty() && now > 0.0 && now < end_t {
+                self.events.push(ParamEvent::SetValue {
+                    time: now,
+                    value: self.value,
+                });
+            }
+            let v = self.clamp(value);
+            self.insert_sorted(ParamEvent::LinearRamp {
+                time: end_t,
+                value: v,
+            });
+        }
+    }
+
+    pub(crate) fn exponential_ramp_to_value_at_time(
+        &mut self,
+        value: f64,
+        end_time: f64,
+        now: f64,
+    ) {
+        if value.is_finite() && end_time.is_finite() && value != 0.0 {
+            let end_t = end_time.max(0.0);
+            if self.events.is_empty() && now > 0.0 && now < end_t {
+                self.events.push(ParamEvent::SetValue {
+                    time: now,
+                    value: self.value,
+                });
+            }
+            let v = self.clamp(value);
+            self.insert_sorted(ParamEvent::ExponentialRamp {
+                time: end_t,
+                value: v,
+            });
+        }
+    }
+
+    pub(crate) fn set_target_at_time(&mut self, target: f64, start_time: f64, time_constant: f64) {
+        if target.is_finite() && start_time.is_finite() && time_constant.is_finite() {
+            let v = self.clamp(target);
+            self.insert_sorted(ParamEvent::SetTarget {
+                time: start_time.max(0.0),
+                target: v,
+                time_constant: time_constant.max(0.0),
+            });
+        }
+    }
+
+    pub(crate) fn set_value_curve_at_time(
+        &mut self,
+        values: Vec<f32>,
+        start_time: f64,
+        duration: f64,
+    ) {
+        if !values.is_empty() && start_time.is_finite() && duration.is_finite() && duration > 0.0 {
+            self.insert_sorted(ParamEvent::SetValueCurve {
+                time: start_time.max(0.0),
+                duration,
+                values,
+            });
+        }
+    }
+
+    pub(crate) fn cancel_scheduled_values(&mut self, cancel_time: f64) {
+        if cancel_time.is_finite() {
+            self.events.retain(|e| e.time() < cancel_time);
+        }
+    }
+
+    pub(crate) fn cancel_and_hold_at_time(&mut self, cancel_time: f64) {
+        if cancel_time.is_finite() {
+            let t = cancel_time.max(0.0);
+            let held = self.eval_at(t);
+            self.events.retain(|e| e.time() < t);
+            self.insert_sorted(ParamEvent::SetValue {
+                time: t,
+                value: held,
+            });
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_constant(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn eval_at(&self, t: f64) -> f64 {
+        if self.events.is_empty() {
+            return self.value;
+        }
+        let mut cur_val = self.value;
+        let mut cur_time = 0.0_f64;
+
+        for (i, ev) in self.events.iter().enumerate() {
+            if t < ev.time() {
+                let raw = match ev {
+                    ParamEvent::LinearRamp { time, value } => {
+                        let span = time - cur_time;
+                        if span <= 1e-12 {
+                            *value
+                        } else {
+                            cur_val + (value - cur_val) * ((t - cur_time) / span).clamp(0.0, 1.0)
+                        }
+                    }
+                    ParamEvent::ExponentialRamp { time, value } => {
+                        let span = time - cur_time;
+                        if span <= 1e-12 {
+                            *value
+                        } else if cur_val == 0.0
+                            || *value == 0.0
+                            || (cur_val > 0.0) != (*value > 0.0)
+                        {
+                            cur_val
+                        } else {
+                            cur_val
+                                * (value / cur_val).powf(((t - cur_time) / span).clamp(0.0, 1.0))
+                        }
+                    }
+                    _ => cur_val,
+                };
+                return self.clamp(raw);
+            }
+            match ev {
+                ParamEvent::SetValue { time, value }
+                | ParamEvent::LinearRamp { time, value }
+                | ParamEvent::ExponentialRamp { time, value } => {
+                    cur_val = *value;
+                    cur_time = *time;
+                }
+                ParamEvent::SetTarget {
+                    time,
+                    target,
+                    time_constant,
+                } => {
+                    let end_t = match self.events.get(i + 1).map(ParamEvent::time) {
+                        Some(nt) if nt <= t => nt,
+                        _ => {
+                            let v = if *time_constant <= 0.0 {
+                                *target
+                            } else {
+                                target
+                                    + (cur_val - target)
+                                        * (-(t - time).max(0.0) / time_constant).exp()
+                            };
+                            return self.clamp(v);
+                        }
+                    };
+                    cur_val = if *time_constant <= 0.0 {
+                        *target
+                    } else {
+                        target
+                            + (cur_val - target) * (-(end_t - time).max(0.0) / time_constant).exp()
+                    };
+                    cur_time = end_t;
+                }
+                ParamEvent::SetValueCurve {
+                    time,
+                    duration,
+                    values,
+                } => {
+                    let end_t = time + duration;
+                    if values.is_empty() {
+                        cur_time = end_t;
+                        continue;
+                    }
+                    if t < end_t && *duration > 0.0 {
+                        if values.len() == 1 {
+                            return self.clamp(values[0] as f64);
+                        }
+                        let scaled =
+                            ((t - time) / duration).clamp(0.0, 1.0) * ((values.len() - 1) as f64);
+                        let idx = (scaled.floor() as usize).min(values.len() - 2);
+                        let rem = scaled - (idx as f64);
+                        return self.clamp(
+                            values[idx] as f64
+                                + (values[idx + 1] as f64 - values[idx] as f64) * rem,
+                        );
+                    }
+                    cur_val = *values.last().unwrap_or(&0.0) as f64;
+                    cur_time = end_t;
+                }
+            }
+        }
+        self.clamp(cur_val)
+    }
+
+    pub(crate) fn prune_before(&mut self, cutoff: f64) {
+        if self.events.len() <= 32 {
+            return;
+        }
+        let mut drop_count = 0usize;
+        while drop_count + 1 < self.events.len() {
+            let cur = &self.events[drop_count];
+            let next_t = self.events[drop_count + 1].time();
+            let done = match cur {
+                ParamEvent::SetTarget { .. } => next_t <= cutoff,
+                ParamEvent::SetValueCurve { time, duration, .. } => {
+                    time + duration <= cutoff && next_t <= cutoff
+                }
+                _ => cur.time() <= cutoff && next_t <= cutoff,
+            };
+            if done {
+                drop_count += 1;
+            } else {
+                break;
+            }
+        }
+        if drop_count > 0 {
+            let anchor_t = self.events[drop_count].time();
+            self.value = self.eval_at(anchor_t);
+            self.events.drain(..drop_count);
+        }
+    }
+}

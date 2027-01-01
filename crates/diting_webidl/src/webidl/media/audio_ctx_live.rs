@@ -6,14 +6,14 @@ use super::audio_ctx::{
     init_base_audio_ctx,
 };
 use super::audio_nodes::{
-    cb_ab_acc, cb_ab_ctor, cb_ab_method, cb_an_connect, ctx_bag, def_acc_on, def_non_enum,
-    make_audio_node,
+    cb_ab_acc, cb_ab_ctor, cb_ab_method, cb_an_connect, close_ctx_dsp, ctx_bag, ctx_dsp_engine,
+    def_acc_on, def_non_enum, init_live_audio_context_dsp, make_audio_node,
 };
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_obj, priv_get_obj, prop_bool, prop_fn, prop_obj, prop_u32, set_prop_bool, set_prop_i32,
-    webidl_cb,
+    as_obj, priv_get_obj, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, set_prop_bool,
+    set_prop_i32, webidl_cb,
 };
 use crate::webidl::core::value_families::{
     build_iface, build_sub_iface, call_method, object_create, reflect_construct, seal_iface,
@@ -26,12 +26,19 @@ webidl_cb!(pub(crate) fn cb_ac_ctor(scope, global, args, mut rv) -> Option<()> {
     let self_v = reflect_construct(scope, global, "EventTarget", &[], args.new_target())?;
     let this = as_obj(self_v)?;
     init_base_audio_ctx(scope, global, this);
+    let mut sample_rate = 48_000.0_f64;
     if let Some(b) = ctx_bag(scope, this.into()) {
         if let Some(opt) = as_obj(args.get(0))
             && let Some(sr) = get_prop(scope, opt, "sampleRate")
-                && sr.boolean_value(scope) {
-                    set_prop(scope, b, "sampleRate", sr);
-                }
+            && sr.boolean_value(scope)
+            && let Some(sr_num) = sr.number_value(scope)
+            && sr_num.is_finite()
+            && (3_000.0..=768_000.0).contains(&sr_num)
+        {
+            sample_rate = sr_num;
+        }
+        let srv = v8::Number::new(scope, sample_rate);
+        set_prop(scope, b, "sampleRate", srv.into());
         let bl_k = v8_str(scope, "audioBaseLatency");
         let bl = call_global(scope, global, "_fp", &[bl_k.into()])
             .unwrap_or_else(|| v8::Number::new(scope, 0.005).into());
@@ -41,6 +48,7 @@ webidl_cb!(pub(crate) fn cb_ac_ctor(scope, global, args, mut rv) -> Option<()> {
         set_prop(scope, b, "outputLatency", z.into());
         set_prop(scope, b, "onerror", nl.into());
     }
+    init_live_audio_context_dsp(scope, global, this);
     rv.set(this.into());
 });
 
@@ -74,14 +82,31 @@ webidl_cb!(pub(crate) fn cb_ac_acc_method(scope, global, args, mut rv) {
             }
         }
         4 | 9 | 10 => {
-            let st = match op {
-                4 => "closed",
-                9 => "running",
-                _ => "suspended",
-            };
-            ctx_set_state(scope, global, this, st);
-            if op == 4 {
-                crate::webidl::worker::worklet::dispose_audio_worklet_for_ctx(scope, this);
+            let cur_closed = ctx_bag(scope, this.into())
+                .and_then(|b| prop_str_lossy(scope, b, "state"))
+                .is_some_and(|s| s == "closed");
+            match op {
+                4 => {
+                    ctx_set_state(scope, global, this, "closed");
+                    close_ctx_dsp(scope, this.into());
+                    crate::webidl::worker::worklet::dispose_audio_worklet_for_ctx(scope, this);
+                }
+                9 => {
+                    if !cur_closed {
+                        ctx_set_state(scope, global, this, "running");
+                        if let Some(eng) = ctx_dsp_engine(scope, this.into()) {
+                            eng.resume();
+                        }
+                    }
+                }
+                _ => {
+                    if !cur_closed {
+                        ctx_set_state(scope, global, this, "suspended");
+                        if let Some(eng) = ctx_dsp_engine(scope, this.into()) {
+                            eng.suspend();
+                        }
+                    }
+                }
             }
             if let Some(pc) = prop_obj(scope, global, "Promise") {
                 rv_opt(&mut rv, call_method(scope, pc, "resolve", &[]));
@@ -661,5 +686,352 @@ pub(crate) fn install_audio_contexts(
         seal_iface(scope, ctor, proto);
         let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
         let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-realm `AudioContextRegistry` stored in `OpState` (auto-closes on drop)
+// ---------------------------------------------------------------------------
+
+use super::audio_engine::{AudioContextEngine, NodeId};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+
+struct AudioContextRegistry {
+    contexts: HashMap<u64, Arc<AudioContextEngine>>,
+    weak_nodes: Vec<(u64, NodeId, v8::Weak<v8::Object>)>,
+    allocs_since_sweep: u32,
+}
+
+impl AudioContextRegistry {
+    fn new() -> Self {
+        Self {
+            contexts: HashMap::new(),
+            weak_nodes: Vec::new(),
+            allocs_since_sweep: 0,
+        }
+    }
+
+    fn sweep_dead_nodes(&mut self) {
+        let mut i = 0;
+        while i < self.weak_nodes.len() {
+            if self.weak_nodes[i].2.is_empty() {
+                let (cid, nid, _) = self.weak_nodes.swap_remove(i);
+                if let Some(eng) = self.contexts.get(&cid) {
+                    eng.prune_dead_node(nid);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+impl Drop for AudioContextRegistry {
+    fn drop(&mut self) {
+        self.weak_nodes.clear();
+        for (_, eng) in self.contexts.drain() {
+            eng.close();
+        }
+    }
+}
+
+thread_local! {
+    static FALLBACK_AUDIO_REGISTRY: std::cell::RefCell<AudioContextRegistry> =
+        std::cell::RefCell::new(AudioContextRegistry::new());
+}
+
+fn with_registry<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    f: impl FnOnce(&mut AudioContextRegistry) -> R,
+) -> R {
+    let mut f_opt = Some(f);
+    if let Some(res) = crate::webidl::with_op_state_from_scope(scope, |cell| {
+        let mut op = cell.borrow_mut();
+        if !op.has::<AudioContextRegistry>() {
+            op.put(AudioContextRegistry::new());
+        }
+        let reg = op.borrow_mut::<AudioContextRegistry>();
+        (f_opt.take().unwrap())(reg)
+    }) {
+        return res;
+    }
+    FALLBACK_AUDIO_REGISTRY.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        (f_opt.take().unwrap())(&mut reg)
+    })
+}
+
+pub(crate) fn register_context(scope: &mut v8::PinScope<'_, '_>) -> u64 {
+    let id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
+    let eng = AudioContextEngine::new();
+    with_registry(scope, |reg| {
+        reg.contexts.insert(id, eng);
+    });
+    id
+}
+
+pub(crate) fn lookup_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx_id: u64,
+) -> Option<Arc<AudioContextEngine>> {
+    with_registry(scope, |reg| reg.contexts.get(&ctx_id).cloned())
+}
+
+pub(crate) fn close_and_remove_context(scope: &mut v8::PinScope<'_, '_>, ctx_id: u64) {
+    let removed = with_registry(scope, |reg| {
+        reg.weak_nodes.retain(|(cid, _, _)| *cid != ctx_id);
+        reg.contexts.remove(&ctx_id)
+    });
+    if let Some(eng) = removed {
+        eng.close();
+    }
+}
+
+pub(crate) fn track_node_wrapper(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx_id: u64,
+    node_id: NodeId,
+    obj: v8::Local<'_, v8::Object>,
+) {
+    let weak = v8::Weak::new(scope, obj);
+    with_registry(scope, |reg| {
+        reg.weak_nodes.push((ctx_id, node_id, weak));
+        reg.allocs_since_sweep = reg.allocs_since_sweep.saturating_add(1);
+        if reg.allocs_since_sweep >= 64 {
+            reg.allocs_since_sweep = 0;
+            reg.sweep_dead_nodes();
+        }
+    });
+}
+
+#[cfg(test)]
+mod js_audio_e2e_tests {
+    use super::*;
+    use diting_runtime::audio_ring::{
+        ThreadAudioHostGuard, WEB_AUDIO_BLOCK_SAMPLES, WebAudioOutputHost, WebAudioStreamSink,
+    };
+    use diting_runtime::vm::Vm;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct TestSink {
+        blocks: Arc<Mutex<Vec<Vec<f32>>>>,
+        closed: Arc<AtomicU64>,
+    }
+
+    impl WebAudioStreamSink for TestSink {
+        fn push_block(&mut self, interleaved_f32: &[f32]) -> bool {
+            self.blocks.lock().unwrap().push(interleaved_f32.to_vec());
+            true
+        }
+
+        fn close(&mut self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TestHost {
+        opened: Arc<Mutex<Vec<(u32, u16, u32)>>>,
+        blocks: Arc<Mutex<Vec<Vec<f32>>>>,
+        closed: Arc<AtomicU64>,
+    }
+
+    impl TestHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                opened: Arc::new(Mutex::new(Vec::new())),
+                blocks: Arc::new(Mutex::new(Vec::new())),
+                closed: Arc::new(AtomicU64::new(0)),
+            })
+        }
+    }
+
+    impl WebAudioOutputHost for TestHost {
+        fn open(
+            &self,
+            sample_rate: u32,
+            channels: u16,
+            block_frames: u32,
+        ) -> Option<Box<dyn WebAudioStreamSink>> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push((sample_rate, channels, block_frames));
+            Some(Box::new(TestSink {
+                blocks: Arc::clone(&self.blocks),
+                closed: Arc::clone(&self.closed),
+            }))
+        }
+    }
+
+    fn setup_audio_vm() -> Vm {
+        crate::init_runtime();
+        let mut vm = Vm::new();
+        let _ = vm.install_ops(Vec::new());
+        // Minimal JS globals expected by `install_audio_and_speech` (EventTarget, AudioNode, AudioParam)
+        vm.eval_string(
+            r#"
+            globalThis._markNative = function() {};
+            globalThis._markNativeProto = function() {};
+            globalThis._fp = function(k) { return k === 'audioBaseLatency' ? 0.005 : 48000; };
+            globalThis.Event = class Event { constructor(t) { this.type = t; } };
+            globalThis.EventTarget = class EventTarget {
+                dispatchEvent() { return true; }
+            };
+            globalThis.AudioNode = class AudioNode extends EventTarget {};
+            globalThis.AudioParam = class AudioParam {};
+            globalThis.AudioListener = class AudioListener {};
+            globalThis.AudioDestinationNode = class AudioDestinationNode extends AudioNode {};
+            globalThis.AudioScheduledSourceNode = class AudioScheduledSourceNode extends AudioNode {};
+            globalThis.OscillatorNode = class OscillatorNode extends AudioScheduledSourceNode {};
+            globalThis.AudioBufferSourceNode = class AudioBufferSourceNode extends AudioScheduledSourceNode {};
+            globalThis.ConstantSourceNode = class ConstantSourceNode extends AudioScheduledSourceNode {};
+            globalThis.GainNode = class GainNode extends AudioNode {};
+            globalThis.DynamicsCompressorNode = class DynamicsCompressorNode extends AudioNode {};
+            globalThis.AnalyserNode = class AnalyserNode extends AudioNode {};
+            "ok"
+            "#,
+        )
+        .expect("bootstrap audio shims");
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            super::super::audio_speech::install_audio_and_speech(scope, global);
+            // Wire `AudioNode.prototype.connect` like `tail_dom_canvas` does.
+            if let Some(anp) = prop_obj(scope, global, "AudioNode")
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)
+                && let Some(cf) = make_native_fn(scope, cb_an_connect, "connect", 1, None)
+            {
+                let k = v8_str(scope, "connect");
+                let _ =
+                    anp.define_own_property(scope, k.into(), cf.into(), PropertyAttribute::NONE);
+            }
+        });
+        vm
+    }
+
+    #[test]
+    fn js_webaudio_moba_sfx_and_vm_drop_teardown_end_to_end() {
+        let host = TestHost::new();
+        let _guard = ThreadAudioHostGuard::enter(Arc::clone(&host) as Arc<dyn WebAudioOutputHost>);
+
+        {
+            let mut vm = setup_audio_vm();
+            let info = vm
+                .eval_string(
+                    r#"
+                    const ctx = new AudioContext({ sampleRate: 48000 });
+                    const comp = ctx.createDynamicsCompressor();
+                    comp.threshold.value = -14;
+                    comp.knee.value = 12;
+                    comp.ratio.value = 6;
+                    const master = ctx.createGain();
+                    master.gain.value = 0.8;
+                    master.connect(comp);
+                    comp.connect(ctx.destination);
+                    ctx.resume();
+
+                    const t0 = ctx.currentTime;
+                    const osc = ctx.createOscillator();
+                    const env = ctx.createGain();
+                    osc.type = "triangle";
+                    osc.frequency.setValueAtTime(420, t0);
+                    osc.frequency.exponentialRampToValueAtTime(145, t0 + 0.08);
+                    env.gain.setValueAtTime(0.0001, t0);
+                    env.gain.linearRampToValueAtTime(0.20, t0 + 0.008);
+                    env.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.08);
+                    osc.connect(env);
+                    env.connect(master);
+                    osc.start(t0);
+                    osc.stop(t0 + 0.09);
+                    globalThis.__ctx = ctx;
+                    JSON.stringify({ sr: ctx.sampleRate, st: ctx.state, wave: osc.type });
+                    "#,
+                )
+                .expect("run moba sfx js");
+            let v: serde_json::Value = serde_json::from_str(&info).unwrap();
+            assert_eq!(v["sr"], 48_000);
+            assert_eq!(v["st"], "running");
+            assert_eq!(v["wave"], "triangle");
+
+            let t0 = Instant::now();
+            while host.blocks.lock().unwrap().len() < 3 && t0.elapsed() < Duration::from_millis(400)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ct: f64 = vm
+                .eval_string("String(globalThis.__ctx.currentTime)")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(ct > 0.02, "expected advancing currentTime, got {ct}");
+
+            let closed_st = vm
+                .eval_string("globalThis.__ctx.close(); globalThis.__ctx.state")
+                .unwrap();
+            assert_eq!(closed_st, "closed");
+            assert_eq!(host.closed.load(Ordering::SeqCst), 1);
+
+            // Second context: BufferSource + BiquadFilter, then drop Vm WITHOUT calling close()!
+            vm.eval_string(
+                r#"
+                const c2 = new AudioContext();
+                c2.resume();
+                const buf = c2.createBuffer(1, 9600, 48000);
+                const ch = buf.getChannelData(0);
+                for (let i = 0; i < ch.length; i++) {
+                    ch[i] = Math.sin(2 * Math.PI * 440 * i / 48000) * 0.5;
+                }
+                const src = c2.createBufferSource();
+                src.buffer = buf;
+                src.loop = true;
+                const flt = c2.createBiquadFilter();
+                flt.type = "lowpass";
+                flt.frequency.value = 1200;
+                src.connect(flt);
+                flt.connect(c2.destination);
+                src.start(0);
+                "ok"
+                "#,
+            )
+            .expect("run buffer+biquad js");
+
+            let before_c2 = host.blocks.lock().unwrap().len();
+            let t1 = Instant::now();
+            while host.blocks.lock().unwrap().len() < before_c2 + 2
+                && t1.elapsed() < Duration::from_millis(400)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(host.blocks.lock().unwrap().len() >= before_c2 + 2);
+            // `vm` drops here without calling `c2.close()`!
+        }
+
+        assert_eq!(
+            host.opened.lock().unwrap().as_slice(),
+            &[(48_000, 2, 960), (48_000, 2, 960)]
+        );
+        assert_eq!(
+            host.closed.load(Ordering::SeqCst),
+            2,
+            "dropping Vm/OpState must immediately close unclosed AudioContext sinks"
+        );
+        let blocks = host.blocks.lock().unwrap();
+        let mut peak = 0.0f32;
+        for blk in blocks.iter() {
+            assert_eq!(blk.len(), WEB_AUDIO_BLOCK_SAMPLES);
+            for &s in blk {
+                assert!(s.is_finite() && s.abs() <= 1.0);
+                peak = peak.max(s.abs());
+            }
+        }
+        assert!(
+            peak > 0.05,
+            "expected real non-zero synthesized PCM, got peak={peak}"
+        );
     }
 }

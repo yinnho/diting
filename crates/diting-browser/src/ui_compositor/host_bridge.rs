@@ -13,6 +13,8 @@
 //! - Runs as a privileged preload script (`add_privileged_preload_script`)
 //!   BEFORE any caller-supplied `open.preload_js` and BEFORE page `<script>`s.
 
+use base64::Engine as _;
+use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -357,5 +359,183 @@ impl HostBridge {
   _applyTheme({theme_lit}, false);
 }})();"#
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe zero-`unsafe` UI Compositor Web Audio wire bridge (`WEB-AUDIO-CONTRACT.md`).
+// All OS `memfd_create`/`mmap`/`SCM_RIGHTS` syscalls stay inside engine crate
+// `diting_runtime::audio_ring` (R3).
+// ---------------------------------------------------------------------------
+
+/// Standard Baize host audio sample rate (48 kHz).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge; integrated into ui_compositor/{mod,session}.rs after merge.
+pub const UI_AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// Standard Baize host audio channel count (interleaved stereo).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+pub const UI_AUDIO_CHANNELS: u16 = 2;
+/// Fixed block duration in stereo frames (20 ms @ 48 kHz).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+pub const UI_AUDIO_BLOCK_FRAMES: u32 = 960;
+/// Fixed block size in `f32` samples (`960 * 2 = 1920`, `7680` bytes).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+pub const UI_AUDIO_BLOCK_SAMPLES: usize = 1920;
+/// Transport identifier for zero-copy Linux/Android `memfd` SPSC shared ring.
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+pub const UI_AUDIO_TRANSPORT_MEMFD: &str = "memfd_spsc";
+/// Transport identifier for base64 NDJSON fallback blocks (macOS / restricted sandboxes).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+pub const UI_AUDIO_TRANSPORT_BLOCK: &str = "audio_block";
+
+/// Policy reported in `audio_open.background_policy`.
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAudioBackgroundPolicy {
+    Duck,
+    Pause,
+}
+
+/// Safe NDJSON wire payload for `diting-ui.sock` Web Audio events (`WEB-AUDIO-CONTRACT.md` §2.1).
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "event")]
+pub enum UiAudioWireEvent {
+    #[serde(rename = "audio_open")]
+    Open {
+        session: String,
+        sample_rate: u32,
+        channels: u16,
+        format: &'static str,
+        block_frames: u32,
+        transport: &'static str,
+        background_policy: UiAudioBackgroundPolicy,
+    },
+    #[serde(rename = "audio_block")]
+    Block { session: String, pcm_b64: String },
+    #[serde(rename = "audio_close")]
+    Close { session: String },
+}
+
+/// Zero-`unsafe` per-session helper formatting Baize `audio_open` / `audio_block` / `audio_close`
+/// NDJSON frames for `ui_compositor` UDS transport.
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+#[derive(Clone, Debug)]
+pub struct UiAudioBridge {
+    session: String,
+    background_policy: UiAudioBackgroundPolicy,
+}
+
+#[allow(dead_code)] // Wave 26C ready-to-wire host audio bridge.
+impl UiAudioBridge {
+    pub fn new(session: impl Into<String>, background_policy: UiAudioBackgroundPolicy) -> Self {
+        Self {
+            session: session.into(),
+            background_policy,
+        }
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn background_policy(&self) -> UiAudioBackgroundPolicy {
+        self.background_policy
+    }
+
+    pub fn open_event(&self, transport: &'static str) -> UiAudioWireEvent {
+        UiAudioWireEvent::Open {
+            session: self.session.clone(),
+            sample_rate: UI_AUDIO_SAMPLE_RATE,
+            channels: UI_AUDIO_CHANNELS,
+            format: "f32le",
+            block_frames: UI_AUDIO_BLOCK_FRAMES,
+            transport,
+            background_policy: self.background_policy,
+        }
+    }
+
+    pub fn block_event(&self, interleaved_f32: &[f32]) -> Result<UiAudioWireEvent, String> {
+        if interleaved_f32.is_empty() || !interleaved_f32.len().is_multiple_of(2) {
+            return Err(format!(
+                "invalid interleaved stereo f32 block length: {}",
+                interleaved_f32.len()
+            ));
+        }
+        let mut bytes = Vec::with_capacity(interleaved_f32.len() * 4);
+        for &s in interleaved_f32 {
+            let clean = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            bytes.extend_from_slice(&clean.to_le_bytes());
+        }
+        let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(UiAudioWireEvent::Block {
+            session: self.session.clone(),
+            pcm_b64,
+        })
+    }
+
+    pub fn close_event(&self) -> UiAudioWireEvent {
+        UiAudioWireEvent::Close {
+            session: self.session.clone(),
+        }
+    }
+
+    pub fn to_ndjson_line(event: &UiAudioWireEvent) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(event)?;
+        line.push('\n');
+        Ok(line)
+    }
+}
+
+#[cfg(test)]
+mod audio_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn ui_audio_bridge_formats_baize_contract_events() {
+        let bridge = UiAudioBridge::new("app-moba-3d", UiAudioBackgroundPolicy::Duck);
+        assert_eq!(bridge.session(), "app-moba-3d");
+        assert_eq!(bridge.background_policy(), UiAudioBackgroundPolicy::Duck);
+
+        let open_line =
+            UiAudioBridge::to_ndjson_line(&bridge.open_event(UI_AUDIO_TRANSPORT_MEMFD)).unwrap();
+        assert!(open_line.ends_with('\n'));
+        let open_v: Value = serde_json::from_str(open_line.trim()).unwrap();
+        assert_eq!(open_v["event"], "audio_open");
+        assert_eq!(open_v["session"], "app-moba-3d");
+        assert_eq!(open_v["sample_rate"], 48_000);
+        assert_eq!(open_v["channels"], 2);
+        assert_eq!(open_v["format"], "f32le");
+        assert_eq!(open_v["block_frames"], 960);
+        assert_eq!(open_v["transport"], "memfd_spsc");
+        assert_eq!(open_v["background_policy"], "duck");
+
+        let pcm: Vec<f32> = (0..UI_AUDIO_BLOCK_SAMPLES)
+            .map(|i| ((i as f32) * 0.01).sin() * 0.5)
+            .collect();
+        let blk_ev = bridge.block_event(&pcm).unwrap();
+        let blk_line = UiAudioBridge::to_ndjson_line(&blk_ev).unwrap();
+        let blk_v: Value = serde_json::from_str(blk_line.trim()).unwrap();
+        assert_eq!(blk_v["event"], "audio_block");
+        assert_eq!(blk_v["session"], "app-moba-3d");
+        let b64 = blk_v["pcm_b64"].as_str().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        assert_eq!(raw.len(), 7_680);
+        let (chunks, _) = raw.as_chunks::<4>();
+        for (i, &chunk) in chunks.iter().enumerate() {
+            let decoded = f32::from_le_bytes(chunk);
+            assert_eq!(decoded.to_bits(), pcm[i].to_bits());
+        }
+
+        let close_line = UiAudioBridge::to_ndjson_line(&bridge.close_event()).unwrap();
+        let close_v: Value = serde_json::from_str(close_line.trim()).unwrap();
+        assert_eq!(close_v["event"], "audio_close");
+        assert_eq!(close_v["session"], "app-moba-3d");
     }
 }

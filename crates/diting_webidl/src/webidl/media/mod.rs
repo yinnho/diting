@@ -2,6 +2,7 @@
 
 pub(crate) mod audio_ctx;
 pub(crate) mod audio_ctx_live;
+pub(crate) mod audio_engine;
 pub(crate) mod audio_nodes;
 pub(crate) mod audio_speech;
 pub(crate) mod elem_media;
