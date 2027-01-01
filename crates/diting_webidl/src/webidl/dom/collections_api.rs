@@ -978,34 +978,51 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 }
 
 // ---------------------------------------------------------------------------
-// Zero-LookupIterator native static NodeList (IndexedPropertyHandler + 2 slots)
+// Native packed static NodeList (zero set_private, zero interceptor, zero-TLS len)
 // ---------------------------------------------------------------------------
 
-const STATIC_NL_FIELDS: usize = 2;
-const STATIC_NL_MAGIC: i32 = 0x3500_0000;
-const STATIC_NL_MAGIC_MASK: i32 = 0x3F00_0000;
-const STATIC_NL_LEN_MASK: i32 = 0x00FF_FFFF;
+/// Disjoint 3-bit magic in bits `45..=47` of slot 1 on `NL_PACKED_FIELD_COUNT` (7)
+/// instances (`NL_PACKED_MAGIC = 0b110` for live NodeLists, `0b100` for static).
+const STATIC_NL_PACKED_MAGIC: usize = 0b100;
+const STATIC_NL_IDX_KEY_CACHE_LEN: usize = 256;
 const PRIV_STATIC_NL_ALLOC_FN: &[u8] = b"diting#g:staticNlAllocFn";
+const PRIV_STATIC_NL_IDX_KEYS: &[u8] = b"diting#g:staticNlIdxKeys";
 
 #[inline]
-fn read_static_nl_len_unchecked(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-) -> Option<u32> {
-    let raw: Local<v8::Value> = obj.get_internal_field(scope, 1)?.try_into().ok()?;
-    let tag = Local::<v8::Int32>::try_from(raw).ok()?.value();
-    if (tag & STATIC_NL_MAGIC_MASK) != STATIC_NL_MAGIC {
-        return None;
+fn fmt_u32_ascii_nl(mut n: u32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut i = 16usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
+        }
     }
-    Some((tag & STATIC_NL_LEN_MASK) as u32)
 }
 
-#[inline]
-fn read_static_nl_len(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<u32> {
-    if obj.internal_field_count() != STATIC_NL_FIELDS {
+#[inline(always)]
+fn pack_static_nl_len(len: u32) -> usize {
+    (STATIC_NL_PACKED_MAGIC << 45) | ((len as usize) << 1)
+}
+
+#[inline(always)]
+fn read_static_nl_len_unchecked(obj: Local<'_, v8::Object>) -> Option<u32> {
+    // SAFETY: Caller verified `obj.internal_field_count() == NL_PACKED_FIELD_COUNT` (7),
+    // which is globally reserved for native live/static `NodeList` wrappers storing an
+    // even-aligned packed integer in slot 1 under `DOM_PTR_TAG`.
+    let packed =
+        unsafe { obj.get_aligned_pointer_from_internal_field(1, crate::dom_wrapper::DOM_PTR_TAG) }
+            as usize;
+    ((packed >> 45) == STATIC_NL_PACKED_MAGIC).then_some(((packed >> 1) & 0x7FFF_FFFF) as u32)
+}
+
+#[inline(always)]
+fn read_static_nl_len(obj: Local<'_, v8::Object>) -> Option<u32> {
+    if obj.is_proxy() || obj.internal_field_count() != crate::dom_wrapper::NL_PACKED_FIELD_COUNT {
         return None;
     }
-    read_static_nl_len_unchecked(scope, obj)
+    read_static_nl_len_unchecked(obj)
 }
 
 #[inline]
@@ -1013,185 +1030,10 @@ fn read_static_nl_items<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Array>, u32)> {
-    let len = read_static_nl_len(scope, obj)?;
+    let len = read_static_nl_len(obj)?;
     let raw: Local<v8::Value> = obj.get_internal_field(scope, 0)?.try_into().ok()?;
     let arr = Local::<v8::Array>::try_from(raw).ok()?;
     Some((arr, len))
-}
-
-#[inline]
-fn static_nl_idx_reject(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: &v8::PropertyCallbackArguments<'_>,
-    rv: &mut v8::ReturnValue<v8::Boolean>,
-    msg: &str,
-) -> v8::Intercepted {
-    if args.should_throw_on_error() {
-        throw_type_error(scope, msg);
-    } else {
-        rv.set_bool(false);
-    }
-    v8::Intercepted::kYes
-}
-
-fn static_nl_idx_getter(
-    scope: &mut v8::PinScope<'_, '_>,
-    index: u32,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Value>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let holder = args.holder();
-        let Some((items, len)) = read_static_nl_items(scope, holder) else {
-            return v8::Intercepted::kNo;
-        };
-        if index < len
-            && let Some(val) = items.get_index(scope, index)
-        {
-            rv.set(val);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
-    })
-}
-
-fn static_nl_idx_query(
-    scope: &mut v8::PinScope<'_, '_>,
-    index: u32,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Integer>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let holder = args.holder();
-        let Some(len) = read_static_nl_len(scope, holder) else {
-            return v8::Intercepted::kNo;
-        };
-        if index < len {
-            // PropertyAttribute::READ_ONLY (1): writable=false, enumerable=true, configurable=true.
-            rv.set_int32(1);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
-    })
-}
-
-fn static_nl_idx_descriptor(
-    scope: &mut v8::PinScope<'_, '_>,
-    index: u32,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Value>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let holder = args.holder();
-        let Some((items, len)) = read_static_nl_items(scope, holder) else {
-            return v8::Intercepted::kNo;
-        };
-        if index < len
-            && let Some(val) = items.get_index(scope, index)
-        {
-            let desc = v8::Object::new(scope);
-            let f = v8::Boolean::new(scope, false);
-            let t = v8::Boolean::new(scope, true);
-            let vk = istr(scope, b"value");
-            let wk = istr(scope, b"writable");
-            let ek = istr(scope, b"enumerable");
-            let ck = istr(scope, b"configurable");
-            let _ = desc.set(scope, vk.into(), val);
-            let _ = desc.set(scope, wk.into(), f.into());
-            let _ = desc.set(scope, ek.into(), t.into());
-            let _ = desc.set(scope, ck.into(), t.into());
-            rv.set(desc.into());
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
-    })
-}
-
-fn static_nl_idx_enumerator(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Array>,
-) {
-    diting_runtime::op_reg::guard_v8_boundary((), || {
-        let holder = args.holder();
-        let Some(len) = read_static_nl_len(scope, holder) else {
-            return;
-        };
-        let out = if len == 0 {
-            v8::Array::new(scope, 0)
-        } else if len <= 16 {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            let mut stack = [undef; 16];
-            for (i, slot) in stack.iter_mut().take(len as usize).enumerate() {
-                *slot = v8::Integer::new_from_unsigned(scope, i as u32).into();
-            }
-            v8::Array::new_with_elements(scope, &stack[..len as usize])
-        } else {
-            let mut vals: Vec<Local<v8::Value>> = Vec::with_capacity(len as usize);
-            for i in 0..len {
-                vals.push(v8::Integer::new_from_unsigned(scope, i).into());
-            }
-            v8::Array::new_with_elements(scope, &vals)
-        };
-        rv.set(out);
-    });
-}
-
-fn static_nl_idx_setter(
-    scope: &mut v8::PinScope<'_, '_>,
-    _index: u32,
-    _value: Local<'_, v8::Value>,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Boolean>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        static_nl_idx_reject(
-            scope,
-            &args,
-            &mut rv,
-            "Failed to set an indexed property on 'NodeList': Indexed property setter is not supported.",
-        )
-    })
-}
-
-fn static_nl_idx_definer(
-    scope: &mut v8::PinScope<'_, '_>,
-    _index: u32,
-    _desc: &v8::PropertyDescriptor,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Boolean>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        static_nl_idx_reject(
-            scope,
-            &args,
-            &mut rv,
-            "Failed to define an indexed property on 'NodeList': Indexed property setter is not supported.",
-        )
-    })
-}
-
-fn static_nl_idx_deleter(
-    scope: &mut v8::PinScope<'_, '_>,
-    index: u32,
-    args: v8::PropertyCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Boolean>,
-) -> v8::Intercepted {
-    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let holder = args.holder();
-        let Some(len) = read_static_nl_len(scope, holder) else {
-            return v8::Intercepted::kNo;
-        };
-        if index < len {
-            return static_nl_idx_reject(
-                scope,
-                &args,
-                &mut rv,
-                "Failed to delete an indexed property on 'NodeList': Indexed property deleter is not supported.",
-            );
-        }
-        v8::Intercepted::kNo
-    })
 }
 
 fn static_nl_native_alloc_cb(
@@ -1199,6 +1041,54 @@ fn static_nl_native_alloc_cb(
     _args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_, v8::Value>,
 ) {
+}
+
+fn get_or_build_static_nl_idx_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    if let Some(arr) =
+        crate::webidl::core::v8_util::priv_get(scope, global, PRIV_STATIC_NL_IDX_KEYS)
+            .and_then(as_arr)
+    {
+        return Some(arr);
+    }
+    let arr = v8::Array::new(scope, STATIC_NL_IDX_KEY_CACHE_LEN as i32);
+    let mut num_buf = [0u8; 16];
+    for i in 0..STATIC_NL_IDX_KEY_CACHE_LEN {
+        let digits = fmt_u32_ascii_nl(i as u32, &mut num_buf);
+        if let Some(ik) =
+            v8::String::new_from_one_byte(scope, digits, v8::NewStringType::Internalized)
+        {
+            arr.set_index(scope, i as u32, ik.into());
+        }
+    }
+    priv_set(scope, global, PRIV_STATIC_NL_IDX_KEYS, arr.into());
+    Some(arr)
+}
+
+#[inline]
+fn define_static_nl_index_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    nl_obj: Local<'_, v8::Object>,
+    idx_keys: Option<Local<'_, v8::Array>>,
+    i: u32,
+    v: Local<'_, v8::Value>,
+    num_buf: &mut [u8; 16],
+) {
+    let key_opt: Option<Local<v8::Name>> = if (i as usize) < STATIC_NL_IDX_KEY_CACHE_LEN
+        && let Some(keys) = idx_keys
+        && let Some(kv) = keys.get_index(scope, i)
+        && let Ok(kn) = Local::<v8::Name>::try_from(kv)
+    {
+        Some(kn)
+    } else {
+        let digits = fmt_u32_ascii_nl(i, num_buf);
+        v8::String::new_from_one_byte(scope, digits, v8::NewStringType::Normal).map(Into::into)
+    };
+    if let Some(ik) = key_opt {
+        let _ = nl_obj.define_own_property(scope, ik, v, PropertyAttribute::READ_ONLY);
+    }
 }
 
 fn get_or_build_static_nl_alloc_fn<'s>(
@@ -1226,16 +1116,7 @@ fn get_or_build_static_nl_alloc_fn<'s>(
         })?;
     let tmpl = v8::FunctionTemplate::builder(static_nl_native_alloc_cb).build(scope);
     let inst = tmpl.instance_template(scope);
-    inst.set_internal_field_count(STATIC_NL_FIELDS);
-    let cfg = v8::IndexedPropertyHandlerConfiguration::new()
-        .getter(static_nl_idx_getter)
-        .setter(static_nl_idx_setter)
-        .query(static_nl_idx_query)
-        .deleter(static_nl_idx_deleter)
-        .enumerator(static_nl_idx_enumerator)
-        .definer(static_nl_idx_definer)
-        .descriptor(static_nl_idx_descriptor);
-    inst.set_indexed_property_handler(cfg);
+    inst.set_internal_field_count(crate::dom_wrapper::NL_PACKED_FIELD_COUNT);
     let alloc_fn = tmpl.get_function(scope)?;
     let pk = istr(scope, b"prototype");
     alloc_fn.set(scope, pk.into(), nl_proto.into());
@@ -1243,10 +1124,12 @@ fn get_or_build_static_nl_alloc_fn<'s>(
     Some(alloc_fn)
 }
 
-/// Construct a zero-`LookupIterator` static `NodeList` backed by a native
-/// 2-internal-field `IndexedPropertyHandler` instance (slot 0 = `items: Array`,
-/// slot 1 = `STATIC_NL_MAGIC | len`). Returns `None` during snapshot bake or
-/// before `collections_api` hardening so callers fall back cleanly.
+/// Construct a tamper-proof static `NodeList` backed by a native packed
+/// `NL_PACKED_FIELD_COUNT` instance (slot 0 = `items: Array`, slot 1 = aligned
+/// `STATIC_NL_PACKED_MAGIC | (len << 1)`) with own `READ_ONLY` indexed
+/// properties so V8 executes indexed reads and `Array.prototype.indexOf`
+/// natively without crossing C++ interceptor callbacks, and `.length` runs on a
+/// zero-TLS `webidl_fast_cb!` path.
 pub(crate) fn try_build_static_nodelist_native<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1256,9 +1139,19 @@ pub(crate) fn try_build_static_nodelist_native<'s>(
     let nl_obj = alloc_fn.new_instance(scope, &[])?;
     let len = elems.len().min(1_000_000) as u32;
     let items_copy = v8::Array::new_with_elements(scope, &elems[..len as usize]);
+    if len > 0 {
+        let idx_keys = get_or_build_static_nl_idx_keys(scope, global);
+        let mut num_buf = [0u8; 16];
+        for (i, &v) in elems[..len as usize].iter().enumerate() {
+            define_static_nl_index_prop(scope, nl_obj, idx_keys, i as u32, v, &mut num_buf);
+        }
+    }
     nl_obj.set_internal_field(0, items_copy.into());
-    let tag = STATIC_NL_MAGIC | (len as i32);
-    nl_obj.set_internal_field(1, v8::Integer::new(scope, tag).into());
+    nl_obj.set_aligned_pointer_in_internal_field(
+        1,
+        pack_static_nl_len(len) as *const std::ffi::c_void,
+        crate::dom_wrapper::DOM_PTR_TAG,
+    );
     Some(nl_obj)
 }
 
@@ -1279,26 +1172,57 @@ fn radio_list_arr_fast<'s>(
     }
 }
 
-webidl_cb!(fn cb_nl_len_fast(scope, args, mut rv) {
+#[inline]
+fn try_cb_nl_len_zero_tls(
+    iso: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
     let this = args.this();
-    match this.internal_field_count() {
-        STATIC_NL_FIELDS => {
-            if let Some(len) = read_static_nl_len_unchecked(scope, this) {
-                rv.set_uint32(len);
-                return;
-            }
+    if this.is_proxy() || this.internal_field_count() != crate::dom_wrapper::NL_PACKED_FIELD_COUNT {
+        return false;
+    }
+    // SAFETY: `NL_PACKED_FIELD_COUNT` (7) is globally reserved for native live/static
+    // `NodeList` instances storing an even-aligned packed integer in slot 1 under `DOM_PTR_TAG`.
+    let packed =
+        unsafe { this.get_aligned_pointer_from_internal_field(1, crate::dom_wrapper::DOM_PTR_TAG) }
+            as usize;
+    if (packed >> 45) == STATIC_NL_PACKED_MAGIC {
+        rv.set_uint32(((packed >> 1) & 0x7FFF_FFFF) as u32);
+        return true;
+    }
+    if let Some(len) = super::live_collections::live_child_nodes_len_iso(iso, packed) {
+        rv.set_uint32(len);
+        return true;
+    }
+    false
+}
+
+crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_nl_len_fast(
+    fast(iso, args, mut rv) { try_cb_nl_len_zero_tls(iso, &args, &mut rv) }
+    slow(scope, args, mut rv) { cb_nl_len_slow(scope, args, rv); }
+));
+
+fn cb_nl_len_slow<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let this = args.this();
+    if !this.is_proxy() && this.internal_field_count() == crate::dom_wrapper::NL_PACKED_FIELD_COUNT
+    {
+        if let Some(len) = read_static_nl_len_unchecked(this) {
+            rv.set_uint32(len);
+            return;
         }
-        crate::dom_wrapper::NL_PACKED_FIELD_COUNT => {
-            if let Some(len) = super::live_collections::live_nodelist_len_packed(scope, this) {
-                rv.set_uint32(len);
-                return;
-            }
+        if let Some(len) = super::live_collections::live_nodelist_len_packed(scope, this) {
+            rv.set_uint32(len);
+            return;
         }
-        _ => {}
     }
     if this.is_proxy()
         && let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, this)
-        && let Some(len) = read_static_nl_len(scope, raw)
+        && let Some(len) = read_static_nl_len(raw)
     {
         rv.set_uint32(len);
         return;
@@ -1319,7 +1243,7 @@ webidl_cb!(fn cb_nl_len_fast(scope, args, mut rv) {
         return;
     }
     illegal_invocation(scope);
-});
+}
 
 webidl_cb!(fn cb_nl_item_fast(scope, args, mut rv) -> Option<()> {
     let this = args.this();
@@ -1399,18 +1323,24 @@ webidl_cb!(fn cb_nl_make_fast(scope, global, args, mut rv) -> Option<()> {
     {
         let items_copy = v8::Array::new(scope, len as i32);
         if let Some(els) = els_opt {
+            let idx_keys = (len > 0).then(|| get_or_build_static_nl_idx_keys(scope, global)).flatten();
+            let mut num_buf = [0u8; 16];
             for i in 0..len {
                 if scope.is_execution_terminating() {
                     break;
                 }
                 if let Some(v) = els.get_index(scope, i) {
                     items_copy.set_index(scope, i, v);
+                    define_static_nl_index_prop(scope, nl_obj, idx_keys, i, v, &mut num_buf);
                 }
             }
         }
         nl_obj.set_internal_field(0, items_copy.into());
-        let tag = STATIC_NL_MAGIC | (len as i32);
-        nl_obj.set_internal_field(1, v8::Integer::new(scope, tag).into());
+        nl_obj.set_aligned_pointer_in_internal_field(
+            1,
+            pack_static_nl_len(len) as *const std::ffi::c_void,
+            crate::dom_wrapper::DOM_PTR_TAG,
+        );
         rv.set(nl_obj.into());
         return None;
     }

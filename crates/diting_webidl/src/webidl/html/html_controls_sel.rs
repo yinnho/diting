@@ -1081,13 +1081,9 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let old_s = super::html_controls::sel_start_get_eff(scope, this, len).unwrap_or(0).min(len);
             let old_e = super::html_controls::sel_end_get_eff(scope, this, len).unwrap_or(0).min(len);
             let clamped = n.min(len);
+            let new_e = old_e.max(clamped);
             crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, clamped);
-            let new_e = if old_e < clamped {
-                crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, clamped);
-                clamped
-            } else {
-                old_e
-            };
+            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, new_e);
             super::html_controls::note_explicit_sel_write(scope, this);
             mirror_sel_opt(scope, this, nid, clamped, new_e);
             if (clamped, new_e) != (old_s, old_e) {
@@ -1115,12 +1111,8 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let old_s = super::html_controls::sel_start_get_eff(scope, this, len).unwrap_or(0).min(len);
             let old_e = super::html_controls::sel_end_get_eff(scope, this, len).unwrap_or(0).min(len);
             let clamped = n.min(len);
-            let new_s = if clamped < old_s {
-                crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, clamped);
-                clamped
-            } else {
-                old_s
-            };
+            let new_s = old_s.min(clamped);
+            crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, new_s);
             crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, clamped);
             super::html_controls::note_explicit_sel_write(scope, this);
             mirror_sel_opt(scope, this, nid, new_s, clamped);

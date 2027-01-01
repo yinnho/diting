@@ -1376,6 +1376,7 @@ webidl_cb!(
                     }
                     super::html_input_sanitize::clear_cached_file_list(scope, global, f);
                 }
+                super::html_controls::flush_input_sel_at_end_to_priv(scope, f);
                 clear_live(scope, f);
                 let is_chk = matches!(ftype.as_str(), "checkbox" | "radio");
                 super::html_controls::note_input_reset_state(scope, f, is_chk);

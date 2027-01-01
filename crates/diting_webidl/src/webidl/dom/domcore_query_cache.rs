@@ -1349,9 +1349,10 @@ fn fmt_u32_ascii(mut n: u32, buf: &mut [u8; 16]) -> &[u8] {
 }
 
 /// Construct a tamper-proof static `NodeList` directly in Rust from a slice of
-/// V8 elements via a native 2-internal-field `IndexedPropertyHandler` instance
-/// (zero per-index `v8::String` / `define_own_property` / `LookupIterator`
-/// overhead), with snapshot-bake and pre-hardening fallbacks.
+/// V8 elements via a native 2-internal-field instance with own `READ_ONLY`
+/// indexed properties (zero `set_private` overhead and zero C++ interceptor
+/// callbacks on indexed reads / `Array.prototype.indexOf`), with snapshot-bake
+/// and pre-hardening fallbacks.
 pub(crate) fn build_static_nodelist_direct<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1359,9 +1360,8 @@ pub(crate) fn build_static_nodelist_direct<'s>(
     elems: &[Local<'s, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
     use crate::webidl::core::v8_util;
-    let nl: Local<'s, v8::Value> = if (elems.is_empty() || elems.len() > 8)
-        && let Some(nl_obj) =
-            super::super::collections_api::try_build_static_nodelist_native(scope, global, elems)
+    let nl: Local<'s, v8::Value> = if let Some(nl_obj) =
+        super::super::collections_api::try_build_static_nodelist_native(scope, global, elems)
     {
         nl_obj.into()
     } else if v8_util::priv_get(scope, global, b"diting#g:mkCollection").is_some()

@@ -402,102 +402,100 @@ pub(super) fn count_ctrl_labels_fast(
     }
     crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         let dom = h.0;
-        let rv = dom.read_view();
-        if rv.has_shadow_roots() {
-            return None;
-        }
-        let oid = diting_dom::NodeId::new(owner_nid as u32);
-        let owner_node = rv.get(oid)?;
-        let diting_dom::NodeData::Element { name: oqn, .. } = &owner_node.data else {
-            return Some(0);
-        };
-        if !is_std_labelable_html(owner_node, oqn)? {
-            return Some(0);
-        }
-        // Walk up to tree root while recording ancestor `<label>` nodes.
-        let mut root_id = oid;
-        let mut anc_labels: Vec<diting_dom::NodeId> = Vec::new();
-        while let Some(p) = rv.get(root_id).and_then(|n| n.parent) {
-            if p == root_id {
-                break;
-            }
-            if let Some(pn) = rv.get(p)
-                && let diting_dom::NodeData::Element { name, .. } = &pn.data
-                && name.ns == diting_dom::diting_html5ever::ns!(html)
-                && name.local.as_str() == "label"
-            {
-                anc_labels.push(p);
-            }
-            root_id = p;
-        }
-        let owner_id_attr = owner_node.get_attribute("id").filter(|s| !s.is_empty());
-        let is_in_doc = root_id == rv.document() || dom.is_subdoc_root(root_id);
-        let first_for_id = if let Some(id_str) = owner_id_attr
-            && is_in_doc
-        {
-            if root_id == rv.document() {
-                dom.get_element_by_id(id_str) == Some(oid)
-            } else {
-                let root_matches = rv
-                    .get(root_id)
-                    .is_some_and(|n| n.get_attribute("id") == Some(id_str));
-                if root_matches {
-                    root_id == oid
-                } else {
-                    dom.get_descendant_by_id_within(root_id, id_str) == Some(oid)
-                }
-            }
-        } else {
-            false
-        };
-        let mut count = 0u32;
-        let mut aborted = false;
-        // 1. Check ancestor `<label>`s without a `for` attribute.
-        for &lbl_id in &anc_labels {
-            let Some(lbl_node) = rv.get(lbl_id) else {
-                continue;
-            };
-            if lbl_node.get_attribute("for").is_some() {
-                continue;
-            }
-            let mut first_hit: Option<diting_dom::NodeId> = None;
-            walk_elements_opt_root_in_view(&rv, lbl_id.raw() as i32, false, |id, node, qn| {
-                match is_std_labelable_html(node, qn) {
-                    Some(true) => {
-                        first_hit = Some(id);
-                        false
-                    }
-                    Some(false) => true,
-                    None => {
-                        aborted = true;
-                        false
-                    }
-                }
-            });
-            if aborted {
+        let (oid, root_id, doc_id, owner_id_owned, mut count) = {
+            let rv = dom.read_view();
+            if rv.has_shadow_roots() {
                 return None;
             }
-            if first_hit == Some(oid) {
-                count = count.saturating_add(1);
+            let oid = diting_dom::NodeId::new(owner_nid as u32);
+            let owner_node = rv.get(oid)?;
+            let diting_dom::NodeData::Element { name: oqn, .. } = &owner_node.data else {
+                return Some(0);
+            };
+            if !is_std_labelable_html(owner_node, oqn)? {
+                return Some(0);
             }
-        }
-        // 2. When `owner` has a unique `id` in its document, count `<label for="id">`.
-        if first_for_id && let Some(id_str) = owner_id_attr {
-            let include_root = root_id != rv.document();
-            walk_elements_opt_root_in_view(
-                &rv,
-                root_id.raw() as i32,
-                include_root,
-                |_, node, qn| {
-                    if qn.ns == diting_dom::diting_html5ever::ns!(html)
-                        && qn.local.as_str() == "label"
-                        && node.get_attribute("for") == Some(id_str)
-                    {
-                        count = count.saturating_add(1);
+            // Walk up to tree root while recording ancestor `<label>` nodes.
+            let mut root_id = oid;
+            let mut anc_labels: Vec<diting_dom::NodeId> = Vec::new();
+            while let Some(p) = rv.get(root_id).and_then(|n| n.parent) {
+                if p == root_id {
+                    break;
+                }
+                if let Some(pn) = rv.get(p)
+                    && let diting_dom::NodeData::Element { name, .. } = &pn.data
+                    && name.ns == diting_dom::diting_html5ever::ns!(html)
+                    && name.local.as_str() == "label"
+                {
+                    anc_labels.push(p);
+                }
+                root_id = p;
+            }
+            let mut count = 0u32;
+            let mut aborted = false;
+            // 1. Check ancestor `<label>`s without a `for` attribute.
+            for &lbl_id in &anc_labels {
+                let Some(lbl_node) = rv.get(lbl_id) else {
+                    continue;
+                };
+                if lbl_node.get_attribute("for").is_some() {
+                    continue;
+                }
+                let mut first_hit: Option<diting_dom::NodeId> = None;
+                walk_elements_opt_root_in_view(&rv, lbl_id.raw() as i32, false, |id, node, qn| {
+                    match is_std_labelable_html(node, qn) {
+                        Some(true) => {
+                            first_hit = Some(id);
+                            false
+                        }
+                        Some(false) => true,
+                        None => {
+                            aborted = true;
+                            false
+                        }
                     }
-                    true
-                },
-            );
+                });
+                if aborted {
+                    return None;
+                }
+                if first_hit == Some(oid) {
+                    count = count.saturating_add(1);
+                }
+            }
+            let owner_id_owned = owner_node
+                .get_attribute("id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (oid, root_id, rv.document(), owner_id_owned, count)
+        };
+        // 2. Drop `rv` before calling `get_element_by_id*` (which may lazily
+        //    borrow `DomTreeInner` mutably to rebuild `id_index` / `within_id_cache`).
+        //    When `owner` is the first element with `id` in its tree root, count
+        //    `<label for="id">` elements in that tree (HTML §4.10.4).
+        if let Some(id_str) = owner_id_owned {
+            let first_for_id = if root_id == doc_id {
+                dom.get_element_by_id(&id_str) == Some(oid)
+            } else {
+                dom.get_element_by_id_within(root_id, &id_str) == Some(oid)
+            };
+            if first_for_id {
+                let rv = dom.read_view();
+                let include_root = root_id != doc_id;
+                walk_elements_opt_root_in_view(
+                    &rv,
+                    root_id.raw() as i32,
+                    include_root,
+                    |_, node, qn| {
+                        if qn.ns == diting_dom::diting_html5ever::ns!(html)
+                            && qn.local.as_str() == "label"
+                            && node.get_attribute("for") == Some(id_str.as_str())
+                        {
+                            count = count.saturating_add(1);
+                        }
+                        true
+                    },
+                );
+            }
         }
         Some(count)
     })

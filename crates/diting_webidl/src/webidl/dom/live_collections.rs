@@ -1083,6 +1083,17 @@ pub(crate) fn is_live_nodelist(
     read_nl_packed_field(this).is_some() || nl_owner(scope, this).is_some()
 }
 
+/// Zero-TLS, zero-`HandleScope` `.length` fast path for native `childNodes`
+/// `NodeList` wrappers whose slot-1 aligned pointer was already unpacked.
+#[inline(always)]
+pub(super) fn live_child_nodes_len_iso(iso: &v8::Isolate, packed: usize) -> Option<u32> {
+    if (packed >> 45) != NL_PACKED_MAGIC || (packed & NL_HAS_FAST_NID_BIT) == 0 {
+        return None;
+    }
+    let nid = ((packed as u32) >> 1) as i32;
+    crate::dom_wrapper::with_fast_dom_tree_iso(iso, |h| h.child_count(nid).max(0) as u32)
+}
+
 /// Fast `.length` for a `NodeList` whose `internal_field_count()` is already
 /// verified equal to `NL_PACKED_FIELD_COUNT` (7).
 #[inline]

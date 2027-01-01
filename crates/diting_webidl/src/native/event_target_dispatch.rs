@@ -1933,4 +1933,76 @@ mod tests {
             Vec::new()
         }
     }
+
+    #[test]
+    fn wpt_c_event_dispatch_non_packed_documents_capture_and_bubble() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(
+                std::rc::Rc::new(NoopEvHost),
+            );
+        let js = r#"
+        (() => {
+            function verifyDoc(label, doc, bubbles) {
+                const target = doc.getElementById('target');
+                const chain = [
+                    doc,
+                    doc.documentElement,
+                    doc.getElementsByTagName('body')[0],
+                    doc.getElementById('parent'),
+                    target,
+                ];
+                const seen = [];
+                const phases = [];
+                const handler = (e) => {
+                    seen.push(e.currentTarget);
+                    phases.push(e.eventPhase);
+                };
+                for (const node of chain) {
+                    node.addEventListener('click', handler, true);
+                    node.addEventListener('click', handler, false);
+                }
+                const ev = doc.createEvent('Event');
+                ev.initEvent('click', bubbles, true);
+                target.dispatchEvent(ev);
+                const expected = bubbles ? chain.concat([...chain].reverse()) : chain.concat([target]);
+                if (seen.length !== expected.length) {
+                    return label + ':len:' + seen.length + '!=' + expected.length;
+                }
+                for (let i = 0; i < expected.length; i++) {
+                    if (seen[i] !== expected[i]) return label + ':target@' + i;
+                }
+                if (phases[0] !== Event.CAPTURING_PHASE) return label + ':cap0';
+                if (bubbles && phases[phases.length - 1] !== Event.BUBBLING_PHASE) {
+                    return label + ':bubLast';
+                }
+                return 'ok';
+            }
+
+            const p = document.createElement('div');
+            p.id = 'parent';
+            const t = document.createElement('span');
+            t.id = 'target';
+            p.appendChild(t);
+            document.body.appendChild(p);
+
+            for (const bubbles of [false, true]) {
+                const cloned = document.cloneNode(true);
+                let r = verifyDoc('clone:' + bubbles, cloned, bubbles);
+                if (r !== 'ok') return r;
+
+                const newDoc = new Document();
+                newDoc.appendChild(document.documentElement.cloneNode(true));
+                r = verifyDoc('newDoc:' + bubbles, newDoc, bubbles);
+                if (r !== 'ok') return r;
+
+                const htmlDoc = document.implementation.createHTMLDocument();
+                htmlDoc.body.appendChild(p.cloneNode(true));
+                r = verifyDoc('htmlDoc:' + bubbles, htmlDoc, bubbles);
+                if (r !== 'ok') return r;
+            }
+            return 'ok';
+        })()
+        "#;
+        assert_eq!(vm.eval_string(js).unwrap(), "ok");
+    }
 }

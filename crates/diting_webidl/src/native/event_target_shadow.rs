@@ -584,7 +584,7 @@ pub(super) fn build_fast_event_path<'s>(
 
     // Single `DomWrapperTable` borrow fetches existing wrappers for `raw.nids[1..]`
     // AND builds the `has_listener` bitmask across ALL `raw.nids[0..]`.
-    let (has_listener_mask, has_listener_overflow) =
+    let (mut has_listener_mask, mut has_listener_overflow) =
         crate::dom_wrapper::lookup_path_wrappers_and_listeners(scope, &raw.nids, &mut lazy_objs);
     for i in 1..n_dom {
         let pnid = raw.nids[i];
@@ -606,6 +606,21 @@ pub(super) fn build_fast_event_path<'s>(
             nid: pnid,
             has_inline_attr: has_inline,
         });
+    }
+    // Non-packed DOM wrappers (e.g. `new Document()`, `document.cloneNode(true)`,
+    // `createHTMLDocument()`, proxies) store their Oilpan `ListenerStore` on a
+    // private holder object rather than directly on the node, so `listener_bits`
+    // is not set for them; never skip them via `!fp.has_listener(i)`.
+    for (i, slot) in lazy_objs.iter().enumerate() {
+        if let Some(obj) = *slot
+            && (obj.is_proxy() || crate::dom_wrapper::dom_node_brand_fast(obj).is_none())
+        {
+            if i < 64 {
+                has_listener_mask |= 1u64 << i;
+            } else if let Some(b) = has_listener_overflow.get_mut(i - 64) {
+                *b = true;
+            }
+        }
     }
 
     let mut all_targets_fully_active = true;

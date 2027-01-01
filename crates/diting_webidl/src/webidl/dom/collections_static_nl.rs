@@ -874,6 +874,7 @@ mod tests {
             crate::webidl::install_tail_and_security(scope, g);
             crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
             crate::webidl::apply_final_chrome_shape(scope, g);
+            crate::webidl::dom::domcore_move_before::install_domcore_overrides(scope, g);
             crate::webidl::run_diting_init(scope, g, true);
         });
         vm
@@ -1069,5 +1070,184 @@ mod tests {
         let dt = t0.elapsed();
         assert_eq!(b, "ok");
         eprintln!("wave15b_form_select_input_sel_5k: elapsed={dt:?}");
+    }
+
+    #[test]
+    fn wpt_c_labels_live_and_dirty_id_index_no_refcell_borrow_panic() {
+        let mut vm = boot_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // 1. Live label attribute changes with dirty id_index
+                    const label = document.createElement('label');
+                    const input1 = document.createElement('input');
+                    const input2 = document.createElement('input');
+                    label.htmlFor = 'live-labels-1';
+                    input1.id = 'live-labels-1';
+                    input2.id = 'live-labels-2';
+                    document.body.append(label, input1, input2);
+                    const labels1 = input1.labels;
+                    const labels2 = input2.labels;
+                    if (labels1.length !== 1 || labels1[0] !== label) throw new Error('init1');
+                    if (labels2.length !== 0) throw new Error('init2');
+                    label.htmlFor = 'live-labels-2';
+                    if (labels1.length !== 0 || labels2.length !== 1 || labels2[0] !== label) {
+                        throw new Error('for-change');
+                    }
+                    input2.id = 'live-labels-3';
+                    if (labels2.length !== 0) throw new Error('id-change');
+                    input2.id = 'live-labels-2';
+                    if (labels2.length !== 1 || labels2[0] !== label) throw new Error('id-restore');
+
+                    // 2. Explicit label subtree removal & reinsertion
+                    const box = document.createElement('div');
+                    box.append(label);
+                    document.body.append(box);
+                    if (labels2.length !== 1) throw new Error('in-box');
+                    box.remove();
+                    if (labels2.length !== 0) throw new Error('after-remove');
+                    document.body.append(box);
+                    if (labels2.length !== 1 || labels2[0] !== label) throw new Error('after-reinsert');
+
+                    // 3. Moving labeled element out of nested implicit labels (dirty id_index)
+                    const lOuter = document.createElement('label');
+                    const lInner = document.createElement('label');
+                    const wrap = document.createElement('div');
+                    const target = document.createElement('input');
+                    target.id = 'moved-nested';
+                    wrap.appendChild(target);
+                    lInner.appendChild(wrap);
+                    lOuter.appendChild(lInner);
+                    const dst = document.createElement('div');
+                    document.body.append(lOuter, dst);
+                    const tLabels = target.labels;
+                    if (tLabels.length !== 2) throw new Error('nested-before:' + tLabels.length);
+                    dst.appendChild(wrap);
+                    if (tLabels.length !== 0) throw new Error('nested-after:' + tLabels.length);
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn wpt_c_input_selection_start_end_clamp_and_form_reset() {
+        let mut vm = boot_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // 1. Setting selectionStart >= length after fast .value write preserves selectionEnd
+                    const el1 = document.createElement('input');
+                    el1.type = 'text';
+                    el1.value = 'abcdefghij';
+                    el1.selectionStart = 300;
+                    if (el1.selectionStart !== 10 || el1.selectionEnd !== 10) {
+                        throw new Error('clamp-start:' + el1.selectionStart + ',' + el1.selectionEnd);
+                    }
+
+                    // 2. Setting selectionStart = 0 after fast .value write preserves selectionEnd = 10
+                    const el2 = document.createElement('input');
+                    el2.type = 'text';
+                    el2.value = 'abcdefghij';
+                    el2.selectionStart = 0;
+                    if (el2.selectionStart !== 0 || el2.selectionEnd !== 10) {
+                        throw new Error('start-0:' + el2.selectionStart + ',' + el2.selectionEnd);
+                    }
+
+                    // 3. Setting selectionEnd >= length after fast .value write preserves selectionStart = 10
+                    const el3 = document.createElement('input');
+                    el3.type = 'text';
+                    el3.value = 'abcdefghij';
+                    el3.selectionEnd = 300;
+                    if (el3.selectionStart !== 10 || el3.selectionEnd !== 10) {
+                        throw new Error('clamp-end:' + el3.selectionStart + ',' + el3.selectionEnd);
+                    }
+
+                    // 4. form.reset() flushes deferred input_sel_at_end before clearing live value
+                    const form = document.createElement('form');
+                    const finp = document.createElement('input');
+                    finp.setAttribute('type', 'text');
+                    finp.setAttribute('value', 'abc');
+                    form.appendChild(finp);
+                    document.body.appendChild(form);
+                    finp.value = 'abcde';
+                    if (finp.value.length !== 5) throw new Error('pre-reset');
+                    form.reset();
+                    if (finp.value.length !== 3 || finp.selectionStart !== 3 || finp.selectionEnd !== 3) {
+                        throw new Error('post-reset:' + finp.value + ':' + finp.selectionStart + ',' + finp.selectionEnd);
+                    }
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
+    }
+
+    #[test]
+    fn wpt_c_static_nodelist_own_readonly_indices_and_tampered_length() {
+        let mut vm = boot_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    'use strict';
+                    const root = document.createElement('div');
+                    for (let i = 0; i < 100; i++) {
+                        const sp = document.createElement('span');
+                        sp.className = 'foo';
+                        root.appendChild(sp);
+                    }
+                    document.body.appendChild(root);
+
+                    // Empty, small (<=8), and large (100) static NodeLists
+                    const empty = root.querySelectorAll('.none');
+                    if (!(empty instanceof NodeList) || empty.length !== 0 || empty.item(0) !== null) {
+                        throw new Error('empty-nl');
+                    }
+                    const nl = root.querySelectorAll('.foo');
+                    if (!(nl instanceof NodeList) || nl.length !== 100) throw new Error('len-100');
+                    const d0 = Object.getOwnPropertyDescriptor(nl, 0);
+                    if (!d0 || d0.value !== nl[0] || d0.writable !== false || d0.enumerable !== true || d0.configurable !== true) {
+                        throw new Error('desc-0:' + JSON.stringify(d0));
+                    }
+                    let threw = false;
+                    try { nl[0] = null; } catch (e) { threw = e instanceof TypeError; }
+                    if (!threw || nl[0] !== nl.item(0)) throw new Error('readonly-0');
+
+                    // Live childNodes.length still uses fast packed NodeList path
+                    if (root.childNodes.length !== 100) throw new Error('live-cn-len');
+
+                    // Array.prototype.indexOf + all 3 length-tamper shapes
+                    const el50 = nl[50];
+                    if (Array.prototype.indexOf.call(nl, el50) !== 50) throw new Error('idx-50');
+
+                    const nl1 = root.querySelectorAll('.foo');
+                    Object.defineProperty(nl1, 'length', { get() { return 10; } });
+                    if (Array.prototype.indexOf.call(nl1, nl1[50]) !== -1) throw new Error('tamper-own');
+                    if (nl1.item(50) !== nl1[50]) throw new Error('item-50-tamper-own');
+
+                    const nl2 = root.querySelectorAll('.foo');
+                    Object.setPrototypeOf(nl2, { get length() { return 10; } });
+                    if (Array.prototype.indexOf.call(nl2, nl2[50]) !== -1) throw new Error('tamper-proto');
+
+                    const origDesc = Object.getOwnPropertyDescriptor(NodeList.prototype, 'length');
+                    try {
+                        const nl3 = root.querySelectorAll('.foo');
+                        Object.defineProperty(NodeList.prototype, 'length', { get() { return 10; } });
+                        if (Array.prototype.indexOf.call(nl3, nl3[50]) !== -1) throw new Error('tamper-nlproto');
+                    } finally {
+                        Object.defineProperty(NodeList.prototype, 'length', origDesc);
+                    }
+                    return 'ok';
+                })()
+                "#,
+            )
+            .expect("eval succeeded");
+        assert_eq!(res, "ok");
     }
 }
