@@ -592,8 +592,16 @@ pub(super) fn maybe_snapshot_offset_transition(
     nid: i32,
 ) {
     let may = crate::realm_state::with_active_realm_ref(scope, |st| {
-        !st.has_trans_snap_bit(nid)
-            && crate::webidl::anim::anim_trans_snap::sheet_may_have_transition_realm(st)
+        if st.has_trans_snap_bit(nid) {
+            return false;
+        }
+        let connected = {
+            let dom_g = st.dom_tree.borrow();
+            dom_g
+                .as_ref()
+                .is_some_and(|d| d.is_connected(diting_dom::NodeId::new(nid as u32)))
+        };
+        connected && crate::webidl::anim::anim_trans_snap::sheet_may_have_transition_realm(st)
     })
     .unwrap_or(false);
     if may {

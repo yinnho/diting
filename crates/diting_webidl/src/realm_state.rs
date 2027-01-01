@@ -205,9 +205,10 @@ pub struct WebidlRealmState {
     /// Reusable per-realm scratch pools for DOM wrapper GC/demotion (zero TLS).
     pub(crate) demote_free_pool: RefCell<Vec<diting_dom::NodeId>>,
     pub(crate) checked_roots_pool: RefCell<crate::dom_wrapper::FxIntSet>,
-    /// Per-NID bitset marking elements whose `PRIV_TRANS_LAST` before-change
-    /// snapshot is already populated (O(1) fast-API bypass check).
-    pub(crate) trans_snap_bits: RefCell<Vec<u64>>,
+    /// Set of NIDs whose `PRIV_TRANS_LAST` before-change snapshot is already
+    /// populated (sparse `FxIntSet` because `NodeId` packs a generation tag in
+    /// its high bits).
+    pub(crate) trans_snap_nids: RefCell<crate::dom_wrapper::FxIntSet>,
     /// Connected elements newly inserted in the current JS turn before
     /// `cb_anim_microtask_drain`, suppressing spurious spawn-turn transitions.
     pub(crate) trans_inserted_nids: RefCell<crate::dom_wrapper::FxIntSet>,
@@ -240,30 +241,16 @@ impl WebidlRealmState {
     }
 
     pub(crate) fn has_trans_snap_bit(&self, nid: i32) -> bool {
-        if nid < 0 {
-            return false;
-        }
-        let u = nid as usize;
-        let bits = self.trans_snap_bits.borrow();
-        bits.get(u >> 6)
-            .is_some_and(|w| (w & (1u64 << (u & 63))) != 0)
+        let s = self.trans_snap_nids.borrow();
+        !s.is_empty() && s.contains(&nid)
     }
 
     pub(crate) fn set_trans_snap_bit(&self, nid: i32, set: bool) {
-        if nid < 0 {
-            return;
-        }
-        let u = nid as usize;
-        let word = u >> 6;
-        let mask = 1u64 << (u & 63);
-        let mut bits = self.trans_snap_bits.borrow_mut();
+        let mut s = self.trans_snap_nids.borrow_mut();
         if set {
-            if bits.len() <= word {
-                bits.resize(word + 1, 0);
-            }
-            bits[word] |= mask;
-        } else if let Some(w) = bits.get_mut(word) {
-            *w &= !mask;
+            s.insert(nid);
+        } else if !s.is_empty() {
+            s.remove(&nid);
         }
     }
 
@@ -389,7 +376,7 @@ impl WebidlRealmState {
             css_decl_top_proto: RefCell::new(None),
             demote_free_pool: RefCell::new(Vec::new()),
             checked_roots_pool: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
-            trans_snap_bits: RefCell::new(Vec::new()),
+            trans_snap_nids: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
             trans_inserted_nids: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
         }
     }
@@ -404,7 +391,7 @@ impl WebidlRealmState {
 
     pub fn set_dom_tree(&self, dom: Option<diting_dom::DomTree>) {
         *self.dom_tree.borrow_mut() = dom;
-        self.trans_snap_bits.borrow_mut().clear();
+        self.trans_snap_nids.borrow_mut().clear();
         self.trans_inserted_nids.borrow_mut().clear();
     }
 
@@ -483,7 +470,7 @@ impl WebidlRealmState {
         if let Ok(mut v) = self.demote_free_pool.try_borrow_mut() {
             v.clear();
         }
-        self.trans_snap_bits.borrow_mut().clear();
+        self.trans_snap_nids.borrow_mut().clear();
         self.trans_inserted_nids.borrow_mut().clear();
         if let Ok(mut s) = self.checked_roots_pool.try_borrow_mut() {
             s.clear();
