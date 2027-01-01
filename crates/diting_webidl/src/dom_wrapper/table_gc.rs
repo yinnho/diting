@@ -710,6 +710,7 @@ fn drain_pending_gc_for_state_with_extra(
                     pending,
                     watches,
                     watch_nids,
+                    plan.major_delta,
                     plan.arm_old_survivors,
                 );
                 return false;
@@ -754,7 +755,7 @@ fn drain_pending_gc_for_state_with_extra(
         let has_cr = tbl.creation_realms.has_any_tracked_nodes_or_attrs();
         let cur_wrap_epoch = tbl.detached_child_wrap_gen;
         let cur_attach_epoch = view.detached_orphan_attach_gen();
-        let watch_fast_ok = mo_pinned.is_none() && !has_cr;
+        let watch_fast_ok = mo_pinned.is_none();
         let pg = Rc::clone(&tbl.pending_gc);
         let epochs_hooked = pg.is_epochs_hooked();
         let mut requeue_unarmed: Vec<i32> = Vec::new();
@@ -1759,5 +1760,95 @@ mod wave7_gc_tests {
         });
         assert!(dom.get_node(li_rooted).is_none());
         assert!(dom.get_node(div_rooted).is_none());
+    }
+
+    #[test]
+    fn wave23b_finalizer_push_does_not_poison_minor_scavenge_arm_and_has_cr_watch_fast_reclaims() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc = dom.document();
+        let body = mk_el(&dom, "body");
+        dom.append_child(doc, body);
+
+        let li_young = mk_el(&dom, "li");
+        let div_young = mk_el(&dom, "div");
+        dom.append_child(li_young, div_young);
+        dom.append_child(body, li_young);
+
+        let li_cr = mk_el(&dom, "li");
+        let span_cr = mk_el(&dom, "span");
+        dom.append_child(li_cr, span_cr);
+        dom.append_child(body, li_cr);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        let mut keep_young: Option<v8::Global<v8::Object>> = None;
+
+        vm.with_scope(|scope| {
+            super::super::table::sync_isolate_fast_ptrs(scope);
+            {
+                v8::scope!(let inner, scope);
+                // Seed a cross-realm attr so `has_cr == true` (multi-suite / iframe style attr).
+                let win = v8::Object::new(inner);
+                let pmap = v8::Map::new(inner);
+                let rid =
+                    super::super::creation_realm::register_creation_realm(inner, win, pmap);
+                super::super::creation_realm::record_attr_creation_realm(
+                    inner,
+                    span_cr.raw() as i32,
+                    "",
+                    "style",
+                    rid,
+                );
+
+                let wy = v8::Object::new(inner);
+                keep_young = Some(v8::Global::new(inner, wy));
+                super::super::table::wrapper_insert_strong(inner, li_young.raw() as i32, wy);
+
+                let wcr = v8::Object::new(inner);
+                super::super::table::wrapper_insert_strong(inner, li_cr.raw() as i32, wcr);
+
+                dom.detach(li_young);
+                dom.detach(li_cr);
+                wrapper_demote_and_reclaim_subtrees(
+                    inner,
+                    &[li_young.raw() as i32, li_cr.raw() as i32],
+                );
+            }
+
+            // Simulate an unrelated finalizer firing (or dead weak slot noticed in `table.get()`)
+            // followed by a Minor Scavenge (`scavenge_gen += 1`, `major_delta == 0`).
+            let _ = with_wrappers_ref(scope, |t| {
+                let tbl = t.borrow();
+                tbl.pending_gc.push_from_finalizer(999_999);
+                if let Some(ep) = tbl.pending_gc.epochs.get() {
+                    ep.scavenge_gen.set(ep.scavenge_gen.get().wrapping_add(1));
+                }
+            });
+            let _ = super::super::table::drain_pending_gc(scope);
+            let diag = with_wrappers_ref(scope, |t| t.borrow().diag_summary()).unwrap();
+            assert_eq!(
+                diag.4, 0,
+                "push_from_finalizer + Minor Scavenge must NEVER prematurely arm major_age==0 watches"
+            );
+            assert!(dom.get_node(li_young).is_some());
+        });
+
+        // Drop `keep_young` and run full GC -> BOTH `li_young` and `li_cr` (with `has_cr == true`)
+        // must be reclaimed cleanly along with `span_cr`'s attr creation realm!
+        drop(keep_young);
+        vm.with_scope(|scope| {
+            for _ in 0..3 {
+                scope.low_memory_notification();
+                let _ = super::super::table::drain_pending_gc(scope);
+            }
+            let still_has_cr = with_wrappers_ref(scope, |t| {
+                t.borrow().creation_realms.has_any_tracked_nodes_or_attrs()
+            });
+            assert_eq!(still_has_cr, Some(false));
+        });
+        assert!(dom.get_node(li_young).is_none());
+        assert!(dom.get_node(div_young).is_none());
+        assert!(dom.get_node(li_cr).is_none());
+        assert!(dom.get_node(span_cr).is_none());
     }
 }

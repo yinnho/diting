@@ -23,13 +23,16 @@ mod fast_eval;
 
 pub(in crate::selector) use buckets::RuleBuckets;
 pub(crate) use buckets::WithinWideCache;
-pub(super) use buckets::{bucket_compiled_rule, rule_gate_masks};
-pub(super) use fast_eval::FastEvalOutcome;
+pub(super) use buckets::{
+    PrecomputedBucketKey, bucket_compiled_rule_recording, insert_precomputed_rule_keys,
+    rule_gate_masks,
+};
 use fast_eval::{
     CHILD_FIRST, CHILD_LAST, CHILD_NOT_FIRST, CHILD_NOT_LAST, CHILD_NOT_ONLY, FastCompoundExtra,
     FastTagSet, ST_CHECKED, ST_DISABLED, ST_EMPTY, ST_ENABLED, ST_NOT_CHECKED, ST_NOT_DISABLED,
     ST_NOT_EMPTY, ST_NOT_ENABLED, matches_extra,
 };
+pub(super) use fast_eval::{FastEvalOutcome, elem_is_disabled_inner};
 
 pub(super) const STATE_HOVER: u8 = 1 << 0;
 pub(super) const STATE_ACTIVE: u8 = 1 << 1;

@@ -35,7 +35,7 @@ use rustc_hash::FxHashSet;
 type Res<T> = Result<T, TaffyError>;
 
 /// Word nodes carry this bit in their id.
-const WORD: usize = 1 << 62;
+pub(crate) const WORD: usize = 1 << 62;
 const CHUNK_SHIFT: u32 = 10;
 const CHUNK: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK - 1;

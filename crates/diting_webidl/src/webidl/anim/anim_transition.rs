@@ -5,12 +5,13 @@
 //! `transitionrun`/`transitionstart`/`transitionend`/`transitioncancel`.
 
 use super::anim_lifecycle::{
-    PRIV_TRANS_LAST, ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE, ST_ANIM_CSS_PROBE_EPOCH,
-    ST_ANIM_CSS_SHEET_EPOCH, ST_ANIM_CSS_TRANSITION, ST_ANIM_CSSOM_GEN, ST_ANIM_SEL,
-    ST_ANIM_SEL_ADOPTED_SIG, ST_ANIM_SEL_CSSOM_GEN, ST_ANIM_SEL_EPOCH, ST_ANIM_SEL_SHEET_EPOCH,
-    ST_ANIM_SEL_SIG, ST_TRANS_PENDING, ST_TRANS_SEL, ST_TRANS_TRACKED, anim_node_in_subtree,
-    date_now, mutation_epoch, node_in_document, read_state, st_bool, st_f64, st_i32, st_map,
-    st_set, st_set_bool, st_set_f64, st_set_i32,
+    PRIV_TRANS_LAST, ST_ANIM_CHECK_QUEUED, ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE,
+    ST_ANIM_CSS_PROBE_EPOCH, ST_ANIM_CSS_SHEET_EPOCH, ST_ANIM_CSS_TRANSITION, ST_ANIM_CSSOM_GEN,
+    ST_ANIM_SEL, ST_ANIM_SEL_ADOPTED_SIG, ST_ANIM_SEL_CSSOM_GEN, ST_ANIM_SEL_EPOCH,
+    ST_ANIM_SEL_SHEET_EPOCH, ST_ANIM_SEL_SIG, ST_MICROTASK_DRAIN_FN, ST_TRANS_PENDING,
+    ST_TRANS_SEL, ST_TRANS_TRACKED, anim_node_in_subtree, date_now, mutation_epoch,
+    node_in_document, read_state, st_bool, st_f64, st_i32, st_map, st_set, st_set_bool, st_set_f64,
+    st_set_i32,
 };
 use crate::layout_host::{IframeVpLookup, with_layout_host, with_layout_host_ref};
 use crate::webidl::core::v8_util::{
@@ -49,8 +50,19 @@ const TRANS_DEFAULTS: [&[u8]; 10] = [
     b"auto",
 ];
 
+pub(crate) use super::anim_trans_snap::{
+    clear_trans_inserted_for_el, ensure_before_change_snapshot_for_mutation,
+    is_transition_watched_prop, mark_trans_snap_bit_for_el, may_need_mutation_trans_snap_iso,
+    may_need_mutation_trans_snap_realm, may_need_mutation_trans_snap_scope,
+};
+
 thread_local! {
     static IN_TRANS_STYLE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(super) fn is_in_trans_style_probe() -> bool {
+    IN_TRANS_STYLE_PROBE.with(|c| c.get())
 }
 
 struct TransProbeGuard;
@@ -186,7 +198,9 @@ pub(crate) fn ensure_before_change_snapshot(
     if IN_TRANS_STYLE_PROBE.with(|c| c.get()) {
         return;
     }
+    clear_trans_inserted_for_el(scope, el);
     if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_some() {
+        mark_trans_snap_bit_for_el(scope, el, true);
         return;
     }
     let Some(TransElTarget::Fast { nid, ivp }) = resolve_trans_el_target(scope, global, el) else {
@@ -201,6 +215,7 @@ pub(crate) fn ensure_before_change_snapshot(
     };
     let snap_arr = build_trans_snap_array(scope, &vals);
     priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
+    mark_trans_snap_bit_for_el(scope, el, true);
 }
 
 /// Called from `getComputedStyle(el)` to establish before-change style on a
@@ -215,6 +230,7 @@ pub(crate) fn on_computed_style_flush(
     if IN_TRANS_STYLE_PROBE.with(|c| c.get()) {
         return;
     }
+    clear_trans_inserted_for_el(scope, el);
     if !has_any_anim_or_transition_source(scope, global) {
         return;
     }
@@ -234,6 +250,7 @@ pub(crate) fn on_computed_style_flush(
             if let Some(vals) = snap.values {
                 let snap_arr = build_trans_snap_array(scope, &vals);
                 priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
+                mark_trans_snap_bit_for_el(scope, el, true);
             }
             return;
         }
@@ -257,6 +274,7 @@ pub(crate) fn on_computed_style_flush(
         });
         let snap_arr = build_trans_snap_array(scope, &vals);
         priv_set(scope, el, PRIV_TRANS_LAST, snap_arr.into());
+        mark_trans_snap_bit_for_el(scope, el, true);
         super::anim_interp::set_in_flush(scope, global, was_flush);
         return;
     }
@@ -571,6 +589,7 @@ pub(crate) fn transition_check_one(
         }
         let u: Local<v8::Value> = v8::undefined(scope).into();
         priv_set(scope, el, PRIV_TRANS_LAST, u);
+        mark_trans_snap_bit_for_el(scope, el, false);
         return;
     }
     let mut now_vals: [String; 10] = Default::default();
@@ -664,6 +683,7 @@ pub(crate) fn transition_check_one(
         }
     }
     priv_set(scope, el, PRIV_TRANS_LAST, now_arr.into());
+    mark_trans_snap_bit_for_el(scope, el, true);
     if restore_live {
         super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
     }
@@ -759,6 +779,16 @@ webidl_cb!(pub(crate) fn cb_schedule_transition(scope, args) -> Option<()> {
     let state = read_state(scope, global, args.data())?;
     if let Some(tp) = st_set(scope, state, ST_TRANS_PENDING) {
         let _ = tp.add(scope, el.into());
+    }
+    if !st_bool(scope, state, ST_ANIM_CHECK_QUEUED) {
+        st_set_bool(scope, state, ST_ANIM_CHECK_QUEUED, true);
+        if let (Some(p_ctor), Some(mfn)) = (
+            prop_obj(scope, global, "Promise"),
+            state.get_index(scope, ST_MICROTASK_DRAIN_FN),
+        ) && let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj)
+        {
+            let _ = call_method(scope, p, "then", &[mfn]);
+        }
     }
 });
 

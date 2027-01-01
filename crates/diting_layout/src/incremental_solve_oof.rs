@@ -3,7 +3,6 @@
 //! [`crate::incremental_solve::PersistentLayoutSession`].
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -751,6 +750,7 @@ pub(crate) fn run_incremental_taffy_solve(
         diting_taffy::tree::NodeId,
         diting_taffy::tree::NodeId,
     )],
+    new_icb_oofs: &[NodeId],
     reparent_roots: &[NodeId],
     in_place_oof_shows: &[(
         diting_taffy::tree::NodeId,
@@ -758,6 +758,7 @@ pub(crate) fn run_incremental_taffy_solve(
         usize,
     )],
     icb_node: diting_taffy::tree::NodeId,
+    root_id: NodeId,
     viewport: (f32, f32),
     dirty_taffy: &mut FxHashSet<diting_taffy::tree::NodeId>,
 ) -> Option<bool> {
@@ -878,20 +879,35 @@ pub(crate) fn run_incremental_taffy_solve(
             super::mark_taffy_ancestors(&solved_mut.taffy_tree, cb_tnid, dirty_taffy);
         }
     }
-    let did_reparent = if !local_node_map.is_empty() && !in_place_tried_reparent {
-        crate::solve_fixup::reparent_out_of_flow_subset(
+    if !new_icb_oofs.is_empty()
+        && !crate::incremental_solve::ext::attach_new_icb_oofs(
             tree,
-            styles,
-            &mut solved_mut.taffy_tree,
-            &solved_mut.node_map,
-            local_node_map,
-            Some(dom_to_taffy),
+            solved_mut,
+            dom_to_taffy,
             icb_node,
-            reparent_roots,
+            root_id,
+            reparent_slot_swaps,
+            new_icb_oofs,
+            dirty_taffy,
         )
-    } else {
-        in_place_tried_reparent
-    };
+    {
+        return None;
+    }
+    let did_reparent = !new_icb_oofs.is_empty()
+        || if !local_node_map.is_empty() && !in_place_tried_reparent {
+            crate::solve_fixup::reparent_out_of_flow_subset(
+                tree,
+                styles,
+                &mut solved_mut.taffy_tree,
+                &solved_mut.node_map,
+                local_node_map,
+                Some(dom_to_taffy),
+                icb_node,
+                reparent_roots,
+            )
+        } else {
+            in_place_tried_reparent
+        };
     let delta_fl = if ran_local_harvest && reparent_slot_swaps.is_empty() && !did_reparent {
         None
     } else {
@@ -1403,85 +1419,6 @@ pub(crate) fn exceeds_mass_active_dirty_budget(
         }
     }
     false
-}
-
-/// Bundled image-hydration inputs forwarded from `sync_layout_incremental_with_network`.
-#[derive(Clone, Copy)]
-pub(crate) struct ImgHydrateCtx<'a> {
-    pub(crate) image_cache: &'a crate::image::PersistentImageCache,
-    pub(crate) decode_mode: crate::layout_solve::ImageDecodeMode,
-    pub(crate) network_bytes: Option<&'a HashMap<String, Arc<Vec<u8>>>>,
-    pub(crate) base_url: Option<&'a str>,
-}
-
-/// Hydrate `solved.images` (and `solved.img_srcs` for lazy RGBA upgrade) for
-/// any `<img>` nodes inside `subtree_doms` before incremental subtree rebuild,
-/// matching `solve_pass`'s image pre-pass bit-for-bit.
-pub(crate) fn hydrate_subtree_imgs(
-    tree: &DomTree,
-    subtree_doms: &[NodeId],
-    viewport_width: f32,
-    img_ctx: ImgHydrateCtx<'_>,
-    solved: &mut SolvedGeometry,
-) {
-    let mut img_nodes: Vec<NodeId> = Vec::new();
-    {
-        let view = tree.read_view();
-        for &dom_id in subtree_doms {
-            if view
-                .get(dom_id)
-                .and_then(|n| n.as_element())
-                .is_some_and(|e| e.local.as_str() == "img")
-            {
-                img_nodes.push(dom_id);
-            }
-        }
-    }
-    if img_nodes.is_empty() {
-        return;
-    }
-    let dims_only = img_ctx.decode_mode == crate::layout_solve::ImageDecodeMode::DimensionsOnly;
-    for id in img_nodes {
-        let Some(src) =
-            crate::replaced::resolve_img_source(tree, id, viewport_width, img_ctx.base_url)
-        else {
-            solved.images.remove(&id);
-            continue;
-        };
-        if dims_only {
-            if let Some((w, h)) = img_ctx
-                .image_cache
-                .resolve_dimensions(&src, img_ctx.network_bytes)
-            {
-                solved
-                    .images
-                    .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
-            } else {
-                solved.images.remove(&id);
-            }
-            if solved.images_dims_only {
-                if let Some(slot) = solved.img_srcs.iter_mut().find(|(k, _)| *k == id) {
-                    slot.1 = src;
-                } else {
-                    solved.img_srcs.push((id, src));
-                }
-            }
-        } else if let Some(img) = img_ctx
-            .image_cache
-            .resolve_rgba(&src, img_ctx.network_bytes)
-        {
-            solved.images.insert(id, (*img).clone());
-        } else if let Some((w, h)) = img_ctx
-            .image_cache
-            .resolve_dimensions(&src, img_ctx.network_bytes)
-        {
-            solved
-                .images
-                .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
-        } else {
-            solved.images.remove(&id);
-        }
-    }
 }
 
 #[cfg(test)]

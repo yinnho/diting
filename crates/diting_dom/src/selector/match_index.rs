@@ -30,6 +30,8 @@ pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
 pub(super) use probe::{RuleBuckets, matched_selector_specificity};
 pub use rule_cache::clear_thread_rule_index_cache;
+pub(super) use rule_cache::get_or_compile_rule_index;
+pub(super) use within::collect_within_probe_ids_scoped_inner;
 
 use rustc_hash::{FxHashSet, FxHasher};
 
@@ -183,7 +185,7 @@ fn hash_selector_pair(sel: &str) -> (u64, u64) {
 
 /// Deterministic 128-bit fingerprint `(count, h1, h2)` of an ordered selector
 /// slice, with a per-selector length separator so `["ab", "c"] != ["a", "bc"]`.
-fn selectors_fingerprint(rule_selectors: &[&str]) -> (usize, u64, u64) {
+pub(super) fn selectors_fingerprint(rule_selectors: &[&str]) -> (usize, u64, u64) {
     let mut h1 = FxHasher::default();
     let mut h2 = FxHasher::default();
     h1.write_usize(rule_selectors.len());

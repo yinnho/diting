@@ -175,6 +175,8 @@ mod wire {
             text: Option<String>,
             #[serde(default)]
             modifiers: i64,
+            #[serde(default)]
+            repeat: bool,
         },
         Mouse {
             #[serde(default)]
@@ -267,6 +269,7 @@ mod wire {
             code: Option<String>,
             text: Option<String>,
             modifiers: i64,
+            repeat: bool,
         },
         Mouse {
             phase: String,
@@ -838,6 +841,7 @@ mod unix_server {
                     code,
                     text,
                     modifiers,
+                    repeat,
                 } => {
                     dispatch_to_active(
                         &mut active,
@@ -848,6 +852,7 @@ mod unix_server {
                             code,
                             text,
                             modifiers,
+                            repeat,
                         },
                     );
                 }

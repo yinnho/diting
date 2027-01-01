@@ -255,33 +255,6 @@ pub(crate) fn tw_wrap_hit_node<'s>(
     Some(node_v)
 }
 
-pub(crate) fn dom_sync_host_attr(
-    c: &crate::dom_core::DomCore,
-    dom: &diting_dom::DomTree,
-    h: &dyn crate::layout_host::LayoutStyleHost,
-    hnid: u32,
-    next: &str,
-) -> bool {
-    let id = diting_dom::NodeId::new(hnid);
-    let same = dom
-        .with_node(id, |n| {
-            matches!(&n.data, diting_dom::NodeData::Element { attrs, .. } if {
-                let cur = attrs.iter().find(|a| a.qualified_name_eq("data-diting-css-host")).map(|a| a.value.as_str());
-                (next.is_empty() && cur.is_none()) || cur == Some(next)
-            })
-        })
-        .unwrap_or(false);
-    if same {
-        false
-    } else if !next.is_empty() {
-        c.set_attribute(dom, Some(h), hnid as i32, "data-diting-css-host", next, "")
-            .mo
-    } else {
-        c.remove_attribute(dom, Some(h), hnid as i32, "data-diting-css-host", false, "")
-            .mo
-    }
-}
-
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_doc_frag_ctor, cb_frag_by_id, cb_frag_clone_node, cb_doctype_ctor, cb_doctype_get,
     cb_htmldoc_ctor, cb_mathml_ctor, cb_shadow_root_ctor, cb_sr_get, cb_sr_inner_html_set,
@@ -993,10 +966,8 @@ webidl_cb!(fn cb_sr_adopted_set(scope, args) {
     {
         let iter_sym = v8::Symbol::get_iterator(scope);
         if arr.has_own_property(scope, iter_sym.into()) != Some(true) {
-            let bk = crate::webidl::core::v8_util::istr(scope, b"_adoptedStyleSheets");
-            let backing = this
-                .get(scope, bk.into())
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            let backing =
+                crate::webidl::cssom::adopted_sheets::get_adopted_backing_arr(scope, this);
             let new_len = arr.length();
             if new_len == 0 && backing.is_none_or(|b| b.length() == 0) {
                 return;

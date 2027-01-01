@@ -440,7 +440,17 @@ fn free_slot_in_place(
     if *track_sac && super::shadow::sac_remove_freed_detached_node(inner, id) {
         st.sac_dirty = true;
     }
-    // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack).
+    // Recycle `String` / `Vec<Attribute>` buffers into this tree's bounded pool
+    // before dropping `Node` directly in place.
+    {
+        let pool = inner.fast_aux.parent_root_cache.buf_pool.get_mut();
+        if pool.enabled
+            && !pool.is_primary_full()
+            && let Some(node_mut) = inner.nodes[idx].as_mut()
+        {
+            pool.recycle_node_data(&mut node_mut.data);
+        }
+    }
     inner.nodes[idx] = None;
     let is_state = if st.has_any_state
         && (st.focused_node == Some(id)
@@ -672,7 +682,7 @@ impl DomTree {
         }
         if st.freed_count > 0 {
             inner.live_nodes -= st.freed_count;
-            inner.fast_aux.bump_link_topo();
+            super::alloc_pool::on_detached_subtrees_freed(&mut inner, st.sac_dirty);
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             if st.was_subdoc_root || st.cleared_within_cache || st.had_live_state {
@@ -736,6 +746,12 @@ impl DomTree {
             inner.fast_aux.within_bits.shrink_to_fit();
             inner.fast_aux.scratch_old_children.clear();
             inner.fast_aux.scratch_old_children.shrink_to_fit();
+            inner
+                .fast_aux
+                .parent_root_cache
+                .buf_pool
+                .get_mut()
+                .clear_and_shrink();
         }
     }
 }
@@ -819,6 +835,8 @@ impl DomTree {
             super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
         );
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        inner.fast_aux.shadow_adopted_epoch_gen =
+            inner.fast_aux.shadow_adopted_epoch_gen.wrapping_add(1);
         if connected {
             inner.bump_main_layout_epoch();
             inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
@@ -826,6 +844,12 @@ impl DomTree {
             inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
         }
         (true, connected)
+    }
+
+    /// Monotonic generation bumped whenever any `ShadowRoot`'s adopted sheets change.
+    #[inline]
+    pub fn shadow_adopted_epoch(&self) -> u64 {
+        self.inner.borrow().fast_aux.shadow_adopted_epoch_gen
     }
 
     /// Return the constructed stylesheet IDs bound to `sr_id`.

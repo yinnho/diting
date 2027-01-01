@@ -541,6 +541,7 @@ pub(crate) fn recover_buckets_diff(
 pub(crate) fn match_shadow_scoped_rows(
     tree: &DomTree,
     rule_selectors: &[&str],
+    within_root: Option<NodeId>,
     shadow_ranges: &[(usize, usize, Vec<NodeId>)],
     has_gated: bool,
     css_key: Option<u64>,
@@ -563,13 +564,27 @@ pub(crate) fn match_shadow_scoped_rows(
             outer_selectors.push(sel);
         }
     }
-    let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> = match (has_gated, css_key)
-    {
-        (false, Some(key)) => {
-            tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
-        }
-        _ => std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors)),
-    };
+    let outer_sets: std::sync::Arc<diting_dom::selector::RuleMatchSets> =
+        match (within_root, has_gated, css_key) {
+            (Some(root), false, Some(key)) => {
+                tree.rule_match_sets_within_outer_incremental_patched(
+                    &outer_selectors,
+                    root,
+                    key,
+                    |_, _, _, _| {},
+                )
+                .0
+            }
+            (Some(root), _, _) => {
+                std::sync::Arc::new(tree.rule_match_sets_outer_within(root, &outer_selectors))
+            }
+            (None, false, Some(key)) => {
+                tree.rule_match_sets_outer_document_incremental(&outer_selectors, key)
+            }
+            (None, _, _) => {
+                std::sync::Arc::new(tree.rule_match_sets_outer_document(&outer_selectors))
+            }
+        };
     let mut shadow_sets: Vec<(usize, usize, &[NodeId], diting_dom::selector::RuleMatchSets)> =
         Vec::with_capacity(shadow_ranges.len());
     for (start, end, roots) in shadow_ranges {

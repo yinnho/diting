@@ -11,9 +11,12 @@ pub(crate) use cache::build_static_nodelist_direct;
 pub(crate) use direct::QuerySelEpochCache;
 
 use std::cell::RefCell;
-use std::mem::MaybeUninit;
 
-use cache::{QSA_CACHE_MAX_KEY, fnv1a_64, qsa_cache_lookup, qsa_cache_store, try_class_idx};
+use cache::{
+    QSA_CACHE_MAX_KEY, QsaHits, QueryAccelCaches, fnv1a_64, walk_elem_raw_all_i32,
+    walk_elem_raw_first, walk_pair_all_i32, walk_pair_first, with_tls_accel,
+};
+use direct::{exec_direct_all_i32, exec_direct_first};
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
 use diting_dom::{DomReadView, DomTree, NodeData, NodeId};
 
@@ -31,7 +34,7 @@ const HTML_CI_ATTRS: &[&str] = &[
 ];
 
 #[inline]
-fn is_ascii_case_insensitive_html_attr(lower_name: &str) -> bool {
+pub(super) fn is_ascii_case_insensitive_html_attr(lower_name: &str) -> bool {
     !lower_name.starts_with("data-")
         && !lower_name.starts_with("aria-")
         && HTML_CI_ATTRS.binary_search(&lower_name).is_ok()
@@ -150,7 +153,7 @@ fn quick_reject_unsupported(sel: &str) -> bool {
 
 #[inline]
 #[rustfmt::skip]
-fn static_local_name(s: &str) -> Option<LocalName> {
+pub(super) fn static_local_name(s: &str) -> Option<LocalName> {
     Some(match s {
         "a" => local_name!("a"), "article" => local_name!("article"), "aside" => local_name!("aside"), "audio" => local_name!("audio"), "b" => local_name!("b"), "base" => local_name!("base"), "blockquote" => local_name!("blockquote"), "body" => local_name!("body"), "br" => local_name!("br"), "button" => local_name!("button"),
         "canvas" => local_name!("canvas"), "caption" => local_name!("caption"), "circle" => local_name!("circle"), "code" => local_name!("code"), "col" => local_name!("col"), "colgroup" => local_name!("colgroup"), "datalist" => local_name!("datalist"), "dd" => local_name!("dd"), "defs" => local_name!("defs"), "del" => local_name!("del"),
@@ -171,13 +174,13 @@ fn static_local_name(s: &str) -> Option<LocalName> {
 }
 
 #[derive(Clone, Copy)]
-enum DirectAtom<'a> {
+pub(super) enum DirectAtom<'a> {
     Tag(&'a str),
     Class(&'a str),
     TagClass(&'a str, &'a str),
 }
 
-struct PreparedAtom<'a> {
+pub(super) struct PreparedAtom<'a> {
     tag: Option<LocalName>,
     cls: Option<direct::ClassMatcher<'a>>,
 }
@@ -195,7 +198,7 @@ impl<'a> DirectAtom<'a> {
         )
     }
     #[inline]
-    fn prepare(self) -> PreparedAtom<'a> {
+    pub(super) fn prepare(self) -> PreparedAtom<'a> {
         let (t, c) = match self {
             DirectAtom::Tag(t) => (Some(t), None),
             DirectAtom::Class(c) => (None, Some(c)),
@@ -209,7 +212,7 @@ impl<'a> DirectAtom<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum DirectSel<'a> {
+pub(super) enum DirectSel<'a> {
     AnyElem,
     BareId(&'a str),
     Atom(DirectAtom<'a>),
@@ -676,7 +679,10 @@ fn matches_any_chain_node(
 }
 
 #[inline(always)]
-fn matches_prepared_atom(node: &diting_dom::tree::Node, atom: &PreparedAtom<'_>) -> bool {
+pub(super) fn matches_prepared_atom(
+    node: &diting_dom::tree::Node,
+    atom: &PreparedAtom<'_>,
+) -> bool {
     let NodeData::Element { name, attrs, .. } = &node.data else {
         return false;
     };
@@ -745,258 +751,12 @@ fn matches_direct_attr_parts(
     }
 }
 
-/// Zero-generation-check, zero-stack-memset, single-`NodeData`-match stack-DFS
-/// walker over verified live arena slots (`rv.raw_nodes_slice()`).
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn walk_elem_raw<const ALL: bool>(
-    rv: &DomReadView<'_>,
-    root: NodeId,
-    mut pred: impl FnMut(
-        NodeId,
-        &diting_dom::tree::Node,
-        &QualName,
-        &[diting_dom::tree::Attribute],
-    ) -> bool,
-    out: &mut Vec<NodeId>,
-) -> Option<NodeId> {
-    let (mut cur, nodes) = (rv.get(root)?.first_child?, rv.raw_nodes_slice());
-    let mut stack = [MaybeUninit::<NodeId>::uninit(); 64];
-    let mut hits = [MaybeUninit::<NodeId>::uninit(); 64];
-    let (mut sp, mut nhits, mut spill) = (0usize, 0usize, Vec::new());
-    while let Some(Some(node)) = nodes.get(cur.index()) {
-        match &node.data {
-            NodeData::Element { name, attrs, .. } => {
-                if pred(cur, node, name, attrs) {
-                    if !ALL {
-                        return Some(cur);
-                    }
-                    hits[nhits].write(cur);
-                    nhits += 1;
-                    if nhits == 64 {
-                        // SAFETY: `hits[0..64]` were all initialized above.
-                        out.extend_from_slice(unsafe {
-                            std::slice::from_raw_parts(hits.as_ptr().cast::<NodeId>(), 64)
-                        });
-                        nhits = 0;
-                    }
-                }
-                if let Some(fc) = node.first_child
-                    && fc != cur
-                {
-                    if let Some(ns) = node.next_sibling
-                        && ns != cur
-                    {
-                        if sp < 64 {
-                            stack[sp].write(ns);
-                            sp += 1;
-                        } else {
-                            spill.push(ns);
-                        }
-                    }
-                    cur = fc;
-                    continue;
-                }
-            }
-            NodeData::Document | NodeData::DocumentFragment => {
-                if let Some(fc) = node.first_child
-                    && fc != cur
-                {
-                    if let Some(ns) = node.next_sibling
-                        && ns != cur
-                    {
-                        if sp < 64 {
-                            stack[sp].write(ns);
-                            sp += 1;
-                        } else {
-                            spill.push(ns);
-                        }
-                    }
-                    cur = fc;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        if let Some(ns) = node.next_sibling
-            && ns != cur
-        {
-            cur = ns;
-        } else if sp == 64
-            && let Some(next) = spill.pop()
-        {
-            cur = next;
-        } else if sp > 0 {
-            sp -= 1;
-            // SAFETY: `stack[sp]` was initialized before `sp` incremented.
-            cur = unsafe { stack[sp].assume_init() };
-        } else {
-            break;
-        }
-    }
-    if ALL && nhits > 0 {
-        // SAFETY: `hits[0..nhits]` were initialized above.
-        out.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(hits.as_ptr().cast::<NodeId>(), nhits)
-        });
-    }
-    None
-}
-
-#[allow(dead_code, clippy::type_complexity)]
-const _KEEP_DIRECT_WALKERS: (
-    fn(&DomReadView<'_>, NodeId, DirectAtom<'_>) -> Option<NodeId>,
-    fn(&DomReadView<'_>, NodeId, DirectAtom<'_>, &mut Vec<NodeId>),
-    fn(&DomReadView<'_>, NodeId, fn(&diting_dom::tree::Node) -> bool, &mut Vec<NodeId>),
-) = (
-    direct::walk_direct_atom_first,
-    direct::walk_direct_atom_all,
-    direct::walk_elements_stack_all,
-);
-
-#[inline(always)]
-fn walk_pair<const ALL: bool>(
-    rv: &DomReadView<'_>,
-    root: NodeId,
-    is_child: bool,
-    m_anc: impl FnMut(&diting_dom::tree::Node) -> bool,
-    m_desc: impl FnMut(&diting_dom::tree::Node) -> bool,
-    out: &mut Vec<NodeId>,
-) -> Option<NodeId> {
-    let (mut hit, mut buf, mut n) = (None, [MaybeUninit::<NodeId>::uninit(); 64], 0usize);
-    let mut on_match = |id| {
-        if ALL {
-            buf[n].write(id);
-            n += 1;
-            if n == 64 {
-                // SAFETY: `buf[0..64]` were initialized above.
-                out.extend_from_slice(unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr().cast::<NodeId>(), 64)
-                });
-                n = 0;
-            }
-            false
-        } else {
-            hit = Some(id);
-            true
-        }
-    };
-    if is_child {
-        direct::walk_child_pair_stack(rv, root, m_anc, m_desc, &mut on_match);
-    } else {
-        direct::walk_descendant_pair_stack(rv, root, m_anc, m_desc, &mut on_match);
-    }
-    if ALL && n > 0 {
-        // SAFETY: `buf[0..n]` were initialized above.
-        out.extend_from_slice(unsafe {
-            std::slice::from_raw_parts(buf.as_ptr().cast::<NodeId>(), n)
-        });
-    }
-    hit
-}
-
 #[inline]
-fn exec_direct<const ALL: bool>(
-    rv: &DomReadView<'_>,
-    root: NodeId,
-    direct: DirectSel<'_>,
-    out: &mut Vec<NodeId>,
-) -> Option<NodeId> {
-    match direct {
-        DirectSel::AnyElem => walk_elem_raw::<ALL>(rv, root, |_, _, _, _| true, out),
-        DirectSel::Atom(DirectAtom::Class(cls)) => {
-            let m = direct::ClassMatcher::new(cls);
-            walk_elem_raw::<ALL>(
-                rv,
-                root,
-                |_, _, _, attrs| elem_has_class_fast(attrs, &m),
-                out,
-            )
-        }
-        DirectSel::Atom(DirectAtom::Tag(tag)) => {
-            if let Some(ta) = static_local_name(tag) {
-                walk_elem_raw::<ALL>(rv, root, |_, _, name, _| name.local == ta, out)
-            } else {
-                let tb = tag.as_bytes();
-                walk_elem_raw::<ALL>(
-                    rv,
-                    root,
-                    |_, _, name, _| name.local.as_str().as_bytes() == tb,
-                    out,
-                )
-            }
-        }
-        DirectSel::Atom(DirectAtom::TagClass(tag, cls)) => {
-            let m = direct::ClassMatcher::new(cls);
-            if let Some(ta) = static_local_name(tag) {
-                walk_elem_raw::<ALL>(
-                    rv,
-                    root,
-                    |_, _, name, attrs| name.local == ta && elem_has_class_fast(attrs, &m),
-                    out,
-                )
-            } else {
-                let tb = tag.as_bytes();
-                walk_elem_raw::<ALL>(
-                    rv,
-                    root,
-                    |_, _, name, attrs| {
-                        name.local.as_str().as_bytes() == tb && elem_has_class_fast(attrs, &m)
-                    },
-                    out,
-                )
-            }
-        }
-        DirectSel::TwoClass(tag, c1, c2) => {
-            let (tag_a, m1, m2) = (
-                tag.map(direct::intern_local_name_fast),
-                direct::ClassMatcher::new(c1),
-                direct::ClassMatcher::new(c2),
-            );
-            walk_elem_raw::<ALL>(
-                rv,
-                root,
-                |_, _, name, attrs| matches_two_class_parts(name, attrs, &tag_a, &m1, &m2),
-                out,
-            )
-        }
-        DirectSel::Attr(tag, cls, attr, val_opt) => {
-            let exact = val_opt.map(|v| (v, is_ascii_case_insensitive_html_attr(attr)));
-            let (tag_a, cm, attr_a) = (
-                tag.map(direct::intern_local_name_fast),
-                cls.map(direct::ClassMatcher::new),
-                direct::intern_local_name_fast(attr),
-            );
-            walk_elem_raw::<ALL>(
-                rv,
-                root,
-                |_, _, name, attrs| {
-                    matches_direct_attr_parts(name, attrs, &tag_a, cm.as_ref(), &attr_a, exact)
-                },
-                out,
-            )
-        }
-        DirectSel::Pair(anc, child, is_child) => {
-            let (ap, cp) = (anc.prepare(), child.prepare());
-            walk_pair::<ALL>(
-                rv,
-                root,
-                is_child,
-                |n| matches_prepared_atom(n, &ap),
-                |n| matches_prepared_atom(n, &cp),
-                out,
-            )
-        }
-        DirectSel::BareId(_) => None,
-    }
-}
-
-#[inline]
-fn exec_kind<const ALL: bool>(
+fn exec_kind_first(
     rv: &DomReadView<'_>,
     root: NodeId,
     chains: &[ChainSel],
     kind: &FastKind,
-    out: &mut Vec<NodeId>,
 ) -> Option<NodeId> {
     let is_pair = match kind {
         FastKind::ChildPair => Some(true),
@@ -1010,21 +770,55 @@ fn exec_kind<const ALL: bool>(
         _ => None,
     };
     if let Some(is_child) = is_pair {
-        walk_pair::<ALL>(
+        walk_pair_first(
             rv,
             root,
             is_child,
             |n| matches_compound_node(n, &chains[0].parts[0]),
             |n| matches_compound_node(n, &chains[0].parts[1]),
+        )
+    } else {
+        walk_elem_raw_first(rv, root, |_, n, _, _| matches_any_chain_node(rv, n, chains))
+    }
+}
+
+#[inline]
+fn exec_kind_all_i32(
+    rv: &DomReadView<'_>,
+    root: NodeId,
+    chains: &[ChainSel],
+    kind: &FastKind,
+    out: &mut QsaHits,
+) -> bool {
+    let is_pair = match kind {
+        FastKind::ChildPair => Some(true),
+        FastKind::General
+            if chains.len() == 1
+                && chains[0].parts.len() == 2
+                && chains[0].combinators[0] == Combinator::Descendant =>
+        {
+            Some(false)
+        }
+        _ => None,
+    };
+    if let Some(is_child) = is_pair {
+        walk_pair_all_i32(
+            rv,
+            root,
+            is_child,
+            |n| matches_compound_node(n, &chains[0].parts[0]),
+            |n| matches_compound_node(n, &chains[0].parts[1]),
+            true,
             out,
         )
     } else {
-        walk_elem_raw::<ALL>(
+        walk_elem_raw_all_i32::<true>(
             rv,
             root,
             |_, n, _, _| matches_any_chain_node(rv, n, chains),
             out,
         )
+        .0
     }
 }
 
@@ -1167,18 +961,21 @@ fn with_chains<R>(
     })
 }
 
-/// Fast preorder `querySelector` using zero-TLS direct matcher, 64-entry
-/// compiled selector LRU, O(1) `#id` / `<base>` lookups, and stack-DFS traversal.
-pub(crate) fn try_query_selector_fast(
+/// Zero-TLS-capable fast preorder `querySelector` using direct matcher,
+/// lazy per-epoch `ClassEpochIndex`, 64-entry compiled selector LRU, O(1)
+/// `#id` / `<base>` / `[attr="val"]` lookups, and stack-DFS traversal.
+fn try_query_selector_with_accel(
     dom: &DomTree,
     root: NodeId,
     sel: &str,
+    accel: Option<&mut QueryAccelCaches>,
 ) -> Option<Option<NodeId>> {
     if dom.is_xml_document() {
         return None;
     }
+    let is_quirks = dom.is_quirks();
     if let Some(direct) = try_parse_direct(sel) {
-        if direct.uses_class_or_id() && dom.is_quirks() {
+        if direct.uses_class_or_id() && is_quirks {
             return None;
         }
         if direct.requires_base() && !dom.may_have_base() {
@@ -1187,9 +984,10 @@ pub(crate) fn try_query_selector_fast(
         if let DirectSel::BareId(id) = direct {
             return Some(find_id_within_fast(dom, root, id));
         }
+        let dom_len = dom.len();
         if let DirectSel::Attr(tag, None, attr, Some(val)) = direct
             && !is_ascii_case_insensitive_html_attr(attr)
-            && dom.len() >= 128
+            && dom_len >= 128
         {
             return Some(dom.query_exact_attr_first(
                 root,
@@ -1198,16 +996,35 @@ pub(crate) fn try_query_selector_fast(
                 tag,
             ));
         }
+        let mut_epoch = if dom_len >= 1024 && accel.is_some() {
+            dom.mutation_epoch()
+        } else {
+            0
+        };
+        let is_doc_root = dom_len >= 1024 && (root == dom.document() || dom.is_subdoc_root(root));
         let rv = dom.read_view();
         if rv.get(root)?.first_child.is_none() {
             return Some(None);
         }
-        return Some(exec_direct::<false>(&rv, root, direct, &mut Vec::new()));
+        if let Some(a) = accel
+            && dom_len >= 1024
+            && let Some(hit) = a.try_direct_first_via_class_idx(
+                dom_len,
+                is_doc_root,
+                (dom.tree_id(), mut_epoch, root.raw(), is_quirks),
+                &rv,
+                root,
+                direct,
+            )
+        {
+            return Some(hit);
+        }
+        return Some(exec_direct_first(&rv, root, direct));
     }
     if quick_reject_unsupported(sel) {
         return None;
     }
-    match with_chains(sel, dom.is_quirks(), |chains, kind| {
+    match with_chains(sel, is_quirks, |chains, kind| {
         if matches!(kind, FastKind::HasId) {
             return try_has_id_first(dom, root, chains).ok_or(());
         }
@@ -1215,22 +1032,62 @@ pub(crate) fn try_query_selector_fast(
         Ok(rv
             .get(root)
             .filter(|n| n.first_child.is_some())
-            .and_then(|_| exec_kind::<false>(&rv, root, chains, kind, &mut Vec::new())))
+            .and_then(|_| exec_kind_first(&rv, root, chains, kind)))
     })? {
         Ok(res) => Some(res),
         Err(()) => dom.query_selector_from(root, sel).ok(),
     }
 }
 
-/// Fast preorder `querySelectorAll` using zero-TLS direct matcher, single-epoch
-/// 8-slot result cache (with structure-epoch survival for pure tag / `*`),
-/// lazy per-epoch `.class` index, 64-entry compiled selector LRU, O(1) `#id`/
-/// `<base>`/`[attr="val"]` lookups, and stack-buffered stack-DFS traversal.
-pub(crate) fn try_query_selector_all_fast(
+/// Fast preorder `querySelector` using direct matcher, lazy `ClassEpochIndex`,
+/// 64-entry compiled selector LRU, O(1) `#id` / `<base>` lookups, and stack-DFS.
+pub(crate) fn try_query_selector_fast(
     dom: &DomTree,
     root: NodeId,
     sel: &str,
-) -> Option<Vec<NodeId>> {
+) -> Option<Option<NodeId>> {
+    with_tls_accel(|a| try_query_selector_with_accel(dom, root, sel, Some(a)))
+        .unwrap_or_else(|| try_query_selector_with_accel(dom, root, sel, None))
+}
+
+#[inline]
+fn node_ids_to_qsa_hits(dom: &DomTree, ids: Vec<NodeId>, check_script: bool) -> (QsaHits, bool) {
+    if ids.is_empty() {
+        return (QsaHits::new(), false);
+    }
+    let mut out = QsaHits::new();
+    let mut any_script = false;
+    if check_script {
+        let rv = dom.read_view();
+        let script_atom = local_name!("script");
+        let nodes = rv.raw_nodes_slice();
+        for id in ids {
+            if !any_script
+                && let Some(Some(n)) = nodes.get(id.index())
+                && let NodeData::Element { name, .. } = &n.data
+                && name.local == script_atom
+            {
+                any_script = true;
+            }
+            out.push(id.raw() as i32);
+        }
+    } else {
+        for id in ids {
+            out.push(id.raw() as i32);
+        }
+    }
+    (out, any_script)
+}
+
+/// Zero-TLS-capable fast preorder `querySelectorAll` returning `(QsaHits, any_script)`
+/// directly (eliminating post-walk `rv.get` script scans, intermediate `Vec<NodeId>`
+/// allocations, and TLS lookups inside V8 realms).
+fn try_query_selector_all_i32_with_accel(
+    dom: &DomTree,
+    root: NodeId,
+    sel: &str,
+    mut accel: Option<&mut QueryAccelCaches>,
+) -> Option<(QsaHits, bool)> {
     if dom.is_xml_document() {
         return None;
     }
@@ -1241,13 +1098,14 @@ pub(crate) fn try_query_selector_all_fast(
             return None;
         }
         if direct.requires_base() && !dom.may_have_base() {
-            return Some(Vec::new());
+            return Some((QsaHits::new(), false));
         }
         if let DirectSel::BareId(id) = direct {
             if find_id_within_fast(dom, root, id).is_none() {
-                return Some(Vec::new());
+                return Some((QsaHits::new(), false));
             }
-            return dom.query_selector_all_from(root, sel).ok();
+            let ids = dom.query_selector_all_from(root, sel).ok()?;
+            return Some(node_ids_to_qsa_hits(dom, ids, true));
         }
     } else if quick_reject_unsupported(sel) {
         return None;
@@ -1256,71 +1114,113 @@ pub(crate) fn try_query_selector_all_fast(
         direct_opt,
         Some(DirectSel::AnyElem | DirectSel::Atom(DirectAtom::Tag(_)))
     );
-    let cache_key = if sel_bytes.len() <= QSA_CACHE_MAX_KEY && dom.len() >= 16 {
+    let is_bare_class = matches!(direct_opt, Some(DirectSel::Atom(DirectAtom::Class(_))));
+    let dom_len = dom.len();
+    let cache_key = if sel_bytes.len() <= QSA_CACHE_MAX_KEY && dom_len >= 16 {
         let (tid, mep, sep, h) = (
             dom.tree_id(),
             dom.mutation_epoch(),
             (dom.structure_epoch(), dom.within_structure_epoch()),
             fnv1a_64(sel_bytes),
         );
-        if let Some(hit) = qsa_cache_lookup(
-            tid,
-            mep,
-            sep,
-            is_quirks,
-            root.raw(),
-            h,
-            sel_bytes,
-            struct_only,
-        ) {
+        if let Some(ref mut a) = accel
+            && let Some(hit) = a.qsa.lookup(
+                tid,
+                mep,
+                sep,
+                is_quirks,
+                root.raw(),
+                h,
+                sel_bytes,
+                struct_only,
+                is_bare_class,
+            )
+        {
             return Some(hit);
         }
         Some((tid, mep, sep, h))
     } else {
         None
     };
-    let out = if let Some(direct) = direct_opt {
+    let (out, any_script) = if let Some(direct) = direct_opt {
         if let DirectSel::Attr(tag, None, attr, Some(val)) = direct
             && !is_ascii_case_insensitive_html_attr(attr)
-            && dom.len() >= 128
+            && dom_len >= 128
         {
-            dom.query_exact_attr_all(root, &direct::intern_local_name_fast(attr), val, tag)
+            let ids =
+                dom.query_exact_attr_all(root, &direct::intern_local_name_fast(attr), val, tag);
+            let check_scr = tag.is_none_or(|t| t == "script");
+            node_ids_to_qsa_hits(dom, ids, check_scr)
         } else {
+            let is_doc_root =
+                dom_len >= 1024 && (root == dom.document() || dom.is_subdoc_root(root));
             let rv = dom.read_view();
             if rv.get(root)?.first_child.is_none() {
-                return Some(Vec::new());
+                return Some((QsaHits::new(), false));
             }
-            if let DirectSel::Atom(DirectAtom::Class(cls)) = direct
-                && let Some(v) = try_class_idx(dom, &rv, root, is_quirks, cls, |s| {
-                    s.map_or_else(Vec::new, <[NodeId]>::to_vec)
-                })
+            let cidx_hit = if let Some(ref mut a) = accel
+                && dom_len >= 1024
             {
-                v
+                let (tid, mep) = cache_key
+                    .map(|(t, m, _, _)| (t, m))
+                    .unwrap_or_else(|| (dom.tree_id(), dom.mutation_epoch()));
+                a.try_direct_all_via_class_idx(
+                    dom_len,
+                    is_doc_root,
+                    (tid, mep, root.raw(), is_quirks),
+                    &rv,
+                    root,
+                    direct,
+                )
             } else {
-                let mut v = Vec::new();
-                exec_direct::<true>(&rv, root, direct, &mut v);
-                v
+                None
+            };
+            if let Some(hit) = cidx_hit {
+                if is_bare_class
+                    && let (Some(a), Some((tid, mep, _, h))) = (accel.as_deref_mut(), cache_key)
+                {
+                    a.qsa
+                        .record_sticky_class(tid, mep, root.raw(), h, sel_bytes);
+                }
+                hit
+            } else if let DirectSel::Atom(DirectAtom::Class(cls)) = direct
+                && let (Some(a), Some((tid, mep, sep, h))) = (accel.as_deref_mut(), cache_key)
+                && let Some(hit) = a
+                    .try_coalesced_class_qsa(&rv, root, tid, mep, sep, is_quirks, sel_bytes, h, cls)
+            {
+                hit
+            } else {
+                let mut v = QsaHits::new();
+                let (scr, visited) = exec_direct_all_i32(&rv, root, direct, &mut v);
+                if is_bare_class
+                    && let (Some(a), Some((tid, _, _, _))) = (accel.as_deref_mut(), cache_key)
+                {
+                    a.qsa.note_walk_size(tid, root.raw(), visited);
+                }
+                (v, scr)
             }
         }
     } else {
-        let mut v = Vec::new();
+        let mut v = QsaHits::new();
+        let mut any_scr = false;
         let needs_id = with_chains(sel, is_quirks, |chains, kind| {
             if matches!(kind, FastKind::HasId) {
                 return true;
             }
             let rv = dom.read_view();
             if rv.get(root).is_some_and(|n| n.first_child.is_some()) {
-                exec_kind::<true>(&rv, root, chains, kind, &mut v);
+                any_scr = exec_kind_all_i32(&rv, root, chains, kind, &mut v);
             }
             false
         })?;
         if needs_id {
-            return dom.query_selector_all_from(root, sel).ok();
+            let ids = dom.query_selector_all_from(root, sel).ok()?;
+            return Some(node_ids_to_qsa_hits(dom, ids, true));
         }
-        v
+        (v, any_scr)
     };
-    if let Some((tid, mep, sep, h)) = cache_key {
-        qsa_cache_store(
+    if let (Some(a), Some((tid, mep, sep, h))) = (accel, cache_key) {
+        a.qsa.store(
             tid,
             mep,
             sep,
@@ -1329,10 +1229,27 @@ pub(crate) fn try_query_selector_all_fast(
             h,
             sel_bytes,
             struct_only,
-            &out,
+            any_script,
+            out.as_slice(),
         );
     }
-    Some(out)
+    Some((out, any_script))
+}
+
+/// Fast preorder `querySelectorAll` using zero-TLS direct matcher, single-epoch
+/// 8-slot result cache (with structure-epoch survival for pure tag / `*` and
+/// sticky multi-class coalesced scans), lazy per-epoch `.class` index, 64-entry
+/// compiled selector LRU, O(1) `#id`/`<base>`/`[attr="val"]` lookups, and
+/// stack-buffered stack-DFS traversal.
+#[cfg(test)]
+pub(crate) fn try_query_selector_all_fast(
+    dom: &DomTree,
+    root: NodeId,
+    sel: &str,
+) -> Option<Vec<NodeId>> {
+    with_tls_accel(|a| try_query_selector_all_i32_with_accel(dom, root, sel, Some(a)))
+        .unwrap_or_else(|| try_query_selector_all_i32_with_accel(dom, root, sel, None))
+        .map(|(hits, _)| hits.into_node_ids())
 }
 
 /// Fast `Element.prototype.matches` using zero-TLS direct matcher and 64-entry LRU.
@@ -2231,6 +2148,151 @@ mod tests {
         assert_eq!(
             try_query_selector_all_fast(&dom, doc, "li").unwrap().len(),
             359
+        );
+    }
+
+    #[test]
+    fn wave23c_coalesced_multiclass_qsa_and_class_epoch_index_extended() {
+        // 1. Coalesced 2-class & 3-class QSA on a `$todoList`-like subtree (>128 items
+        //    to exercise both `QsaHits::Heap` and `QsaHits::Inline` buffers across mutations).
+        let dom = DomTree::new();
+        let html = dom.new_plain_html_element(local_name!("html"), false);
+        let body = dom.new_plain_html_element(local_name!("body"), false);
+        dom.append_child(dom.document(), html);
+        dom.append_child(html, body);
+        let ul = dom.new_plain_html_element(local_name!("ul"), false);
+        dom.set_attribute_noted(ul, "class", "todo-list");
+        dom.append_child(body, ul);
+
+        let mut lis = Vec::new();
+        for i in 0..150usize {
+            let li = dom.new_plain_html_element(local_name!("li"), false);
+            dom.set_attribute_noted(li, "data-id", &i.to_string());
+            let toggle = dom.new_plain_html_element(local_name!("input"), false);
+            dom.set_attribute_noted(toggle, "class", "toggle");
+            let destroy = dom.new_plain_html_element(local_name!("button"), false);
+            dom.set_attribute_noted(destroy, "class", "destroy");
+            let edit = dom.new_plain_html_element(local_name!("input"), false);
+            dom.set_attribute_noted(edit, "class", "edit");
+            dom.append_child(li, toggle);
+            dom.append_child(li, destroy);
+            dom.append_child(li, edit);
+            dom.append_child(ul, li);
+            lis.push(li);
+        }
+
+        // Prime 2-class sticky set (`.destroy`, `.toggle`) in epoch 1.
+        assert_eq!(
+            try_query_selector_all_fast(&dom, ul, ".destroy").unwrap(),
+            dom.query_selector_all_from(ul, ".destroy").unwrap()
+        );
+        assert_eq!(
+            try_query_selector_all_fast(&dom, ul, ".toggle").unwrap(),
+            dom.query_selector_all_from(ul, ".toggle").unwrap()
+        );
+
+        // Mutate class on an <li> (completing an item) -> triggers 2-class coalesced walk.
+        for &li in &lis[..20] {
+            dom.set_attribute_noted(li, "class", "completed");
+            let d_fast = try_query_selector_all_fast(&dom, ul, ".destroy").unwrap();
+            let t_fast = try_query_selector_all_fast(&dom, ul, ".toggle").unwrap();
+            assert_eq!(d_fast.len(), 150);
+            assert_eq!(t_fast.len(), 150);
+            assert_eq!(d_fast, dom.query_selector_all_from(ul, ".destroy").unwrap());
+            assert_eq!(t_fast, dom.query_selector_all_from(ul, ".toggle").unwrap());
+        }
+
+        // Add `.edit` to prime 3-class coalescing, then delete items one by one
+        // crossing from Heap (>128) down into Inline (<=128).
+        assert_eq!(
+            try_query_selector_all_fast(&dom, ul, ".edit")
+                .unwrap()
+                .len(),
+            150
+        );
+        for (step, &li) in lis.iter().enumerate().take(30) {
+            dom.remove(li);
+            let expected_len = 150 - (step + 1);
+            for sel in [".destroy", ".toggle", ".edit"] {
+                let fast = try_query_selector_all_fast(&dom, ul, sel).unwrap();
+                let ref_ids = dom.query_selector_all_from(ul, sel).unwrap();
+                assert_eq!(fast.len(), expected_len, "step={step} sel={sel}");
+                assert_eq!(fast, ref_ids, "parity mismatch step={step} sel={sel}");
+            }
+        }
+
+        // 2. Large doc (>=1024 nodes) with <section class="todoapp"> at the tail:
+        //    verify `ClassEpochIndex` works for `qs` AND `TagClass`/`TwoClass`/`Pair`.
+        let big = DomTree::new();
+        let bhtml = big.new_plain_html_element(local_name!("html"), false);
+        let bbody = big.new_plain_html_element(local_name!("body"), false);
+        big.append_child(big.document(), bhtml);
+        big.append_child(bhtml, bbody);
+        for _ in 0..1100 {
+            let filler = big.new_plain_html_element(local_name!("div"), false);
+            big.set_attribute_noted(filler, "class", "spectrum-item");
+            big.append_child(bbody, filler);
+        }
+        let app = big.new_plain_html_element(local_name!("section"), false);
+        big.set_attribute_noted(app, "class", "todoapp");
+        let list = big.new_plain_html_element(local_name!("ul"), false);
+        big.set_attribute_noted(list, "class", "todo-list");
+        let item1 = big.new_plain_html_element(local_name!("li"), false);
+        big.set_attribute_noted(item1, "class", "item completed");
+        let item2 = big.new_plain_html_element(local_name!("li"), false);
+        big.set_attribute_noted(item2, "class", "item");
+        let del = big.new_plain_html_element(local_name!("button"), false);
+        big.set_attribute_noted(del, "class", "destroy");
+        let filters = big.new_plain_html_element(local_name!("ul"), false);
+        big.set_attribute_noted(filters, "class", "filters");
+        let sel_a = big.new_plain_html_element(local_name!("a"), false);
+        big.set_attribute_noted(sel_a, "class", "selected");
+        let scr = big.new_plain_html_element(local_name!("script"), false);
+        big.set_attribute_noted(scr, "class", "tagged-script");
+        big.append_child(item1, del);
+        big.append_child(list, item1);
+        big.append_child(list, item2);
+        big.append_child(filters, sel_a);
+        big.append_child(app, list);
+        big.append_child(app, filters);
+        big.append_child(app, scr);
+        big.append_child(bbody, app);
+        assert!(big.len() >= 1024);
+
+        let bdoc = big.document();
+        for sel in [
+            ".todoapp",
+            ".filters",
+            ".missing",
+            "section.todoapp",
+            "li.completed",
+            "script.tagged-script",
+            ".item.completed",
+            "li.item.completed",
+            ".filters .selected",
+            ".todo-list > li.completed",
+            "ul.todo-list .destroy",
+        ] {
+            let fast_qs = try_query_selector_fast(&big, bdoc, sel).unwrap();
+            let ref_qs = big.query_selector_from(bdoc, sel).unwrap();
+            assert_eq!(fast_qs, ref_qs, "qs mismatch for {sel}");
+            let fast_qsa = try_query_selector_all_fast(&big, bdoc, sel).unwrap();
+            let ref_qsa = big.query_selector_all_from(bdoc, sel).unwrap();
+            assert_eq!(fast_qsa, ref_qsa, "qsa mismatch for {sel}");
+        }
+        // Mutating class invalidates ClassEpochIndex for both qs and qsa.
+        big.set_attribute_noted(item2, "class", "item completed");
+        assert_eq!(
+            try_query_selector_all_fast(&big, bdoc, "li.completed")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            try_query_selector_all_fast(&big, bdoc, ".todo-list > li.completed")
+                .unwrap()
+                .len(),
+            2
         );
     }
 }

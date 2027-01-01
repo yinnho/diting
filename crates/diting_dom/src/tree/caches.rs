@@ -193,9 +193,12 @@ fn attr_dirty_flags(name: &str) -> u8 {
         return flags;
     };
     match lower {
-        "style" | "src" | "srcset" | "width" | "height" | "value" | "placeholder" | "rows"
-        | "cols" | "size" | "colspan" | "rowspan" | "type" | "multiple" | "media" | "hidden"
-        | "checked" | "selected" | "align" | "valign" | "bgcolor" | "color" | "face" => {
+        "style" => {
+            flags |= DIRTY_LAYOUT_SELF | super::dirty_bits::MARK_SKIP_MATCH;
+        }
+        "src" | "srcset" | "width" | "height" | "value" | "placeholder" | "rows" | "cols"
+        | "size" | "colspan" | "rowspan" | "type" | "multiple" | "media" | "hidden" | "checked"
+        | "selected" | "align" | "valign" | "bgcolor" | "color" | "face" => {
             flags |= DIRTY_LAYOUT_SELF;
         }
         "cellpadding" | "cellspacing" | "border" | "rules" | "frame" | "open" | "disabled"

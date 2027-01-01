@@ -435,8 +435,11 @@ pub(super) fn layout_run_all(
     gs.incremental_sessions.borrow_mut().clear_main();
     let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
     let used_precomputed = shadow_groups.is_empty() && precomputed_styles.is_some();
+    let live_trans_ov = super::dom::live_css_transitions_override(gs);
     let mut styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
         diting_layout::with_anim_custom_overrides(anim_custom_ov.clone(), || {
+            let trans_guard = gs.css_transitions.borrow();
+            let eff_trans = live_trans_ov.as_deref().unwrap_or(&trans_guard);
             if shadow_groups.is_empty() {
                 *gs.effective_props_snap.borrow_mut() = None;
                 if let Some(pre) = precomputed_styles {
@@ -448,7 +451,7 @@ pub(super) fn layout_run_all(
                         &parsed_ref.0,
                         &parsed_ref.1,
                         gs.effective_css_time(),
-                        &gs.css_transitions.borrow(),
+                        eff_trans,
                         (viewport_width, viewport_height),
                         Some(css_key),
                     )
@@ -527,7 +530,7 @@ pub(super) fn layout_run_all(
                     &inner.0,
                     &inner.1,
                     gs.effective_css_time(),
-                    &gs.css_transitions.borrow(),
+                    eff_trans,
                     &shadow_ranges,
                     None,
                     (viewport_width, viewport_height),
@@ -618,13 +621,15 @@ pub(super) fn layout_run_all(
             inner.0.extend(plan.extra_rules);
             styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
                 diting_layout::with_anim_custom_overrides(anim_custom_ov, || {
+                    let trans_guard = gs.css_transitions.borrow();
+                    let eff_trans = live_trans_ov.as_deref().unwrap_or(&trans_guard);
                     if shadow_ranges.is_empty() {
                         diting_layout::compute_styles_gated_shared(
                             dom,
                             &inner.0,
                             &inner.1,
                             gs.effective_css_time(),
-                            &gs.css_transitions.borrow(),
+                            eff_trans,
                             pre_container_len,
                             &plan.gates,
                             (viewport_width, viewport_height),
@@ -635,7 +640,7 @@ pub(super) fn layout_run_all(
                             &inner.0,
                             &inner.1,
                             gs.effective_css_time(),
-                            &gs.css_transitions.borrow(),
+                            eff_trans,
                             &shadow_ranges,
                             Some((pre_container_len, &plan.gates)),
                             (viewport_width, viewport_height),

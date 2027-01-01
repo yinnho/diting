@@ -66,13 +66,23 @@ pub(in crate::selector::match_index) fn collect_within_probe_ids_inner(
     inner: &DomTreeInner,
     root: NodeId,
     probe_ids: &mut Vec<NodeId>,
+    all_nodes: Option<&mut FxHashSet<NodeId>>,
+) {
+    collect_within_probe_ids_scoped_inner(inner, root, true, probe_ids, all_nodes);
+}
+
+pub(in crate::selector) fn collect_within_probe_ids_scoped_inner(
+    inner: &DomTreeInner,
+    root: NodeId,
+    cross_shadows: bool,
+    probe_ids: &mut Vec<NodeId>,
     mut all_nodes: Option<&mut FxHashSet<NodeId>>,
 ) {
     if !is_live_inner(inner, root) {
         return;
     }
     let max_nodes = inner.nodes.len();
-    let has_shadows = !inner.shadow_roots_by_host.is_empty();
+    let has_shadows = cross_shadows && !inner.shadow_roots_by_host.is_empty();
     let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
     let mut shadow_queue: Vec<NodeId> = Vec::new();
     let mut stack: Vec<NodeId> = Vec::with_capacity(64);
@@ -309,11 +319,12 @@ pub(in crate::selector::match_index) fn collect_element_subtree_inclusive_inner(
     true
 }
 
-/// Collect strict descendants of `start` including any shadow trees hosted by
-/// `start` or its descendants, stopping once `out.len() > cap`.
-pub(super) fn collect_descendants_inclusive_inner(
+/// Collect strict descendants of `start` (crossing shadow boundaries iff
+/// `cross_shadows` is true), stopping once `out.len() > cap`.
+pub(super) fn collect_descendants_inclusive_scoped_inner(
     inner: &DomTreeInner,
     start: NodeId,
+    cross_shadows: bool,
     cap: usize,
     out: &mut Vec<NodeId>,
 ) {
@@ -321,7 +332,7 @@ pub(super) fn collect_descendants_inclusive_inner(
         return;
     }
     let max_nodes = inner.nodes.len();
-    let has_shadows = !inner.shadow_roots_by_host.is_empty();
+    let has_shadows = cross_shadows && !inner.shadow_roots_by_host.is_empty();
     let mut visited_sr: FxHashSet<NodeId> = FxHashSet::default();
     let mut shadow_queue: Vec<NodeId> = Vec::new();
     let mut stack: Vec<NodeId> = Vec::with_capacity(32);
@@ -386,9 +397,14 @@ pub(super) fn collect_descendants_inclusive_inner(
     }
 }
 
-/// Whether `nid` is live and reachable from `root` through parent and
-/// shadow-root-to-host edges — verifying generation at every step.
-pub(super) fn match_probe_attached_within(inner: &DomTreeInner, nid: NodeId, root: NodeId) -> bool {
+/// Whether `nid` is live and reachable from `root` through `parent` edges
+/// (plus `shadow_host` edges iff `cross_shadows` is true).
+pub(super) fn match_probe_attached_within_scoped(
+    inner: &DomTreeInner,
+    nid: NodeId,
+    root: NodeId,
+    cross_shadows: bool,
+) -> bool {
     let mut current = Some(nid);
     for _ in 0..=inner.nodes.len() {
         let Some(c) = current else { return false };
@@ -403,13 +419,19 @@ pub(super) fn match_probe_attached_within(inner: &DomTreeInner, nid: NodeId, roo
         }
         if let Some(p) = node.parent {
             current = Some(p);
-        } else if let Some(sr) = inner.shadow_roots.get(&c) {
+        } else if cross_shadows && let Some(sr) = inner.shadow_roots.get(&c) {
             current = Some(sr.host);
         } else {
             return false;
         }
     }
     false
+}
+
+/// Whether `nid` is live and reachable from `root` through parent and
+/// shadow-root-to-host edges — verifying generation at every step.
+pub(super) fn match_probe_attached_within(inner: &DomTreeInner, nid: NodeId, root: NodeId) -> bool {
+    match_probe_attached_within_scoped(inner, nid, root, true)
 }
 
 #[derive(Clone, Copy, PartialEq)]

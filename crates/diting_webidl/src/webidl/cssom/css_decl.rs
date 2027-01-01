@@ -1018,17 +1018,21 @@ pub(super) fn set_property_resolved(
     // Coerce all JS arguments BEFORE borrowing `NativeArena<CssDeclState>`.
     let is_empty_remove =
         val.is_null() || Local::<v8::String>::try_from(val).is_ok_and(|s| s.length() == 0);
-    // Snapshot pre-change computed style before setting `transition*` so
-    // an inline style change on the same tick can launch transitions against
-    // the actual before-change values (CSS Transitions §3).
-    if !is_empty_remove
-        && k_str.starts_with("transition")
-        && let Some(owner) = owner_opt
-    {
-        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-        crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-            scope, global, owner, false,
-        );
+    // Snapshot pre-change computed style before setting `transition*` or a
+    // watched transitionable property so inline style writes on connected
+    // elements start stylesheet-defined transitions without a prior flush.
+    if let Some(owner) = owner_opt {
+        if !is_empty_remove && k_str.starts_with("transition") {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+                scope, global, owner, false,
+            );
+        } else if crate::webidl::anim::anim_transition::is_transition_watched_prop(k_str) {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot_for_mutation(
+                scope, global, owner,
+            );
+        }
     }
     let changed = if is_empty_remove {
         fast_api::with_realm_fast(scope, |realm| {

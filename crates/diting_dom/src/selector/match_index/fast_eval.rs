@@ -299,7 +299,11 @@ fn is_control_disabled_inner(inner: &DomTreeInner, id: NodeId) -> bool {
 }
 
 #[inline]
-fn elem_is_disabled_inner(inner: &DomTreeInner, node_id: NodeId, name: &QualName) -> bool {
+pub(in crate::selector::match_index) fn elem_is_disabled_inner(
+    inner: &DomTreeInner,
+    node_id: NodeId,
+    name: &QualName,
+) -> bool {
     if is_control_disabled_inner(inner, node_id) {
         return true;
     }

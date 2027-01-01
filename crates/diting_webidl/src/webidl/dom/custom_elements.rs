@@ -258,13 +258,6 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     }
                     priv_set_bool(tc, this, PRIV_CER_HAS_DEFS, true);
                     priv_set_bool(tc, global, b"diting#g:ceEver", true);
-                    ce_registry_store::sync_compat_js_maps_on_define(
-                        tc,
-                        this,
-                        name_v,
-                        cls,
-                        def_rc.extends.as_deref(),
-                    );
                     define_inner_upgrade_and_resolve(
                         tc,
                         global,
@@ -1389,22 +1382,6 @@ webidl_cb!(pub(crate) fn cb_elem_blur_hook(scope, global, args) -> Option<()> {
         });
     }
 });
-
-#[allow(dead_code)]
-pub(crate) fn dedup_rev_join<'a, I: Iterator<Item = &'a str>>(rev_lines: I) -> String {
-    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
-    let mut out: Vec<&'a str> = Vec::new();
-    for line in rev_lines {
-        if seen.insert(line) {
-            out.push(line);
-        }
-    }
-    if out.is_empty() {
-        return String::new();
-    }
-    out.reverse();
-    format!("{}\n", out.join("\n"))
-}
 
 webidl_cb!(
     /// `ShadowRoot.prototype.styleSheets` (excludes `adoptedStyleSheets`).

@@ -445,13 +445,17 @@ pub(super) fn css_decl_csstext_set_with_handle(
     } else {
         decl_rule_kind(scope, raw)
     };
-    if contains_ascii_ci(text, b"transition")
-        && let Some(owner) = owner_opt
-    {
+    if let Some(owner) = owner_opt {
         let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-        crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-            scope, global, owner, false,
-        );
+        if contains_ascii_ci(text, b"transition") {
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+                scope, global, owner, false,
+            );
+        } else {
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot_for_mutation(
+                scope, global, owner,
+            );
+        }
     }
     let cur_base = if contains_ascii_ci(text, b"url(") {
         owner_opt.and_then(|o| super::super::css_dom::decl_owner_base_uri(scope, o))

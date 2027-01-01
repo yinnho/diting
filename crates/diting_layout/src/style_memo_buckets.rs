@@ -481,6 +481,302 @@ impl CachedNodeBuckets {
         }
     }
 
+    #[inline]
+    pub(crate) fn set_rules_len(&mut self, len: usize) {
+        self.rules_len = len;
+        if !self.pseudo_content_rule.is_empty() && self.pseudo_content_rule.len() < len {
+            self.pseudo_content_rule.resize(len, false);
+        }
+    }
+
+    /// Purge every matched entry whose rule index lies in `[start, end)` from
+    /// each slot in `slots` (leaving rules outside `[start, end)` untouched).
+    pub(crate) fn purge_rule_range(&mut self, slots: &[usize], start: usize, end: usize) {
+        if slots.is_empty() || start >= end {
+            return;
+        }
+        for &slot in slots {
+            if let Some(v) = self.node_rules.get_mut(slot) {
+                v.retain(|&(ri, _)| ri < start || ri >= end);
+            }
+            let k = slot as u32;
+            for map in &mut self.node_pseudo {
+                if let Some(v) = map.get_mut(&k) {
+                    v.retain(|&(ri, _)| ri < start || ri >= end);
+                    if v.is_empty() {
+                        map.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build [`CachedNodeBuckets`] directly from outer-document `RuleMatchSets`
+    /// (with optional `CompactRuleMap` expansion) plus shadow-root scoped rows
+    /// using flat `ShiftedCsr` storage (zero per-node `Vec` allocations and zero
+    /// sorting of outer-only slots).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_from_outer_and_shadow_rows(
+        css_key: u64,
+        rules: &[ParsedRule],
+        outer_len: usize,
+        match_rev: u64,
+        outer_sets: &diting_dom::selector::RuleMatchSets,
+        outer_rule_to_compact: Option<&[u32]>,
+        shadow_normal_rows: &[(usize, usize, u32)],
+        shadow_pseudo_rows: &[Vec<(usize, usize, u32)>; 2],
+    ) -> Self {
+        let mut min_slot = usize::MAX;
+        let mut max_slot = 0usize;
+        let mut total_normal = shadow_normal_rows.len();
+        let mult_vec: Vec<u32> = if let Some(r2c) = outer_rule_to_compact {
+            let max_ci = r2c
+                .iter()
+                .copied()
+                .filter(|&c| c != u32::MAX)
+                .max()
+                .map_or(0, |m| m as usize + 1);
+            let mut m = vec![0u32; max_ci];
+            for &ci in r2c {
+                if ci != u32::MAX {
+                    m[ci as usize] += 1;
+                }
+            }
+            m
+        } else {
+            Vec::new()
+        };
+        for (&ci, hits) in &outer_sets.hits {
+            let mult = if outer_rule_to_compact.is_some() {
+                mult_vec.get(ci).copied().unwrap_or(0) as usize
+            } else {
+                1
+            };
+            if mult == 0 || hits.is_empty() {
+                continue;
+            }
+            total_normal += hits.len() * mult;
+            for &(slot, _) in hits {
+                min_slot = min_slot.min(slot);
+                max_slot = max_slot.max(slot);
+            }
+        }
+        for &(slot, _, _) in shadow_normal_rows {
+            min_slot = min_slot.min(slot);
+            max_slot = max_slot.max(slot);
+        }
+        let lookup_key = |ri: usize| -> Option<usize> {
+            match outer_rule_to_compact {
+                Some(r2c) => (r2c[ri] != u32::MAX).then_some(r2c[ri] as usize),
+                None => Some(ri),
+            }
+        };
+        let node_rules = if total_normal == 0 {
+            NodeRuleStore::Empty
+        } else {
+            let span = max_slot - min_slot + 1;
+            if span <= total_normal.saturating_mul(8).max(1024) {
+                let mut offsets = vec![0u32; span + 1];
+                for (&ci, hits) in &outer_sets.hits {
+                    let c = if outer_rule_to_compact.is_some() {
+                        mult_vec.get(ci).copied().unwrap_or(0)
+                    } else {
+                        1
+                    };
+                    if c == 0 {
+                        continue;
+                    }
+                    for &(slot, _) in hits {
+                        offsets[slot - min_slot + 1] += c;
+                    }
+                }
+                for &(slot, _, _) in shadow_normal_rows {
+                    offsets[slot - min_slot + 1] += 1;
+                }
+                for i in 0..span {
+                    offsets[i + 1] += offsets[i];
+                }
+                let mut entries = vec![(0usize, 0u32); total_normal];
+                for ri in 0..outer_len {
+                    if let Some(key) = lookup_key(ri)
+                        && let Some(hits) = outer_sets.hits.get(&key)
+                    {
+                        for &(slot, spec) in hits {
+                            let rel = slot - min_slot;
+                            let at = offsets[rel] as usize;
+                            entries[at] = (ri, spec);
+                            offsets[rel] = (at + 1) as u32;
+                        }
+                    }
+                }
+                let mut shadow_slots: Vec<usize> = Vec::with_capacity(shadow_normal_rows.len());
+                for &(slot, ri, spec) in shadow_normal_rows {
+                    let rel = slot - min_slot;
+                    let at = offsets[rel] as usize;
+                    entries[at] = (ri, spec);
+                    offsets[rel] = (at + 1) as u32;
+                    shadow_slots.push(slot);
+                }
+                offsets.copy_within(0..span, 1);
+                offsets[0] = 0;
+                let mut overrides: FxHashMap<u32, Vec<(usize, u32)>> = FxHashMap::default();
+                if !shadow_slots.is_empty() {
+                    shadow_slots.sort_unstable();
+                    shadow_slots.dedup();
+                    for slot in shadow_slots {
+                        let rel = slot - min_slot;
+                        let s = offsets[rel] as usize;
+                        let e = offsets[rel + 1] as usize;
+                        if e - s > 1 {
+                            entries[s..e].sort_unstable_by_key(|&(ri, _)| ri);
+                            if entries[s..e].windows(2).any(|w| w[0].0 == w[1].0) {
+                                let mut deduped = entries[s..e].to_vec();
+                                deduped.dedup_by(|b, a| {
+                                    if a.0 == b.0 {
+                                        if b.1 > a.1 {
+                                            a.1 = b.1;
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                overrides.insert(slot as u32, deduped);
+                            }
+                        }
+                    }
+                }
+                NodeRuleStore::ShiftedCsr {
+                    base: min_slot,
+                    offsets,
+                    entries,
+                    overrides,
+                }
+            } else {
+                let mut map: FxHashMap<u32, Vec<(usize, u32)>> =
+                    FxHashMap::with_capacity_and_hasher(total_normal.min(4096), Default::default());
+                for ri in 0..outer_len {
+                    if let Some(key) = lookup_key(ri)
+                        && let Some(hits) = outer_sets.hits.get(&key)
+                    {
+                        for &(slot, spec) in hits {
+                            map.entry(slot as u32).or_default().push((ri, spec));
+                        }
+                    }
+                }
+                let mut shadow_slots: Vec<u32> = Vec::with_capacity(shadow_normal_rows.len());
+                for &(slot, ri, spec) in shadow_normal_rows {
+                    let k = slot as u32;
+                    map.entry(k).or_default().push((ri, spec));
+                    shadow_slots.push(k);
+                }
+                shadow_slots.sort_unstable();
+                shadow_slots.dedup();
+                for k in shadow_slots {
+                    if let Some(v) = map.get_mut(&k)
+                        && v.len() > 1
+                    {
+                        v.sort_unstable_by_key(|&(ri, _)| ri);
+                        v.dedup_by_key(|(ri, _)| *ri);
+                    }
+                }
+                NodeRuleStore::Sparse(map)
+            }
+        };
+
+        let mut node_pseudo: [FxHashMap<u32, Vec<(usize, u32)>>; 2] =
+            [FxHashMap::default(), FxHashMap::default()];
+        let mut pseudo_bloom = [[0u64; 32]; 2];
+        let mut pseudo_content_rule = Vec::new();
+        let mut has_any_pseudo = false;
+        if !outer_sets.pseudo_hits.is_empty() {
+            for ri in 0..outer_len {
+                if let Some(key) = lookup_key(ri)
+                    && let Some(slots) = outer_sets.pseudo_hits.get(&key)
+                {
+                    for (kind, hits) in slots.iter().enumerate() {
+                        if !hits.is_empty() {
+                            has_any_pseudo = true;
+                            for &(slot, spec) in hits {
+                                pseudo_bloom[kind][(slot >> 6) & 31] |= 1u64 << (slot & 63);
+                                node_pseudo[kind]
+                                    .entry(slot as u32)
+                                    .or_insert_with(|| Vec::with_capacity(2))
+                                    .push((ri, spec));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !shadow_pseudo_rows[0].is_empty() || !shadow_pseudo_rows[1].is_empty() {
+            has_any_pseudo = true;
+            for kind in 0..2 {
+                let mut touched: Vec<u32> = Vec::with_capacity(shadow_pseudo_rows[kind].len());
+                for &(slot, ri, spec) in &shadow_pseudo_rows[kind] {
+                    pseudo_bloom[kind][(slot >> 6) & 31] |= 1u64 << (slot & 63);
+                    let k = slot as u32;
+                    node_pseudo[kind]
+                        .entry(k)
+                        .or_insert_with(|| Vec::with_capacity(2))
+                        .push((ri, spec));
+                    touched.push(k);
+                }
+                touched.sort_unstable();
+                touched.dedup();
+                for k in touched {
+                    if let Some(v) = node_pseudo[kind].get_mut(&k)
+                        && v.len() > 1
+                    {
+                        v.sort_unstable_by_key(|&(ri, _)| ri);
+                        v.dedup_by_key(|(ri, _)| *ri);
+                    }
+                }
+            }
+        }
+        let mut has_pseudo = false;
+        if has_any_pseudo {
+            let mut checked = vec![0u8; rules.len()];
+            let mut any_content = false;
+            for map in &node_pseudo {
+                for vec in map.values() {
+                    for &(ri, _) in vec.iter() {
+                        if ri < rules.len() {
+                            let h = match checked[ri] {
+                                0 => {
+                                    let v = rule_declares_content_or_counter_memo(&rules[ri]);
+                                    checked[ri] = if v { 2 } else { 1 };
+                                    v
+                                }
+                                s => s == 2,
+                            };
+                            if h {
+                                any_content = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if any_content {
+                has_pseudo = true;
+                pseudo_content_rule = checked.into_iter().map(|s| s == 2).collect();
+            }
+        }
+        Self {
+            css_key,
+            rules_len: rules.len(),
+            match_rev,
+            node_rules,
+            node_pseudo,
+            pseudo_bloom,
+            pseudo_content_rule,
+            has_pseudo,
+            matched_rule_sets_len: outer_sets.hits.len(),
+            touched_normal: Vec::new(),
+            touched_pseudo: [Vec::new(), Vec::new()],
+        }
+    }
+
     pub(crate) fn apply_patch_op(
         &mut self,
         opcode: u8,
@@ -544,8 +840,8 @@ impl CachedNodeBuckets {
                 if triples.is_empty() {
                     return;
                 }
-                if self.pseudo_content_rule.is_empty() {
-                    self.pseudo_content_rule = vec![false; rules.len()];
+                if self.pseudo_content_rule.len() < rules.len() {
+                    self.pseudo_content_rule.resize(rules.len(), false);
                 }
                 let kind = usize::from(opcode == 4);
                 for &(slot, ri, spec) in triples {

@@ -3,7 +3,7 @@
 //! and `Element.prototype.webkitMatchesSelector` override.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
+    as_arr, as_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
     set_prop_bool, webidl_cb,
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute, ReturnValue};
@@ -486,14 +486,10 @@ pub(crate) fn pre_remove_for_move_or_insert(
 
 fn invoke_custom_element_move_reactions(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
-    let has_ce = prop_obj(scope, global, "customElements")
-        .and_then(|ce| get_prop(scope, ce, "_registry"))
-        .and_then(as_map)
-        .is_some_and(|m| m.size() > 0);
-    if !has_ce {
+    if !super::custom_elements::ce_registry_store::ce_store_has_any_defs(scope) {
         return;
     }
     let mut stack = vec![root];

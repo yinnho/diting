@@ -82,6 +82,7 @@ impl JsRuntime {
             st.image_bytes.borrow_mut().clear();
             st.image_order.borrow_mut().clear();
             st.css_transitions.borrow_mut().clear();
+            st.css_transition_live_starts.borrow_mut().clear();
         }
         st.has_css_transitions.set(false);
     }

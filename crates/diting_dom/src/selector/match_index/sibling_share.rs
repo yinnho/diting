@@ -25,6 +25,7 @@ use rustc_hash::FxHasher;
 
 use super::super::super::rule_compile::CompiledRule;
 use super::super::super::{DitingSelector, PseudoClass};
+use super::super::fast_match::elem_is_disabled_inner;
 use super::probe_scratch::{record_dense_hit_known_touched, record_dense_pseudo_hit_known_touched};
 use crate::tree::{Attribute, DomTreeInner, Node, NodeData, NodeId};
 
@@ -44,23 +45,33 @@ pub(super) const HAZ_FIRST_CHILD: u8 = 1 << 0;
 pub(super) const HAZ_LAST_CHILD: u8 = 1 << 1;
 pub(super) const HAZ_EMPTY: u8 = 1 << 2;
 pub(super) const HAZ_POS_SIBLING: u8 = 1 << 3;
-pub(super) const HAZ_INTERACTION: u8 = 1 << 4;
+pub(super) const HAZ_NEXT_SIBLING: u8 = 1 << 4;
 pub(super) const HAZ_DYNAMIC_NODE: u8 = 1 << 5;
 pub(super) const HAZ_ANC_NON_EQUIV: u8 = 1 << 6;
+pub(super) const HAZ_DISABLED: u8 = 1 << 7;
 
-const FLAG_IS_ROOT: u8 = 1 << 0;
-const FLAG_IN_SHADOW_OUTER: u8 = 1 << 1;
-const FLAG_FIRST_ELEM: u8 = 1 << 2;
-const FLAG_LAST_ELEM: u8 = 1 << 3;
-const FLAG_IS_EMPTY: u8 = 1 << 4;
-const FLAG_SAMPLE_HAS_STYLE: u8 = 1 << 5;
+const FLAG_FIRST_ELEM: u8 = 1 << 0;
+const FLAG_LAST_ELEM: u8 = 1 << 1;
+const FLAG_IS_EMPTY: u8 = 1 << 2;
+const FLAG_IS_DISABLED: u8 = 1 << 3;
+const FLAG_SAMPLE_HAS_STYLE: u8 = 1 << 4;
+const FLAG_STRUCT_ONLY: u8 = 1 << 5;
+
+const PREV_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchPos {
+    Subject,
+    PrevSib,
+    Ancestor,
+}
 
 const COUSIN_SCOPE_TAG: u64 = 1u64 << 63;
 const TABLE_SIZE: usize = 2048;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 const EQUIV_TABLE_SIZE: usize = 4096;
 const EQUIV_TABLE_MASK: usize = EQUIV_TABLE_SIZE - 1;
-const PROBE_WINDOW: usize = 4;
+const PROBE_WINDOW: usize = 6;
 const MAX_SHAREABLE_ATTRS: usize = 16;
 
 #[derive(Clone, Copy, Default)]
@@ -78,7 +89,7 @@ pub(super) fn analyze_rule_hazards(rules: &[CompiledRule]) -> (Box<[u8]>, bool) 
     for r in rules {
         let mut h = 0u8;
         r.for_each_selector_list(|list| {
-            inspect_selector_list(list, true, &mut h, &mut reads_style);
+            inspect_selector_list(list, MatchPos::Subject, true, &mut h, &mut reads_style);
         });
         hazards.push(h);
     }
@@ -87,48 +98,65 @@ pub(super) fn analyze_rule_hazards(rules: &[CompiledRule]) -> (Box<[u8]>, bool) 
 
 fn inspect_selector_list(
     list: &SelectorList<DitingSelector>,
-    in_subject: bool,
+    pos: MatchPos,
+    allow_next_sib: bool,
     haz: &mut u8,
     reads_style: &mut bool,
 ) {
     for sel in list.slice() {
-        inspect_selector(sel, in_subject, haz, reads_style);
+        inspect_selector(sel, pos, allow_next_sib, haz, reads_style);
     }
 }
 
 fn inspect_selector(
     sel: &Selector<DitingSelector>,
-    initial_in_subject: bool,
+    initial_pos: MatchPos,
+    allow_next_sib: bool,
     haz: &mut u8,
     reads_style: &mut bool,
 ) {
-    let mut in_subject = initial_in_subject;
+    let mut pos = initial_pos;
     for comp in sel.iter_raw_match_order() {
         match comp {
-            Component::Combinator(comb) => {
-                match comb {
-                    Combinator::NextSibling | Combinator::LaterSibling => {
-                        if in_subject {
-                            *haz |= HAZ_POS_SIBLING;
-                        } else {
-                            *haz |= HAZ_ANC_NON_EQUIV;
-                        }
+            Component::Combinator(comb) => match comb {
+                Combinator::NextSibling => match pos {
+                    MatchPos::Subject if allow_next_sib => {
+                        *haz |= HAZ_NEXT_SIBLING;
+                        pos = MatchPos::PrevSib;
                     }
-                    Combinator::SlotAssignment | Combinator::Part => {
-                        *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+                    MatchPos::Subject | MatchPos::PrevSib => {
+                        *haz |= HAZ_POS_SIBLING;
+                        pos = MatchPos::Ancestor;
                     }
-                    Combinator::Child | Combinator::Descendant | Combinator::PseudoElement => {}
+                    MatchPos::Ancestor => {
+                        *haz |= HAZ_ANC_NON_EQUIV;
+                    }
+                },
+                Combinator::LaterSibling => match pos {
+                    MatchPos::Subject | MatchPos::PrevSib => {
+                        *haz |= HAZ_POS_SIBLING;
+                        pos = MatchPos::Ancestor;
+                    }
+                    MatchPos::Ancestor => {
+                        *haz |= HAZ_ANC_NON_EQUIV;
+                    }
+                },
+                Combinator::SlotAssignment | Combinator::Part => {
+                    *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
+                    pos = MatchPos::Ancestor;
                 }
-                in_subject = false;
-            }
-            other => inspect_component(other, in_subject, haz, reads_style),
+                Combinator::Child | Combinator::Descendant | Combinator::PseudoElement => {
+                    pos = MatchPos::Ancestor;
+                }
+            },
+            other => inspect_component(other, pos, haz, reads_style),
         }
     }
 }
 
 fn inspect_component(
     comp: &Component<DitingSelector>,
-    in_subject: bool,
+    pos: MatchPos,
     haz: &mut u8,
     reads_style: &mut bool,
 ) {
@@ -164,72 +192,88 @@ fn inspect_component(
             }
         }
         Component::Empty => {
-            *haz |= if in_subject {
-                HAZ_EMPTY
-            } else {
-                HAZ_ANC_NON_EQUIV
+            *haz |= match pos {
+                MatchPos::Subject => HAZ_EMPTY,
+                MatchPos::PrevSib => HAZ_POS_SIBLING,
+                MatchPos::Ancestor => HAZ_ANC_NON_EQUIV,
             };
         }
-        Component::Nth(nth_data) => {
-            if !in_subject {
-                *haz |= HAZ_ANC_NON_EQUIV;
-            } else if !nth_data.ty.is_of_type() {
-                match (nth_data.ty, nth_data.an_plus_b) {
-                    (NthType::Child, AnPlusB(0, 1)) => *haz |= HAZ_FIRST_CHILD,
-                    (NthType::LastChild, AnPlusB(0, 1)) => *haz |= HAZ_LAST_CHILD,
-                    (NthType::OnlyChild, _) => *haz |= HAZ_FIRST_CHILD | HAZ_LAST_CHILD,
-                    _ => *haz |= HAZ_POS_SIBLING,
+        Component::Nth(nth_data) => match pos {
+            MatchPos::Subject => {
+                if !nth_data.ty.is_of_type() {
+                    match (nth_data.ty, nth_data.an_plus_b) {
+                        (NthType::Child, AnPlusB(0, 1)) => *haz |= HAZ_FIRST_CHILD,
+                        (NthType::LastChild, AnPlusB(0, 1)) => *haz |= HAZ_LAST_CHILD,
+                        (NthType::OnlyChild, _) => *haz |= HAZ_FIRST_CHILD | HAZ_LAST_CHILD,
+                        _ => *haz |= HAZ_POS_SIBLING,
+                    }
+                } else {
+                    *haz |= HAZ_POS_SIBLING;
                 }
-            } else {
-                *haz |= HAZ_POS_SIBLING;
             }
-        }
+            MatchPos::PrevSib => *haz |= HAZ_POS_SIBLING,
+            MatchPos::Ancestor => *haz |= HAZ_ANC_NON_EQUIV,
+        },
         Component::NthOf(nth) => {
-            *haz |= if in_subject {
-                HAZ_POS_SIBLING
-            } else {
-                HAZ_ANC_NON_EQUIV
+            *haz |= match pos {
+                MatchPos::Subject | MatchPos::PrevSib => HAZ_POS_SIBLING,
+                MatchPos::Ancestor => HAZ_ANC_NON_EQUIV,
             };
             for sel in nth.selectors() {
-                inspect_selector(sel, false, haz, reads_style);
+                inspect_selector(sel, MatchPos::Ancestor, false, haz, reads_style);
             }
         }
         Component::Negation(list) | Component::Is(list) | Component::Where(list) => {
-            inspect_selector_list(list, in_subject, haz, reads_style);
+            inspect_selector_list(list, pos, false, haz, reads_style);
         }
         Component::Has(rel) => {
-            *haz |= if in_subject {
-                HAZ_DYNAMIC_NODE
-            } else {
-                HAZ_ANC_NON_EQUIV
+            *haz |= match pos {
+                MatchPos::Subject | MatchPos::PrevSib => HAZ_DYNAMIC_NODE,
+                MatchPos::Ancestor => HAZ_ANC_NON_EQUIV,
             };
             for r in rel.iter() {
-                inspect_selector(&r.selector, false, haz, reads_style);
+                inspect_selector(&r.selector, MatchPos::Ancestor, false, haz, reads_style);
             }
         }
         Component::NonTSPseudoClass(pc) => match pc {
-            PseudoClass::Root | PseudoClass::Link | PseudoClass::Visited | PseudoClass::Lang(_) => {
-            }
-            PseudoClass::Hover
+            // Sound across Subject, PrevSib, and Ancestor:
+            // - Root/Link/Visited/Lang/Required/Optional depend purely on (tag, ns, attrs, ancestors).
+            // - Checked depends purely on (tag, ns, attrs, live_checked), all encoded in ShareSlot.
+            // - Hover/Active/Focus*/Target are strictly `false` on every eligible element, its
+            //   eligible PrevSib (`prev_equiv_id != 0`), and every eligible ancestor below LCA
+            //   because `interaction_chain` rejects all live targets and their flat-tree ancestors.
+            PseudoClass::Root
+            | PseudoClass::Link
+            | PseudoClass::Visited
+            | PseudoClass::Lang(_)
+            | PseudoClass::Checked
+            | PseudoClass::Required
+            | PseudoClass::Optional
+            | PseudoClass::Hover
             | PseudoClass::Active
             | PseudoClass::Focus
             | PseudoClass::FocusVisible
-            | PseudoClass::FocusWithin => {
-                *haz |= HAZ_INTERACTION;
+            | PseudoClass::FocusWithin
+            | PseudoClass::Target => {}
+            PseudoClass::Disabled | PseudoClass::Enabled => {
+                *haz |= match pos {
+                    MatchPos::Subject => HAZ_DISABLED,
+                    MatchPos::PrevSib => HAZ_POS_SIBLING,
+                    MatchPos::Ancestor => HAZ_ANC_NON_EQUIV,
+                };
             }
             PseudoClass::HostContext(list) => {
                 *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
-                inspect_selector_list(list, false, haz, reads_style);
+                inspect_selector_list(list, MatchPos::Ancestor, false, haz, reads_style);
             }
             PseudoClass::HostHas(_) => {
                 *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
                 *reads_style = true;
             }
             _ => {
-                *haz |= if in_subject {
-                    HAZ_DYNAMIC_NODE
-                } else {
-                    HAZ_ANC_NON_EQUIV
+                *haz |= match pos {
+                    MatchPos::Subject | MatchPos::PrevSib => HAZ_DYNAMIC_NODE,
+                    MatchPos::Ancestor => HAZ_ANC_NON_EQUIV,
                 };
             }
         },
@@ -239,12 +283,12 @@ fn inspect_component(
         Component::Host(opt_sel) => {
             *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
             if let Some(sel) = opt_sel {
-                inspect_selector(sel, false, haz, reads_style);
+                inspect_selector(sel, MatchPos::Ancestor, false, haz, reads_style);
             }
         }
         Component::Slotted(sel) => {
             *haz |= HAZ_DYNAMIC_NODE | HAZ_ANC_NON_EQUIV;
-            inspect_selector(sel, false, haz, reads_style);
+            inspect_selector(sel, MatchPos::Ancestor, false, haz, reads_style);
         }
         Component::Combinator(_)
         | Component::Scope
@@ -262,8 +306,11 @@ struct ShareSlot {
     hash: u64,
     scope_key: u64,
     sample_idx: u32,
+    base_flags: u8,
     flags: u8,
     check_mask: u8,
+    has_next_sib_check: bool,
+    prev_equiv_id: u32,
     own_equiv_id: u32,
     plain_start: u32,
     plain_len: u16,
@@ -283,6 +330,11 @@ pub(super) struct SiblingShareCache {
     /// `cousin_scope` was available (`HAZ_ANC_NON_EQUIV != 0`), allowing
     /// `lookup_slot` to skip the redundant second probe on misses otherwise.
     has_sib_fallback: bool,
+    /// Flat-tree ancestors of active live interaction targets (`focused`,
+    /// `hovered`, `active`, `active_control`, `:target`). Any node in this set
+    /// is excluded from sharing (never cached and never receives an `equiv_id`),
+    /// proving all eligible elements & cousins share identical interaction state.
+    interaction_chain: Vec<NodeId>,
     /// Fixed-size L1-resident direct-mapped `(epoch, node_idx, equiv_id)` table
     /// assigned during the current probe pass (zero per-pass allocation/resize
     /// even when `DomTree::nodes.len()` grows large across long-lived sessions).
@@ -303,6 +355,7 @@ impl SiblingShareCache {
             epoch: 0,
             next_equiv_id: 1,
             has_sib_fallback: false,
+            interaction_chain: Vec::with_capacity(16),
             node_equiv: Box::new([EquivSlot::default(); EQUIV_TABLE_SIZE]),
             plain_arena: Vec::with_capacity(256),
             before_arena: Vec::with_capacity(64),
@@ -313,9 +366,10 @@ impl SiblingShareCache {
         }
     }
 
-    /// O(1) epoch reset at the start of one `probe_elements_into_view_recording` call.
+    /// O(1) epoch reset at the start of one `probe_elements_into_view_recording` call,
+    /// snapshotting the flat-tree ancestor chain of active interaction/`:target` nodes.
     #[inline]
-    pub(super) fn begin_pass(&mut self) {
+    pub(super) fn begin_pass(&mut self, inner: &DomTreeInner, live: LivePointers) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             for s in self.table.iter_mut() {
@@ -328,6 +382,42 @@ impl SiblingShareCache {
         }
         self.next_equiv_id = 1;
         self.has_sib_fallback = false;
+        self.interaction_chain.clear();
+        if live.any_live {
+            for start in [
+                live.focused,
+                live.hovered,
+                live.active,
+                live.active_control,
+                live.target,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut cur = Some(start);
+                let mut steps = 0usize;
+                while let Some(id) = cur {
+                    steps += 1;
+                    if steps > 512 {
+                        break;
+                    }
+                    if self.interaction_chain.contains(&id) {
+                        break;
+                    }
+                    self.interaction_chain.push(id);
+                    cur = inner
+                        .nodes
+                        .get(id.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.parent)
+                        .or_else(|| {
+                            (!inner.shadow_roots.is_empty())
+                                .then(|| inner.shadow_roots.get(&id).map(|sr| sr.host))
+                                .flatten()
+                        });
+                }
+            }
+        }
         self.plain_arena.clear();
         self.before_arena.clear();
         self.after_arena.clear();
@@ -377,19 +467,39 @@ impl SiblingShareCache {
     pub(super) fn alloc_equiv_id(&mut self) -> u32 {
         let id = self.next_equiv_id;
         self.next_equiv_id = self.next_equiv_id.wrapping_add(1);
-        if self.next_equiv_id == 0 {
+        if self.next_equiv_id == 0 || self.next_equiv_id == PREV_NONE {
             self.next_equiv_id = 1;
         }
         id
     }
 
+    #[inline]
+    fn prev_elem_equiv_id(&self, inner: &DomTreeInner, node: &Node) -> u32 {
+        let mut cur = node.prev_sibling;
+        while let Some(pid) = cur {
+            let Some(Some(pn)) = inner.nodes.get(pid.index()) else {
+                break;
+            };
+            if pn.is_element() {
+                return self.parent_equiv_id(Some(pid));
+            }
+            cur = pn.prev_sibling;
+        }
+        PREV_NONE
+    }
+
     /// Look up a cached sibling/cousin exemplar for `(name, attrs, base_flags)`
     /// BEFORE `probe_element_with_attrs`. Tries `cousin_scope` (when available)
-    /// then `sib_scope`, returning the matching table slot index.
+    /// then `sib_scope`, returning the matching table slot index. On miss,
+    /// populates `reuse_equiv` if an existing slot already shares the exact
+    /// structural `(scope, tag, ns, attrs, base_flags)` equivalence class (only
+    /// differing in positional/empty/disabled/`+` flags), preventing `own_equiv`
+    /// fragmentation across `li + li` / `:first-child` / `:last-child` runs.
     #[allow(clippy::too_many_arguments)]
     fn lookup_slot(
         &self,
         inner: &DomTreeInner,
+        desc_id: NodeId,
         node: &Node,
         name: &QualName,
         attrs: &[Attribute],
@@ -399,10 +509,12 @@ impl SiblingShareCache {
         sib_scope: u64,
         cousin_scope: Option<u64>,
         elem_hash: u64,
+        reuse_equiv: &mut u32,
     ) -> Option<usize> {
         if let Some(cs) = cousin_scope {
             if let Some(pos) = self.probe_scope(
                 inner,
+                desc_id,
                 node,
                 name,
                 attrs,
@@ -411,6 +523,7 @@ impl SiblingShareCache {
                 elem_has_style,
                 cs,
                 mix_scope_hash(cs, elem_hash),
+                reuse_equiv,
             ) {
                 return Some(pos);
             }
@@ -420,6 +533,7 @@ impl SiblingShareCache {
         }
         self.probe_scope(
             inner,
+            desc_id,
             node,
             name,
             attrs,
@@ -428,6 +542,7 @@ impl SiblingShareCache {
             elem_has_style,
             sib_scope,
             mix_scope_hash(sib_scope, elem_hash),
+            reuse_equiv,
         )
     }
 
@@ -435,6 +550,7 @@ impl SiblingShareCache {
     fn probe_scope(
         &self,
         inner: &DomTreeInner,
+        desc_id: NodeId,
         node: &Node,
         name: &QualName,
         attrs: &[Attribute],
@@ -443,13 +559,15 @@ impl SiblingShareCache {
         elem_has_style: bool,
         scope_key: u64,
         full_hash: u64,
+        reuse_equiv: &mut u32,
     ) -> Option<usize> {
         let ep = self.epoch;
         let base_idx = (full_hash as usize) & TABLE_MASK;
         let nodes = inner.nodes.as_slice();
-        // Lazily computed only if a matching entry actually requires pos/empty checks.
+        // Lazily computed only if a matching entry actually requires pos/empty/disabled/+ checks.
         let mut computed_mask = 0u8;
         let mut computed_bits = 0u8;
+        let mut prev_equiv_opt: Option<u32> = None;
         for step in 0..PROBE_WINDOW {
             let pos = (base_idx + step) & TABLE_MASK;
             let slot = &self.table[pos];
@@ -459,7 +577,7 @@ impl SiblingShareCache {
             if slot.hash != full_hash || slot.scope_key != scope_key {
                 continue;
             }
-            if (slot.flags & (FLAG_IS_ROOT | FLAG_IN_SHADOW_OUTER)) != base_flags {
+            if slot.base_flags != base_flags {
                 continue;
             }
             let Some(Some(sample_node)) = nodes.get(slot.sample_idx as usize) else {
@@ -483,6 +601,9 @@ impl SiblingShareCache {
                     continue;
                 }
             }
+            if *reuse_equiv == 0 && slot.own_equiv_id != 0 {
+                *reuse_equiv = slot.own_equiv_id;
+            }
             let need = slot.check_mask;
             if need != 0 {
                 let missing = need & !computed_mask;
@@ -496,9 +617,21 @@ impl SiblingShareCache {
                     if (missing & FLAG_IS_EMPTY) != 0 && is_css_empty(inner, node) {
                         computed_bits |= FLAG_IS_EMPTY;
                     }
+                    if (missing & FLAG_IS_DISABLED) != 0
+                        && elem_is_disabled_inner(inner, desc_id, name)
+                    {
+                        computed_bits |= FLAG_IS_DISABLED;
+                    }
                     computed_mask |= missing;
                 }
                 if (computed_bits & need) != (slot.flags & need) {
+                    continue;
+                }
+            }
+            if slot.has_next_sib_check {
+                let peq =
+                    *prev_equiv_opt.get_or_insert_with(|| self.prev_elem_equiv_id(inner, node));
+                if peq == 0 || peq != slot.prev_equiv_id {
                     continue;
                 }
             }
@@ -513,7 +646,9 @@ impl SiblingShareCache {
     pub(super) fn insert(
         &mut self,
         inner: &DomTreeInner,
+        desc_id: NodeId,
         node: &Node,
+        name: &QualName,
         node_idx: usize,
         base_flags: u8,
         has_style: bool,
@@ -529,8 +664,18 @@ impl SiblingShareCache {
         {
             return;
         }
+        let has_next_sib_check = (entry_haz & HAZ_NEXT_SIBLING) != 0;
+        let prev_equiv_id = if has_next_sib_check {
+            let peq = self.prev_elem_equiv_id(inner, node);
+            if peq == 0 {
+                return;
+            }
+            peq
+        } else {
+            0
+        };
         let mut check_mask = 0u8;
-        let mut flags = base_flags | if has_style { FLAG_SAMPLE_HAS_STYLE } else { 0 };
+        let mut flags = if has_style { FLAG_SAMPLE_HAS_STYLE } else { 0 };
         if (entry_haz & HAZ_FIRST_CHILD) != 0 {
             check_mask |= FLAG_FIRST_ELEM;
             if is_first_elem_child(inner, node) {
@@ -547,6 +692,12 @@ impl SiblingShareCache {
             check_mask |= FLAG_IS_EMPTY;
             if is_css_empty(inner, node) {
                 flags |= FLAG_IS_EMPTY;
+            }
+        }
+        if (entry_haz & HAZ_DISABLED) != 0 {
+            check_mask |= FLAG_IS_DISABLED;
+            if elem_is_disabled_inner(inner, desc_id, name) {
+                flags |= FLAG_IS_DISABLED;
             }
         }
 
@@ -580,8 +731,11 @@ impl SiblingShareCache {
             hash: full_hash,
             scope_key,
             sample_idx: node_idx as u32,
+            base_flags,
             flags,
             check_mask,
+            has_next_sib_check,
+            prev_equiv_id,
             own_equiv_id,
             plain_start,
             plain_len,
@@ -607,8 +761,21 @@ pub(super) fn cousin_scope_key(parent_equiv_id: u32) -> Option<u64> {
 }
 
 #[inline(always)]
-pub(super) fn base_share_flags(is_root: bool, in_shadow_from_outer_doc: bool) -> u8 {
-    (is_root as u8) | ((in_shadow_from_outer_doc as u8) << 1)
+pub(super) fn base_share_flags(
+    is_root: bool,
+    in_shadow_from_outer_doc: bool,
+    live_checked: Option<bool>,
+    live_indeterminate: bool,
+) -> u8 {
+    let lc = match live_checked {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    };
+    (is_root as u8)
+        | ((in_shadow_from_outer_doc as u8) << 1)
+        | (lc << 2)
+        | ((live_indeterminate as u8) << 4)
 }
 
 #[inline(always)]
@@ -747,33 +914,29 @@ fn is_css_empty(inner: &DomTreeInner, node: &Node) -> bool {
     true
 }
 
-/// True iff this element has no live per-node override state outside `attrs`
-/// and is not a shadow host.
+/// True iff this element has no live per-node override state outside
+/// `(attrs, live_checked, live_indeterminate)`, is not in the active
+/// interaction/`:target` ancestor chain, and is not a shadow host or custom
+/// form-associated element.
 #[inline(always)]
 pub(super) fn elem_eligible_for_share(
     inner: &DomTreeInner,
     desc_id: NodeId,
     node: &Node,
     live: LivePointers,
+    interaction_chain: &[NodeId],
 ) -> bool {
-    if live.any_live
-        && (live.focused == Some(desc_id)
-            || live.hovered == Some(desc_id)
-            || live.active == Some(desc_id)
-            || live.active_control == Some(desc_id))
-    {
+    if !interaction_chain.is_empty() && interaction_chain.contains(&desc_id) {
         return false;
     }
     if live.has_shadow_hosts && inner.shadow_roots_by_host.contains_key(&desc_id) {
         return false;
     }
-    if let NodeData::Element {
-        live_value,
-        live_checked,
-        live_indeterminate,
-        ..
-    } = &node.data
-        && (live_value.is_some() || live_checked.is_some() || *live_indeterminate)
+    if live.has_form_associated && inner.form_associated_elements.contains(&desc_id) {
+        return false;
+    }
+    if let NodeData::Element { live_value, .. } = &node.data
+        && live_value.is_some()
     {
         return false;
     }
@@ -791,6 +954,7 @@ pub(super) struct PendingShare {
     pub(super) elem_hash: u64,
     pub(super) base_flags: u8,
     pub(super) has_style: bool,
+    pub(super) reuse_equiv: u32,
 }
 
 /// Live interaction pointers snapshotted once per probe pass.
@@ -800,8 +964,10 @@ pub(super) struct LivePointers {
     pub(super) hovered: Option<NodeId>,
     pub(super) active: Option<NodeId>,
     pub(super) active_control: Option<NodeId>,
+    pub(super) target: Option<NodeId>,
     pub(super) any_live: bool,
     pub(super) has_shadow_hosts: bool,
+    pub(super) has_form_associated: bool,
 }
 
 /// Result of attempting pre-matching sibling/cousin sharing for one element.
@@ -836,10 +1002,23 @@ impl SiblingShareCache {
         pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
         pseudo_unsorted: &mut [[bool; 2]],
     ) -> PreMatchShareOutcome {
-        if !elem_eligible_for_share(inner, desc_id, node, live) {
+        if !elem_eligible_for_share(inner, desc_id, node, live, &self.interaction_chain) {
             return PreMatchShareOutcome::Ineligible;
         }
-        let base_flags = base_share_flags(is_root, in_shadow_from_outer_doc);
+        let (live_checked, live_indeterminate) = match &node.data {
+            NodeData::Element {
+                live_checked,
+                live_indeterminate,
+                ..
+            } => (*live_checked, *live_indeterminate),
+            _ => (None, false),
+        };
+        let base_flags = base_share_flags(
+            is_root,
+            in_shadow_from_outer_doc,
+            live_checked,
+            live_indeterminate,
+        );
         let Some((elem_hash, has_style)) =
             hash_element_signature(name, attrs, base_flags, ignore_style)
         else {
@@ -851,8 +1030,10 @@ impl SiblingShareCache {
         } else {
             None
         };
+        let mut reuse_equiv = 0u32;
         if let Some(slot_pos) = self.lookup_slot(
             inner,
+            desc_id,
             node,
             name,
             attrs,
@@ -862,14 +1043,18 @@ impl SiblingShareCache {
             sib_scope,
             cousin_scope,
             elem_hash,
+            &mut reuse_equiv,
         ) {
             let slot = self.table[slot_pos];
             let idx = desc_id.index();
-            // Leaf elements can never be any descendant's `parent_elem`; skipping
-            // them avoids wasted writes and prevents evicting real parents from
-            // the fixed 2048-slot L1 `node_equiv` table.
-            if node.first_child.is_some() {
+            // Record `node_equiv` for elements that can serve as either a
+            // descendant's `parent_elem` OR a following sibling's `prev_elem`
+            // (enabling `+` sharing e.g. `.toggle:checked + label`).
+            if node.first_child.is_some() || node.next_sibling.is_some() {
                 self.set_node_equiv(idx, slot.own_equiv_id);
+            }
+            if (slot.flags & FLAG_STRUCT_ONLY) != 0 {
+                return PreMatchShareOutcome::Ineligible;
             }
             let p_len = slot.plain_len as usize;
             if p_len != 0 {
@@ -920,7 +1105,70 @@ impl SiblingShareCache {
             elem_hash,
             base_flags,
             has_style,
+            reuse_equiv,
         })
+    }
+
+    /// Record a structural-only exemplar for an element whose own surviving
+    /// rules carry match-blocking hazards (e.g. `HAZ_POS_SIBLING` /
+    /// `HAZ_DYNAMIC_NODE`), assigning a shared `own_equiv_id` so identical
+    /// siblings/cousins still unlock cousin sharing for their descendants
+    /// whenever descendants have `HAZ_ANC_NON_EQUIV == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_struct_only_exemplar(
+        &mut self,
+        node: &Node,
+        node_idx: usize,
+        pending: PendingShare,
+    ) {
+        if node.first_child.is_none() && node.next_sibling.is_none() {
+            return;
+        }
+        let own_equiv = if pending.reuse_equiv != 0 {
+            pending.reuse_equiv
+        } else {
+            self.alloc_equiv_id()
+        };
+        self.set_node_equiv(node_idx, own_equiv);
+        if pending.reuse_equiv != 0 {
+            return;
+        }
+        let scope_key = pending.cousin_scope.unwrap_or(pending.sib_scope);
+        let full_hash = mix_scope_hash(scope_key, pending.elem_hash);
+        let base_idx = (full_hash as usize) & TABLE_MASK;
+        let ep = self.epoch;
+        let mut target_pos = (base_idx + PROBE_WINDOW - 1) & TABLE_MASK;
+        for step in 0..PROBE_WINDOW {
+            let pos = (base_idx + step) & TABLE_MASK;
+            if self.table[pos].epoch != ep {
+                target_pos = pos;
+                break;
+            }
+        }
+        let flags = FLAG_STRUCT_ONLY
+            | if pending.has_style {
+                FLAG_SAMPLE_HAS_STYLE
+            } else {
+                0
+            };
+        self.table[target_pos] = ShareSlot {
+            epoch: ep,
+            hash: full_hash,
+            scope_key,
+            sample_idx: node_idx as u32,
+            base_flags: pending.base_flags,
+            flags,
+            check_mask: 0,
+            has_next_sib_check: false,
+            prev_equiv_id: 0,
+            own_equiv_id: own_equiv,
+            plain_start: 0,
+            plain_len: 0,
+            before_start: 0,
+            before_len: 0,
+            after_start: 0,
+            after_len: 0,
+        };
     }
 
     /// Record a freshly evaluated exemplar into the sibling/cousin table.
@@ -928,7 +1176,9 @@ impl SiblingShareCache {
     pub(super) fn record_exemplar(
         &mut self,
         inner: &DomTreeInner,
+        desc_id: NodeId,
         node: &Node,
+        name: &QualName,
         node_idx: usize,
         pending: PendingShare,
         entry_haz: u8,
@@ -936,8 +1186,12 @@ impl SiblingShareCache {
         in_shadow_from_outer_doc: bool,
     ) {
         let own_equiv = if cousin_allowed && !in_shadow_from_outer_doc {
-            let id = self.alloc_equiv_id();
-            if node.first_child.is_some() {
+            let id = if pending.reuse_equiv != 0 {
+                pending.reuse_equiv
+            } else {
+                self.alloc_equiv_id()
+            };
+            if node.first_child.is_some() || node.next_sibling.is_some() {
                 self.set_node_equiv(node_idx, id);
             }
             id
@@ -954,7 +1208,9 @@ impl SiblingShareCache {
         };
         self.insert(
             inner,
+            desc_id,
             node,
+            name,
             node_idx,
             pending.base_flags,
             pending.has_style,
@@ -1091,6 +1347,74 @@ mod tests {
             "input:not(:focus)",
         ];
         assert_match_sets_parity(&tree, with_states);
+    }
+
+    #[test]
+    fn sibling_share_parity_interaction_chains_next_sibling_disabled_and_bloom_hazards() {
+        let mut items = String::new();
+        for i in 0..40 {
+            let prio = 4 - (i % 5);
+            let cls = if i % 3 == 0 { "completed" } else { "" };
+            items.push_str(&format!(
+                "<li class=\"{cls}\" data-priority=\"{prio}\"><div class=\"view\">\
+                 <input class=\"toggle\" type=\"checkbox\"><label>Task {i}</label>\
+                 <button class=\"destroy\"></button></div></li>"
+            ));
+        }
+        let html = format!(
+            "<html><body>\
+             <section class=\"todo-area\"><input id=\"new-todo\" class=\"new-todo\">\
+             <ul class=\"todo-list show-priority\">{items}</ul></section>\
+             <fieldset disabled><legend><input id=\"lg1\" type=\"checkbox\"></legend>\
+             <legend><input id=\"lg2\" type=\"checkbox\"></legend>\
+             <input id=\"dis1\" type=\"checkbox\"><input id=\"dis2\" type=\"checkbox\"></fieldset>\
+             <div id=\"tgt\"><span class=\"t-child\">T</span></div>\
+             <div id=\"other\"><span class=\"t-child\">O</span></div>\
+             </body></html>"
+        );
+        let tree = parse_html(&html);
+        // Set live_checked on alternating checkboxes + focus .new-todo + set :target.
+        let toggles = tree.query_selector_all(".toggle").unwrap();
+        for (i, &t) in toggles.iter().enumerate() {
+            tree.with_node_mut(t, |n| n.set_live_checked(i % 2 == 0));
+        }
+        let new_todo = tree.get_element_by_id("new-todo").unwrap();
+        tree.set_focused_node(Some(new_todo));
+        tree.set_css_target("tgt");
+
+        let selectors = &[
+            ".todo-area .todo-list li",
+            ".todo-area .todo-list > li:last-child, .todo-area .todo-list > :last-child > li",
+            ".todo-area .todo-list li + li",
+            ".todo-area .todo-list li .toggle",
+            ".todo-area .todo-list li .toggle + label",
+            ".todo-area .todo-list li .toggle:checked + label",
+            ".todo-area .todo-list li.completed label",
+            ".todo-area :focus, .todo-area .toggle:focus + label",
+            ".todo-area:focus-within .todo-list li",
+            ".backlog-group li > div > :checked ~ label",
+            ".notifications-group .notifications-list li > div > :nth-child(2)",
+            "input:disabled",
+            "input:enabled",
+            "input:checked",
+            ":target",
+            ":target .t-child",
+        ];
+        assert_match_sets_parity(&tree, selectors);
+
+        // Also focus one of the .toggle inputs inside a <li> so :focus and .toggle:focus + label match.
+        tree.set_focused_node(Some(toggles[17]));
+        assert_match_sets_parity(&tree, selectors);
+
+        // Also hover a <li> and set active on its .destroy button.
+        let destroys = tree.query_selector_all(".destroy").unwrap();
+        tree.set_hovered_node(Some(destroys[5]));
+        tree.set_active_node(Some(destroys[5]));
+        assert_match_sets_parity(&tree, selectors);
+
+        // Also test non-matching hash route (#/active) like TodoMVC router.
+        tree.set_css_target("/active");
+        assert_match_sets_parity(&tree, selectors);
     }
 
     #[test]

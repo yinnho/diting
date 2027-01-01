@@ -617,3 +617,91 @@ pub(super) fn parent_in_shadow_tree_cached(
         },
     }
 }
+
+/// True iff every selector list in `rh` (`plain`, `::before`, `::after`) is
+/// provably rejected by the ancestor Bloom filter `fa` alone. Since `fa` is
+/// identical across all direct siblings and all structurally equivalent
+/// cousins, a Bloom-rejected rule cannot match the exemplar or any sharing
+/// sibling/cousin and therefore cannot contribute hazards to `entry_haz`.
+#[inline]
+pub(super) fn rule_bloom_rejected(rh: &super::RuleAncestorHashes, fa: super::AncBlooms) -> bool {
+    #[inline]
+    fn list_rejected(
+        blooms: &[super::SelectorBloomFilter],
+        common: super::Bloom128,
+        parent: super::Bloom128,
+        gp: super::Bloom128,
+        fa: super::AncBlooms,
+    ) -> bool {
+        if blooms.is_empty() {
+            return true;
+        }
+        if !fa.matches(common, parent, gp) {
+            return true;
+        }
+        blooms
+            .iter()
+            .all(|b| !fa.matches(b.fast_mask, b.parent_mask, b.gp_mask))
+    }
+    if !list_rejected(
+        &rh.plain,
+        rh.plain_common_mask,
+        rh.plain_parent_mask,
+        rh.plain_gp_mask,
+        fa,
+    ) {
+        return false;
+    }
+    if let Some(pp) = rh.pseudo_plans.as_deref()
+        && (!list_rejected(
+            &rh.before,
+            pp.before_common_mask,
+            pp.before_parent_mask,
+            pp.before_gp_mask,
+            fa,
+        ) || !list_rejected(
+            &rh.after,
+            pp.after_common_mask,
+            pp.after_parent_mask,
+            pp.after_gp_mask,
+            fa,
+        ))
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn wide_cache_attr_touched(
+    deps: &super::RuleDepTables,
+    wc_rules: &[usize],
+    dirty: &super::MatchDirty,
+) -> (bool, bool) {
+    let mut subj = false;
+    let mut desc = false;
+    let scan = |map: &HashMap<Box<str>, Box<[u32]>>, keys: &[String], flag: &mut bool| {
+        if *flag || map.is_empty() || keys.is_empty() {
+            return;
+        }
+        for k in keys {
+            if let Some(list) = map.get(k.as_str())
+                && list
+                    .iter()
+                    .any(|&r| wc_rules.binary_search(&(r as usize)).is_ok())
+            {
+                *flag = true;
+                return;
+            }
+        }
+    };
+    scan(&deps.dep_class_desc, &dirty.classes, &mut desc);
+    scan(&deps.dep_id_desc, &dirty.ids, &mut desc);
+    scan(&deps.dep_attr_desc, &dirty.attrs, &mut desc);
+    if desc {
+        return (true, true);
+    }
+    scan(&deps.dep_class, &dirty.classes, &mut subj);
+    scan(&deps.dep_id, &dirty.ids, &mut subj);
+    scan(&deps.dep_attr, &dirty.attrs, &mut subj);
+    (subj, false)
+}

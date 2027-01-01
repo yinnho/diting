@@ -373,6 +373,7 @@ async fn dispatch_key_step(
             text,
             modifiers,
             vk: mapped.vk,
+            repeat: false,
             commands: Vec::new(),
         }),
     )

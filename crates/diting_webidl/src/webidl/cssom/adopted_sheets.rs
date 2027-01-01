@@ -41,18 +41,12 @@ pub(crate) use crate::webidl::dom::custom_elements::{
 const PRIV_VALIDATED_CTOR_DOC: &[u8] = b"diting:adopted_ctor_doc";
 const PRIV_SHEET_ID: &[u8] = b"diting:adopted_sheet_id";
 const PRIV_ADOPTED_PACK: &[u8] = b"diting#adoptedPack";
+const PRIV_ADOPTED_BACKING: &[u8] = b"diting#adoptedBacking";
+const PRIV_ADOPTED_PROXY: &[u8] = b"diting#adoptedProxy";
+const PRIV_ADOPTED_HANDLER: &[u8] = b"diting#adoptedHandler";
+const PRIV_BACKING_OWNER: &[u8] = b"diting#adoptedOwner";
 const PACK_OWNERS: (u32, &str) = (0, "owners");
 const PACK_ORIG_ARR_ITER: u32 = 7;
-
-// Keep clippy `-D warnings` clean for retired host-rewriting helpers living in
-// files owned by parallel Wave 22 tracks until post-merge cleanup removes them.
-#[allow(dead_code)]
-fn _retired_host_rewrite_helpers_sentinel() {
-    let _ = crate::webidl::dom::domcore_sub::dom_sync_host_attr;
-    let _ = || crate::webidl::dom::custom_elements::dedup_rev_join(std::iter::empty::<&str>());
-    let _ = super::css_rules_parse::contains_bare_host;
-    let _ = super::css_rules_parse::replace_bare_host;
-}
 
 #[derive(Clone, Copy)]
 enum AdoptedOwner {
@@ -305,12 +299,39 @@ fn arr_to_vec<'s>(
     out
 }
 
+#[inline]
+pub(crate) fn get_adopted_backing_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    priv_get_arr(scope, owner, PRIV_ADOPTED_BACKING)
+        .or_else(|| fast_prop(scope, owner, b"_adoptedStyleSheets").and_then(as_arr))
+}
+
+#[inline]
+fn set_adopted_backing_arr(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+    owner_kind: AdoptedOwner,
+    backing: Local<'_, v8::Array>,
+) {
+    priv_set(scope, backing.into(), PRIV_BACKING_OWNER, owner.into());
+    priv_set(scope, owner, PRIV_ADOPTED_BACKING, backing.into());
+    // Keep `_adoptedStyleSheets` hidden property on Documents (read by `anim_transition.rs`);
+    // ShadowRoots keep zero own JS properties (avoiding V8 Map transitions & LookupIterator).
+    if matches!(
+        owner_kind,
+        AdoptedOwner::MainDoc | AdoptedOwner::IframeDoc { .. }
+    ) {
+        def_hidden_prop(scope, owner, b"_adoptedStyleSheets", backing.into());
+    }
+}
+
 fn adopted_owner_sheets<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Value>> {
-    fast_prop(scope, owner, b"_adoptedStyleSheets")
-        .and_then(as_arr)
+    get_adopted_backing_arr(scope, owner)
         .map(|a| arr_to_vec(scope, a))
         .unwrap_or_default()
 }
@@ -377,34 +398,92 @@ fn adopted_apply_owner_sync<'s>(
 ) {
     match owner_kind {
         AdoptedOwner::NativeShadow { sr_id, .. } => {
-            // Hot path: resolve sheet IDs in O(|items|) and bind directly onto
-            // `DomTree::shadow_adopted_sheets` — ZERO `ext_sheets` copies, ZERO
-            // synthetic attributes, ZERO V8 Set/Map shadow-root retainers.
-            let mut inline_ids = [0u32; 4];
-            let heap_ids: Vec<u32>;
-            let ids_slice: &[u32] = if items.len() <= 4 {
+            // Hot path: when <= 4 sheets all carry a warm `PRIV_SHEET_ID`,
+            // verify presence, bind `shadow_adopted_sheets`, and prune in ONE
+            // single `with_fast_dom_core_tree` borrow (zero extra borrows, zero
+            // `ext_sheets` copies, zero synthetic attrs, zero V8 retainers).
+            if items.len() <= 4 {
+                let mut inline_ids = [0u32; 4];
                 let mut n = 0usize;
+                let mut all_have_id = true;
+                for &item in items {
+                    if let Some(sh) = as_obj(item) {
+                        if let Some(id) = get_sheet_id(scope, sh) {
+                            inline_ids[n] = id;
+                            n += 1;
+                        } else {
+                            all_have_id = false;
+                            break;
+                        }
+                    }
+                }
+                if all_have_id {
+                    let applied =
+                        crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, h| {
+                            let present = {
+                                let store = c.constructed_sheets.borrow();
+                                inline_ids[..n].iter().all(|&id| store.contains(id))
+                            };
+                            if !present {
+                                return false;
+                            }
+                            let (changed, connected) =
+                                dom.set_shadow_adopted_sheets(sr_id, &inline_ids[..n]);
+                            if changed {
+                                c.bump_mutation_epoch();
+                                h.invalidate_layout(connected);
+                            }
+                            if c.constructed_sheets.borrow().len() > 128 {
+                                let live = dom.collect_referenced_constructed_sheets();
+                                c.constructed_sheets
+                                    .borrow_mut()
+                                    .retain_ids(|id| live.contains(&id));
+                            }
+                            true
+                        });
+                    if applied == Some(true) {
+                        return;
+                    }
+                }
+                let mut m = 0usize;
                 for &item in items {
                     if let Some(sh) = as_obj(item)
                         && let Some(id) = ensure_sheet_registered(scope, ctx.global, sh)
                     {
-                        inline_ids[n] = id;
-                        n += 1;
+                        inline_ids[m] = id;
+                        m += 1;
                     }
                 }
-                &inline_ids[..n]
-            } else {
-                heap_ids = collect_sheet_ids(scope, ctx.global, items);
-                &heap_ids
-            };
+                let _ = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, h| {
+                    let (changed, connected) =
+                        dom.set_shadow_adopted_sheets(sr_id, &inline_ids[..m]);
+                    if changed {
+                        c.bump_mutation_epoch();
+                        h.invalidate_layout(connected);
+                    }
+                    if c.constructed_sheets.borrow().len() > 128 {
+                        let live = dom.collect_referenced_constructed_sheets();
+                        c.constructed_sheets
+                            .borrow_mut()
+                            .retain_ids(|id| live.contains(&id));
+                    }
+                });
+                return;
+            }
+            let heap_ids = collect_sheet_ids(scope, ctx.global, items);
             let _ = crate::dom_wrapper::with_fast_dom_core_tree(scope, |c, dom, h| {
-                let (changed, connected) = dom.set_shadow_adopted_sheets(sr_id, ids_slice);
+                let (changed, connected) = dom.set_shadow_adopted_sheets(sr_id, &heap_ids);
                 if changed {
                     c.bump_mutation_epoch();
                     h.invalidate_layout(connected);
                 }
+                if c.constructed_sheets.borrow().len() > 128 {
+                    let live = dom.collect_referenced_constructed_sheets();
+                    c.constructed_sheets
+                        .borrow_mut()
+                        .retain_ids(|id| live.contains(&id));
+                }
             });
-            maybe_prune_constructed_store(scope);
         }
         AdoptedOwner::FallbackShadow => {}
         AdoptedOwner::IframeDoc { root_nid } => {
@@ -743,63 +822,86 @@ fn write_backing_arr_safe(
     );
 }
 
+fn get_or_create_shared_adopted_handler<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(h) = priv_get_obj(scope, state, PRIV_ADOPTED_HANDLER) {
+        return h;
+    }
+    let handler = v8::Object::new(scope);
+    for (trap_name, tag) in [("set", 0i32), ("deleteProperty", 1), ("defineProperty", 2)] {
+        let ctx = v8::Array::new_with_elements(
+            scope,
+            &[state.into(), v8::Integer::new(scope, tag).into()],
+        );
+        let f = mk_fn(scope, cb_adopted_proxy_trap, trap_name, 3, ctx.into());
+        set_prop(scope, handler, trap_name, f.into());
+    }
+    priv_set(scope, state, PRIV_ADOPTED_HANDLER, handler.into());
+    handler
+}
+
 pub(crate) fn get_or_create_adopted_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     owner: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    if let Some(p) = get_prop(scope, owner, "_adoptedProxy").filter(|v| v.is_object()) {
+    if let Some(p) = priv_get(scope, owner, PRIV_ADOPTED_PROXY).filter(|v| v.is_object()) {
         return p;
     }
+    let owner_kind = classify_adopted_owner(scope, owner);
     if matches!(
-        classify_adopted_owner(scope, owner),
+        owner_kind,
         AdoptedOwner::MainDoc | AdoptedOwner::IframeDoc { .. }
     ) {
         let _ = crate::dom_wrapper::with_fast_realm(scope, |st| st.has_adopted_sheets.set(true));
     }
-    let backing = fast_prop(scope, owner, b"_adoptedStyleSheets")
-        .and_then(as_arr)
-        .unwrap_or_else(|| {
-            let a = v8::Array::new(scope, 0);
-            def_hidden_prop(scope, owner, b"_adoptedStyleSheets", a.into());
-            a
-        });
+    let backing = get_adopted_backing_arr(scope, owner).unwrap_or_else(|| {
+        let a = v8::Array::new(scope, 0);
+        set_adopted_backing_arr(scope, owner, owner_kind, a);
+        a
+    });
+    if priv_get(scope, backing.into(), PRIV_BACKING_OWNER).is_none() {
+        priv_set(scope, backing.into(), PRIV_BACKING_OWNER, owner.into());
+    }
     let Some(state) = priv_get_obj(scope, global, b"diting#g:adoptedState") else {
         return backing.into();
     };
-    let handler = v8::Object::new(scope);
-    for (trap_name, tag) in [("set", 0i32), ("deleteProperty", 1), ("defineProperty", 2)] {
-        let ctx = v8::Array::new_with_elements(
-            scope,
-            &[
-                state.into(),
-                owner.into(),
-                backing.into(),
-                v8::Integer::new(scope, tag).into(),
-            ],
-        );
-        let f = mk_fn(scope, cb_adopted_proxy_trap, trap_name, 3, ctx.into());
-        set_prop(scope, handler, trap_name, f.into());
-    }
+    let handler = get_or_create_shared_adopted_handler(scope, state);
     if let Some(proxy) =
         crate::webidl::core::dispatch::new_platform_proxy(scope, backing.into(), handler)
     {
-        def_hidden_prop(scope, owner, b"_adoptedProxy", proxy.into());
+        priv_set(scope, owner, PRIV_ADOPTED_PROXY, proxy.into());
         proxy.into()
     } else {
         backing.into()
     }
 }
 
-fn adopted_resync_proxy_owner<'s>(
+fn adopted_resync_proxy_owner_with_kind<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     state: Local<'s, v8::Object>,
     owner: Local<'s, v8::Object>,
+    owner_kind: AdoptedOwner,
+    backing: Local<'_, v8::Array>,
 ) {
     let ctx = AdoptedCtx::new(scope, global, state);
-    let items = adopted_owner_sheets(scope, owner);
-    let owner_kind = classify_adopted_owner(scope, owner);
+    let len = backing.length();
+    if len <= 4 {
+        let mut items = [v8::undefined(scope).into(); 4];
+        let mut n = 0usize;
+        for i in 0..len {
+            if let Some(sv) = backing.get_index(scope, i) {
+                items[n] = sv;
+                n += 1;
+            }
+        }
+        adopted_apply_owner_sync(scope, &ctx, owner, owner_kind, &items[..n]);
+        return;
+    }
+    let items = arr_to_vec(scope, backing);
     adopted_apply_owner_sync(scope, &ctx, owner, owner_kind, &items);
 }
 
@@ -835,35 +937,90 @@ fn proxy_write_idx<'s>(
         return false;
     }
     arr_set_data(scope, backing, idx, val);
-    adopted_resync_proxy_owner(scope, global, state, owner);
+    adopted_resync_proxy_owner_with_kind(scope, global, state, owner, owner_kind, backing);
     true
 }
 
 webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let (state, owner, backing) = (idx_obj(scope, ctx, 0)?, idx_obj(scope, ctx, 1)?, idx_arr(scope, ctx, 2)?);
-    let tag = idx_i32(scope, ctx, 3).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
+    let state = idx_obj(scope, ctx, 0)?;
+    let (owner, backing, tag) = if ctx.length() >= 4 {
+        (
+            idx_obj(scope, ctx, 1)?,
+            idx_arr(scope, ctx, 2)?,
+            idx_i32(scope, ctx, 3).unwrap_or(-1),
+        )
+    } else {
+        let backing = as_arr(args.get(0))?;
+        let owner = priv_get_obj(scope, backing.into(), PRIV_BACKING_OWNER)?;
+        (owner, backing, idx_i32(scope, ctx, 1).unwrap_or(-1))
+    };
     let prop = args.get(1);
-    let prop_s = if prop.is_symbol() { String::new() } else { prop.to_string(scope).map(|s| s.to_rust_string_lossy(scope)).unwrap_or_default() };
-    let idx_opt = parse_array_index(&prop_s);
+    let mut prop_buf = [0u8; 32];
+    let prop_owned: String;
+    let prop_s: &str = if prop.is_symbol() {
+        ""
+    } else if let Ok(ps) = Local::<v8::String>::try_from(prop) {
+        match crate::dom_wrapper::v8_str_ascii_fast(scope, ps, &mut prop_buf) {
+            Some(a) => a,
+            None => {
+                prop_owned = ps.to_rust_string_lossy(scope);
+                &prop_owned
+            }
+        }
+    } else {
+        prop_owned = prop
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        &prop_owned
+    };
+    let idx_opt = parse_array_index(prop_s);
     match tag {
         0 => {
             let val = args.get(2);
             if prop_s == "length" {
-                let Some(new_len) = val.uint32_value(scope) else { throw_type_error(scope, "Invalid ObservableArray length."); return None };
-                if new_len > backing.length() { throw_type_error(scope, "Cannot increase length of ObservableArray."); return None }
+                let Some(new_len) = val.uint32_value(scope) else {
+                    throw_type_error(scope, "Invalid ObservableArray length.");
+                    return None;
+                };
+                let cur_len = backing.length();
+                if new_len > cur_len {
+                    throw_type_error(scope, "Cannot increase length of ObservableArray.");
+                    return None;
+                }
+                // `Array.prototype.push` always writes `length = newLen` right
+                // after setting `backing[oldLen] = item`: skip redundant resync!
+                if new_len == cur_len {
+                    rv.set_bool(true);
+                    return None;
+                }
                 let lk = istr(scope, b"length");
-                let _ = backing.set(scope, lk.into(), v8::Integer::new_from_unsigned(scope, new_len).into());
-                adopted_resync_proxy_owner(scope, global, state, owner);
+                let _ = backing.set(
+                    scope,
+                    lk.into(),
+                    v8::Integer::new_from_unsigned(scope, new_len).into(),
+                );
+                let global = scope.get_current_context().global(scope);
+                let owner_kind = classify_adopted_owner(scope, owner);
+                adopted_resync_proxy_owner_with_kind(
+                    scope, global, state, owner, owner_kind, backing,
+                );
                 rv.set_bool(true);
                 return None;
             }
             if let Some(idx) = idx_opt {
-                if idx > backing.length() { throw_type_error(scope, "Invalid index for ObservableArray."); return None }
-                if proxy_write_idx(scope, global, state, owner, backing, idx, val) { rv.set_bool(true); }
+                if idx > backing.length() {
+                    throw_type_error(scope, "Invalid index for ObservableArray.");
+                    return None;
+                }
+                let global = scope.get_current_context().global(scope);
+                if proxy_write_idx(scope, global, state, owner, backing, idx, val) {
+                    rv.set_bool(true);
+                }
                 return None;
             }
+            let global = scope.get_current_context().global(scope);
             reflect_forward(scope, global, "set", &[backing.into(), prop, val], &mut rv);
         }
         1 => {
@@ -872,32 +1029,63 @@ webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()
                 if old_len > 0 && idx == old_len - 1 {
                     let _ = backing.delete_index(scope, idx);
                     let lk = istr(scope, b"length");
-                    let _ = backing.set(scope, lk.into(), v8::Integer::new_from_unsigned(scope, idx).into());
-                    adopted_resync_proxy_owner(scope, global, state, owner);
+                    let _ = backing.set(
+                        scope,
+                        lk.into(),
+                        v8::Integer::new_from_unsigned(scope, idx).into(),
+                    );
+                    let global = scope.get_current_context().global(scope);
+                    let owner_kind = classify_adopted_owner(scope, owner);
+                    adopted_resync_proxy_owner_with_kind(
+                        scope, global, state, owner, owner_kind, backing,
+                    );
                     rv.set_bool(true);
                 } else {
                     rv.set_bool(false);
                 }
                 return None;
             }
-            reflect_forward(scope, global, "deleteProperty", &[backing.into(), prop], &mut rv);
+            let global = scope.get_current_context().global(scope);
+            reflect_forward(
+                scope,
+                global,
+                "deleteProperty",
+                &[backing.into(), prop],
+                &mut rv,
+            );
         }
         _ => {
             let desc = args.get(2);
             if (prop_s == "length" || idx_opt.is_some()) && let Some(do_obj) = as_obj(desc) {
                 let (gk, sk) = (istr(scope, b"get"), istr(scope, b"set"));
-                if do_obj.has(scope, gk.into()).unwrap_or(false) || do_obj.has(scope, sk.into()).unwrap_or(false) {
+                if do_obj.has(scope, gk.into()).unwrap_or(false)
+                    || do_obj.has(scope, sk.into()).unwrap_or(false)
+                {
                     throw_type_error(scope, "ObservableArray index cannot be an accessor.");
                     return None;
                 }
                 if let Some(idx) = idx_opt {
-                    if idx > backing.length() { rv.set_bool(false); return None }
-                    let val = fast_prop(scope, do_obj, b"value").unwrap_or_else(|| v8::undefined(scope).into());
-                    if proxy_write_idx(scope, global, state, owner, backing, idx, val) { rv.set_bool(true); }
+                    if idx > backing.length() {
+                        rv.set_bool(false);
+                        return None;
+                    }
+                    let val = fast_prop(scope, do_obj, b"value")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let global = scope.get_current_context().global(scope);
+                    if proxy_write_idx(scope, global, state, owner, backing, idx, val) {
+                        rv.set_bool(true);
+                    }
                     return None;
                 }
             }
-            reflect_forward(scope, global, "defineProperty", &[backing.into(), prop, desc], &mut rv);
+            let global = scope.get_current_context().global(scope);
+            reflect_forward(
+                scope,
+                global,
+                "defineProperty",
+                &[backing.into(), prop, desc],
+                &mut rv,
+            );
         }
     }
 });
@@ -978,15 +1166,11 @@ fn set_adopted_stylesheets_with_state<'s>(
     ) {
         let _ = crate::dom_wrapper::with_fast_realm(scope, |st| st.has_adopted_sheets.set(true));
     }
-    if let Some(backing) = fast_prop(scope, owner, b"_adoptedStyleSheets").and_then(as_arr) {
+    if let Some(backing) = get_adopted_backing_arr(scope, owner) {
         write_backing_arr_safe(scope, backing, &items);
     } else {
-        def_hidden_prop(
-            scope,
-            owner,
-            b"_adoptedStyleSheets",
-            v8::Array::new_with_elements(scope, &items).into(),
-        );
+        let backing = v8::Array::new_with_elements(scope, &items);
+        set_adopted_backing_arr(scope, owner, owner_kind, backing);
     }
     let list_opt = need_return_proxy.then(|| get_or_create_adopted_proxy(scope, global, owner));
     adopted_apply_owner_sync(scope, &ctx, owner, owner_kind, &items);

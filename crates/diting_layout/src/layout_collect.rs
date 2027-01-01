@@ -358,8 +358,10 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         cache.clear();
         return (0.0, 0.0);
     };
+    let dom_to_taffy_ref = dom_to_taffy;
     if full_flattened_union {
         cache.kid_to_flattened.clear();
+        cache.flattened_kid_bits.clear();
         if !solved.flattened.is_empty() {
             cache.kid_to_flattened.reserve(solved.flattened.len());
             for (&dom, kids) in &solved.flattened {
@@ -369,6 +371,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
                         .entry(k)
                         .and_modify(|e| e.push_unique(dom))
                         .or_insert(FlattenedOwners::One(dom));
+                    SubtreeCollectCache::set_node_bit(&mut cache.flattened_kid_bits, k);
                 }
             }
             cache.abs_by_node.reserve(
@@ -380,6 +383,18 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         }
         cache.flattened_index_ready = true;
     }
+    let has_static_pos_bits =
+        if let (false, Some(d2t)) = (solved.static_pos.is_empty(), dom_to_taffy_ref) {
+            cache.static_pos_bits.fill(0);
+            for dom_id in solved.static_pos.keys() {
+                if let Some(&t) = d2t.get(dom_id) {
+                    SubtreeCollectCache::set_node_bit(&mut cache.static_pos_bits, t);
+                }
+            }
+            true
+        } else {
+            false
+        };
     let track_touched = !full_flattened_union && !cache.kid_to_flattened.is_empty();
     let mut touched_abs: Vec<diting_taffy::tree::NodeId> = Vec::new();
     let mut root_escapes: Vec<SharedZEscape> = Vec::new();
@@ -392,6 +407,7 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
         node_map: &solved.node_map,
         styles,
         static_pos: &solved.static_pos,
+        has_static_pos_bits,
         baseline_shifts: &solved.baseline_shifts,
         viewport_width,
         compute_ink,
@@ -547,6 +563,10 @@ pub(crate) fn layout_collect_geometry_incremental_shared(
 
 /// Resolve an element's line-height directly from `&SharedStyleMap` over an
 /// active `DomReadView` with a 1-slot cache (matching `text_run::font_context`).
+/// Fast path: `ComputedStyle` in `StyleTree` already inherits `font_size`,
+/// `font_weight`, and `line_height` from ancestors during cascade, so a direct
+/// hit on `styles.get(&dom)` avoids climbing 20+ parent hops.
+#[inline]
 fn shared_font_line_height_view(
     view: &diting_dom::DomReadView<'_>,
     dom: NodeId,
@@ -554,34 +574,37 @@ fn shared_font_line_height_view(
     fonts: &FontBook,
     last: &mut Option<(u32, bool, Option<diting_css::LineHeightSpec>, f32)>,
 ) -> f32 {
-    let mut cur = Some(dom);
-    let mut fs = None;
-    let mut bold = None;
-    let mut lh_spec = None;
-    let mut hops = 0usize;
-    while let Some(id) = cur {
-        hops += 1;
-        if hops > 512 {
-            break;
-        }
-        if let Some(s) = styles.get(&id) {
-            if fs.is_none() {
-                fs = s.font_size;
-            }
-            if bold.is_none() {
-                bold = s.font_weight.map(|w| w >= 600);
-            }
-            if lh_spec.is_none() {
-                lh_spec = s.line_height;
-            }
-            if fs.is_some() && bold.is_some() && lh_spec.is_some() {
+    let (fs, bold, lh_spec) = if let Some(s) = styles.get(&dom) {
+        (
+            s.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE),
+            s.font_weight.is_some_and(|w| w >= 600),
+            s.line_height,
+        )
+    } else {
+        let mut cur = view.get(dom).and_then(|n| n.parent);
+        let mut fs = None;
+        let mut bold = None;
+        let mut lh_spec = None;
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            hops += 1;
+            if hops > 512 {
                 break;
             }
+            if let Some(s) = styles.get(&id) {
+                fs = s.font_size;
+                bold = s.font_weight.map(|w| w >= 600);
+                lh_spec = s.line_height;
+                break;
+            }
+            cur = view.get(id).and_then(|n| n.parent);
         }
-        cur = view.get(id).and_then(|n| n.parent);
-    }
-    let fs = fs.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
-    let bold = bold.unwrap_or(false);
+        (
+            fs.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE),
+            bold.unwrap_or(false),
+            lh_spec,
+        )
+    };
     let key = (fs.to_bits(), bold, lh_spec);
     if let Some((kfs, kb, klh, val)) = *last
         && kfs == key.0
@@ -1221,6 +1244,8 @@ pub(crate) struct SubtreeCollectCache {
     pub(crate) prev_pseudo_hits: Vec<PseudoHit>,
     pub(crate) abs_by_node: FxHashMap<diting_taffy::tree::NodeId, Rect>,
     pub(crate) kid_to_flattened: FxHashMap<diting_taffy::tree::NodeId, FlattenedOwners>,
+    pub(crate) flattened_kid_bits: Vec<u64>,
+    pub(crate) static_pos_bits: Vec<u64>,
     pub(crate) flattened_index_ready: bool,
     pub(crate) scratch_neg: Vec<(i32, usize)>,
     pub(crate) scratch_mid: Vec<(i32, usize)>,
@@ -1238,6 +1263,8 @@ impl Default for SubtreeCollectCache {
             prev_pseudo_hits: Vec::new(),
             abs_by_node: FxHashMap::default(),
             kid_to_flattened: FxHashMap::default(),
+            flattened_kid_bits: Vec::new(),
+            static_pos_bits: Vec::new(),
             flattened_index_ready: false,
             scratch_neg: Vec::new(),
             scratch_mid: Vec::new(),
@@ -1299,12 +1326,68 @@ impl SubtreeCollectCache {
         self.entries.iter().any(|e| e.entry_gen == g)
     }
 
+    #[inline(always)]
+    fn node_bit_index(id: diting_taffy::tree::NodeId) -> Option<usize> {
+        let u = usize::from(id);
+        let is_word = (u & crate::flow_tree::WORD) != 0;
+        let slot = u & !crate::flow_tree::WORD;
+        if slot >= (1usize << 27) {
+            return None;
+        }
+        Some((slot << 1) | usize::from(is_word))
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_node_bit(bits: &mut Vec<u64>, id: diting_taffy::tree::NodeId) {
+        let Some(idx) = Self::node_bit_index(id) else {
+            return;
+        };
+        let word = idx >> 6;
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (idx & 63);
+    }
+
+    #[inline(always)]
+    fn clear_node_bit(bits: &mut [u64], id: diting_taffy::tree::NodeId) {
+        let Some(idx) = Self::node_bit_index(id) else {
+            return;
+        };
+        let word = idx >> 6;
+        if let Some(w) = bits.get_mut(word) {
+            *w &= !(1u64 << (idx & 63));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_flattened_kid(&self, id: diting_taffy::tree::NodeId) -> bool {
+        let Some(idx) = Self::node_bit_index(id) else {
+            return self.kid_to_flattened.contains_key(&id);
+        };
+        self.flattened_kid_bits
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_static_pos_node(&self, id: diting_taffy::tree::NodeId) -> bool {
+        let Some(idx) = Self::node_bit_index(id) else {
+            return true;
+        };
+        self.static_pos_bits
+            .get(idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.clear_entries();
         self.prev_paint_order.clear();
         self.prev_pseudo_hits.clear();
         self.abs_by_node.clear();
         self.kid_to_flattened.clear();
+        self.flattened_kid_bits.clear();
+        self.static_pos_bits.clear();
         self.flattened_index_ready = false;
         self.scratch_neg.clear();
         self.scratch_mid.clear();
@@ -1327,6 +1410,7 @@ impl SubtreeCollectCache {
         self.abs_by_node.remove(&id);
         if self.flattened_index_ready {
             self.kid_to_flattened.remove(&id);
+            Self::clear_node_bit(&mut self.flattened_kid_bits, id);
         }
     }
 
@@ -1343,6 +1427,7 @@ impl SubtreeCollectCache {
                 && owners.remove_dom(dom)
             {
                 self.kid_to_flattened.remove(k);
+                Self::clear_node_bit(&mut self.flattened_kid_bits, *k);
             }
         }
     }
@@ -1356,6 +1441,7 @@ impl SubtreeCollectCache {
                 .entry(k)
                 .and_modify(|e| e.push_unique(dom))
                 .or_insert(FlattenedOwners::One(dom));
+            Self::set_node_bit(&mut self.flattened_kid_bits, k);
         }
     }
 }
@@ -1384,6 +1470,7 @@ pub(crate) struct SharedGeomCtx<'a> {
     pub(crate) node_map: &'a FxHashMap<diting_taffy::tree::NodeId, NodeId>,
     pub(crate) styles: &'a SharedStyleMap,
     pub(crate) static_pos: &'a FxHashMap<NodeId, (f32, f32)>,
+    pub(crate) has_static_pos_bits: bool,
     pub(crate) baseline_shifts: &'a FxHashMap<diting_taffy::tree::NodeId, f32>,
     pub(crate) viewport_width: f32,
     pub(crate) compute_ink: bool,

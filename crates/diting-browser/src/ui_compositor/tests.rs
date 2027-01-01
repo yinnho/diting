@@ -15,7 +15,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::input_map::{KeyPhase, build_key_event, build_mouse_event, parse_key_phase};
+use super::input_map::{
+    KeyPhase, build_key_event, build_mouse_event, map_ui_modifiers_to_v8, parse_key_phase,
+};
 use super::preview::{PreviewParseOutcome, parse_preview_cli_args};
 #[cfg(unix)]
 use super::shm::ShmSurface;
@@ -58,6 +60,18 @@ impl TestClient {
             .expect("read error on compositor UDS");
         assert!(n > 0, "unexpected EOF on compositor UDS");
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON event {line:?}: {e}"))
+    }
+
+    async fn try_next_event(&mut self, timeout: Duration) -> Option<Value> {
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        serde_json::from_str(&line).ok()
     }
 
     async fn expect_no_event(&mut self, window: Duration) {
@@ -1402,33 +1416,51 @@ fn input_map_derives_codes_vks_and_mouse_button_masks() {
     assert_eq!(parse_key_phase("up"), Some(KeyPhase::Up));
     assert_eq!(parse_key_phase("bogus"), None);
 
-    let up = build_key_event(NativeKeyKind::KeyDown, "ArrowUp", None, None, 0);
+    let up = build_key_event(NativeKeyKind::KeyDown, "ArrowUp", None, None, 0, false);
     assert_eq!(up.code, "ArrowUp");
     assert_eq!(up.vk, 38);
     assert_eq!(up.text, "");
+    assert!(!up.repeat);
 
-    let enter = build_key_event(NativeKeyKind::KeyDown, "Enter", None, None, 0);
+    let repeat_w = build_key_event(NativeKeyKind::KeyDown, "KeyW", Some("KeyW"), None, 0, true);
+    assert!(repeat_w.repeat);
+    let repeat_up = build_key_event(NativeKeyKind::KeyUp, "KeyW", Some("KeyW"), None, 0, true);
+    assert!(!repeat_up.repeat, "keyup.repeat must always be false");
+
+    // Wire modifiers: 1=Shift, 2=Ctrl, 4=Alt, 8=Meta -> V8: 8=Shift, 2=Ctrl, 1=Alt, 4=Meta.
+    assert_eq!(map_ui_modifiers_to_v8(1), 8);
+    assert_eq!(map_ui_modifiers_to_v8(2), 2);
+    assert_eq!(map_ui_modifiers_to_v8(4), 1);
+    assert_eq!(map_ui_modifiers_to_v8(8), 4);
+    assert_eq!(map_ui_modifiers_to_v8(1 | 2 | 4 | 8), 1 | 2 | 4 | 8);
+
+    let shift_a = build_key_event(NativeKeyKind::KeyDown, "A", None, None, 1, false);
+    assert_eq!(shift_a.modifiers, 8);
+    assert_eq!(shift_a.text, "A", "Shift alone must keep printable text");
+
+    let enter = build_key_event(NativeKeyKind::KeyDown, "Enter", None, None, 0, false);
     assert_eq!(enter.code, "Enter");
     assert_eq!(enter.vk, 13);
     assert_eq!(enter.text, "\r");
 
-    let space = build_key_event(NativeKeyKind::KeyDown, "Space", None, None, 0);
+    let space = build_key_event(NativeKeyKind::KeyDown, "Space", None, None, 0, false);
     assert_eq!(space.key, " ");
     assert_eq!(space.code, "Space");
     assert_eq!(space.vk, 32);
     assert_eq!(space.text, " ");
 
-    let letter = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 0);
+    let letter = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 0, false);
     assert_eq!(letter.code, "KeyA");
     assert_eq!(letter.vk, 65);
     assert_eq!(letter.text, "a");
 
-    let ctrl_a = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 2);
+    let ctrl_a = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 2, false);
     assert_eq!(ctrl_a.code, "KeyA");
     assert_eq!(ctrl_a.vk, 65);
+    assert_eq!(ctrl_a.modifiers, 2);
     assert_eq!(ctrl_a.text, "");
 
-    let digit = build_key_event(NativeKeyKind::KeyDown, "7", None, None, 0);
+    let digit = build_key_event(NativeKeyKind::KeyDown, "7", None, None, 0, false);
     assert_eq!(digit.code, "Digit7");
     assert_eq!(digit.vk, 55);
     assert_eq!(digit.text, "7");
@@ -3488,5 +3520,311 @@ async fn media_loader_bounds_huge_data_urls_and_check_oom_counts_canvas_images()
     wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
 
     drop(client);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_compositor_key_repeat_and_modifier_bitmask_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>html,body{margin:0;width:160px;height:120px;background:#111;}</style></head>
+<body>
+<script>
+window.addEventListener('keydown', (e) => {
+  window.__ditingHost.toast(JSON.stringify({
+    key: e.key,
+    code: e.code,
+    repeat: e.repeat,
+    shift: e.shiftKey,
+    ctrl: e.ctrlKey,
+    alt: e.altKey,
+    meta: e.metaKey,
+  }));
+});
+</script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("key-mod-repeat.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "kmr-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 160,
+            "height": 120,
+            "sandbox": true
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _f1 = client.next_event(Duration::from_secs(10)).await;
+
+    // 1. Key repeat=true must surface on KeyboardEvent.repeat.
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "kmr-sess",
+            "phase": "down",
+            "key": "KeyW",
+            "code": "KeyW",
+            "repeat": true
+        }))
+        .await;
+    let (t1, _) = client.recv_until("toast", Duration::from_secs(5)).await;
+    let r1: serde_json::Value = serde_json::from_str(t1["message"].as_str().unwrap()).unwrap();
+    assert_eq!(r1["repeat"], true, "expected repeat=true, got {r1}");
+    assert_eq!(r1["shift"], false);
+
+    // 2. Wire modifiers=1 must map to shiftKey=true (not altKey).
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "kmr-sess",
+            "phase": "down",
+            "key": "ArrowRight",
+            "modifiers": 1
+        }))
+        .await;
+    let (t2, _) = client.recv_until("toast", Duration::from_secs(5)).await;
+    let r2: serde_json::Value = serde_json::from_str(t2["message"].as_str().unwrap()).unwrap();
+    assert_eq!(r2["shift"], true, "modifiers=1 must set shiftKey, got {r2}");
+    assert_eq!(r2["ctrl"], false);
+    assert_eq!(r2["alt"], false);
+    assert_eq!(r2["meta"], false);
+    assert_eq!(r2["repeat"], false);
+
+    // 3. Wire modifiers=2|4|8 must map to ctrlKey + altKey + metaKey.
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "kmr-sess",
+            "phase": "down",
+            "key": "ArrowLeft",
+            "modifiers": 14
+        }))
+        .await;
+    let (t3, _) = client.recv_until("toast", Duration::from_secs(5)).await;
+    let r3: serde_json::Value = serde_json::from_str(t3["message"].as_str().unwrap()).unwrap();
+    assert_eq!(r3["shift"], false);
+    assert_eq!(r3["ctrl"], true);
+    assert_eq!(r3["alt"], true);
+    assert_eq!(r3["meta"], true);
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_compositor_css_transform_transition_emits_intermediate_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  html, body { margin: 0; width: 240px; height: 100px; background: #101010; overflow: hidden; }
+  .tile {
+    position: absolute;
+    left: 0;
+    top: 20px;
+    width: 40px;
+    height: 40px;
+    background: #ff4422;
+    transform: translate(0px, 0px);
+    transition: transform 140ms linear;
+  }
+</style></head>
+<body>
+  <div id="t" class="tile"></div>
+  <script>
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') {
+        document.getElementById('t').style.transform = 'translate(160px, 0px)';
+      }
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("css-trans.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "trans-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 240,
+            "height": 100,
+            "sandbox": true
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let stride = opened["stride"].as_u64().unwrap() as usize;
+    let _f1 = client.next_event(Duration::from_secs(10)).await;
+    // Initial tile occupies x=[0..40), y=[20..60).
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 100, stride, 0, 20, 40),
+        0x00FF_4422
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 100, stride, 0, 180, 40),
+        0x0010_1010
+    );
+
+    // Trigger transition via keydown without any prior getComputedStyle call.
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "trans-sess",
+            "phase": "down",
+            "key": "ArrowRight"
+        }))
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let mut frame_count = 0usize;
+    let mut saw_mid_position = false;
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match client
+            .try_next_event(rem.min(Duration::from_millis(220)))
+            .await
+        {
+            Some(ev) if ev["event"] == "frame_ready" => {
+                frame_count += 1;
+                // Check whether the red tile is currently painted in the middle band (x in 50..150).
+                for probe_x in [60usize, 85, 110, 135] {
+                    if read_xrgb_pixel(&shm_path, 240, 100, stride, 0, probe_x, 40) == 0x00FF_4422 {
+                        saw_mid_position = true;
+                    }
+                }
+                if read_xrgb_pixel(&shm_path, 240, 100, stride, 0, 180, 40) == 0x00FF_4422
+                    && frame_count >= 3
+                {
+                    break;
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+
+    assert!(
+        frame_count >= 3,
+        "expected >=3 interpolated frame_ready events during 140ms transform transition, got {frame_count}"
+    );
+    assert!(
+        saw_mid_position,
+        "expected at least one intermediate frame painting tile between x=0 and x=160 (frames={frame_count})"
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 100, stride, 0, 180, 40),
+        0x00FF_4422,
+        "tile must reach final translate(160px, 0px) position"
+    );
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_compositor_raf_cadence_stays_near_60fps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>html,body{margin:0;width:160px;height:120px;background:#111;}</style></head>
+<body>
+<canvas id="c" width="160" height="120"></canvas>
+<script>
+const ctx = document.getElementById('c').getContext('2d');
+let n = 0;
+function tick() {
+  n++;
+  ctx.fillStyle = (n & 1) ? '#223344' : '#443322';
+  ctx.fillRect(0, 0, 16, 16);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("raf-cadence.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "raf-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 160,
+            "height": 120,
+            "sandbox": true
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+
+    // Warm up 3 frames, then sample 12 consecutive frame intervals.
+    for _ in 0..3 {
+        let _ = client
+            .recv_until("frame_ready", Duration::from_secs(5))
+            .await;
+    }
+    let mut deltas_ms = Vec::with_capacity(12);
+    let mut prev = std::time::Instant::now();
+    for _ in 0..12 {
+        let _ = client
+            .recv_until("frame_ready", Duration::from_secs(5))
+            .await;
+        let now = std::time::Instant::now();
+        deltas_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+        prev = now;
+    }
+    deltas_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = deltas_ms[deltas_ms.len() / 2];
+    assert!(
+        (13.0..=17.5).contains(&p50),
+        "expected empty-load rAF P50 near 16.67ms (60fps), got {p50:.2}ms (samples={deltas_ms:?})"
+    );
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
     handle.shutdown().await;
 }

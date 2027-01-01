@@ -60,7 +60,6 @@ fn link_child_at_end(
         parent.last_child = Some(child_id);
         parent.child_count = parent.child_count.saturating_add(1);
     }
-    inner.fast_aux.bump_link_topo();
 }
 
 impl DomTree {
@@ -113,6 +112,7 @@ impl DomTree {
             .and_then(|n| n.last_child);
 
         link_child_at_end(&mut inner, parent_id, child_id, old_last);
+        super::alloc_pool::on_detached_child_linked(&mut inner, child_id);
 
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         super::dirty_bits::mark_dirty_inner(
@@ -253,7 +253,7 @@ impl DomTree {
             }
             parent.child_count = parent.child_count.saturating_add(1);
         }
-        inner.fast_aux.bump_link_topo();
+        super::alloc_pool::on_detached_child_linked(&mut inner, new_sibling_id);
 
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         super::dirty_bits::mark_dirty_inner(
@@ -366,7 +366,9 @@ impl DomTree {
             node.prev_sibling = None;
             node.next_sibling = None;
         }
-        inner.fast_aux.bump_link_topo();
+        if let Some(pid) = parent_id {
+            super::alloc_pool::on_child_unlinked(&mut inner, pid, node_id);
+        }
 
         // Incremental match stamp: the detached subtree's hits must purge
         // (it may be re-inserted later, which carries its own insert
@@ -752,8 +754,10 @@ impl DomTree {
             || !inner.manual_slot_assignments.is_empty()
             || !inner.named_doc_item_nodes.is_empty();
         let has_match_cache = inner.has_any_match_cache();
+        let mut freed_any = false;
         for id in nodes_to_remove {
             if super::dirty_bits::is_live_slot(&inner, id) {
+                freed_any = true;
                 let is_state = has_any_state
                     && (inner.hovered_node == Some(id)
                         || inner.focused_node == Some(id)
@@ -768,7 +772,6 @@ impl DomTree {
                         .is_some_and(|c| c.cached_nodes.contains(&id));
                 let idx = id.index();
                 inner.nodes[idx] = None;
-                inner.fast_aux.bump_link_topo();
                 super::dirty_bits::clear_slot(&mut inner, idx);
                 inner.live_nodes -= 1;
                 if has_subdoc && inner.subdoc_roots.remove(&id) {
@@ -873,6 +876,9 @@ impl DomTree {
             }
         }
 
+        if freed_any {
+            inner.fast_aux.bump_link_topo();
+        }
         // Every removal frees at least the root's slot (the guard above
         // returned for dead nodes), so the arena epoch always moves (#124).
         // Already-detached dead subtrees freed by GC (`!was_connected &&
@@ -1066,6 +1072,11 @@ impl DomTree {
 
         link_child_at_end(&mut inner, parent_id, child_id, target_last);
         if let Some(op) = old_parent {
+            super::alloc_pool::on_child_unlinked(&mut inner, op, child_id);
+        } else {
+            super::alloc_pool::on_detached_child_linked(&mut inner, child_id);
+        }
+        if let Some(op) = old_parent {
             super::dirty_bits::mark_dirty_inner(
                 &mut inner,
                 op,
@@ -1240,7 +1251,7 @@ impl DomTree {
             inner.within_stylesheet_epoch_gen = inner.within_stylesheet_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        inner.fast_aux.bump_link_topo();
+        super::alloc_pool::on_fragment_spliced(&mut inner, frag_id);
         bf::on_fragment_spliced(&mut inner, parent_id, frag_id, first_k, anc.connected);
         true
     }
@@ -1335,7 +1346,6 @@ impl DomTree {
                 super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF,
             );
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-            inner.fast_aux.bump_link_topo();
         };
 
         // Case 0: no existing children (most common during fresh DOM construction).
@@ -1396,6 +1406,7 @@ impl DomTree {
                 n.prev_sibling = None;
                 n.next_sibling = None;
             }
+            inner.fast_aux.parent_root_cache.invalidate_node(first_cid);
             detached_out.push(first_cid.raw() as i32);
             let new_tn = (!text.is_empty()).then(|| alloc_text(&mut inner, parent_id, text));
             if let Some(Some(p)) = inner.nodes.get_mut(parent_id.index()) {
@@ -1449,6 +1460,7 @@ impl DomTree {
                 cn.prev_sibling = None;
                 cn.next_sibling = None;
             }
+            inner.fast_aux.parent_root_cache.invalidate_node(cid);
             detached_out.push(cid.raw() as i32);
         }
         let new_tn = (!text.is_empty()).then(|| alloc_text(&mut inner, parent_id, text));

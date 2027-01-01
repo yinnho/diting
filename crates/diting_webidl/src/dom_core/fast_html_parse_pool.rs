@@ -1,13 +1,15 @@
 //! Fast HTML/SVG attribute parser with 1-bit `seen_mask` duplicate detection
-//! across the 11 hot HTML attributes (`class`, `type`, `value`, `data-id`,
-//! `data-priority`, `href`, `id`, `style`, `name`, `for`, `checked`),
-//! falling back cleanly to `attrs::parse_one_attr` /
-//! `attrs::parse_remaining_attrs` on any exotic or >=4th attribute.
+//! across the 15 hot HTML attributes (`class`, `type`, `value`, `data-id`,
+//! `data-priority`, `href`, `id`, `style`, `name`, `for`, `checked`,
+//! `placeholder`, `disabled`, `role`, `slot`), bounded `String`/`Vec<Attribute>`
+//! buffer recycling (`ParseBufPool`), and Apple-Silicon-tuned 2-word SWAR +
+//! NEON scanners.
 
 use std::mem::MaybeUninit;
 
+use diting_dom::DomTree;
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
-use diting_dom::tree::Attribute;
+use diting_dom::tree::{Attribute, BatchNode, BatchNodeData};
 
 use super::super::fast_html_tables::{
     copy_str_fast, decode_html_text_known_special, find_byte_fast, find_stop_or_nul,
@@ -16,6 +18,316 @@ use super::attrs::{AttrStep, pack_le, parse_one_attr, parse_remaining_attrs, rea
 use super::simd::{HoistedByteScanner, find_special_lemire};
 use super::{FastParseStats, ascii_bounded_str, is_ascii_ws};
 use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
+
+const POOL_STR32_CAP: usize = 2048;
+const POOL_STR64_CAP: usize = 512;
+const POOL_ATTRS2_CAP: usize = 512;
+const POOL_ATTRS3_CAP: usize = 256;
+
+/// Short inline memcpy for `1 <= len <= 32` avoiding external `_platform_memmove`
+/// dylib calls.
+#[inline(always)]
+unsafe fn copy_short_le32(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!(len > 0 && len <= 32);
+    unsafe {
+        if len >= 16 {
+            let a = std::ptr::read_unaligned(src as *const u128);
+            let b = std::ptr::read_unaligned(src.add(len - 16) as *const u128);
+            std::ptr::write_unaligned(dst as *mut u128, a);
+            std::ptr::write_unaligned(dst.add(len - 16) as *mut u128, b);
+        } else if len >= 8 {
+            let a = std::ptr::read_unaligned(src as *const u64);
+            let b = std::ptr::read_unaligned(src.add(len - 8) as *const u64);
+            std::ptr::write_unaligned(dst as *mut u64, a);
+            std::ptr::write_unaligned(dst.add(len - 8) as *mut u64, b);
+        } else if len >= 4 {
+            let a = std::ptr::read_unaligned(src as *const u32);
+            let b = std::ptr::read_unaligned(src.add(len - 4) as *const u32);
+            std::ptr::write_unaligned(dst as *mut u32, a);
+            std::ptr::write_unaligned(dst.add(len - 4) as *mut u32, b);
+        } else {
+            *dst = *src;
+            *dst.add(len >> 1) = *src.add(len >> 1);
+            *dst.add(len - 1) = *src.add(len - 1);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_str_cap_cold(s: &str, cap: usize) -> String {
+    let len = s.len();
+    debug_assert!(len > 0 && len <= cap);
+    // SAFETY: `cap >= len > 0` and `cap <= isize::MAX`; bytes come from valid UTF-8 `&str`.
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align_unchecked(cap, 1);
+        let dst = std::alloc::alloc(layout);
+        if dst.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        if len <= 32 {
+            copy_short_le32(s.as_ptr(), dst, len);
+        } else {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), dst, len);
+        }
+        String::from_raw_parts(dst, len, cap)
+    }
+}
+
+/// Scratch-local buffer pool swapped out of [`DomTree`] for the duration of a
+/// single `fast_html_parse` pass and swapped back on exit (zero cross-call
+/// retention on `FastParseScratch`).
+#[derive(Default)]
+pub(super) struct ParseBufPool {
+    pub(super) str_32: Vec<String>,
+    pub(super) str_64: Vec<String>,
+    pub(super) attrs_2: Vec<Vec<Attribute>>,
+    pub(super) attrs_3: Vec<Vec<Attribute>>,
+}
+
+impl ParseBufPool {
+    #[inline]
+    pub(super) fn take_from_dom(&mut self, dom: &DomTree) {
+        dom.take_node_buf_pool(
+            &mut self.str_32,
+            &mut self.str_64,
+            &mut self.attrs_2,
+            &mut self.attrs_3,
+        );
+    }
+
+    #[inline]
+    pub(super) fn return_to_dom(&mut self, dom: &DomTree) {
+        dom.return_node_buf_pool(
+            &mut self.str_32,
+            &mut self.str_64,
+            &mut self.attrs_2,
+            &mut self.attrs_3,
+        );
+    }
+
+    #[inline(always)]
+    pub(super) fn alloc_str(&mut self, s: &str) -> String {
+        let len = s.len();
+        if len == 0 {
+            return String::new();
+        }
+        if len <= 32 {
+            if let Some(mut buf) = self.str_32.pop() {
+                debug_assert!(buf.capacity() >= 32 && buf.is_empty());
+                // SAFETY: `buf.capacity() >= 32 >= len`; `s` is valid UTF-8.
+                unsafe {
+                    copy_short_le32(s.as_ptr(), buf.as_mut_ptr(), len);
+                    buf.as_mut_vec().set_len(len);
+                }
+                return buf;
+            }
+            return alloc_str_cap_cold(s, 32);
+        }
+        if len <= 64 {
+            if let Some(mut buf) = self.str_64.pop() {
+                debug_assert!(buf.capacity() >= 64 && buf.is_empty());
+                // SAFETY: `buf.capacity() >= 64 >= len`; `s` is valid UTF-8.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(s.as_ptr(), buf.as_mut_ptr(), len);
+                    buf.as_mut_vec().set_len(len);
+                }
+                return buf;
+            }
+            return alloc_str_cap_cold(s, 64);
+        }
+        copy_str_fast(s)
+    }
+
+    #[inline(always)]
+    fn take_attrs_vec2(&mut self) -> Vec<Attribute> {
+        if let Some(v) = self.attrs_2.pop() {
+            debug_assert!(v.capacity() >= 2 && v.is_empty());
+            v
+        } else {
+            Vec::with_capacity(2)
+        }
+    }
+
+    #[inline(always)]
+    fn take_attrs_vec3(&mut self) -> Vec<Attribute> {
+        if let Some(v) = self.attrs_3.pop() {
+            debug_assert!(v.capacity() >= 3 && v.is_empty());
+            v
+        } else {
+            Vec::with_capacity(3)
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn recycle_string(&mut self, mut s: String) {
+        let cap = s.capacity();
+        if cap >= 32 {
+            if cap < 64 {
+                if self.str_32.len() < POOL_STR32_CAP {
+                    s.clear();
+                    self.str_32.push(s);
+                }
+            } else if cap <= 128 && self.str_64.len() < POOL_STR64_CAP {
+                s.clear();
+                self.str_64.push(s);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn recycle_batch_nodes(&mut self, nodes: &mut Vec<BatchNode>) {
+        if nodes.is_empty() {
+            return;
+        }
+        for node in nodes.drain(..) {
+            match node.data {
+                BatchNodeData::HtmlElement { mut attrs, .. }
+                | BatchNodeData::SvgElement { mut attrs, .. } => {
+                    let cap = attrs.capacity();
+                    if cap != 0 {
+                        for a in attrs.drain(..) {
+                            self.recycle_string(a.value);
+                        }
+                        if cap == 2 {
+                            if self.attrs_2.len() < POOL_ATTRS2_CAP {
+                                self.attrs_2.push(attrs);
+                            }
+                        } else if (3..=8).contains(&cap) && self.attrs_3.len() < POOL_ATTRS3_CAP {
+                            self.attrs_3.push(attrs);
+                        }
+                    }
+                }
+                BatchNodeData::Text(s) | BatchNodeData::Comment(s) => {
+                    self.recycle_string(s);
+                }
+            }
+        }
+    }
+}
+
+/// 64-byte unrolled NEON pre-scan checking whether `bytes` contains `&`, `\r`,
+/// or `\0` (4× throughput over 16-byte loop on 40 KB TodoMVC templates),
+/// delegating short inputs (`< 64` bytes) to `fast_html_tables::contains_amp_cr_or_nul`.
+#[inline]
+pub(super) fn contains_amp_cr_or_nul_fast(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 64 {
+        return super::super::fast_html_tables::contains_amp_cr_or_nul(bytes);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+        let ptr = bytes.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is mandatory on aarch64; every load is bounds-checked.
+        unsafe {
+            let v_amp = vdupq_n_u8(b'&');
+            let v_cr = vdupq_n_u8(b'\r');
+            let v_nul = vdupq_n_u8(0);
+            while i + 64 <= len {
+                let c0 = vld1q_u8(ptr.add(i));
+                let c1 = vld1q_u8(ptr.add(i + 16));
+                let c2 = vld1q_u8(ptr.add(i + 32));
+                let c3 = vld1q_u8(ptr.add(i + 48));
+                let m0 = vorrq_u8(
+                    vorrq_u8(vceqq_u8(c0, v_amp), vceqq_u8(c0, v_cr)),
+                    vceqq_u8(c0, v_nul),
+                );
+                let m1 = vorrq_u8(
+                    vorrq_u8(vceqq_u8(c1, v_amp), vceqq_u8(c1, v_cr)),
+                    vceqq_u8(c1, v_nul),
+                );
+                let m2 = vorrq_u8(
+                    vorrq_u8(vceqq_u8(c2, v_amp), vceqq_u8(c2, v_cr)),
+                    vceqq_u8(c2, v_nul),
+                );
+                let m3 = vorrq_u8(
+                    vorrq_u8(vceqq_u8(c3, v_amp), vceqq_u8(c3, v_cr)),
+                    vceqq_u8(c3, v_nul),
+                );
+                if vmaxvq_u8(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) != 0 {
+                    return true;
+                }
+                i += 64;
+            }
+        }
+        super::super::fast_html_tables::contains_amp_cr_or_nul(&bytes[i..])
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        super::super::fast_html_tables::contains_amp_cr_or_nul(bytes)
+    }
+}
+
+/// Apple-Silicon-tuned 2×8-byte GPR SWAR + single-vector NEON scanner for a
+/// compile-time stop byte (`b'<'` or `b'"'`). Resolves 1–16 byte runs (`"view"`,
+/// `" completed"`, `"\n            "`) in pure GPR without NEON->GPR stall, and
+/// 17–32 byte runs (`"\n                    "`, `"Something to do 99"`) in ONE
+/// 16-byte NEON compare without speculative double-load waste.
+#[inline(always)]
+pub(super) fn find_stop_swar2_neon<const STOP: u8>(
+    bytes: &[u8],
+    start: usize,
+    scanner: HoistedByteScanner,
+) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let s_stop: u64 = u64::from(STOP) * LO;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    if start + 16 <= len {
+        // SAFETY: `start + 16 <= len` covers both 8-byte unaligned loads.
+        let w0 = unsafe { (ptr.add(start) as *const u64).read_unaligned().to_le() };
+        let x0 = w0 ^ s_stop;
+        let m0 = (x0.wrapping_sub(LO) & !x0) & HI;
+        if m0 != 0 {
+            return start + (m0.trailing_zeros() >> 3) as usize;
+        }
+        let w1 = unsafe { (ptr.add(start + 8) as *const u64).read_unaligned().to_le() };
+        let x1 = w1 ^ s_stop;
+        let m1 = (x1.wrapping_sub(LO) & !x1) & HI;
+        if m1 != 0 {
+            return start + 8 + (m1.trailing_zeros() >> 3) as usize;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let i = {
+            use std::arch::aarch64::{
+                vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+                vreinterpretq_u16_u8, vshrn_n_u16,
+            };
+            let i0 = start + 16;
+            // SAFETY: NEON is mandatory on aarch64; `i0 + 16 <= len` bounds every load.
+            unsafe {
+                let v_stop = vdupq_n_u8(STOP);
+                if i0 + 16 <= len {
+                    let m = vceqq_u8(vld1q_u8(ptr.add(i0)), v_stop);
+                    let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
+                        vreinterpretq_u16_u8(m),
+                    )));
+                    if mask != 0 {
+                        return i0 + (mask.trailing_zeros() >> 2) as usize;
+                    }
+                    i0 + 16
+                } else {
+                    i0
+                }
+            }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let i = start + 16;
+        return if STOP == b'<' {
+            scanner.find_lt(bytes, i)
+        } else {
+            scanner.find_qt(bytes, i)
+        };
+    }
+    if STOP == b'<' {
+        scanner.find_lt(bytes, start)
+    } else {
+        scanner.find_qt(bytes, start)
+    }
+}
 
 /// Parse a quoted HTML attribute value starting just after the opening quote `q`.
 #[inline(always)]
@@ -61,24 +373,25 @@ pub(super) fn parse_quoted_attr_val<const NO_SPECIAL: bool>(
 }
 
 /// Parse a double-quoted HTML attribute value starting just after `"` using
-/// hoisted SIMD/SWAR scanners.
+/// 2-word SWAR + NEON scanners and pooled `String` allocation.
 #[inline(always)]
 fn parse_dquote_val_fast<const NO_SPECIAL: bool>(
     html: &str,
     bytes: &[u8],
     start: usize,
     scanner: HoistedByteScanner,
+    pool: &mut ParseBufPool,
 ) -> Option<(String, usize)> {
     let len = bytes.len();
     if start < len && bytes[start] == b'"' {
         return Some((String::new(), start + 1));
     }
     if NO_SPECIAL {
-        let hit = scanner.find_qt(bytes, start);
+        let hit = find_stop_swar2_neon::<b'"'>(bytes, start, scanner);
         if hit >= len {
             return None;
         }
-        return Some((copy_str_fast(ascii_bounded_str(html, start, hit)), hit + 1));
+        return Some((pool.alloc_str(ascii_bounded_str(html, start, hit)), hit + 1));
     }
     let hit = scanner.find_special_qt(bytes, start);
     if hit >= len {
@@ -99,7 +412,7 @@ fn parse_dquote_val_fast<const NO_SPECIAL: bool>(
     let val = if v_special {
         decode_html_text_known_special(ascii_bounded_str(html, start, v_end))?
     } else {
-        copy_str_fast(ascii_bounded_str(html, start, v_end))
+        pool.alloc_str(ascii_bounded_str(html, start, v_end))
     };
     Some((val, v_end + 1))
 }
@@ -127,13 +440,17 @@ impl InlineAttrs3 {
     }
 
     #[inline(always)]
-    fn into_vec(mut self) -> Vec<Attribute> {
+    fn into_vec(mut self, pool: &mut ParseBufPool) -> Vec<Attribute> {
         let n = self.len;
         if n == 0 {
             return Vec::new();
         }
         self.len = 0;
-        let mut v = Vec::with_capacity(n);
+        let mut v = if n <= 2 {
+            pool.take_attrs_vec2()
+        } else {
+            pool.take_attrs_vec3()
+        };
         // SAFETY: `self.buf[..n]` are initialized and `v` has capacity >= `n`.
         unsafe {
             std::ptr::copy_nonoverlapping(self.buf.as_ptr() as *const Attribute, v.as_mut_ptr(), n);
@@ -143,10 +460,15 @@ impl InlineAttrs3 {
     }
 
     #[inline(always)]
-    fn into_vec_with_last(mut self, last: Attribute) -> Vec<Attribute> {
+    fn into_vec_with_last(mut self, last: Attribute, pool: &mut ParseBufPool) -> Vec<Attribute> {
         let n = self.len;
         self.len = 0;
-        let mut v = Vec::with_capacity(n + 1);
+        let total = n + 1;
+        let mut v = if total <= 2 {
+            pool.take_attrs_vec2()
+        } else {
+            pool.take_attrs_vec3()
+        };
         // SAFETY: `self.buf[..n]` are initialized and `v` has capacity >= `n + 1`.
         unsafe {
             let dst = v.as_mut_ptr();
@@ -154,7 +476,7 @@ impl InlineAttrs3 {
                 std::ptr::copy_nonoverlapping(self.buf.as_ptr() as *const Attribute, dst, n);
             }
             dst.add(n).write(last);
-            v.set_len(n + 1);
+            v.set_len(total);
         }
         v
     }
@@ -186,9 +508,9 @@ impl Drop for InlineAttrs3 {
 }
 
 #[inline(always)]
-fn attr_vec_1(a0: Attribute) -> Vec<Attribute> {
-    let mut v = Vec::<Attribute>::with_capacity(1);
-    // SAFETY: `v` is empty with capacity >= 1.
+fn attr_vec_1(a0: Attribute, pool: &mut ParseBufPool) -> Vec<Attribute> {
+    let mut v = pool.take_attrs_vec2();
+    // SAFETY: `v` is empty with capacity >= 2 >= 1.
     unsafe {
         v.as_mut_ptr().write(a0);
         v.set_len(1);
@@ -207,6 +529,7 @@ pub(super) fn parse_tag_attrs_cold_masked<const NO_SPECIAL: bool, const IN_SVG: 
     i: usize,
     is_input_tag: bool,
     scanner: HoistedByteScanner,
+    pool: &mut ParseBufPool,
     stats: &mut FastParseStats,
     name_buf: &mut [u8; 64],
     attrs_buf: &mut Vec<Attribute>,
@@ -220,6 +543,7 @@ pub(super) fn parse_tag_attrs_cold_masked<const NO_SPECIAL: bool, const IN_SVG: 
         i,
         is_input_tag,
         scanner,
+        pool,
         stats,
         name_buf,
         attrs_buf,
@@ -230,7 +554,7 @@ pub(super) fn parse_tag_attrs_cold_masked<const NO_SPECIAL: bool, const IN_SVG: 
 }
 
 /// Fast attribute list parser using a 1-bit `seen_mask` for O(1) duplicate
-/// detection across the 11 hot HTML attributes.
+/// detection across the 15 hot HTML attributes.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>(
@@ -239,6 +563,7 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
     mut i: usize,
     is_input_tag: bool,
     scanner: HoistedByteScanner,
+    pool: &mut ParseBufPool,
     stats: &mut FastParseStats,
     name_buf: &mut [u8; 64],
     attrs_buf: &mut Vec<Attribute>,
@@ -266,6 +591,10 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
     const K_NAME: u8 = 8;
     const K_FOR: u8 = 9;
     const K_CHECKED: u8 = 10;
+    const K_PLACEHOLDER: u8 = 11;
+    const K_DISABLED: u8 = 12;
+    const K_ROLE: u8 = 13;
+    const K_SLOT: u8 = 14;
 
     loop {
         if i < len && bytes[i] <= b' ' {
@@ -278,11 +607,11 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
         }
         let b0 = bytes[i];
         if b0 == b'>' {
-            return Some((acc.into_vec(), i + 1, false));
+            return Some((acc.into_vec(pool), i + 1, false));
         }
         if b0 == b'/' {
             if i + 1 < len && bytes[i + 1] == b'>' {
-                return Some((acc.into_vec(), i + 2, true));
+                return Some((acc.into_vec(pool), i + 2, true));
             }
             return None;
         }
@@ -309,11 +638,28 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                 {
                     Some((K_DATA_PRIORITY, i + 15))
                 }
+                b'd' if w == pack_le(b"disabled")
+                    && i + 8 < len
+                    && (bytes[i + 8] == b'>'
+                        || (bytes[i + 8] == b' '
+                            && i + 9 < len
+                            && (bytes[i + 9] == b'>' || bytes[i + 9].is_ascii_alphabetic()))) =>
+                {
+                    Some((K_DISABLED, i + 8))
+                }
                 b'h' if (w & M6) == pack_le(b"href=\"") => Some((K_HREF, i + 6)),
                 b'i' if (w & M4) == pack_le(b"id=\"") => Some((K_ID, i + 4)),
                 b's' if (w & M7) == pack_le(b"style=\"") => Some((K_STYLE, i + 7)),
+                b's' if (w & M6) == pack_le(b"slot=\"") => Some((K_SLOT, i + 6)),
                 b'n' if (w & M6) == pack_le(b"name=\"") => Some((K_NAME, i + 6)),
                 b'f' if (w & M5) == pack_le(b"for=\"") => Some((K_FOR, i + 5)),
+                b'p' if w == pack_le(b"placehol")
+                    && i + 13 <= len
+                    && read_u64_le_at(bytes, i + 5) == pack_le(b"holder=\"") =>
+                {
+                    Some((K_PLACEHOLDER, i + 13))
+                }
+                b'r' if (w & M6) == pack_le(b"role=\"") => Some((K_ROLE, i + 6)),
                 _ => None,
             }
         } else {
@@ -326,11 +672,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                 return None;
             }
             seen_mask |= bit;
-            let value = if kind == K_CHECKED {
+            let value = if kind == K_CHECKED || kind == K_DISABLED {
                 i = vstart;
                 String::new()
             } else {
-                let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(html, bytes, vstart, scanner)?;
+                let (v, ni) =
+                    parse_dquote_val_fast::<NO_SPECIAL>(html, bytes, vstart, scanner, pool)?;
                 i = ni;
                 if kind == K_TYPE {
                     if is_input_tag && v.eq_ignore_ascii_case("radio") {
@@ -361,7 +708,11 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                 K_STYLE => local_name!("style"),
                 K_NAME => local_name!("name"),
                 K_FOR => local_name!("for"),
-                _ => local_name!("checked"),
+                K_CHECKED => local_name!("checked"),
+                K_PLACEHOLDER => local_name!("placeholder"),
+                K_DISABLED => local_name!("disabled"),
+                K_ROLE => local_name!("role"),
+                _ => local_name!("slot"),
             };
             Attribute {
                 name: QualName::new(None, ns!(), local),
@@ -381,7 +732,7 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                 atom_data_priority,
                 atom_focusable,
             )? {
-                AttrStep::End(next_i, sc) => return Some((acc.into_vec(), next_i, sc)),
+                AttrStep::End(next_i, sc) => return Some((acc.into_vec(pool), next_i, sc)),
                 AttrStep::Attr(a, next_i) => {
                     i = next_i;
                     a
@@ -392,12 +743,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
         if acc.len == 0 && i < len {
             let nb = bytes[i];
             if nb == b'>' {
-                return Some((attr_vec_1(attr), i + 1, false));
+                return Some((attr_vec_1(attr, pool), i + 1, false));
             }
             if nb == b' ' {
                 i += 1;
                 if i < len && bytes[i] == b'>' {
-                    return Some((attr_vec_1(attr), i + 1, false));
+                    return Some((attr_vec_1(attr, pool), i + 1, false));
                 }
             }
             acc.push_unchecked(attr);
@@ -417,12 +768,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             if i < len {
                 let nb = bytes[i];
                 if nb == b'>' {
-                    return Some((acc.into_vec_with_last(attr), i + 1, false));
+                    return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
                 }
                 if nb == b' ' {
                     i += 1;
                     if i < len && bytes[i] == b'>' {
-                        return Some((acc.into_vec_with_last(attr), i + 1, false));
+                        return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
                     }
                 }
             }
@@ -442,12 +793,12 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             if i < len {
                 let nb = bytes[i];
                 if nb == b'>' {
-                    return Some((acc.into_vec_with_last(attr), i + 1, false));
+                    return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
                 }
                 if nb == b' ' {
                     i += 1;
                     if i < len && bytes[i] == b'>' {
-                        return Some((acc.into_vec_with_last(attr), i + 1, false));
+                        return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
                     }
                 }
             }

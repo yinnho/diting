@@ -155,14 +155,48 @@ fn selector_is_root_only(selector: &Selector<DitingSelector>, depth: u8) -> bool
     false
 }
 
-/// Bucket one compiled rule into `buckets`, recognizing Servo's `Component::Root`
-/// in addition to `PseudoClass::Root` so `:root` rules land in `root_only`
-/// instead of polluting `unkeyed` on every element.
-pub(in crate::selector::match_index) fn bucket_compiled_rule(
+/// Compact pre-extracted rightmost bucket key stored once per leader rule on
+/// [`super::super::probe::RuleIndex`] so [`super::super::probe::SubBuckets::build`]
+/// never re-walks selectors or calls `CompiledRule::for_each_rightmost_key`.
+pub(in crate::selector::match_index) enum PrecomputedBucketKey {
+    Id(Box<str>),
+    Class(Box<str>),
+    Attr(Box<str>),
+    Tag(Box<str>),
+    Root,
+    Unkeyed,
+}
+
+/// Insert pre-extracted rightmost keys for one rule into `buckets`.
+#[inline]
+pub(in crate::selector::match_index) fn insert_precomputed_rule_keys(
+    keys: &[PrecomputedBucketKey],
+    ri_u32: u32,
+    quirks: bool,
+    buckets: &mut RuleBuckets,
+) {
+    for k in keys {
+        match k {
+            PrecomputedBucketKey::Id(id) => buckets.insert_id(id, ri_u32, quirks),
+            PrecomputedBucketKey::Class(c) => buckets.insert_class(c, ri_u32, quirks),
+            PrecomputedBucketKey::Attr(a) => buckets.insert_attr(a, ri_u32),
+            PrecomputedBucketKey::Tag(t) => buckets.insert_tag(t, ri_u32),
+            PrecomputedBucketKey::Root => buckets.insert_root(ri_u32),
+            PrecomputedBucketKey::Unkeyed => buckets.unkeyed.push(ri_u32),
+        }
+    }
+}
+
+/// Bucket one compiled rule into `buckets` and optionally record its compact
+/// precomputed bucket keys into `out_keys`, recognizing Servo's
+/// `Component::Root` in addition to `PseudoClass::Root` so `:root` rules land
+/// in `root_only` instead of polluting `unkeyed` on every element.
+pub(in crate::selector::match_index) fn bucket_compiled_rule_recording(
     rule: &CompiledRule,
     ri_u32: u32,
     quirks: bool,
     buckets: &mut RuleBuckets,
+    mut out_keys: Option<&mut Vec<PrecomputedBucketKey>>,
 ) {
     let mut bucketed = false;
     let mut has_any_sel = false;
@@ -172,22 +206,39 @@ pub(in crate::selector::match_index) fn bucket_compiled_rule(
         match key {
             Some(RuleKey::Id(id)) => {
                 buckets.insert_id(id, ri_u32, quirks);
+                if let Some(out) = out_keys.as_deref_mut() {
+                    out.push(PrecomputedBucketKey::Id(id.into()));
+                }
                 bucketed = true;
             }
             Some(RuleKey::Class(class)) => {
                 buckets.insert_class(class, ri_u32, quirks);
+                if let Some(out) = out_keys.as_deref_mut() {
+                    out.push(PrecomputedBucketKey::Class(class.into()));
+                }
                 bucketed = true;
             }
             Some(RuleKey::Attr(attr)) => {
                 buckets.insert_attr(attr.as_ref(), ri_u32);
+                if let Some(out) = out_keys.as_deref_mut() {
+                    out.push(PrecomputedBucketKey::Attr(
+                        attr.into_owned().into_boxed_str(),
+                    ));
+                }
                 bucketed = true;
             }
             Some(RuleKey::Tag(tag)) => {
                 buckets.insert_tag(tag, ri_u32);
+                if let Some(out) = out_keys.as_deref_mut() {
+                    out.push(PrecomputedBucketKey::Tag(tag.into()));
+                }
                 bucketed = true;
             }
             Some(RuleKey::Root) => {
                 buckets.insert_root(ri_u32);
+                if let Some(out) = out_keys.as_deref_mut() {
+                    out.push(PrecomputedBucketKey::Root);
+                }
                 bucketed = true;
             }
             None => {
@@ -214,12 +265,29 @@ pub(in crate::selector::match_index) fn bucket_compiled_rule(
         });
         if all_unkeyed_are_root && any_root {
             buckets.insert_root(ri_u32);
+            if let Some(out) = out_keys {
+                out.push(PrecomputedBucketKey::Root);
+            }
             return;
         }
     }
     if has_unkeyed || !bucketed {
         buckets.unkeyed.push(ri_u32);
+        if let Some(out) = out_keys {
+            out.push(PrecomputedBucketKey::Unkeyed);
+        }
     }
+}
+
+/// Bucket one compiled rule into `buckets` without recording precomputed keys.
+#[allow(dead_code)]
+pub(in crate::selector::match_index) fn bucket_compiled_rule(
+    rule: &CompiledRule,
+    ri_u32: u32,
+    quirks: bool,
+    buckets: &mut RuleBuckets,
+) {
+    bucket_compiled_rule_recording(rule, ri_u32, quirks, buckets, None);
 }
 
 type SmallClassEntries = Box<[(Box<str>, Box<[u32]>)]>;

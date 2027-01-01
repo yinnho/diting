@@ -120,10 +120,15 @@ fn is_foreign_owner_doc(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let Some(od) = get_prop(scope, el, "ownerDocument").filter(|v| v.boolean_value(scope)) else {
+    let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+        .or_else(|| get_prop(scope, el, "ownerDocument"))
+        .filter(|v| v.boolean_value(scope))
+    else {
         return false;
     };
-    !prop_obj(scope, global, "document").is_some_and(|doc| od.strict_equals(doc.into()))
+    let main_doc = crate::dom_wrapper::cached_main_doc_fast(scope)
+        .or_else(|| prop_obj(scope, global, "document"));
+    !main_doc.is_some_and(|doc| od.strict_equals(doc.into()))
 }
 
 fn has_doc_csp(scope: &mut v8::PinScope<'_, '_>, ops: Local<'_, v8::Object>) -> bool {

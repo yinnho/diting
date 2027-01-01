@@ -623,6 +623,9 @@ pub struct JsState {
     /// the old entry. Sampled at the exit of compute_styles_timed.
     #[cfg(feature = "screenshot")]
     pub(crate) css_transitions: std::cell::RefCell<Vec<diting_css::CssTransition>>,
+    /// Monotonic wall-clock start instant paired 1:1 with `css_transitions`.
+    #[cfg(feature = "screenshot")]
+    pub(crate) css_transition_live_starts: std::cell::RefCell<Vec<std::time::Instant>>,
     /// Layout invalidation revision: bumped wherever `layout_cache` is
     /// dropped. The DomTree epoch is a tree-shape stamp — attribute-level
     /// writes (style/class/attr) clear the cache without allocating nodes,
@@ -1249,6 +1252,8 @@ impl JsState {
             css_extent: std::cell::Cell::new(0.0),
             #[cfg(feature = "screenshot")]
             css_transitions: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "screenshot")]
+            css_transition_live_starts: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             layout_rev: std::cell::Cell::new(0),
             #[cfg(feature = "screenshot")]

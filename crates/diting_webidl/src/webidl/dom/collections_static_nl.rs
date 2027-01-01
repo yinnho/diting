@@ -433,21 +433,7 @@ webidl_cb!(pub(crate) fn cb_radio_val_set(scope, args) {
     }
 });
 
-struct CtrlNidEntry {
-    key: (u64, i32, u64, u64, i32, u32),
-    nids: Vec<i32>,
-}
-
-#[derive(Default)]
-struct CtrlNidCache {
-    next: usize,
-    entries: [Option<CtrlNidEntry>; 4],
-}
-
-thread_local! {
-    static CTRL_NID_CACHE: std::cell::RefCell<CtrlNidCache> =
-        std::cell::RefCell::new(CtrlNidCache::default());
-}
+use crate::realm_state::CtrlNidEntry;
 
 enum FastHit {
     Zero,
@@ -559,15 +545,16 @@ fn lookup_controls_fast<'s>(
             Some((tid, owner_nid, d, j, c, len))
         });
         if let Some(key) = cache_key {
-            let cached_hit = CTRL_NID_CACHE.with(|c| {
-                let cache = c.borrow();
+            let cached_hit = crate::realm_state::with_active_realm_ref(scope, |st| {
+                let cache = st.ctrl_nid_cache.borrow();
                 cache
                     .entries
                     .iter()
                     .flatten()
                     .find(|e| e.key == key)
                     .and_then(|e| scan_ctrl_nids(scope, &e.nids, name))
-            });
+            })
+            .flatten();
             if let Some(hit) = cached_hit {
                 return finish_fast_hit(scope, ctx, st, arr, name, hit);
             }
@@ -610,8 +597,8 @@ fn lookup_controls_fast<'s>(
                 } else {
                     heap_nids
                 };
-                CTRL_NID_CACHE.with(|c| {
-                    let mut cache = c.borrow_mut();
+                let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                    let mut cache = st.ctrl_nid_cache.borrow_mut();
                     let slot = cache.next & 3;
                     cache.next = cache.next.wrapping_add(1);
                     cache.entries[slot] = Some(CtrlNidEntry { key, nids: stored });

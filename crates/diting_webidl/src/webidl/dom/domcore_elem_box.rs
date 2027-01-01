@@ -491,6 +491,9 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
     if let Some(nid) = nid_opt
         && gbcr_fast::try_fast_geom_get(scope, nid, tag_id, mode, &mut rv)
     {
+        if mode <= 3 {
+            gbcr_fast::maybe_snapshot_offset_transition(scope, this, nid);
+        }
         return;
     }
     let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);

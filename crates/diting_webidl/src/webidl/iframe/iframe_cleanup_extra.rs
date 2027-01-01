@@ -1197,27 +1197,6 @@ pub(super) fn cleanup_iframe_custom_elements(
     if let Some(defs_map) = priv_get(scope, top_global, b"diting#g:ceDefsMap").and_then(as_map)
         && defs_map.size() > 0
     {
-        for reg_o in &dead_regs {
-            if let Some(reg_entries) = prop_map(scope, *reg_o, "_registry")
-                && reg_entries.size() > 0
-            {
-                let flat = reg_entries.as_array(scope);
-                let mut j = 1u32;
-                while j < flat.length() {
-                    if let Some(cls) = flat.get_index(scope, j) {
-                        let _ = defs_map.delete(scope, cls);
-                    }
-                    j += 2;
-                }
-                reg_entries.clear();
-            }
-            if let Some(by_ctor) = prop_map(scope, *reg_o, "_byCtor") {
-                by_ctor.clear();
-            }
-            if let Some(ext_by_ctor) = prop_map(scope, *reg_o, "_extendsByCtor") {
-                ext_by_ctor.clear();
-            }
-        }
         let flat = defs_map.as_array(scope);
         let mut dead_cls: Vec<Local<v8::Value>> = Vec::new();
         let mut i = 0u32;
@@ -1233,6 +1212,7 @@ pub(super) fn cleanup_iframe_custom_elements(
             let _ = defs_map.delete(scope, cls);
         }
     }
+    let _ = dead_regs;
     dead_rids
 }
 

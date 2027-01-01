@@ -575,12 +575,31 @@ pub(super) fn maybe_snapshot_gbcr_transition(
             if v.is_empty() { def } else { v.as_str() },
         );
     }
+    crate::webidl::anim::anim_transition::clear_trans_inserted_for_el(scope, el);
     crate::webidl::core::v8_util::priv_set(
         scope,
         el,
         crate::webidl::anim::anim_lifecycle::PRIV_TRANS_LAST,
         snap_obj.into(),
     );
+    crate::webidl::anim::anim_transition::mark_trans_snap_bit_for_el(scope, el, true);
+}
+
+#[inline]
+pub(super) fn maybe_snapshot_offset_transition(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    nid: i32,
+) {
+    let may = crate::realm_state::with_active_realm_ref(scope, |st| {
+        !st.has_trans_snap_bit(nid)
+            && crate::webidl::anim::anim_trans_snap::sheet_may_have_transition_realm(st)
+    })
+    .unwrap_or(false);
+    if may {
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        maybe_snapshot_gbcr_transition(scope, global, el, Some(nid), None, true);
+    }
 }
 
 pub(super) enum FastGbcr {

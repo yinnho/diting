@@ -14,6 +14,28 @@ use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str
 
 webidl_cb!(pub(crate) fn cb_node_contains(scope, args, mut rv) {
     let raw_this = args.this();
+    // fast-path: non-proxy packed DOM Nodes resolve directly in `DomTree`;
+    // proxy/membrane/missing-arg/non-Node/iframe-document fallback runs below.
+    if args.length() >= 1
+        && let Some((n1, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(raw_this)
+        && n1 >= 0
+    {
+        let a0 = args.get(0);
+        if a0.is_null_or_undefined() {
+            rv.set_bool(false);
+            return;
+        }
+        if let Ok(o) = Local::<v8::Object>::try_from(a0)
+            && let Some((n2, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
+            && n2 >= 0
+        {
+            let found = n1 == n2
+                || crate::dom_wrapper::with_fast_dom_tree(scope, |h| host_walk_up(h, n2, n1) == n1)
+                    .unwrap_or(false);
+            rv.set_bool(found);
+            return;
+        }
+    }
     let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     let global = scope.get_current_context().global(scope);
@@ -65,6 +87,16 @@ webidl_cb!(pub(crate) fn cb_node_contains(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_node_has_child_nodes(scope, args, mut rv) {
     let raw_this = args.this();
+    // fast-path: non-proxy packed DOM Node reads `first_child` directly in `DomTree`;
+    // proxy/membrane/iframe-document fallback runs below.
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(raw_this)
+        && nid >= 0
+    {
+        let has = crate::dom_wrapper::with_fast_dom_tree(scope, |h| h.first_child(nid) >= 0)
+            .unwrap_or(false);
+        rv.set_bool(has);
+        return;
+    }
     let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     if is_iframe_doc_obj(scope, this) {
@@ -294,7 +326,18 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
                 // materialization or `childNodes` walks!
                 crate::dom_wrapper::stamp_subtree_creation_realm(scope, cn_nid, target_rid, true);
             }
-            let c = wrap_nid_fast(scope, global, cn_nid);
+            let c = if matches!(t, 3 | 8 | 11) && cn_nid >= 0 {
+                super::domcore_sub::wrap_cloned_frag_or_leaf(
+                    scope,
+                    global,
+                    src_doc_opt,
+                    target_rid,
+                    cn_nid,
+                    t,
+                )
+            } else {
+                wrap_nid_fast(scope, global, cn_nid)
+            };
             if c.boolean_value(scope) {
                 if let Ok(dst_o) = Local::<v8::Object>::try_from(c) {
                     if t == 1 && is_script_elem_fast(scope, global, this) {
@@ -448,9 +491,43 @@ fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>)
 }
 
 webidl_cb!(pub(crate) fn cb_node_compare_doc_pos(scope, global, args, mut rv) -> Option<()> {
+    let this = args.this();
+    // fast-path: both receiver and argument are non-proxy packed DOM Nodes;
+    // computes root, containment, and tree order in ONE `DomTree` borrow without
+    // JS `contains()` dispatch. Proxy/non-Node/iframe-doc fallback runs below.
+    if args.length() >= 1
+        && let Ok(other_o) = Local::<v8::Object>::try_from(args.get(0))
+        && let (Some((n1, _)), Some((n2, _))) = (
+            crate::dom_wrapper::dom_node_nid_and_brand_fast(this),
+            crate::dom_wrapper::dom_node_nid_and_brand_fast(other_o),
+        )
+        && n1 >= 0
+        && n2 >= 0
+    {
+        if n1 == n2 {
+            rv.set_int32(0);
+            return None;
+        }
+        let has_if = crate::dom_wrapper::has_child_iframes(scope);
+        if let Some(Some(mask)) = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let (r1, r2) = (h.node_root(n1), h.node_root(n2));
+            if r1 == r2 {
+                if host_walk_up(h, n2, n1) == n1 {
+                    return Some(16 | 4);
+                }
+                if host_walk_up(h, n1, n2) == n2 {
+                    return Some(8 | 2);
+                }
+                return Some(if h.compare_order(n1, n2) < 0 { 4 } else { 2 });
+            }
+            (!has_if).then_some(1 | 32 | if n1 < n2 { 4 } else { 2 })
+        }) {
+            rv.set_int32(mask);
+            return None;
+        }
+    }
     let other = req_dom_node_arg(scope, global, &args, 0, "Node", "compareDocumentPosition")?;
     let other_v: Local<v8::Value> = other.into();
-    let this = args.this();
     if this.strict_equals(other_v) {
         rv.set_int32(0);
         return None;
@@ -580,4 +657,188 @@ fn preserve_cdata_wrappers_in_clone(
             }
         }
     }
+}
+
+// ---------- Pure-Rust Shadow DOM tree-scope & retarget queries --------------
+
+#[inline]
+pub(super) fn dom_tree_scope_root(
+    rv: &diting_dom::DomReadView<'_>,
+    mut cur: diting_dom::NodeId,
+) -> diting_dom::NodeId {
+    for _ in 0..4096 {
+        if rv.shadow_host(cur).is_some() {
+            return cur;
+        }
+        let Some(p) = rv.get(cur).and_then(|n| n.parent) else {
+            return cur;
+        };
+        cur = p;
+    }
+    cur
+}
+
+#[inline]
+pub(super) fn dom_can_access_sr(
+    rv: &diting_dom::DomReadView<'_>,
+    cur_nid: diting_dom::NodeId,
+    sr_nid: diting_dom::NodeId,
+) -> bool {
+    let mut r = dom_tree_scope_root(rv, cur_nid);
+    for _ in 0..256 {
+        if r == sr_nid {
+            return true;
+        }
+        let Some(host) = rv.shadow_host(r) else {
+            return false;
+        };
+        r = dom_tree_scope_root(rv, host);
+    }
+    false
+}
+
+/// Pure-Rust `retarget_for_current` fast path for packed DOM targets.
+/// Returns `Some(None)` when no retargeting is needed (`res == orig`),
+/// `Some(Some(res_nid))` when retargeted to a host `NodeId`, or `None` when
+/// the caller must fall back to proxy/JS `tree_scope_root_obj`.
+pub(super) fn dom_retarget_nid_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    orig_target: Local<'_, v8::Object>,
+    current_target: Local<'_, v8::Object>,
+) -> Option<Option<i32>> {
+    // fast-path: returns `None` on proxy/non-packed objects so caller falls back to JS walk.
+    let (orig_nid, _) = crate::dom_wrapper::dom_node_nid_and_brand_fast(orig_target)?;
+    if orig_nid < 0 {
+        return None;
+    }
+    let cur_nid_opt = if let Some((cn, _)) =
+        crate::dom_wrapper::dom_node_nid_and_brand_fast(current_target)
+        && cn >= 0
+    {
+        Some(diting_dom::NodeId::new(cn as u32))
+    } else if current_target.strict_equals(global.into()) {
+        None
+    } else {
+        return None;
+    };
+    let res_nid = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let mut acc = [diting_dom::NodeId::new(0); 16];
+        let mut acc_len = 0usize;
+        let mut acc_overflow = false;
+        if let Some(cn) = cur_nid_opt {
+            let mut r = dom_tree_scope_root(&rv, cn);
+            for _ in 0..256 {
+                let Some(host) = rv.shadow_host(r) else { break };
+                if acc_len < acc.len() {
+                    acc[acc_len] = r;
+                    acc_len += 1;
+                } else {
+                    acc_overflow = true;
+                    break;
+                }
+                r = dom_tree_scope_root(&rv, host);
+            }
+        }
+        let mut cand = diting_dom::NodeId::new(orig_nid as u32);
+        for _ in 0..256 {
+            let root = dom_tree_scope_root(&rv, cand);
+            let Some(host) = rv.shadow_host(root) else {
+                return cand.raw() as i32;
+            };
+            let can = if !acc_overflow {
+                acc[..acc_len].contains(&root)
+            } else {
+                cur_nid_opt.is_some_and(|cn| dom_can_access_sr(&rv, cn, root))
+            };
+            if can {
+                return cand.raw() as i32;
+            }
+            cand = host;
+        }
+        cand.raw() as i32
+    })?;
+    Some((res_nid != orig_nid).then_some(res_nid))
+}
+
+/// Pure-Rust `is_in_shadow_tree` fast path; returns `None` to fall back for proxies/non-packed.
+pub(super) fn dom_is_in_shadow_tree_fast(
+    scope: &v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<bool> {
+    // fast-path: returns `None` on proxy/non-packed objects so caller falls back to JS walk.
+    let (nid, _) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)?;
+    if nid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let root = dom_tree_scope_root(&rv, diting_dom::NodeId::new(nid as u32));
+        rv.shadow_host(root).is_some()
+    })
+}
+
+/// Pure-Rust `light_tree_contains` fast path; returns `None` to fall back for proxies/non-packed.
+pub(super) fn dom_light_tree_contains_fast(
+    scope: &v8::PinScope<'_, '_>,
+    ancestor: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Option<bool> {
+    // fast-path: returns `None` on proxy/non-packed objects so caller falls back to JS walk.
+    let (anc_nid, _) = crate::dom_wrapper::dom_node_nid_and_brand_fast(ancestor)?;
+    let (node_nid, _) = crate::dom_wrapper::dom_node_nid_and_brand_fast(node)?;
+    if anc_nid < 0 || node_nid < 0 {
+        return None;
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let anc = diting_dom::NodeId::new(anc_nid as u32);
+        let mut cur = Some(diting_dom::NodeId::new(node_nid as u32));
+        for _ in 0..4096 {
+            let Some(c) = cur else { return false };
+            if c == anc {
+                return true;
+            }
+            cur = rv.get(c).and_then(|n| n.parent);
+        }
+        false
+    })
+}
+
+/// Pure-Rust check whether a packed composed-path `entry` is a closed shadow
+/// root hidden from `current_target`. Returns `None` for non-packed objects.
+pub(super) fn dom_entry_is_hidden_closed_sr_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    entry: Local<'_, v8::Object>,
+    current_target: Local<'_, v8::Object>,
+) -> Option<bool> {
+    // fast-path: returns `None` on proxy/non-packed objects so caller falls back to JS walk.
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(entry)?;
+    if (brand & crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT) == 0 || nid < 0 {
+        return Some(false);
+    }
+    let is_closed = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.0.shadow_root_info(diting_dom::NodeId::new(nid as u32))
+            .is_some_and(|info| matches!(info.mode, diting_dom::ShadowRootMode::Closed))
+    })?;
+    if !is_closed {
+        return Some(false);
+    }
+    // fast-path: packed current_target checks shadow access in Rust; proxies return None to fall back.
+    if let Some((cn, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(current_target)
+        && cn >= 0
+    {
+        let can = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            dom_can_access_sr(
+                &rv,
+                diting_dom::NodeId::new(cn as u32),
+                diting_dom::NodeId::new(nid as u32),
+            )
+        })?;
+        return Some(!can);
+    }
+    current_target.strict_equals(global.into()).then_some(true)
 }

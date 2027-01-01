@@ -139,20 +139,18 @@ pub(super) fn activate_window_user_activation(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) {
-    let (nav_k, ua_k, hba_k, ia_k, par_k) = (
-        istr(scope, b"navigator"),
-        istr(scope, b"userActivation"),
-        istr(scope, b"_hasBeenActive"),
-        istr(scope, b"_isActive"),
-        istr(scope, b"parent"),
+    let (nav_k, ua_k, hba_k, ia_k, par_k, dvk) = (
+        crate::realm_state::cached_ev_misc_key(scope, 2),
+        crate::realm_state::cached_ev_misc_key(scope, 3),
+        crate::realm_state::cached_ev_misc_key(scope, 4),
+        crate::realm_state::cached_ev_misc_key(scope, 5),
+        crate::realm_state::cached_ev_misc_key(scope, 6),
+        crate::realm_state::cached_ev_misc_key(scope, 7),
     );
     let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
     let mut cur: Option<Local<v8::Object>> =
         crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, target)
-            .and_then(|doc| {
-                let dvk = istr(scope, b"defaultView");
-                doc.get(scope, dvk.into())
-            })
+            .and_then(|doc| doc.get(scope, dvk.into()))
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .or(Some(global));
     for _ in 0..32 {
@@ -254,7 +252,7 @@ pub(super) fn restore_cb_win_event(
     }
 }
 
-pub(super) type RealmEvInfo<'a> = ([Local<'a, v8::Private>; 4], bool, bool);
+pub(super) type RealmEvInfo<'a> = ([Local<'a, v8::Private>; 4], bool, bool, Option<bool>);
 
 /// Zero-TLS single-borrow resolution of hot per-realm event private keys and flags.
 #[inline]
@@ -270,6 +268,16 @@ pub(super) fn fast_dispatch_realm_info<'a>(
             let st = unsafe { &*rp };
             let cache = st.ev_priv_cache.borrow();
             if let [Some(p0), Some(p1), Some(p2), Some(p3), _] = &*cache {
+                let hflag = st.ev_hooks_is_native.get();
+                let hooks_nat = if hflag >= 0 {
+                    st.ev_hooks_global
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|g| Local::new(scope, g).strict_equals(global.into()))
+                        .then_some(hflag != 0)
+                } else {
+                    None
+                };
                 fast_res = Some((
                     [
                         Local::new(scope, p0),
@@ -279,11 +287,12 @@ pub(super) fn fast_dispatch_realm_info<'a>(
                     ],
                     st.is_window_realm.get(),
                     st.has_stamped_incumbent.get(),
+                    hooks_nat,
                 ));
             }
         }
     }
-    let (privs, win_cached, has_stamped) = fast_res.unwrap_or_else(|| {
+    let (privs, win_cached, has_stamped, hooks_nat) = fast_res.unwrap_or_else(|| {
         let ps = [
             crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state"),
             crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners"),
@@ -294,7 +303,8 @@ pub(super) fn fast_dispatch_realm_info<'a>(
             (st.is_window_realm.get(), st.has_stamped_incumbent.get())
         })
         .unwrap_or((-1, true));
-        (ps, wc, hs)
+        let hn = crate::realm_state::cached_ev_hooks_is_native(scope, global);
+        (ps, wc, hs, hn)
     });
     let has_win = if win_cached >= 0 {
         win_cached != 0
@@ -306,7 +316,44 @@ pub(super) fn fast_dispatch_realm_info<'a>(
         });
         has
     };
-    (privs, has_win, has_stamped)
+    (privs, has_win, has_stamped, hooks_nat)
+}
+
+#[inline]
+pub(super) fn resolve_parent_hook<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    h: Option<Local<'a, v8::Object>>,
+    hooks_priv: Local<'a, v8::Private>,
+) -> Option<Local<'a, v8::Function>> {
+    let h_obj = h.or_else(|| global.get_private(scope, hooks_priv).and_then(as_obj))?;
+    hook_fn(scope, h_obj, "parent")
+}
+
+#[inline]
+pub(super) fn resolve_dispatch_hooks<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    global: Local<'a, v8::Object>,
+    hooks_priv: Local<'a, v8::Private>,
+    hooks_is_native_opt: Option<bool>,
+) -> (Option<Local<'a, v8::Object>>, bool) {
+    match hooks_is_native_opt {
+        Some(true) => (None, true),
+        Some(false) => (
+            global.get_private(scope, hooks_priv).and_then(as_obj),
+            false,
+        ),
+        None => {
+            let h = global.get_private(scope, hooks_priv).and_then(as_obj);
+            let native = h.is_some_and(|ho| {
+                crate::webidl::dom::event_hooks::is_native_event_hooks(scope, ho)
+            });
+            if h.is_some() {
+                crate::realm_state::set_ev_hooks_is_native(scope, global, Some(native));
+            }
+            (if native { None } else { h }, native)
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -433,13 +480,13 @@ pub(super) fn lookup_iframe_win_fallback_fast<'a>(
             .and_then(as_fn)
             .filter(|_| o.has_own_property(sc, ks.into()) == Some(true))
     };
-    let fo_pk = crate::webidl::core::v8_util::priv_key_bytes(scope, b"diting#frameOn");
+    let fo_pk = crate::realm_state::cached_extra_priv(scope, 7, b"diting#frameOn");
     if let Some(m) = raw_iwin.get_private(scope, fo_pk).and_then(as_obj)
         && let Some(f) = own_fn(scope, m)
     {
         return Some(f);
     }
-    let wh_k = istr(scope, b"__windowOnHandlers");
+    let wh_k = crate::realm_state::cached_ev_misc_key(scope, 8);
     if let Some(st) = raw_iwin
         .get(scope, wh_k.into())
         .and_then(as_obj)
@@ -472,7 +519,7 @@ pub(super) fn has_click_in_progress(
     scope: &mut v8::PinScope<'_, '_>,
     target: Local<'_, v8::Object>,
 ) -> bool {
-    let k = istr(scope, b"_ditingClickInProgress");
+    let k = crate::realm_state::cached_ev_misc_key(scope, 0);
     target.has_own_property(scope, k.into()) == Some(true)
         && target
             .get(scope, k.into())

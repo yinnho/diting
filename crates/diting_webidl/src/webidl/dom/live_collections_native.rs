@@ -880,22 +880,30 @@ fn hc_idx_getter(
         let Some(meta_ptr) = unwrap_hc_holder_meta(scope, holder) else {
             return v8::Intercepted::kNo;
         };
-        let (packed, owner_key, fast_slot, cache_stamp) = {
+        let (packed, fast_res) = {
             // SAFETY: `meta_ptr` is stack-pinned and `holder` is rooted in `args`.
             let m = unsafe { meta_ptr.as_ref() };
-            let st = m.cache_valid.get().then(|| {
+            let packed = m.packed;
+            if (packed & HC_SIMPLE_FAST_BIT) != 0 {
+                let owner_key = m.owner_key;
+                let fast_slot = m.fast_slot as usize;
                 (
-                    m.cache_dom_ep.get(),
-                    m.cache_js_ep.get(),
-                    m.cache_ceil.get(),
+                    packed,
+                    hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, index),
                 )
-            });
-            (m.packed, m.owner_key, m.fast_slot as usize, st)
-        };
-        let fast_res = if (packed & HC_SIMPLE_FAST_BIT) != 0 {
-            hc_idx_simple_fast_keyed(scope, owner_key, fast_slot, index)
-        } else {
-            hc_idx_fast_single_hop(scope, holder, packed, cache_stamp, index)
+            } else {
+                let st = m.cache_valid.get().then(|| {
+                    (
+                        m.cache_dom_ep.get(),
+                        m.cache_js_ep.get(),
+                        m.cache_ceil.get(),
+                    )
+                });
+                (
+                    packed,
+                    hc_idx_fast_single_hop(scope, holder, packed, st, index),
+                )
+            }
         };
         if let Some(fast_res) = fast_res {
             if let Some(v) = fast_res {

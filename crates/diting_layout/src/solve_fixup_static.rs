@@ -333,6 +333,50 @@ fn resolve_align_parent<S: StyleLookup>(
     }
 }
 
+#[inline]
+fn static_block_axes_are_start_unsafe(
+    p_ts: &diting_taffy::prelude::Style,
+    ts: &diting_taffy::prelude::Style,
+    x_auto: bool,
+    y_auto: bool,
+) -> bool {
+    if x_auto {
+        let js = ts
+            .justify_self
+            .unwrap_or(p_ts.justify_items)
+            .resolve_self_relative(ts.direction, Direction::Ltr, true);
+        let sp = AxisStaticPosition::from_alignment(
+            js,
+            Line {
+                start: 0.0,
+                end: 0.0,
+            },
+            false,
+        );
+        if sp.align.keyword != AxisStaticEdge::Start || sp.align.safety == AlignmentSafety::Safe {
+            return false;
+        }
+    }
+    if y_auto {
+        let as_v = ts
+            .align_self
+            .unwrap_or(AlignItems::NORMAL)
+            .resolve_self_relative(ts.direction, Direction::Ltr, false);
+        let sp = AxisStaticPosition::from_alignment(
+            as_v,
+            Line {
+                start: 0.0,
+                end: 0.0,
+            },
+            false,
+        );
+        if sp.align.keyword != AxisStaticEdge::Start || sp.align.safety == AlignmentSafety::Safe {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_plan_single_post_solve<S: StyleLookup>(
     view: &diting_dom::DomReadView<'_>,
@@ -373,17 +417,62 @@ fn try_plan_single_post_solve<S: StyleLookup>(
             return None;
         }
         if !p_ts.position.is_positioned() {
-            return None;
-        }
-        let flow_wrap_flex = p_ts.display == Display::Block && p_ts.flex_wrap == FlexWrap::Wrap;
-        if flow_wrap_flex {
-            let has_fl = *page_has_floats
-                .get_or_insert_with(|| styles.any_style(|s| s.float_side.is_some()));
-            if has_fl {
+            // A static-positioned `Display::Block` flow parent (e.g. TodoMVC's
+            // `<div class="view">` inside `<li style="position:relative">`)
+            // lays out its OOF child against `fp` before reparenting, whereas
+            // after reparenting `tnid` is sized against `cb_tnid`. When `fp`
+            // is a simple LTR block (`align-content: normal`, non-wrapping)
+            // and every auto axis resolves to `(Start, Unsafe)`, the static
+            // position offset depends ONLY on `fp`'s layout + margins (never
+            // on `tnid`'s own size), so post-solve derivation using
+            // `p_state.child_cb` is bit-for-bit identical to a pre-solve pass.
+            if p_ts.display != Display::Block
+                || p_ts.flex_wrap == FlexWrap::Wrap
+                || p_ts.align_content != AlignContent::NORMAL
+                || p_ts.direction != Direction::Ltr
+                || align_parent.is_some()
+                || !static_block_axes_are_start_unsafe(p_ts, ts, x_auto, y_auto)
+            {
                 return None;
             }
+            (true, false)
+        } else {
+            let flow_wrap_flex = p_ts.display == Display::Block && p_ts.flex_wrap == FlexWrap::Wrap;
+            if flow_wrap_flex {
+                let has_fl = *page_has_floats
+                    .get_or_insert_with(|| styles.any_style(|s| s.float_side.is_some()));
+                if has_fl {
+                    return None;
+                }
+            }
+            (true, p_ts.display == Display::Flex || flow_wrap_flex)
         }
-        (true, p_ts.display == Display::Flex || flow_wrap_flex)
+    } else if p_ts.position == Position::Static
+        && p_ts.display == Display::Block
+        && p_ts.flex_wrap == FlexWrap::NoWrap
+        && p_ts.align_content == AlignContent::NORMAL
+        && p_ts.direction == Direction::Ltr
+        && align_parent.is_none()
+        && static_block_axes_are_start_unsafe(p_ts, ts, x_auto, y_auto)
+    {
+        // Anonymous static LTR `Display::Block` wrapper (e.g. `float_zone`'s
+        // flow column inside `<footer class="footer">` holding `<ul class="filters">`):
+        // identical block static-position derivation to a DOM static block once
+        // the nearest DOM ancestor is confirmed horizontal writing-mode.
+        let mut anc = taffy_tree.parent(fp);
+        let mut anc_css = None;
+        for _ in 0..16 {
+            let Some(a) = anc else { break };
+            if let Some(&ad) = node_map.get(&a) {
+                anc_css = styles.get_style(&ad);
+                break;
+            }
+            anc = taffy_tree.parent(a);
+        }
+        if is_vertical_writing_mode(anc_css?) {
+            return None;
+        }
+        (false, false)
     } else {
         // Anonymous inline run wrapper (`run_wrapper_style_dir`): laid out as a
         // wrapping flex row when no page floats trigger `inline_flow::layout`.
@@ -916,6 +1005,10 @@ pub(crate) fn apply_post_solve_static_positions<S: StyleLookup>(
                 } else {
                     0.0
                 };
+                // `loc_x` / `loc_y` are computed relative to `e.flow_parent`'s
+                // border-box origin (`p_state.child_base`, which equals
+                // `p_state.child_cb` for positioned parents and includes the
+                // flow offset from `cb_tnid` for `position: static` parents).
                 let mut sx = p_state.child_base.0 + loc_x - cb_orig.0;
                 let mut sy = p_state.child_base.1 + loc_y - cb_orig.1;
                 if let Some((ap_dom, ap_tnid)) = align_parent {
@@ -1356,4 +1449,226 @@ pub(crate) fn render_children_fast_view(
         };
     }
     SmallChildren::Heap(render_children(tree, id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diting_fonts::font_book;
+    use crate::layout_solve::{ImageDecodeMode, layout_solve_rooted_core};
+    use crate::{compute_styles_timed, layout_collect_geometry};
+    use diting_css::{CssMediaType, parse_stylesheet_full};
+    use diting_dom::tree_sink::parse_html;
+
+    type StaticPlanResult = (
+        &'static str,
+        FxHashMap<NodeId, (f32, f32)>,
+        FxHashMap<NodeId, (f32, f32)>,
+        std::collections::HashMap<NodeId, crate::Rect>,
+        std::collections::HashMap<NodeId, crate::Rect>,
+    );
+
+    fn solve_and_plan_kind(html: &str, css: &str) -> StaticPlanResult {
+        let tree = parse_html(html);
+        let (rules, keyframes, _) = parse_stylesheet_full(
+            css,
+            (800.0, 600.0),
+            CssMediaType::Screen,
+            &diting_css::MediaOverrides::default(),
+        );
+        let styles =
+            compute_styles_timed(&tree, &rules, &keyframes, None, &[], (800.0, 600.0), None);
+        let fonts = font_book();
+        let root_id = tree
+            .children(tree.document())
+            .into_iter()
+            .find(|&id| tree.with_node(id, |n| n.is_element()).unwrap_or(false))
+            .unwrap();
+        let (solved, _, _) = layout_solve_rooted_core(
+            &tree,
+            &styles,
+            &fonts,
+            800.0,
+            600.0,
+            None,
+            None,
+            Some(root_id),
+            None,
+            ImageDecodeMode::DimensionsOnly,
+            false,
+        );
+        // Compare against forced pre-solve + reparent + main solve oracle.
+        let mut taffy2 = crate::flow_tree::FlowTree::new();
+        let mut node_map2 = FxHashMap::default();
+        let mut flat2 = FxHashMap::default();
+        let mut rw2 = FxHashSet::default();
+        let mut tmeta2 = crate::table::TableBuildMeta::default();
+        let has_fl = styles.values().any(|s| s.float_side.is_some());
+        let root_t = crate::element_build::build_element_with_flags(
+            &tree,
+            root_id,
+            &styles,
+            &solved.images,
+            &fonts,
+            &mut taffy2,
+            &mut node_map2,
+            &mut flat2,
+            &mut rw2,
+            &mut tmeta2,
+            has_fl,
+        )
+        .unwrap();
+        let icb = taffy2
+            .new_with_children(
+                diting_taffy::prelude::Style {
+                    display: Display::Block,
+                    size: diting_taffy::prelude::Size {
+                        width: diting_taffy::prelude::Dimension::length(800.0),
+                        height: diting_taffy::prelude::Dimension::length(600.0),
+                    },
+                    ..Default::default()
+                },
+                &[root_t],
+            )
+            .unwrap();
+        let plan =
+            plan_static_positions(&tree, &styles, &taffy2, &node_map2, &node_map2, None, icb);
+        let plan_name = match &plan {
+            StaticHarvestPlan::NoneNeeded => "NoneNeeded",
+            StaticHarvestPlan::PostSolve(_) => "PostSolve",
+            StaticHarvestPlan::NeedsPreSolve(_) => "NeedsPreSolve",
+        };
+        let mut pre_static = FxHashMap::default();
+        let all_needs: Vec<_> = match plan {
+            StaticHarvestPlan::NoneNeeded => Vec::new(),
+            StaticHarvestPlan::PostSolve(entries) => entries
+                .into_iter()
+                .map(|e| {
+                    let tnid = match e.kind {
+                        PostSolveKind::Reparented { tnid, .. }
+                        | PostSolveKind::SameCbAlign { tnid, .. } => tnid,
+                    };
+                    (tnid, e.dom_id, e.cb_tnid)
+                })
+                .collect(),
+            StaticHarvestPlan::NeedsPreSolve(v) => v,
+        };
+        let avail = diting_taffy::prelude::Size {
+            width: diting_taffy::prelude::AvailableSpace::Definite(800.0),
+            height: diting_taffy::prelude::AvailableSpace::MaxContent,
+        };
+        crate::solve_fixup::harvest_needs_static_into(
+            &tree,
+            &styles,
+            &fonts,
+            &mut taffy2,
+            &node_map2,
+            None,
+            icb,
+            avail,
+            &all_needs,
+            &mut pre_static,
+        );
+        crate::solve_fixup::reparent_out_of_flow_subset(
+            &tree,
+            &styles,
+            &mut taffy2,
+            &node_map2,
+            &node_map2,
+            None,
+            icb,
+            &[root_id],
+        );
+        let _ = crate::solve_fixup::re_solve_taffy(&mut taffy2, &fonts, icb, avail);
+        let post_rects = layout_collect_geometry(&tree, &styles, &fonts, &solved, 800.0).0;
+        let mut oracle_solved = crate::layout_solve::SolvedGeometry::aborted();
+        oracle_solved.taffy_tree = taffy2;
+        oracle_solved.node_map = node_map2;
+        oracle_solved.flattened = flat2;
+        oracle_solved.static_pos = pre_static.clone();
+        oracle_solved.icb_node = Some(icb);
+        oracle_solved.run_wrappers = rw2;
+        oracle_solved.images = solved.images.clone();
+        oracle_solved.text_src = solved.text_src.clone();
+        oracle_solved.baseline_shifts = crate::layout_solve::compute_baseline_shifts(
+            &tree,
+            &oracle_solved.node_map,
+            &styles,
+            &oracle_solved.taffy_tree,
+            &oracle_solved.run_wrappers,
+            &fonts,
+        );
+        let pre_rects = layout_collect_geometry(&tree, &styles, &fonts, &oracle_solved, 800.0).0;
+        (
+            plan_name,
+            solved.static_pos.clone(),
+            pre_static,
+            post_rects,
+            pre_rects,
+        )
+    }
+
+    #[test]
+    fn post_solve_handles_todomvc_static_flow_parent_and_footer_float_column() {
+        let html = r##"<html><body>
+            <section class="todoapp">
+                <ul class="todo-list">
+                    <li><div class="view"><input class="toggle" type="checkbox"><label>Item 1</label><button class="destroy"></button></div></li>
+                    <li><div class="view"><input class="toggle" type="checkbox"><label>Item 2</label><button class="destroy"></button></div></li>
+                </ul>
+                <footer class="footer">
+                    <span class="todo-count"><strong>2</strong> items left</span>
+                    <ul class="filters"><li><a href="#/">All</a></li><li><a href="#/active">Active</a></li></ul>
+                    <button class="clear-completed">Clear completed</button>
+                </footer>
+            </section>
+        </body></html>"##;
+        let css = r#"
+            body { margin: 0; }
+            .todoapp { position: relative; width: 550px; }
+            .todo-list { margin: 0; padding: 0; list-style: none; }
+            .todo-list li { position: relative; font-size: 24px; border-bottom: 1px solid #ededed; }
+            .todo-list li .toggle { position: absolute; top: 0; bottom: 0; margin: auto 0; width: 40px; height: 40px; }
+            .todo-list li .destroy { position: absolute; top: 0; right: 10px; bottom: 0; width: 40px; height: 40px; margin: auto 0; }
+            .footer { padding: 10px 15px; height: 20px; text-align: center; font-size: 15px; border-top: 1px solid #e6e6e6; }
+            .footer:before { content: ""; position: absolute; right: 0; bottom: 0; left: 0; height: 50px; }
+            .todo-count { float: left; text-align: left; }
+            .filters { margin: 0; padding: 0; list-style: none; position: absolute; right: 0; left: 0; }
+            .filters li { display: inline; }
+            .clear-completed { float: right; position: relative; line-height: 19px; }
+        "#;
+        let (plan_name, post_static, pre_static, post_rects, pre_rects) =
+            solve_and_plan_kind(html, css);
+        assert_eq!(
+            plan_name, "PostSolve",
+            "TodoMVC static parents & float-column footer must use PostSolve"
+        );
+        assert_eq!(post_static.len(), pre_static.len());
+        assert_eq!(
+            post_rects, pre_rects,
+            "PostSolve collected rects must match NeedsPreSolve oracle bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn post_solve_bails_on_vertical_writing_mode_static_float_column() {
+        let html = r#"<html><body>
+            <div class="cb"><div class="vert"><span class="fl">L</span><div class="oof">hi</div></div></div>
+        </body></html>"#;
+        let css = r#"
+            body { margin: 0; }
+            .cb { position: relative; width: 400px; height: 200px; }
+            .vert { writing-mode: vertical-rl; width: 200px; height: 100px; }
+            .fl { float: left; width: 20px; height: 20px; }
+            .oof { position: absolute; width: 50px; height: 20px; }
+        "#;
+        let (plan_name, post_static, pre_static, post_rects, pre_rects) =
+            solve_and_plan_kind(html, css);
+        assert_eq!(
+            plan_name, "NeedsPreSolve",
+            "vertical writing-mode parent must bail to NeedsPreSolve"
+        );
+        assert_eq!(post_static, pre_static);
+        assert_eq!(post_rects, pre_rects);
+    }
 }

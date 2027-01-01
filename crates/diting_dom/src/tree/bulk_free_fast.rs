@@ -665,6 +665,13 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
     let mut dirty_ptr = inner.dirty_bits.as_mut_ptr();
     let mut attr_revs_ptr = inner.attr_revs.as_mut_ptr();
     let mut free_words_ptr = inner.free_list.words_mut_ptr();
+    let pool_enabled = inner.fast_aux.parent_root_cache.buf_pool.get_mut().enabled;
+    let mut buf_pool = if pool_enabled {
+        std::mem::take(inner.fast_aux.parent_root_cache.buf_pool.get_mut())
+    } else {
+        super::super::alloc_pool::DomNodeBufPool::default()
+    };
+    let mut recycle_bufs = pool_enabled && !buf_pool.is_primary_full();
 
     let mut stack_buf = [NodeId::new(0); 32];
     let mut sp = 0usize;
@@ -777,10 +784,18 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     attr_revs_ptr = inner.attr_revs.as_mut_ptr();
                     free_words_ptr = inner.free_list.words_mut_ptr();
                 }
-                // Drop `Node` directly in place (avoids copying ~160 bytes onto the stack)
-                // while keeping all 5 dense-table base pointers hoisted in registers.
+                // Recycle `String` / `Vec<Attribute>` buffers into the bounded
+                // per-tree pool before dropping `Node` in place so repeated
+                // `innerHTML` replacement cycles avoid mimalloc `mi_free` +
+                // `madvise` churn while keeping all 5 base pointers in registers.
                 // SAFETY: `idx < slot_cap` verified above; cold helpers never shrink dense tables.
                 unsafe {
+                    if recycle_bufs && let Some(node_mut) = (&mut *nodes_ptr.add(idx)).as_mut() {
+                        buf_pool.recycle_node_data(&mut node_mut.data);
+                        if buf_pool.is_primary_full() {
+                            recycle_bufs = false;
+                        }
+                    }
                     *nodes_ptr.add(idx) = None;
                     *dirty_ptr.add(idx) = 0;
                     *gens_ptr.add(idx) = cur_gen.wrapping_add(1) & crate::tree::GEN_MASK_U8;
@@ -940,6 +955,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
         min_free_word = min_free_word.min(cur_free_w);
     }
 
+    if pool_enabled {
+        *inner.fast_aux.parent_root_cache.buf_pool.get_mut() = buf_pool;
+    }
     st.freed_count += freed_count;
     st.freed_canvas = freed_canvas;
     st.has_realm_overrides = has_realm_overrides;

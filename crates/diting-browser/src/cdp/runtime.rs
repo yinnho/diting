@@ -584,6 +584,10 @@ fn key_event_op(params: &Value) -> Result<Option<NativeInputOp>, Failure> {
                 .collect()
         })
         .unwrap_or_default();
+    let repeat = params
+        .get("autoRepeat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(Some(NativeInputOp::Key(NativeKeyEvent {
         kind,
         key,
@@ -591,6 +595,7 @@ fn key_event_op(params: &Value) -> Result<Option<NativeInputOp>, Failure> {
         text,
         modifiers,
         vk,
+        repeat,
         commands,
     })))
 }

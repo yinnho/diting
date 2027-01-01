@@ -65,6 +65,7 @@ pub struct StyleTree {
     pub(super) styles: SharedStyleMap,
     pub(super) meta: StyleMetaTable,
     pub(super) buckets: Option<CachedNodeBuckets>,
+    pub(super) shadow_inc: Option<Box<crate::style_tree_shadow_inc::ShadowIncState>>,
     pub(super) rules_len: usize,
     pub(super) css_key: Option<u64>,
     pub(super) effective_css_key: u64,
@@ -189,6 +190,10 @@ impl StyleTree {
         viewport: (f32, f32),
         css_key: Option<u64>,
     ) -> &SharedStyleMap {
+        if self.shadow_inc.take().is_some() {
+            self.buckets = None;
+            self.css_key = None;
+        }
         tree.enable_dirty_tracking();
         self.dirty_layout_nodes.clear();
         self.dirty_paint_nodes.clear();
@@ -525,7 +530,7 @@ impl StyleTree {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_incremental_roots(
+    pub(super) fn walk_incremental_roots(
         &mut self,
         tree: &DomTree,
         rules: &[ParsedRule],

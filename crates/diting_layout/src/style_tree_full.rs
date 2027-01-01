@@ -39,11 +39,11 @@ type CachedCanonHashes = Vec<Option<(u64, u64, bool)>>;
 /// frames or identical-stylesheet iframes.
 #[derive(Clone, PartialEq)]
 pub(super) struct ShareCacheEnvKey {
-    rules_len: usize,
-    rules_fp: (u64, u64),
-    viewport_bits: (u32, u32),
-    registry: diting_css::props::RegistrySnapshot,
-    quirks: bool,
+    pub(super) rules_len: usize,
+    pub(super) rules_fp: (u64, u64),
+    pub(super) viewport_bits: (u32, u32),
+    pub(super) registry: diting_css::props::RegistrySnapshot,
+    pub(super) quirks: bool,
 }
 
 thread_local! {
@@ -55,7 +55,9 @@ pub(super) fn clear_thread_iframe_share_cache() {
     IFRAME_SHARE_CACHE_LRU.with(|c| c.borrow_mut().clear());
 }
 
-fn take_iframe_share_cache(key: &ShareCacheEnvKey) -> Option<(StyleShareCache, CachedCanonHashes)> {
+pub(super) fn take_iframe_share_cache(
+    key: &ShareCacheEnvKey,
+) -> Option<(StyleShareCache, CachedCanonHashes)> {
     IFRAME_SHARE_CACHE_LRU.with(|c| {
         let mut v = c.borrow_mut();
         v.iter().position(|(k, _, _)| k == key).map(|pos| {
@@ -90,7 +92,7 @@ pub(super) fn put_iframe_share_cache(
     });
 }
 
-fn compute_rules_env_fp(
+pub(super) fn compute_rules_env_fp(
     rules: &[ParsedRule],
     rule_hashes: &[(u64, u64)],
     layer_ranks: &[u32],

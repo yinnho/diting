@@ -46,6 +46,7 @@ pub(crate) struct IncrementalSessionSlot {
     pub(crate) layout_ready: bool,
     pub(crate) style_epoch: u64,
     pub(crate) style_viewport: (u32, u32),
+    pub(crate) last_shadow_groups_key: u64,
     has_styles_env: bool,
     has_layout_env: bool,
     sb_hidden: bool,
@@ -69,6 +70,7 @@ impl IncrementalSessionSlot {
             layout_ready: false,
             style_epoch: u64::MAX,
             style_viewport: (0, 0),
+            last_shadow_groups_key: 0,
             has_styles_env: false,
             has_layout_env: false,
             sb_hidden: false,
@@ -99,6 +101,7 @@ impl IncrementalSessionSlot {
         self.layout_ready = false;
         self.style_epoch = u64::MAX;
         self.style_viewport = (0, 0);
+        self.last_shadow_groups_key = 0;
         self.has_styles_env = false;
         self.has_layout_env = false;
         self.last_solved_layout_rev = None;
@@ -381,6 +384,9 @@ pub(super) fn run_main_inc_styles(
         }
         None => slot.ensure_style_env(base_url_hash),
     }
+    let live_trans_ov = super::super::dom::live_css_transitions_override(gs);
+    let trans_guard = gs.css_transitions.borrow();
+    let eff_trans = live_trans_ov.as_deref().unwrap_or(&trans_guard);
     diting_css::with_doc_base_url(doc_base_str, || {
         diting_layout::with_anim_custom_overrides(anim_custom_ov, || {
             slot.session.sync_styles(
@@ -388,7 +394,7 @@ pub(super) fn run_main_inc_styles(
                 rules,
                 keyframes,
                 gs.effective_css_time(),
-                &gs.css_transitions.borrow(),
+                eff_trans,
                 viewport,
                 Some(css_key),
             );
@@ -532,4 +538,165 @@ pub(super) fn lazy_upgrade_main_paint(
     gs.layout_paint_ready.set(true);
     gs.layout_text_ink_extent.set(ink);
     Some(e)
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) type ResolvedIframeShadowGroup =
+    (u64, super::super::state::ParsedShadowSheet, Vec<NodeId>);
+
+#[cfg(feature = "screenshot")]
+#[derive(PartialEq, Eq)]
+struct IframeShadowGroupsKey {
+    tree_id: u64,
+    root: NodeId,
+    within_struct_epoch: u64,
+    within_ss_epoch: u64,
+    shadow_adopted_epoch: u64,
+    cs_rev: u64,
+    ext_rev: u64,
+    vw_bits: u32,
+    vh_bits: u32,
+    media_hash: u64,
+}
+
+#[cfg(feature = "screenshot")]
+type CachedIframeShadowGroups = (
+    IframeShadowGroupsKey,
+    u64,
+    std::sync::Arc<Vec<ResolvedIframeShadowGroup>>,
+    bool,
+);
+
+#[cfg(feature = "screenshot")]
+thread_local! {
+    static IFRAME_SHADOW_GROUPS_CACHE: std::cell::RefCell<Vec<CachedIframeShadowGroups>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static EMPTY_SHADOW_GROUPS: std::sync::Arc<Vec<ResolvedIframeShadowGroup>> =
+        std::sync::Arc::new(Vec::new());
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn clear_thread_shadow_groups_cache() {
+    IFRAME_SHADOW_GROUPS_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn purge_thread_shadow_groups_cache_for_root(old_root: NodeId) {
+    IFRAME_SHADOW_GROUPS_CACHE.with(|c| {
+        c.borrow_mut().retain(|(k, ..)| k.root != old_root);
+    });
+}
+
+/// O(1)-cached shadow-root stylesheet resolution for an iframe subtree: skips
+/// DOM shadow walks, `<style>` text extraction, and sheet-key hashing whenever
+/// `(within_struct_epoch, within_ss_epoch, cs_rev, ext_rev, viewport, media)`
+/// are unchanged.
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_resolve_shadow_groups_cached(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+    media_hash: u64,
+) -> (u64, std::sync::Arc<Vec<ResolvedIframeShadowGroup>>, bool) {
+    if !dom.subtree_has_shadow_roots(root) {
+        return (0, EMPTY_SHADOW_GROUPS.with(std::sync::Arc::clone), false);
+    }
+    let key = IframeShadowGroupsKey {
+        tree_id: dom.tree_id(),
+        root,
+        within_struct_epoch: dom.within_structure_epoch(),
+        within_ss_epoch: dom.within_stylesheet_epoch(),
+        shadow_adopted_epoch: dom.shadow_adopted_epoch(),
+        cs_rev: gs.dom_core.constructed_sheets.borrow().rev(),
+        ext_rev: gs.ext_sheets.borrow().rev(),
+        vw_bits: vw.to_bits(),
+        vh_bits: vh.to_bits(),
+        media_hash,
+    };
+    if let Some(hit) = IFRAME_SHADOW_GROUPS_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(k, ..)| k == &key)
+            .map(|(_, gk, arc, hp)| (*gk, std::sync::Arc::clone(arc), *hp))
+    }) {
+        return hit;
+    }
+    let groups = {
+        let ext = gs.ext_sheets.borrow();
+        gs.dom_core
+            .constructed_sheets
+            .borrow()
+            .collect_shadow_groups(dom, root, &ext)
+    };
+    if groups.is_empty() {
+        let empty = EMPTY_SHADOW_GROUPS.with(std::sync::Arc::clone);
+        IFRAME_SHADOW_GROUPS_CACHE.with(|c| {
+            let mut v = c.borrow_mut();
+            if let Some(pos) = v.iter().position(|(k, ..)| k.root == root) {
+                v[pos] = (key, 0, std::sync::Arc::clone(&empty), false);
+            } else {
+                if v.len() >= 4 {
+                    v.remove(0);
+                }
+                v.push((key, 0, std::sync::Arc::clone(&empty), false));
+            }
+        });
+        return (0, empty, false);
+    }
+    let (vwb, vhb) = (vw.to_bits(), vh.to_bits());
+    let mut out = Vec::with_capacity(groups.len());
+    let mut has_props = false;
+    let mut gk_hasher = rustc_hash::FxHasher::default();
+    use std::hash::{Hash, Hasher};
+    groups.len().hash(&mut gk_hasher);
+    for g in groups {
+        let skey = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (0x6966_725f_7368_6164u64, g.cache_key, vwb, vhb, media_hash).hash(&mut h);
+            h.finish()
+        };
+        let cached = gs.shadow_sheet_parse_cache.borrow_mut().get(skey);
+        let parsed = match cached {
+            Some(c) => c,
+            None => {
+                let (r, kf, snap) = diting_css::props::with_session_props(None, &[], || {
+                    let (r, kf, _) = diting_css::parse_stylesheet_full(
+                        g.css.as_ref(),
+                        (vw, vh),
+                        gs.media_type,
+                        &gs.media_overrides,
+                    );
+                    (r, kf, diting_css::props::registry_snapshot())
+                });
+                let arc = std::sync::Arc::new((r, kf, snap));
+                gs.shadow_sheet_parse_cache
+                    .borrow_mut()
+                    .insert(skey, std::sync::Arc::clone(&arc));
+                arc
+            }
+        };
+        has_props |= !parsed.2.is_empty();
+        skey.hash(&mut gk_hasher);
+        g.roots.len().hash(&mut gk_hasher);
+        for &r in &g.roots {
+            r.raw().hash(&mut gk_hasher);
+        }
+        out.push((skey, parsed, g.roots));
+    }
+    let gk = gk_hasher.finish().max(1);
+    let arc = std::sync::Arc::new(out);
+    IFRAME_SHADOW_GROUPS_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(pos) = v.iter().position(|(k, ..)| k.root == root) {
+            v[pos] = (key, gk, std::sync::Arc::clone(&arc), has_props);
+        } else {
+            if v.len() >= 4 {
+                v.remove(0);
+            }
+            v.push((key, gk, std::sync::Arc::clone(&arc), has_props));
+        }
+    });
+    (gk, arc, has_props)
 }

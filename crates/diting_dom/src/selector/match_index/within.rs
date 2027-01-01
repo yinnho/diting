@@ -15,9 +15,10 @@ use rustc_hash::FxHashSet;
 #[path = "within_zone.rs"]
 mod zone;
 
+pub(in crate::selector) use zone::collect_within_probe_ids_scoped_inner;
 use zone::{
-    ZoneReach, build_zone_within, collect_descendants_inclusive_inner, is_detached_root,
-    is_live_inner, match_probe_attached_within,
+    ZoneReach, build_zone_within, collect_descendants_inclusive_scoped_inner, is_detached_root,
+    is_live_inner, match_probe_attached_within_scoped,
 };
 pub(super) use zone::{collect_element_subtree_inclusive_inner, collect_within_probe_ids_inner};
 
@@ -194,6 +195,7 @@ fn reprobe_wide_rules_within<F>(
     subtree_count: usize,
     budget: usize,
     rules: &[usize],
+    isolate_outer_shadow: bool,
     emit_scoped: bool,
     on_patch: &mut F,
 ) where
@@ -269,7 +271,7 @@ fn reprobe_wide_rules_within<F>(
                 sub_cache,
                 &bucket_rules,
                 &cands,
-                false,
+                isolate_outer_shadow,
                 &mut sub_hits,
                 &mut sub_pseudo,
             );
@@ -334,7 +336,7 @@ fn reprobe_wide_rules_within<F>(
             tree.probe_elements_into_view(
                 &wc.sub.as_probe(cache_index),
                 wc.candidate_elems.iter().copied(),
-                false,
+                isolate_outer_shadow,
                 (!exact).then_some(active_rules.as_slice()),
                 &mut sub_hits,
                 &mut sub_pseudo,
@@ -342,16 +344,23 @@ fn reprobe_wide_rules_within<F>(
         }
     } else {
         let sub = SubBuckets::build(cache_index, &active_rules);
+        let cross_shadows = !isolate_outer_shadow || sub.has_part_rules;
         let mut probe_ids = Vec::new();
         {
             let inner = tree.borrow_inner();
-            collect_within_probe_ids_inner(&inner, root, &mut probe_ids, None);
+            collect_within_probe_ids_scoped_inner(
+                &inner,
+                root,
+                cross_shadows,
+                &mut probe_ids,
+                None,
+            );
         }
         let mut static_cands = Vec::new();
         tree.probe_elements_into_view_recording(
             &sub.as_probe(cache_index),
             probe_ids,
-            false,
+            isolate_outer_shadow,
             None,
             &mut sub_hits,
             &mut sub_pseudo,
@@ -404,6 +413,7 @@ fn reprobe_rules_within<F>(
     rules: &[usize],
     zone_seen: &FxHashSet<usize>,
     zone_ids: &[NodeId],
+    isolate_outer_shadow: bool,
     emit_scoped: bool,
     on_patch: &mut F,
 ) where
@@ -478,7 +488,7 @@ fn reprobe_rules_within<F>(
         sub_cache,
         rules,
         zone_ids,
-        false,
+        isolate_outer_shadow,
         &mut sub_hits,
         &mut sub_pseudo,
     );
@@ -540,6 +550,48 @@ impl DomTree {
         rule_selectors: &[&str],
         root: NodeId,
         sheet_sig: u64,
+        on_patch: F,
+    ) -> (Arc<RuleMatchSets>, u64, u64, u8)
+    where
+        F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+    {
+        self.rule_match_sets_within_incremental_patched_impl(
+            rule_selectors,
+            root,
+            sheet_sig,
+            false,
+            on_patch,
+        )
+    }
+
+    /// Outer-document-isolated variant of [`Self::rule_match_sets_within_incremental_patched`]
+    /// for iframes containing ShadowRoots (W3C CSS Scoping L1 §3.1): skips shadow
+    /// descendants whenever the outer stylesheet has no `::part(...)` rules.
+    pub fn rule_match_sets_within_outer_incremental_patched<F>(
+        &self,
+        rule_selectors: &[&str],
+        root: NodeId,
+        sheet_sig: u64,
+        on_patch: F,
+    ) -> (Arc<RuleMatchSets>, u64, u64, u8)
+    where
+        F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+    {
+        self.rule_match_sets_within_incremental_patched_impl(
+            rule_selectors,
+            root,
+            sheet_sig,
+            true,
+            on_patch,
+        )
+    }
+
+    fn rule_match_sets_within_incremental_patched_impl<F>(
+        &self,
+        rule_selectors: &[&str],
+        root: NodeId,
+        sheet_sig: u64,
+        isolate_outer_shadow: bool,
         mut on_patch: F,
     ) -> (Arc<RuleMatchSets>, u64, u64, u8)
     where
@@ -552,6 +604,7 @@ impl DomTree {
         let fast_hit = existing.as_ref().is_some_and(|c| {
             sheet_sig != 0
                 && c.root == root
+                && c.cache.isolate_outer_shadow == isolate_outer_shadow
                 && c.cache.index.quirks == current_quirks
                 && c.cache.css_key == Some(sheet_sig)
                 && c.cache.selectors_fp.0 == rule_selectors.len()
@@ -569,6 +622,7 @@ impl DomTree {
             match existing {
                 Some(mut c)
                     if c.root == root
+                        && c.cache.isolate_outer_shadow == isolate_outer_shadow
                         && c.cache.selectors_fp == incoming_fp
                         && c.cache.index.quirks == current_quirks =>
                 {
@@ -582,13 +636,15 @@ impl DomTree {
                         incoming_fp,
                         current_quirks,
                     );
+                    let cross_shadows = !isolate_outer_shadow || index.has_part_rules;
                     let mut probe_ids = Vec::new();
                     let mut cached_nodes = FxHashSet::default();
                     let root_is_detached = {
                         let inner = self.borrow_inner();
-                        collect_within_probe_ids_inner(
+                        collect_within_probe_ids_scoped_inner(
                             &inner,
                             root,
+                            cross_shadows,
                             &mut probe_ids,
                             Some(&mut cached_nodes),
                         );
@@ -597,7 +653,13 @@ impl DomTree {
                     let subtree_count = cached_nodes.len();
                     let mut hits = HashMap::new();
                     let mut pseudo_hits = HashMap::new();
-                    self.probe_elements_into(&index, probe_ids, &mut hits, &mut pseudo_hits);
+                    self.probe_elements_into_scoped(
+                        &index,
+                        probe_ids,
+                        isolate_outer_shadow,
+                        &mut hits,
+                        &mut pseudo_hits,
+                    );
                     compact_hit_maps(&mut hits, &mut pseudo_hits);
                     let sets = Arc::new(RuleMatchSets {
                         hits,
@@ -616,7 +678,7 @@ impl DomTree {
                             rev,
                             selectors_fp: incoming_fp,
                             selector_hashes,
-                            isolate_outer_shadow: false,
+                            isolate_outer_shadow,
                             index,
                             sets: sets.clone(),
                             sub_buckets_cache: SubBucketsCache::default(),
@@ -637,6 +699,7 @@ impl DomTree {
         };
 
         let prev_rev = cached.cache.rev;
+        let cross_shadows = !isolate_outer_shadow || cached.cache.index.has_part_rules;
 
         // Fast path 1: zero dirty mutations -> O(1) Arc clone.
         if !dirty.any() {
@@ -655,9 +718,10 @@ impl DomTree {
             cached.cached_nodes.clear();
             {
                 let inner = tree.borrow_inner();
-                collect_within_probe_ids_inner(
+                collect_within_probe_ids_scoped_inner(
                     &inner,
                     root,
+                    cross_shadows,
                     &mut probe_ids,
                     Some(&mut cached.cached_nodes),
                 );
@@ -665,7 +729,13 @@ impl DomTree {
             cached.subtree_count = cached.cached_nodes.len();
             let mut hits = HashMap::new();
             let mut pseudo_hits = HashMap::new();
-            tree.probe_elements_into(&cached.cache.index, probe_ids, &mut hits, &mut pseudo_hits);
+            tree.probe_elements_into_scoped(
+                &cached.cache.index,
+                probe_ids,
+                isolate_outer_shadow,
+                &mut hits,
+                &mut pseudo_hits,
+            );
             compact_hit_maps(&mut hits, &mut pseudo_hits);
             let sets = Arc::new(RuleMatchSets {
                 hits,
@@ -731,7 +801,7 @@ impl DomTree {
                     .chain(dirty.state_nodes.iter())
                     .any(|&nid| {
                         cached.cached_nodes.contains(&nid)
-                            || match_probe_attached_within(&inner, nid, root)
+                            || match_probe_attached_within_scoped(&inner, nid, root, cross_shadows)
                     })
             };
             if !any_inside {
@@ -789,10 +859,14 @@ impl DomTree {
                 if !live && !was_cached {
                     continue;
                 }
-                let is_attached = live && match_probe_attached_within(&inner, nid, root);
+                let is_attached =
+                    live && match_probe_attached_within_scoped(&inner, nid, root, cross_shadows);
 
                 if !was_cached && !is_attached {
-                    if !root_is_detached && live && match_probe_attached_within(&inner, root, nid) {
+                    if !root_is_detached
+                        && live
+                        && match_probe_attached_within_scoped(&inner, root, nid, cross_shadows)
+                    {
                         need_rebuild = true;
                         break;
                     }
@@ -835,7 +909,13 @@ impl DomTree {
                         break;
                     }
                     sub_nodes.clear();
-                    collect_descendants_inclusive_inner(&inner, nid, desc_cap, &mut sub_nodes);
+                    collect_descendants_inclusive_scoped_inner(
+                        &inner,
+                        nid,
+                        cross_shadows,
+                        desc_cap,
+                        &mut sub_nodes,
+                    );
                     if sub_nodes.len() > desc_cap {
                         need_rebuild = true;
                         break;
@@ -893,7 +973,10 @@ impl DomTree {
             budget,
             &purge_seen,
             &attached,
-            |inner, nid| is_live_inner(inner, nid) && match_probe_attached_within(inner, nid, root),
+            |inner, nid| {
+                is_live_inner(inner, nid)
+                    && match_probe_attached_within_scoped(inner, nid, root, cross_shadows)
+            },
         );
 
         // Pass 2 — rule-scoped: compute affected rules and their within-root
@@ -1073,7 +1156,13 @@ impl DomTree {
         if !attached.is_empty() {
             let mut new_hits = HashMap::new();
             let mut new_pseudo = HashMap::new();
-            self.probe_elements_into(cache_index, attached, &mut new_hits, &mut new_pseudo);
+            self.probe_elements_into_scoped(
+                cache_index,
+                attached,
+                isolate_outer_shadow,
+                &mut new_hits,
+                &mut new_pseudo,
+            );
             if emit_scoped {
                 emit_scoped_hit_adds(&new_hits, &new_pseudo, &mut on_patch);
             }
@@ -1113,6 +1202,7 @@ impl DomTree {
                 live_subtree_count,
                 budget,
                 &wide,
+                isolate_outer_shadow,
                 emit_scoped,
                 &mut on_patch,
             );
@@ -1125,6 +1215,7 @@ impl DomTree {
                     rules,
                     seen,
                     ids,
+                    isolate_outer_shadow,
                     emit_scoped,
                     &mut on_patch,
                 );
@@ -1137,6 +1228,7 @@ impl DomTree {
                 &elem,
                 &elem_seen,
                 &elem_ids,
+                isolate_outer_shadow,
                 emit_scoped,
                 &mut on_patch,
             );
@@ -1148,6 +1240,7 @@ impl DomTree {
                 &subtree,
                 &subtree_seen,
                 &subtree_ids,
+                isolate_outer_shadow,
                 emit_scoped,
                 &mut on_patch,
             );
@@ -1159,6 +1252,7 @@ impl DomTree {
                 &parent,
                 &parent_seen,
                 &parent_ids,
+                isolate_outer_shadow,
                 emit_scoped,
                 &mut on_patch,
             );
@@ -1170,6 +1264,7 @@ impl DomTree {
                 &parent_sub,
                 &parent_sub_seen,
                 &parent_sub_ids,
+                isolate_outer_shadow,
                 emit_scoped,
                 &mut on_patch,
             );

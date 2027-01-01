@@ -809,7 +809,7 @@ pub(super) fn collect_word_leaf_shared(
     };
     let abs = (offset.0 + loc.0, offset.1 + dy + loc.1);
     let raw_abs = (raw_offset.0 + ul_loc.0, raw_offset.1 + dy + ul_loc.1);
-    if cx.record_abs_by_node && out.cache.kid_to_flattened.contains_key(&node) {
+    if cx.record_abs_by_node && out.cache.is_flattened_kid(node) {
         let mapped_abs = xf.map_rect(Rect {
             x: raw_abs.0,
             y: raw_abs.1,

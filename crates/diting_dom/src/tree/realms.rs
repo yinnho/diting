@@ -216,6 +216,9 @@ pub(crate) struct DomFastAux {
     pub(crate) cached_id_filter: IdIndexFilter,
     pub(crate) link_topo_gen: super::super::alloc_pool::LinkTopoGen,
     pub(crate) parent_root_cache: super::super::alloc_pool::ParentRootCache,
+    /// Monotonic generation bumped when any `ShadowRoot::adoptedStyleSheets`
+    /// changes without touching `within_stylesheet_epoch_gen`.
+    pub(crate) shadow_adopted_epoch_gen: u64,
 }
 
 impl DomFastAux {

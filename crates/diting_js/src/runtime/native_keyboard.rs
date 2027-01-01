@@ -58,6 +58,7 @@ pub struct NativeKeyEvent {
     pub text: String,
     pub modifiers: i64,
     pub vk: i64,
+    pub repeat: bool,
     pub commands: Vec<String>,
 }
 
@@ -867,6 +868,7 @@ fn dispatch_key_ev(
     key_code: i64,
     char_code: i64,
     which: i64,
+    repeat: bool,
 ) -> bool {
     let Some(ctx) = resolve_active(scope, global) else {
         return true;
@@ -886,6 +888,7 @@ fn dispatch_key_ev(
     let key_v = s_val(scope, key);
     let code_v = s_val(scope, code);
     let tv = v8::Boolean::new(scope, true);
+    let rep_v = v8::Boolean::new(scope, repeat);
     let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
     let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
     let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
@@ -899,6 +902,7 @@ fn dispatch_key_ev(
     set_prop(scope, init, "cancelable", tv.into());
     set_prop(scope, init, "composed", tv.into());
     set_prop(scope, init, "view", ctx.win.into());
+    set_prop(scope, init, "repeat", rep_v.into());
     set_prop(scope, init, "altKey", alt_v.into());
     set_prop(scope, init, "ctrlKey", ctrl_v.into());
     set_prop(scope, init, "metaKey", meta_v.into());
@@ -1117,6 +1121,7 @@ impl JsRuntime {
                         ev.vk,
                         0,
                         ev.vk,
+                        false,
                     );
                     flush_key_scrollend_on_keyup(tc, global, key);
                     if key == " " && (ev.modifiers & 0b0111) == 0 {
@@ -1135,6 +1140,7 @@ impl JsRuntime {
                         ev.vk,
                         0,
                         ev.vk,
+                        ev.repeat,
                     ) {
                         if (ev.modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
                             || has_cmd("selectAll")
@@ -1193,6 +1199,7 @@ impl JsRuntime {
                         ev.vk,
                         0,
                         ev.vk,
+                        ev.repeat,
                     ) {
                         if (ev.modifiers & 0b110 != 0 && key.eq_ignore_ascii_case("a"))
                             || has_cmd("selectAll")
@@ -1228,6 +1235,7 @@ impl JsRuntime {
                                 press_code,
                                 press_code,
                                 press_code,
+                                ev.repeat,
                             ) {
                                 if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
                                     if is_enter_activatable(tc, el) {
@@ -1252,6 +1260,7 @@ impl JsRuntime {
                                 press_code,
                                 press_code,
                                 press_code,
+                                ev.repeat,
                             )
                         {
                             let active_el = resolve_active(tc, global).and_then(|c| c.el);
@@ -1289,6 +1298,7 @@ impl JsRuntime {
                         press_code,
                         press_code,
                         press_code,
+                        ev.repeat,
                     ) {
                         if is_enter {
                             run_text_insert(tc, global, "\n", false, true);

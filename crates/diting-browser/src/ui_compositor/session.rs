@@ -21,7 +21,10 @@ use tokio::sync::mpsc;
 
 use super::host_bridge::{HostBridge, HostBridgeMessage};
 use super::ime::{ImeTracker, ImeTransition};
-use super::input_map::{build_key_events, build_mouse_event, build_touch_op};
+use super::input_map::{
+    build_key_events, build_mouse_event, build_touch_op, is_mouse_move, is_timeout_error,
+    is_touch_move, write_band_kind,
+};
 pub(crate) use super::media_loader::resolve_entry_and_root;
 use super::media_loader::{
     DEFAULT_MEDIA_LRU_BYTES, MAX_SESSION_CANVAS_IMAGE_BYTES, MediaLoader, canonicalize_media_roots,
@@ -34,7 +37,9 @@ use super::shm::{
 };
 pub use super::{ClientCommand, CompositorEvent, DmaBufWireInfo, OpenParams, SessionCmd};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+const RAF_EARLY_PUBLISH_MIN_ELAPSED: Duration = Duration::from_millis(14);
+const RAF_EARLY_PUBLISH_LEAD: Duration = Duration::from_millis(2);
 const DEFAULT_WATCHDOG_LOAD_MS: u64 = 200;
 const DEFAULT_WATCHDOG_INTERACT_MS: u64 = 100;
 const DEFAULT_WATCHDOG_MAX_CONSECUTIVE: u32 = 3;
@@ -206,6 +211,7 @@ struct SurfaceSession {
     frame_seq: u64,
     last_painted_sig: Option<FrameSig>,
     last_frame_at: Instant,
+    next_frame_at: Instant,
     pending_frame_flush: bool,
     backpressure_retry_at: Option<Instant>,
     slot_sync: SlotSyncState,
@@ -216,6 +222,16 @@ struct SurfaceSession {
 }
 
 impl SurfaceSession {
+    fn advance_frame_clock(&mut self, frame_start: Instant) {
+        self.last_frame_at = frame_start;
+        let phase = self.next_frame_at + FRAME_INTERVAL;
+        self.next_frame_at = if phase > frame_start {
+            phase
+        } else {
+            frame_start + FRAME_INTERVAL
+        };
+    }
+
     fn emit(&mut self, ev: CompositorEvent) {
         match self.event_tx.try_send(ev) {
             Ok(()) => {
@@ -450,7 +466,6 @@ impl SurfaceSession {
                 if let Some(write) = fw {
                     self.frame_seq += 1;
                     let published_at = Instant::now();
-                    self.last_frame_at = published_at;
                     self.backpressure_retry_at = None;
                     if let Some(slot) = write.slot {
                         self.slot_sync.mark_published(slot, published_at);
@@ -463,6 +478,7 @@ impl SurfaceSession {
                         slot: write.slot,
                         render_ms: 0,
                     });
+                    self.advance_frame_clock(published_at);
                     return Ok(true);
                 }
                 if self.sink.has_pending_backpressure_frame() {
@@ -579,7 +595,6 @@ impl SurfaceSession {
         if let Some(write) = fw {
             self.frame_seq += 1;
             let published_at = Instant::now();
-            self.last_frame_at = published_at;
             self.backpressure_retry_at = None;
             if let Some(slot) = write.slot {
                 self.slot_sync.mark_published(slot, published_at);
@@ -592,6 +607,7 @@ impl SurfaceSession {
                 slot: write.slot,
                 render_ms,
             });
+            self.advance_frame_clock(t0);
             return Ok(true);
         }
         if self.sink.has_pending_backpressure_frame() {
@@ -601,7 +617,7 @@ impl SurfaceSession {
     }
 
     async fn render_throttled(&mut self, force_raster: bool) -> Result<(), String> {
-        if self.last_frame_at.elapsed() >= FRAME_INTERVAL {
+        if Instant::now() >= self.next_frame_at {
             self.pending_frame_flush = false;
             self.render_and_publish(force_raster, false).await?;
         } else {
@@ -629,6 +645,20 @@ impl SurfaceSession {
     }
 
     async fn finish_turn(&mut self, throttled: bool, force_raster: bool) -> bool {
+        let mt_res = self
+            .page
+            .inner
+            .drain_microtasks(Duration::from_millis(self.cfg.interact_timeout_ms));
+        if self.check_health(
+            "microtask",
+            mt_res.as_ref().err().map(String::as_str),
+            false,
+        ) == HealthOutcome::Fatal
+        {
+            return false;
+        }
+        let anim_raster = self.page.inner.has_active_css_animations()
+            && self.page.inner.sync_live_css_animations();
         self.drain_host_bridge();
         self.sync_ime();
         self.sync_media_images();
@@ -637,10 +667,10 @@ impl SurfaceSession {
             return false;
         }
         let res = if throttled {
-            self.render_throttled(force_raster).await
+            self.render_throttled(force_raster || anim_raster).await
         } else {
             self.pending_frame_flush = false;
-            self.render_and_publish(force_raster, false)
+            self.render_and_publish(force_raster || anim_raster, false)
                 .await
                 .map(|_| ())
         };
@@ -690,10 +720,16 @@ impl SurfaceSession {
                 code,
                 text,
                 modifiers,
+                repeat,
             } => {
-                let Some(events) =
-                    build_key_events(&phase, &key, code.as_deref(), text.as_deref(), modifiers)
-                else {
+                let Some(events) = build_key_events(
+                    &phase,
+                    &key,
+                    code.as_deref(),
+                    text.as_deref(),
+                    modifiers,
+                    repeat,
+                ) else {
                     tracing::debug!("ui_compositor: ignoring unknown key phase {phase:?}");
                     return true;
                 };
@@ -830,7 +866,7 @@ impl SurfaceSession {
                 }
                 if !timed_out
                     && submit
-                    && let Some(events) = build_key_events("press", "Enter", None, None, 0)
+                    && let Some(events) = build_key_events("press", "Enter", None, None, 0, false)
                 {
                     let total = events.len();
                     for (idx, ev) in events.into_iter().enumerate() {
@@ -930,15 +966,9 @@ impl SurfaceSession {
             if self.deferred_publish.is_some()
                 || self.pending_frame_flush
                 || self.sink.has_pending_backpressure_frame()
+                || self.page.inner.has_active_css_animations()
             {
-                wake = Some(self.last_frame_at + FRAME_INTERVAL);
-            }
-            if self.page.inner.has_active_css_animations() {
-                let anim_at = self.last_frame_at + FRAME_INTERVAL;
-                wake = Some(match wake {
-                    Some(prev) => prev.min(anim_at),
-                    None => anim_at,
-                });
+                wake = Some(self.next_frame_at);
             }
         }
         if let Some(delay_ms) = self.page.inner.next_timer_delay_ms() {
@@ -1036,6 +1066,7 @@ impl SurfaceSession {
                     self.backpressure_retry_at = None;
                     let mut force_raster = false;
                     let mut force_emit = false;
+                    let mut ran_js = false;
                     if self.page.inner.has_active_css_animations()
                         && self.page.inner.sync_live_css_animations()
                     {
@@ -1044,7 +1075,7 @@ impl SurfaceSession {
                     if self.page.inner.next_timer_delay_ms().is_some_and(|d| d <= 2) {
                         let budget = Duration::from_millis(self.cfg.interact_timeout_ms);
                         let pump_res = self.page.inner.pump_due_event_loop_once(budget).await;
-                        let ran_js = matches!(pump_res, Ok(true));
+                        ran_js = matches!(pump_res, Ok(true));
                         if self.check_health(
                             "timer",
                             pump_res.as_ref().err().map(String::as_str),
@@ -1066,11 +1097,16 @@ impl SurfaceSession {
                     } else {
                         false
                     };
+                    let now_pub = Instant::now();
+                    let frame_due = now_pub >= self.next_frame_at
+                        || (ran_js
+                            && (now_pub + RAF_EARLY_PUBLISH_LEAD >= self.next_frame_at
+                                || self.last_frame_at.elapsed() >= RAF_EARLY_PUBLISH_MIN_ELAPSED));
                     if had_deferred
                         || self.pending_frame_flush
                         || self.sink.has_pending_backpressure_frame()
                         || force_raster
-                        || self.last_frame_at.elapsed() >= FRAME_INTERVAL
+                        || frame_due
                     {
                         self.pending_frame_flush = false;
                         if let Err(err) = self.render_and_publish(force_raster, force_emit).await {
@@ -1457,6 +1493,7 @@ async fn run_surface_worker(
         frame_seq: 0,
         last_painted_sig: None,
         last_frame_at: Instant::now() - FRAME_INTERVAL,
+        next_frame_at: Instant::now(),
         pending_frame_flush: false,
         backpressure_retry_at: None,
         slot_sync: SlotSyncState::new(SLOT_RELEASE_SAFETY_TIMEOUT),
@@ -1490,60 +1527,4 @@ async fn run_surface_worker(
             .media_loader
             .test_stats(&session.page, session.page.inner.watchdog_fired_total()),
     );
-}
-
-fn write_band_kind(
-    sink: &mut dyn FrameSink,
-    kind: &diting::diting_js::ops::BandDirtyKind,
-    force_emit: bool,
-) -> std::io::Result<Option<super::shm::FrameWrite>> {
-    use diting::diting_js::ops::BandDirtyKind;
-    match kind {
-        BandDirtyKind::Unchanged => Ok(None),
-        BandDirtyKind::Full { rgba } => {
-            if force_emit {
-                sink.write_full_rgba_force_coalescing(rgba)
-            } else {
-                sink.write_full_rgba(rgba)
-            }
-        }
-        BandDirtyKind::SubRect { x, y, w, h, rgba } => {
-            sink.write_subrect_rgba(*x, *y, *w, *h, rgba)
-        }
-        BandDirtyKind::SubRects { rects } => {
-            let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
-                .iter()
-                .map(|r| (r.x, r.y, r.w, r.h, r.rgba.as_slice()))
-                .collect();
-            sink.write_subrects_rgba(&refs)
-        }
-        BandDirtyKind::ScrollShift {
-            shift_x,
-            shift_y,
-            strips,
-        } => {
-            let refs: Vec<(u32, u32, u32, u32, &[u8])> = strips
-                .iter()
-                .map(|s| (s.x, s.y, s.w, s.h, s.rgba.as_slice()))
-                .collect();
-            sink.apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
-        }
-        BandDirtyKind::GpuResident { dirty_rects } => sink.present_gpu_resident(dirty_rects),
-    }
-}
-
-fn is_touch_move(cmd: &SessionCmd) -> bool {
-    matches!(cmd, SessionCmd::Touch { phase, .. } if phase == "move")
-}
-
-fn is_mouse_move(cmd: &SessionCmd) -> bool {
-    matches!(cmd, SessionCmd::Mouse { phase, .. } if phase.eq_ignore_ascii_case("move"))
-}
-
-fn is_timeout_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("js_timeout")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("terminated")
 }

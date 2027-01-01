@@ -400,6 +400,12 @@ pub(super) fn dtl_write_class_nid(
     if any_surrogate_attr_ever() && crate::dom_wrapper::has_surrogate_attrs(scope) {
         clear_raw_attr_surrogate(scope, el, "class");
     }
+    if crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_scope(scope, nid) {
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        crate::webidl::anim::anim_transition::ensure_before_change_snapshot_for_mutation(
+            scope, global, el,
+        );
+    }
     let check_realm = crate::dom_wrapper::has_creation_realms(scope);
     let existed = check_realm
         && with_dom_tree_fast(scope, |h| h.has_attribute(nid, "class")).unwrap_or(false);
@@ -807,7 +813,8 @@ unsafe extern "C" fn fast_dtl_add(
             // SAFETY: checked `bytes.is_ascii()` above.
             let tok_s = unsafe { std::str::from_utf8_unchecked(bytes) };
             let isolate = unsafe { opts.isolate_unchecked() };
-            if let Some(has_cr) = fast_attr_realm_state(isolate, nid)
+            if !crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_iso(isolate, nid)
+                && let Some(has_cr) = fast_attr_realm_state(isolate, nid)
                 && let Some(res) = with_fast_dom_core_tree(isolate, |c, dom, h| {
                     let mut stack = [0u8; 512];
                     let mut heap = String::new();
@@ -881,7 +888,8 @@ unsafe extern "C" fn fast_dtl_remove(
             // SAFETY: checked `bytes.is_ascii()` above.
             let tok_s = unsafe { std::str::from_utf8_unchecked(bytes) };
             let isolate = unsafe { opts.isolate_unchecked() };
-            if fast_attr_realm_state(isolate, nid).is_some()
+            if !crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_iso(isolate, nid)
+                && fast_attr_realm_state(isolate, nid).is_some()
                 && let Some(res) = with_fast_dom_core_tree(isolate, |c, dom, h| {
                     let mut stack = [0u8; 512];
                     let mut heap = String::new();

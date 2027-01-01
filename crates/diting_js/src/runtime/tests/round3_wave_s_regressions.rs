@@ -251,6 +251,7 @@ fn p1_1_dialog_closedby_overlay_and_esc_close_regressions() {
         text: String::new(),
         modifiers: 0,
         vk: 27,
+        repeat: false,
         commands: Vec::new(),
     };
     rt.dispatch_key_event_native(&esc, std::time::Duration::from_secs(2))
@@ -309,6 +310,7 @@ fn p1_2_forms_resize_input_sanitize_and_active_space_tab_regressions() {
         text: " ".to_string(),
         modifiers: 0,
         vk: 32,
+        repeat: false,
         commands: Vec::new(),
     };
     rt.dispatch_key_event_native(&space_down, std::time::Duration::from_secs(2))
@@ -329,6 +331,7 @@ fn p1_2_forms_resize_input_sanitize_and_active_space_tab_regressions() {
         text: String::new(),
         modifiers: 0,
         vk: 9,
+        repeat: false,
         commands: Vec::new(),
     };
     rt.dispatch_key_event_native(&tab_down, std::time::Duration::from_secs(2))
@@ -364,6 +367,7 @@ fn p1_2_forms_resize_input_sanitize_and_active_space_tab_regressions() {
         text: String::new(),
         modifiers: 2,
         vk: 65,
+        repeat: false,
         commands: Vec::new(),
     };
     rt.dispatch_key_event_native(&ctrl_a, std::time::Duration::from_secs(2))

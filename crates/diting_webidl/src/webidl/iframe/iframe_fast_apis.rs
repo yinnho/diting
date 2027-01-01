@@ -3,9 +3,23 @@
 //! `child_ctx` (e.g. `CanvasRenderingContext2D`, `Node.prototype.textContent`,
 //! or cross-realm DOM/scroll/CSSOM accessors).
 
-use v8::Local;
-
+use crate::dom_wrapper::{
+    iframe_fast_has_win_free_ctor_proto, iframe_fast_is_clean_host_fn,
+    iframe_fast_mark_realm_disposed, iframe_fast_proto_map_for_win,
+    iframe_fast_record_clean_host_fn,
+};
+use crate::webidl::core::v8_util::{
+    as_fn, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_key_bytes, prop_fn,
+    prop_i32, prop_obj,
+};
+use crate::webidl::fetch::blob_form::get_prop;
 use crate::webidl::finalize::finalize_window::read_patch_slot;
+use v8::{Local, PropertyAttribute};
+
+use super::iframe_proto::{
+    PRIV_CHILD_PROTO_MAP, PRIV_CHILD_PROTO_PACKS, PRIV_PROTO_HAS_WIN_FREE_CTOR, PRIV_WIN_FREE_CTOR,
+    host_proto_of, win_realm_id,
+};
 
 /// Resolve the top-level realm global from `scope`, avoiding extra lookups
 /// whenever no child iframes exist in the current isolate.
@@ -36,6 +50,656 @@ pub(crate) fn read_top_patch_slot<'s>(
     let top_ctx = top_g.get_creation_context(scope)?;
     let tscope = &mut v8::ContextScope::new(scope, top_ctx);
     read_patch_slot(tscope, idx_val)
+}
+
+/// Find registered descendant `<iframe>` / `<frame>` elements under `root_nid`
+/// (excluding `root_nid`). Uses the pure-Rust `IframeContextRegistry` fast path
+/// when `< 32` NID-backed frames exist (zero V8 calls / `Set::as_array` allocs).
+pub(crate) fn collect_descendant_iframe_nids(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_g: Local<'_, v8::Object>,
+    root_nid: i32,
+) -> Vec<i32> {
+    let fast_nids = super::iframe_context::with_registered_frames_fast(scope, |nids, non_nid| {
+        (non_nid == 0 && nids.len() < 32).then(|| nids.to_vec())
+    })
+    .flatten();
+    let reg_nids_opt = fast_nids.or_else(|| {
+        let ir_st = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_g)
+            .and_then(|a| a.get_index(scope, 5))
+            .and_then(crate::webidl::core::v8_util::as_arr)?;
+        let fregs = crate::webidl::core::v8_util::idx_set(scope, ir_st, 1)?;
+        if fregs.size() == 0 {
+            return Some(Vec::new());
+        }
+        let regs_arr = fregs.as_array(scope);
+        let mut reg_nids: Vec<i32> = Vec::new();
+        for ri in 0..regs_arr.length() {
+            let Some(reg) = idx_arr(scope, regs_arr, ri) else {
+                continue;
+            };
+            for i in 0..reg.length() {
+                if reg_nids.len() >= 32 {
+                    return None;
+                }
+                if let Some(f) = idx_obj(scope, reg, i)
+                    && let Some(fnid) = crate::dom_wrapper::dom_node_nid(scope, f)
+                    && fnid >= 0
+                {
+                    reg_nids.push(fnid);
+                }
+            }
+        }
+        Some(reg_nids)
+    });
+    if let Some(reg_nids) = reg_nids_opt {
+        if reg_nids.is_empty() {
+            return Vec::new();
+        }
+        let target = diting_dom::NodeId::new(root_nid as u32);
+        return crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+            let rv = h.0.read_view();
+            let mut out = Vec::new();
+            for fnid in reg_nids {
+                let mut cur = rv
+                    .get(diting_dom::NodeId::new(fnid as u32))
+                    .and_then(|n| n.parent);
+                for _ in 0..256 {
+                    let Some(p) = cur else { break };
+                    if p == target {
+                        out.push(fnid);
+                        break;
+                    }
+                    cur = rv.get(p).and_then(|n| n.parent);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    }
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        let Some(first) = rv
+            .get(diting_dom::NodeId::new(root_nid as u32))
+            .and_then(|n| n.first_child)
+        else {
+            return Vec::new();
+        };
+        let cap = rv.node_slot_count();
+        let mut stack = Vec::with_capacity(16);
+        let mut cur = Some(first);
+        while let Some(cid) = cur {
+            if stack.len() >= cap {
+                break;
+            }
+            stack.push(cid);
+            cur = rv.get(cid).and_then(|n| n.next_sibling);
+        }
+        let mut out = Vec::new();
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            steps += 1;
+            if steps > cap {
+                break;
+            }
+            if let Some(node) = rv.get(id)
+                && let diting_dom::NodeData::Element { name, .. } = &node.data
+            {
+                let loc = name.local.as_str();
+                if loc.eq_ignore_ascii_case("iframe") || loc.eq_ignore_ascii_case("frame") {
+                    out.push(id.raw() as i32);
+                }
+                let mut c = node.first_child;
+                while let Some(cid) = c {
+                    stack.push(cid);
+                    c = rv.get(cid).and_then(|n| n.next_sibling);
+                }
+            }
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+#[rustfmt::skip]
+pub(super) const CHILD_BOUND_HOT: &[&str] = &[
+    "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
+    "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+    "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle",
+];
+
+#[rustfmt::skip]
+pub(super) const CHILD_BOUND_LAZY: &[&str] = &[
+    "when", "matchMedia", "getSelection", "fetch", "close", "focus", "blur",
+    "scrollTo", "scroll", "scrollBy", "reportError", "queueMicrotask",
+    "structuredClone", "atob", "btoa", "createImageBitmap",
+    "requestIdleCallback", "cancelIdleCallback", "open", "stop", "print",
+];
+
+fn cb_child_bound_method_lazy(
+    scope: &mut v8::PinScope<'_, '_>,
+    key: Local<v8::Name>,
+    args: v8::PropertyCallbackArguments<'_>,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(win) = as_obj(args.data()) else {
+        return;
+    };
+    let holder = args.holder();
+    let Some(child_ctx) = holder.get_creation_context(scope) else {
+        return;
+    };
+    let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+    let Some(orig_fn) = win.get(cscope, key.into()).and_then(as_fn) else {
+        return;
+    };
+    let len = prop_i32(cscope, orig_fn.into(), "length").unwrap_or(0);
+    let tmpl = v8::FunctionTemplate::builder_raw(super::iframe_context::cb_child_method_forward)
+        .data(orig_fn.into())
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(cscope);
+    tmpl.remove_prototype();
+    if let Some(f) = tmpl.get_function(cscope) {
+        if let Ok(name_s) = Local::<v8::String>::try_from(key) {
+            f.set_name(name_s);
+        }
+        crate::webidl::core::bootstrap::mark_native_direct(cscope, f.into(), None);
+        rv.set(f.into());
+    }
+}
+
+/// Install cold `Window`/`EventTarget` child-bound forwarders as V8 lazy data
+/// properties on `child_proto` so same-origin iframe startup avoids eagerly
+/// materializing ~11 lazy `win` Proxy wrappers and ~21 `FunctionTemplate`s.
+pub(super) fn install_lazy_child_bound_methods(
+    scope: &mut v8::PinScope<'_, '_>,
+    child_proto: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    for &mname in CHILD_BOUND_LAZY {
+        let name_v = istr(tc, mname.as_bytes());
+        if win.has(tc, name_v.into()) != Some(true) {
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            }
+            continue;
+        }
+        let _ = child_proto.set_lazy_data_property_with_data(
+            tc,
+            name_v.into(),
+            cb_child_bound_method_lazy,
+            win.into(),
+            PropertyAttribute::NONE,
+            v8::SideEffectType::HasNoSideEffect,
+            v8::SideEffectType::HasSideEffect,
+        );
+        if tc.has_caught() {
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        }
+    }
+}
+
+struct FastScrubCtx<'s> {
+    obj_ctor: Local<'s, v8::Object>,
+    define_prop: Option<Local<'s, v8::Function>>,
+    top_ctx_opt: Option<Local<'s, v8::Context>>,
+    k_ctor: Local<'s, v8::String>,
+    k_value: Local<'s, v8::String>,
+    k_get: Local<'s, v8::String>,
+    k_set: Local<'s, v8::String>,
+    k_writable: Local<'s, v8::String>,
+    k_enum: Local<'s, v8::String>,
+    k_cfg: Local<'s, v8::String>,
+    pk_fn_realm_win: Local<'s, v8::Private>,
+    pk_disposed: Local<'s, v8::Private>,
+}
+
+#[inline]
+fn is_on_event_key(scope: &v8::PinScope<'_, '_>, k: Local<'_, v8::Name>) -> bool {
+    let Ok(s) = Local::<v8::String>::try_from(k) else {
+        return false;
+    };
+    let mut buf = [0u8; 48];
+    let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut buf) else {
+        return false;
+    };
+    a.len() > 2 && a.starts_with("on") && a.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fast_desc_retains_dying_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    sc: &FastScrubCtx<'_>,
+    fv: Local<'_, v8::Value>,
+    win: Local<'_, v8::Object>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    rid: u32,
+) -> bool {
+    let Some(fv_obj) = as_obj(fv) else {
+        return false;
+    };
+    if iframe_fast_is_clean_host_fn(scope, fv_obj) {
+        return false;
+    }
+    if fv_obj.is_function() && !fv_obj.is_proxy() {
+        let cctx = fv_obj.get_creation_context(scope);
+        if child_ctx_opt.is_some_and(|cc| cctx.is_some_and(|c| c == cc)) {
+            return true;
+        }
+        if sc
+            .top_ctx_opt
+            .is_some_and(|tcx| cctx.is_some_and(|c| c == tcx))
+        {
+            let Some(rw_obj) = fv_obj
+                .get_private(scope, sc.pk_fn_realm_win)
+                .filter(|v| !v.is_undefined())
+                .and_then(as_obj)
+            else {
+                iframe_fast_record_clean_host_fn(scope, fv_obj);
+                return false;
+            };
+            return rw_obj.strict_equals(win.into())
+                || rw_obj
+                    .get_private(scope, sc.pk_disposed)
+                    .is_some_and(|v| !v.is_undefined() && v.boolean_value(scope));
+        }
+    }
+    super::iframe_cleanup::is_val_from_iframe(scope, top_global, fv, Some(win), child_ctx_opt)
+        || old_doc_opt.is_some_and(|d| fv_obj.strict_equals(d.into()))
+        || (rid != 0
+            && crate::dom_wrapper::dom_node_nid(scope, fv_obj)
+                .filter(|&n| n >= 0)
+                .is_some_and(|nid| crate::dom_wrapper::node_creation_realm(scope, nid) == rid))
+}
+
+#[inline]
+fn restore_accessor_desc(
+    scope: &mut v8::PinScope<'_, '_>,
+    sc: &FastScrubCtx<'_>,
+    cp: Local<'_, v8::Object>,
+    k: Local<'_, v8::Value>,
+    k_name: Local<'_, v8::Name>,
+    hdesc: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let undef: Local<v8::Value> = v8::undefined(tc).into();
+    let hget = hdesc.get(tc, sc.k_get.into()).unwrap_or(undef);
+    let hset = hdesc.get(tc, sc.k_set.into()).unwrap_or(undef);
+    let mut pdesc = v8::PropertyDescriptor::new_from_get_set(hget, hset);
+    if let Some(ev) = hdesc.get(tc, sc.k_enum.into()) {
+        pdesc.set_enumerable(ev.boolean_value(tc));
+    }
+    if let Some(cv) = hdesc.get(tc, sc.k_cfg.into()) {
+        pdesc.set_configurable(cv.boolean_value(tc));
+    }
+    let restored = cp.define_property(tc, k_name, &pdesc) == Some(true);
+    if !restored && let Some(def_fn) = sc.define_prop {
+        let _ = def_fn.call(tc, sc.obj_ctor.into(), &[cp.into(), k, hdesc.into()]);
+    }
+    if tc.has_caught() {
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+    }
+}
+
+/// Zero-`DescriptorArray::SortImpl` prototype scrubber: when frameworks like
+/// Angular's `zone.js` patch 100+ `on*` accessors on `Document.prototype` /
+/// `HTMLElement.prototype` / `SVGElement.prototype`, V8's `define_property`
+/// accessor redefinition and `delete` trigger `OptimizeAsPrototype` ->
+/// `MigrateSlowToFast` -> `DescriptorArray::SortImpl(N)` on EVERY key
+/// (~10ms/iframe). Overwriting bulk `on*` accessors (`> 8`) via
+/// `define_own_property(k, null, NONE)` hits V8's `TransitionToDataProperty`
+/// (0.00ms, zero `SortImpl`), severs 100% of `cp -> child_ctx` GC cycles,
+/// preserves `el.on* === null`, and keeps exact native descriptors for all
+/// non-`on*` accessors and small patches.
+#[allow(clippy::too_many_arguments)]
+fn scrub_child_proto_iframe_props_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    sc: &FastScrubCtx<'_>,
+    cp: Local<'_, v8::Object>,
+    host_proto_opt: Option<Local<'_, v8::Object>>,
+    win: Local<'_, v8::Object>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    rid: u32,
+) {
+    let Some(keys) = cp.get_own_property_names(
+        scope,
+        v8::GetPropertyNamesArgs {
+            property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    let n = keys.length();
+    if n == 0 {
+        return;
+    }
+    let check = |tc: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> bool {
+        v.is_object()
+            && fast_desc_retains_dying_iframe(
+                tc,
+                top_global,
+                sc,
+                v,
+                win,
+                child_ctx_opt,
+                old_doc_opt,
+                rid,
+            )
+    };
+    v8::tc_scope!(let tc, scope);
+    let mut on_accessors: Vec<(Local<v8::Value>, Local<v8::Name>, Local<v8::Object>)> = Vec::new();
+    let mut other_accessors: Vec<(Local<v8::Value>, Local<v8::Name>, Local<v8::Object>)> =
+        Vec::new();
+    let mut to_delete: Vec<(Local<v8::Value>, Local<v8::Name>)> = Vec::new();
+    for idx in 0..n {
+        let Some(k) = keys.get_index(tc, idx) else {
+            continue;
+        };
+        if k.strict_equals(sc.k_ctor.into()) {
+            continue;
+        }
+        let Ok(k_name) = Local::<v8::Name>::try_from(k) else {
+            continue;
+        };
+        let desc_opt = cp.get_own_property_descriptor(tc, k_name).and_then(as_obj);
+        if tc.has_caught() {
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            continue;
+        }
+        let Some(desc) = desc_opt else { continue };
+        let retains = if let Some(gv) = desc.get(tc, sc.k_get.into())
+            && !gv.is_undefined()
+        {
+            check(tc, gv)
+                || desc
+                    .get(tc, sc.k_set.into())
+                    .is_some_and(|sv| check(tc, sv))
+        } else if let Some(vv) = desc.get(tc, sc.k_value.into())
+            && !vv.is_undefined()
+        {
+            check(tc, vv)
+        } else {
+            desc.get(tc, sc.k_set.into())
+                .is_some_and(|sv| check(tc, sv))
+        };
+        if tc.has_caught() {
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        }
+        if !retains {
+            continue;
+        }
+        let host_desc_opt = host_proto_opt.and_then(|hp| {
+            let d = hp.get_own_property_descriptor(tc, k_name).and_then(as_obj);
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                None
+            } else {
+                d
+            }
+        });
+        if let Some(hdesc) = host_desc_opt {
+            let hget = hdesc.get(tc, sc.k_get.into());
+            let hset = hdesc.get(tc, sc.k_set.into());
+            let is_data =
+                hget.is_none_or(|v| v.is_undefined()) && hset.is_none_or(|v| v.is_undefined());
+            if is_data {
+                let mut restored = false;
+                if let Some(hval) = hdesc.get(tc, sc.k_value.into()) {
+                    let mut attrs = PropertyAttribute::NONE;
+                    if hdesc
+                        .get(tc, sc.k_writable.into())
+                        .is_some_and(|v| !v.boolean_value(tc))
+                    {
+                        attrs = attrs | PropertyAttribute::READ_ONLY;
+                    }
+                    if hdesc
+                        .get(tc, sc.k_enum.into())
+                        .is_some_and(|v| !v.boolean_value(tc))
+                    {
+                        attrs = attrs | PropertyAttribute::DONT_ENUM;
+                    }
+                    if hdesc
+                        .get(tc, sc.k_cfg.into())
+                        .is_some_and(|v| !v.boolean_value(tc))
+                    {
+                        attrs = attrs | PropertyAttribute::DONT_DELETE;
+                    }
+                    restored = cp.define_own_property(tc, k_name, hval, attrs) == Some(true);
+                }
+                if !restored && let Some(def_fn) = sc.define_prop {
+                    let _ = def_fn.call(tc, sc.obj_ctor.into(), &[cp.into(), k, hdesc.into()]);
+                }
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                }
+            } else if is_on_event_key(tc, k_name) {
+                on_accessors.push((k, k_name, hdesc));
+            } else {
+                other_accessors.push((k, k_name, hdesc));
+            }
+        } else {
+            to_delete.push((k, k_name));
+        }
+    }
+    for (k, k_name, hdesc) in other_accessors {
+        restore_accessor_desc(tc, sc, cp, k, k_name, hdesc);
+    }
+    if on_accessors.len() > 8 {
+        let nl: Local<v8::Value> = v8::null(tc).into();
+        for (k, k_name, hdesc) in on_accessors {
+            let cleared =
+                cp.define_own_property(tc, k_name, nl, PropertyAttribute::NONE) == Some(true);
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            }
+            if !cleared {
+                restore_accessor_desc(tc, sc, cp, k, k_name, hdesc);
+            }
+        }
+    } else {
+        for (k, k_name, hdesc) in on_accessors {
+            restore_accessor_desc(tc, sc, cp, k, k_name, hdesc);
+        }
+    }
+    if to_delete.len() > 8 {
+        let undef: Local<v8::Value> = v8::undefined(tc).into();
+        for (k, k_name) in to_delete {
+            let cleared = cp.define_own_property(tc, k_name, undef, PropertyAttribute::DONT_ENUM)
+                == Some(true);
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            }
+            if !cleared {
+                let _ = cp.delete(tc, k);
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                }
+            }
+        }
+    } else {
+        for (k, _) in to_delete {
+            let _ = cp.delete(tc, k);
+            if tc.has_caught() {
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
+            }
+        }
+    }
+}
+
+/// Fast zero-`SortImpl` replacement for `clear_child_proto_map` used during
+/// iframe disposal (`iframe_context::dispose_for_win_depth`).
+pub(super) fn clear_child_proto_map_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) {
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global =
+        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    if !cur_g.strict_equals(top_global.into())
+        && let Some(top_ctx) = top_global.get_creation_context(scope)
+    {
+        let top_scope = &mut v8::ContextScope::new(scope, top_ctx);
+        clear_child_proto_map_fast_in_top(top_scope, top_global, win);
+        return;
+    }
+    clear_child_proto_map_fast_in_top(scope, top_global, win);
+}
+
+fn clear_child_proto_map_fast_in_top(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    let Some(map) = iframe_fast_proto_map_for_win(scope, win) else {
+        super::iframe_proto::clear_child_proto_map(scope, win);
+        return;
+    };
+    let rid = win_realm_id(scope, win);
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    if map.size() > 0 {
+        let obj_ctor = prop_obj(scope, top_global, "Object");
+        let top_obj_proto = obj_ctor.and_then(|c| get_prop(scope, c, "prototype"));
+        let top_err_proto =
+            prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
+        let child_ctx_opt = super::iframe_context::existing_child_context_for_win(scope, win);
+        let old_doc_opt = prop_obj(scope, win, "document");
+        let ck = istr(scope, b"constructor");
+        let scrub_ctx = obj_ctor.map(|oc| FastScrubCtx {
+            obj_ctor: oc,
+            define_prop: prop_fn(scope, oc, "defineProperty"),
+            top_ctx_opt: top_global.get_creation_context(scope),
+            k_ctor: ck,
+            k_value: istr(scope, b"value"),
+            k_get: istr(scope, b"get"),
+            k_set: istr(scope, b"set"),
+            k_writable: istr(scope, b"writable"),
+            k_enum: istr(scope, b"enumerable"),
+            k_cfg: istr(scope, b"configurable"),
+            pk_fn_realm_win: priv_key_bytes(scope, super::iframe_win_native::PRIV_FN_REALM_WIN),
+            pk_disposed: priv_key_bytes(scope, super::iframe_context::PRIV_IFRAME_DISPOSED),
+        });
+        let kv = map.as_array(scope);
+        v8::tc_scope!(let tc, scope);
+        let mut i = 0u32;
+        while i + 1 < kv.length() {
+            let host_v = kv.get_index(tc, i);
+            let cp_opt = idx_obj(tc, kv, i + 1);
+            i += 2;
+            let Some(cp) = cp_opt else {
+                continue;
+            };
+            let host_proto_opt = host_v.and_then(as_obj);
+            if let Some(cur_p) = cp.get_prototype(tc)
+                && !cur_p.is_null_or_undefined()
+                && !top_obj_proto.is_some_and(|op| cur_p.strict_equals(op))
+                && !top_err_proto.is_some_and(|ep| cur_p.strict_equals(ep))
+            {
+                let parent_in_map = host_proto_of(tc, cur_p)
+                    .and_then(|hp| map.get(tc, hp.into()))
+                    .is_some_and(|mapped| mapped.strict_equals(cur_p));
+                if !parent_in_map {
+                    let is_err_root = host_proto_opt
+                        .and_then(|ho| ho.get_prototype(tc))
+                        .is_some_and(|hp| top_err_proto.is_some_and(|ep| hp.strict_equals(ep)));
+                    let target_proto = if is_err_root {
+                        top_err_proto.or(top_obj_proto).unwrap_or(nl)
+                    } else {
+                        top_obj_proto.unwrap_or(nl)
+                    };
+                    if !cur_p.strict_equals(target_proto) {
+                        let _ = cp.set_prototype(tc, target_proto);
+                        if tc.has_caught() {
+                            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        }
+                    }
+                }
+            }
+            let mut keep_ctor = iframe_fast_has_win_free_ctor_proto(tc, cp).unwrap_or_else(|| {
+                priv_get(tc, cp, PRIV_PROTO_HAS_WIN_FREE_CTOR).is_some_and(|v| v.boolean_value(tc))
+            });
+            if !keep_ctor && let Some(hp) = host_proto_opt {
+                for cname in [
+                    b"DOMException" as &[u8],
+                    b"MessageEvent",
+                    b"Blob",
+                    b"CSSStyleDeclaration",
+                    b"CSSRule",
+                    b"CSSStyleRule",
+                ] {
+                    let ck_n = istr(tc, cname);
+                    if top_global
+                        .get(tc, ck_n.into())
+                        .and_then(as_obj)
+                        .and_then(|c| c.get(tc, istr(tc, b"prototype").into()))
+                        .is_some_and(|p| p.strict_equals(hp.into()))
+                    {
+                        let _ = win.get(tc, ck_n.into());
+                        if tc.has_caught() {
+                            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        }
+                        keep_ctor = iframe_fast_has_win_free_ctor_proto(tc, cp).unwrap_or(false);
+                        break;
+                    }
+                }
+            }
+            let keep_ctor = keep_ctor && {
+                let ok = cp
+                    .get(tc, ck.into())
+                    .and_then(as_obj)
+                    .is_some_and(|co| priv_get(tc, co, PRIV_WIN_FREE_CTOR).is_some());
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                    false
+                } else {
+                    ok
+                }
+            };
+            if let Some(ref sc) = scrub_ctx {
+                scrub_child_proto_iframe_props_fast(
+                    tc,
+                    top_global,
+                    sc,
+                    cp,
+                    host_proto_opt,
+                    win,
+                    child_ctx_opt,
+                    old_doc_opt,
+                    rid,
+                );
+            }
+            if !keep_ctor && cp.has_own_property(tc, ck.into()) == Some(true) {
+                let _ = cp.delete(tc, ck.into());
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                }
+            }
+        }
+    }
+    if let Some(packs) = priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
+        for i in 0..packs.length() {
+            if let Some(pack) = idx_arr(scope, packs, i) {
+                for j in 0..4 {
+                    let _ = pack.set_index(scope, j, nl);
+                }
+            }
+        }
+        let ppk = priv_key_bytes(scope, PRIV_CHILD_PROTO_PACKS);
+        let _ = win.delete_private(scope, ppk);
+    }
+    let pk = priv_key_bytes(scope, PRIV_CHILD_PROTO_MAP);
+    let _ = win.delete_private(scope, pk);
+    if rid != 0 {
+        iframe_fast_mark_realm_disposed(scope, rid);
+        crate::dom_wrapper::mark_creation_realm_disposed(scope, rid);
+    }
 }
 
 #[cfg(test)]

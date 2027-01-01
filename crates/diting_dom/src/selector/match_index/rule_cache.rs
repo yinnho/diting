@@ -32,7 +32,7 @@ pub fn clear_thread_rule_index_cache() {
 
 /// Fetch a cached immutable `(Arc<RuleIndex>, Arc<[(u64, u64)]>)` for
 /// `(incoming_fp, quirks)` or compile and insert on miss.
-pub(super) fn get_or_compile_rule_index(
+pub(in crate::selector) fn get_or_compile_rule_index(
     tree: &DomTree,
     rule_selectors: &[&str],
     incoming_fp: (usize, u64, u64),

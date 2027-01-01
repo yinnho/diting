@@ -3,36 +3,28 @@
 //! Split out of [`super`] so main-document layout orchestration and iframe
 //! subdocument caching stay in cohesive modules.
 
-#[cfg(feature = "screenshot")]
-use std::collections::HashMap;
-#[cfg(feature = "screenshot")]
-use std::rc::Rc;
+#![cfg(feature = "screenshot")]
 
-#[cfg(feature = "screenshot")]
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use diting_dom::{DomTree, NodeId};
-#[cfg(feature = "screenshot")]
 use diting_webidl::layout_host::IframeVpLookup;
 
-#[cfg(feature = "screenshot")]
 use super::super::JsState;
-#[cfg(feature = "screenshot")]
 use super::super::dom_style::{
     SharedStylesRef, materialize_shared_styles, pack_local_geom_rc, pack_rects_rc,
 };
-#[cfg(feature = "screenshot")]
 use super::incremental::subtree_doc_root;
-#[cfg(feature = "screenshot")]
 use super::sheet_cache;
-#[cfg(feature = "screenshot")]
 use super::{LayoutIdentity, LayoutRun};
 
 /// Maximum number of cached iframe viewports kept per realm.
-#[cfg(feature = "screenshot")]
 const MAX_IFRAME_VP_CACHE: usize = 16;
 
 /// Resolve any ShadowRoot or nested node inside an iframe to its owning iframe
 /// root (`<html>`) so iframe caches and `within_match_cache` never thrash per ShadowRoot.
-#[cfg(feature = "screenshot")]
 #[inline]
 fn canonical_iframe_root(dom: &DomTree, root: NodeId) -> NodeId {
     if dom.shadow_host(root).is_some() || dom.with_node(root, |n| n.parent).flatten().is_some() {
@@ -42,7 +34,6 @@ fn canonical_iframe_root(dom: &DomTree, root: NodeId) -> NodeId {
     }
 }
 
-#[cfg(feature = "screenshot")]
 pub(super) use super::session_slot::{
     lazy_upgrade_main_paint, run_main_inc_solve, run_main_inc_styles,
 };
@@ -59,7 +50,6 @@ pub(super) use super::session_slot::{
 /// - Track `css_style_rev` only while a main-document CSS animation/transition
 ///   clock is active; otherwise return `0` so canvas draws and iframe-internal
 ///   mutations never evict a valid host `<iframe>` viewport measurement.
-#[cfg(feature = "screenshot")]
 #[inline]
 fn iframe_vp_host_rev(gs: &JsState, dom: &DomTree) -> u64 {
     let main_anim_active = (gs.effective_css_time().is_some()
@@ -81,7 +71,6 @@ fn iframe_vp_host_rev(gs: &JsState, dom: &DomTree) -> u64 {
 
 /// Pure-Rust iframe viewport lookup keyed on `(iframe_root, host_layout_epoch,
 /// host_main_anim_rev, host_viewport)`.
-#[cfg(feature = "screenshot")]
 pub(crate) fn lookup_iframe_viewport(gs: &JsState, dom: &DomTree, nid: NodeId) -> IframeVpLookup {
     if dom.is_connected(nid) {
         return IframeVpLookup::MainDoc;
@@ -116,7 +105,6 @@ pub(crate) fn lookup_iframe_viewport(gs: &JsState, dom: &DomTree, nid: NodeId) -
 
 /// Store a freshly measured 1-level iframe viewport `(w, h, no_scroll)` stamped
 /// with the current host document layout epoch/rev and viewport.
-#[cfg(feature = "screenshot")]
 pub(crate) fn store_iframe_viewport(
     gs: &JsState,
     dom: &DomTree,
@@ -132,6 +120,9 @@ pub(crate) fn store_iframe_viewport(
     if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
         return;
     }
+    if gs.layout_burst_borrowed.get() && (w - 300.0).abs() < 0.01 && (h - 150.0).abs() < 0.01 {
+        return;
+    }
     let host_epoch = dom.main_doc_layout_epoch();
     let host_rev = iframe_vp_host_rev(gs, dom);
     let (vwb, vhb) = (gs.viewport.0.to_bits(), gs.viewport.1.to_bits());
@@ -144,7 +135,6 @@ pub(crate) fn store_iframe_viewport(
 
 /// Synchronously purge all layout, style, viewport, sheet-parse, and thread-local
 /// geometry caches owned by an unloaded or navigated iframe rooted at `old_root`.
-#[cfg(feature = "screenshot")]
 pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
     if gs
         .iframe_layout_cache
@@ -163,6 +153,13 @@ pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
         *gs.iframe_style_cache.borrow_mut() = None;
     }
     gs.iframe_vp_cache.borrow_mut().remove(&old_root);
+    // Reset main-doc burst cooldown so a replacement iframe inserted right
+    // after teardown immediately measures its real host box instead of falling
+    // back to 300x150 against a borrowed pre-teardown layout cache.
+    gs.last_layout_solve_at.set(None);
+    if gs.layout_burst_borrowed.replace(false) {
+        *gs.layout_cache.borrow_mut() = None;
+    }
     // Keep Tier 2 `gs.iframe_sheet_parse_cache` across iframe reload/teardown
     // (content-addressed, zero DOM refs; reclaimed by `release_layout_quiet`).
     gs.incremental_sessions.borrow_mut().purge_iframe(old_root);
@@ -184,7 +181,6 @@ pub(crate) fn purge_iframe_caches(gs: &JsState, old_root: NodeId) {
     diting_layout::text::trim_thread_text_caches();
 }
 
-#[cfg(feature = "screenshot")]
 type CachedIframePackedGeom = (
     u64,
     Rc<HashMap<NodeId, [f32; 4]>>,
@@ -193,7 +189,6 @@ type CachedIframePackedGeom = (
     (f32, f32),
 );
 
-#[cfg(feature = "screenshot")]
 struct IframeGeomCacheEntry {
     tree_id: u64,
     root: NodeId,
@@ -208,7 +203,6 @@ struct IframeGeomCacheEntry {
     cached_geom: Option<CachedIframePackedGeom>,
 }
 
-#[cfg(feature = "screenshot")]
 #[derive(PartialEq, Eq)]
 struct IframeSheetFastKey {
     tree_id: u64,
@@ -222,7 +216,6 @@ struct IframeSheetFastKey {
     doc_url: String,
 }
 
-#[cfg(feature = "screenshot")]
 struct IframeSheetFastVal {
     css_key: u64,
     font_hint_key: u64,
@@ -230,10 +223,8 @@ struct IframeSheetFastVal {
     parsed: super::super::state::ParsedShadowSheet,
 }
 
-#[cfg(feature = "screenshot")]
 type IframeCssParseLruEntry = ((u64, u64), super::super::state::ParsedShadowSheet, bool);
 
-#[cfg(feature = "screenshot")]
 thread_local! {
     static IFRAME_GEOM_CACHE: std::cell::RefCell<Option<IframeGeomCacheEntry>> =
         const { std::cell::RefCell::new(None) };
@@ -253,16 +244,15 @@ thread_local! {
     static EMPTY_STYLE_MARKER: Rc<diting_layout::SharedStyleMap> = Rc::new(Default::default());
 }
 
-#[cfg(feature = "screenshot")]
 pub(crate) fn clear_thread_iframe_geom_cache() {
     IFRAME_GEOM_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
-#[cfg(feature = "screenshot")]
 pub(super) fn clear_thread_iframe_caches() {
     IFRAME_GEOM_CACHE.with(|c| *c.borrow_mut() = None);
     IFRAME_SHEET_FAST_CACHE.with(|c| c.borrow_mut().clear());
     IFRAME_CSS_PARSE_LRU.with(|c| c.borrow_mut().clear());
+    super::session_slot::clear_thread_shadow_groups_cache();
     diting_layout::StyleTree::clear_thread_share_cache();
     diting_dom::selector::clear_thread_rule_index_cache();
     sheet_cache::clear_iframe_sheet_scan_cache();
@@ -271,7 +261,6 @@ pub(super) fn clear_thread_iframe_caches() {
 
 /// Synchronously purge thread-local iframe geometry and stylesheet caches
 /// belonging to an unloaded or navigated iframe rooted at `old_root`.
-#[cfg(feature = "screenshot")]
 pub(super) fn purge_thread_iframe_caches_for_root(old_root: NodeId) {
     IFRAME_GEOM_CACHE.with(|c| {
         let drop_it = c.borrow().as_ref().is_some_and(|e| e.root == old_root);
@@ -282,6 +271,7 @@ pub(super) fn purge_thread_iframe_caches_for_root(old_root: NodeId) {
     IFRAME_SHEET_FAST_CACHE.with(|c| {
         c.borrow_mut().retain(|(k, _)| k.root != old_root);
     });
+    super::session_slot::purge_thread_shadow_groups_cache_for_root(old_root);
     sheet_cache::clear_iframe_sheet_scan_cache();
     super::svg_geom::purge_thread_svg_geom_cache_for_root(old_root);
 }
@@ -291,7 +281,6 @@ pub(super) fn purge_thread_iframe_caches_for_root(old_root: NodeId) {
 /// unparseable or non-positive falls back to the CSS default replaced box
 /// `300x150` — the same box the fabricated `_IframeWindow` publishes before
 /// layout exists.
-#[cfg(feature = "screenshot")]
 pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
     let mut it = arg2.split(',');
     let w = it.next().and_then(|s| s.parse::<f32>().ok());
@@ -303,7 +292,6 @@ pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
     }
 }
 
-#[cfg(feature = "screenshot")]
 fn has_scroll_snap_css_fast(css: &str) -> bool {
     let bytes = css.as_bytes();
     let len = bytes.len();
@@ -327,12 +315,9 @@ fn has_scroll_snap_css_fast(css: &str) -> bool {
     false
 }
 
-#[cfg(feature = "screenshot")]
 const IFRAME_CSS_PARSE_LRU_CAP: usize = 24;
-#[cfg(feature = "screenshot")]
 const IFRAME_CSS_PARSE_LRU_MAX_TOTAL_RULES: usize = 40_000;
 
-#[cfg(feature = "screenshot")]
 fn push_iframe_css_parse_lru(entry: IframeCssParseLruEntry) {
     let incoming_rules = entry.1.0.len();
     IFRAME_CSS_PARSE_LRU.with(|c| {
@@ -350,7 +335,6 @@ fn push_iframe_css_parse_lru(entry: IframeCssParseLruEntry) {
     });
 }
 
-#[cfg(feature = "screenshot")]
 fn iframe_parse_css(
     gs: &JsState,
     css: &str,
@@ -430,7 +414,6 @@ fn iframe_parse_css(
     (key, parsed, has_snap)
 }
 
-#[cfg(feature = "screenshot")]
 fn iframe_media_hash(gs: &JsState) -> u64 {
     if gs.media_overrides.features.is_empty() {
         return u64::from(matches!(gs.media_type, diting_css::CssMediaType::Print));
@@ -443,7 +426,6 @@ fn iframe_media_hash(gs: &JsState) -> u64 {
     if out <= 1 { out.wrapping_add(2) } else { out }
 }
 
-#[cfg(feature = "screenshot")]
 fn iframe_font_hint_key_from(
     tree_id: u64,
     root: NodeId,
@@ -463,7 +445,6 @@ fn iframe_font_hint_key_from(
     h.finish()
 }
 
-#[cfg(feature = "screenshot")]
 #[inline]
 fn iframe_scoped_ext_fp(
     gs: &JsState,
@@ -488,7 +469,6 @@ fn iframe_scoped_ext_fp(
     sheet_cache::ext_sheets_fingerprint(&ext)
 }
 
-#[cfg(feature = "screenshot")]
 pub(super) fn iframe_font_hint_key(gs: &JsState, dom: &DomTree, root: NodeId) -> u64 {
     let (style_text_len, has_links) = sheet_cache::iframe_style_text_meta(dom, root);
     let ext_fp = if has_links || dom.has_doc_adopted_sheets(root) {
@@ -508,7 +488,6 @@ pub(super) fn iframe_font_hint_key(gs: &JsState, dom: &DomTree, root: NodeId) ->
     )
 }
 
-#[cfg(feature = "screenshot")]
 fn iframe_resolve_sheet_fast(
     gs: &JsState,
     dom: &DomTree,
@@ -558,29 +537,22 @@ fn iframe_resolve_sheet_fast(
         sheet_cache::collect_iframe_css(dom, root, &ext)
     };
     let (css_key, parsed, has_scroll_snap_box_css) = iframe_parse_css(gs, &css, vw, vh);
+    let val = IframeSheetFastVal {
+        css_key,
+        font_hint_key,
+        has_scroll_snap_box_css,
+        parsed: Arc::clone(&parsed),
+    };
     IFRAME_SHEET_FAST_CACHE.with(|c| {
         let mut v = c.borrow_mut();
         if let Some(pos) = v.iter().position(|(k, _)| k == &key) {
-            v[pos].1 = IframeSheetFastVal {
-                css_key,
-                font_hint_key,
-                has_scroll_snap_box_css,
-                parsed: std::sync::Arc::clone(&parsed),
-            };
+            v[pos].1 = val;
             return;
         }
         if v.len() >= 4 {
             v.remove(0);
         }
-        v.push((
-            key,
-            IframeSheetFastVal {
-                css_key,
-                font_hint_key,
-                has_scroll_snap_box_css,
-                parsed: std::sync::Arc::clone(&parsed),
-            },
-        ));
+        v.push((key, val));
     });
     (css_key, font_hint_key, parsed)
 }
@@ -588,7 +560,6 @@ fn iframe_resolve_sheet_fast(
 /// O(1) scoped check for `scroll-margin` / `scroll-padding` in an iframe's own
 /// stylesheets (reading `IFRAME_SHEET_FAST_CACHE` on hit, or `collect_iframe_css`
 /// on miss — never scanning `dom.descendants` or unrelated `ext_sheets`).
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree, root: NodeId) -> bool {
     let root = canonical_iframe_root(dom, root);
     let tree_id = dom.tree_id();
@@ -616,7 +587,72 @@ pub(crate) fn iframe_has_scroll_snap_box_css(gs: &JsState, dom: &DomTree, root: 
     has_scroll_snap_css_fast(&css)
 }
 
-#[cfg(feature = "screenshot")]
+use super::session_slot::ResolvedIframeShadowGroup;
+
+fn iframe_resolve_shadow_groups(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+) -> (u64, Arc<Vec<ResolvedIframeShadowGroup>>, bool) {
+    super::session_slot::iframe_resolve_shadow_groups_cached(
+        gs,
+        dom,
+        root,
+        vw,
+        vh,
+        iframe_media_hash(gs),
+    )
+}
+
+fn sync_iframe_slot_styles(
+    slot: &mut super::session_slot::IncrementalSessionSlot,
+    dom: &DomTree,
+    parsed: &super::super::state::ParsedShadowSheet,
+    shadow_groups: &[ResolvedIframeShadowGroup],
+    vp: (f32, f32),
+    css_key: u64,
+) {
+    diting_css::props::with_session_props(Some(&parsed.2), &[], || {
+        if shadow_groups.is_empty() {
+            slot.session
+                .sync_styles(dom, &parsed.0, &parsed.1, None, &[], vp, Some(css_key));
+            return;
+        }
+        let any_kf = shadow_groups.iter().any(|(_, sp, _)| !sp.1.is_empty());
+        let merged_kf;
+        let kf = if any_kf {
+            let mut m = parsed.1.clone();
+            for (_, sp, _) in shadow_groups {
+                m.extend(sp.1.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            merged_kf = m;
+            &merged_kf
+        } else {
+            &parsed.1
+        };
+        let sg: Vec<diting_layout::ShadowStyleGroup<'_>> = shadow_groups
+            .iter()
+            .map(|(k, sp, roots)| diting_layout::ShadowStyleGroup {
+                css_key: *k,
+                rules: &sp.0,
+                roots,
+            })
+            .collect();
+        slot.session.sync_styles_shadow_scoped(
+            dom,
+            &parsed.0,
+            &sg,
+            kf,
+            None,
+            &[],
+            vp,
+            Some(css_key),
+        );
+    });
+}
+
 fn compute_iframe_styles_fresh(
     gs: &JsState,
     dom: &DomTree,
@@ -625,22 +661,51 @@ fn compute_iframe_styles_fresh(
     vh: f32,
 ) -> (diting_layout::SharedStyleMap, u64, bool) {
     let (css_key, font_hint_key, parsed) = iframe_resolve_sheet_fast(gs, dom, root, vw, vh);
-    let props_empty = parsed.2.is_empty();
-    let styles_map = diting_css::props::with_session_props(Some(&parsed.2), &[], || {
-        let mut styles_map = diting_layout::compute_styles_timed_within_cached_shared(
-            dom,
-            &parsed.0,
-            &parsed.1,
-            None,
-            root,
-            // Transitions are registered against main-document node ids; the
-            // subtree id space here is separate, so the empty slice stands.
-            &[],
-            (vw, vh),
-            Some(css_key),
-        );
-        // Resolve iframe `@property` initial values against the iframe viewport
-        // before restoring the main document's property registry.
+    let (_, shadow_groups, shadow_has_props) = iframe_resolve_shadow_groups(gs, dom, root, vw, vh);
+    let props_empty = parsed.2.is_empty() && !shadow_has_props;
+    let merged_props = shadow_has_props.then(|| {
+        let snaps: Vec<_> = shadow_groups
+            .iter()
+            .filter_map(|(_, p, _)| (!p.2.is_empty()).then_some(&p.2))
+            .collect();
+        diting_css::props::merge_snapshots(&parsed.2, &snaps)
+    });
+    let eff_props = merged_props.as_ref().unwrap_or(&parsed.2);
+    let styles_map = diting_css::props::with_session_props(Some(eff_props), &[], || {
+        let mut styles_map = if shadow_groups.is_empty() {
+            diting_layout::compute_styles_timed_within_cached_shared(
+                dom,
+                &parsed.0,
+                &parsed.1,
+                None,
+                root,
+                &[],
+                (vw, vh),
+                Some(css_key),
+            )
+        } else {
+            let (mut rules, mut kf) = (parsed.0.clone(), parsed.1.clone());
+            let mut ranges = Vec::with_capacity(shadow_groups.len());
+            for (_, sp, roots) in shadow_groups.iter() {
+                let start = rules.len();
+                rules.extend(sp.0.iter().cloned());
+                if start < rules.len() {
+                    ranges.push((start, rules.len(), roots.clone()));
+                }
+                kf.extend(sp.1.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+            diting_layout::compute_styles_shadow_scoped_within_cached_shared(
+                dom,
+                &rules,
+                &kf,
+                None,
+                root,
+                &[],
+                &ranges,
+                (vw, vh),
+                Some(css_key),
+            )
+        };
         if !props_empty {
             for cs in styles_map.values_mut() {
                 let fctx = diting_css::FontCtx {
@@ -657,10 +722,13 @@ fn compute_iframe_styles_fresh(
         }
         styles_map
     });
-    (styles_map, font_hint_key, props_empty)
+    (
+        styles_map,
+        font_hint_key,
+        props_empty && shadow_groups.is_empty(),
+    )
 }
 
-#[cfg(feature = "screenshot")]
 #[inline]
 fn is_empty_layout_marker(run: &LayoutRun) -> bool {
     run.0.is_empty() && run.2.is_empty()
@@ -669,7 +737,6 @@ fn is_empty_layout_marker(run: &LayoutRun) -> bool {
 /// True when the persistent incremental iframe session already holds a fresh
 /// layout for `(epoch, root, vw, vh, no_scroll)` and has not been invalidated
 /// via [`JsState::drop_iframe_layout`].
-#[cfg(feature = "screenshot")]
 pub(crate) fn has_warm_iframe_layout_shared(
     gs: &JsState,
     dom: &DomTree,
@@ -695,7 +762,22 @@ pub(crate) fn has_warm_iframe_layout_shared(
         .is_some_and(|s| s.layout_ready && s.last_epoch == epoch && s.last_viewport == (vwb, vhb))
 }
 
-#[cfg(feature = "screenshot")]
+#[inline]
+fn has_materialized_iframe_layout(
+    gs: &JsState,
+    epoch: u64,
+    root: NodeId,
+    vwb: u32,
+    vhb: u32,
+) -> bool {
+    gs.iframe_layout_cache
+        .borrow()
+        .as_ref()
+        .is_some_and(|(e, r, cw, ch, _, _, run, _)| {
+            *e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run)
+        })
+}
+
 fn ensure_iframe_styles_inc(
     gs: &JsState,
     dom: &DomTree,
@@ -713,16 +795,7 @@ fn ensure_iframe_styles_inc(
         vw.to_bits(),
         vh.to_bits(),
     );
-    // If a materialized layout run is already warm (e.g. `@property` or paint
-    // run), let the caller read that run instead of re-cascading.
-    if gs
-        .iframe_layout_cache
-        .borrow()
-        .as_ref()
-        .is_some_and(|(e, r, cw, ch, _, _, run, _)| {
-            *e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run)
-        })
-    {
+    if has_materialized_iframe_layout(gs, epoch, root, vwb, vhb) {
         return false;
     }
     let style_cache_fresh = gs
@@ -743,24 +816,20 @@ fn ensure_iframe_styles_inc(
     if !parsed.2.is_empty() {
         return false;
     }
+    let (shadow_groups_key, shadow_groups, shadow_has_props) =
+        iframe_resolve_shadow_groups(gs, dom, root, vw, vh);
+    if shadow_has_props {
+        return false;
+    }
     *gs.iframe_style_cache.borrow_mut() = None;
     {
         let mut sessions = gs.incremental_sessions.borrow_mut();
         let slot = sessions.iframe_slot_mut(root);
         slot.ensure_style_env(0);
-        diting_css::props::with_session_props(Some(&parsed.2), &[], || {
-            slot.session.sync_styles(
-                dom,
-                &parsed.0,
-                &parsed.1,
-                None,
-                &[],
-                (vw, vh),
-                Some(css_key),
-            );
-        });
+        sync_iframe_slot_styles(slot, dom, &parsed, &shadow_groups, (vw, vh), css_key);
         slot.style_epoch = epoch;
         slot.style_viewport = (raw_vwb, vhb);
+        slot.last_shadow_groups_key = shadow_groups_key;
         if slot.last_epoch != epoch {
             slot.layout_ready = false;
         }
@@ -779,7 +848,6 @@ fn ensure_iframe_styles_inc(
 /// layout style overrides when layout is fresh for the current epoch).
 /// Returns `None` for `@property` iframes or materialized paint runs so callers
 /// fall back to [`cached_iframe_layout_run`] / [`iframe_styles_only`].
-#[cfg(feature = "screenshot")]
 pub(crate) fn with_iframe_styles_shared<R>(
     gs: &JsState,
     dom: &DomTree,
@@ -799,7 +867,6 @@ pub(crate) fn with_iframe_styles_shared<R>(
     Some(f(slot.styles_for_epoch(epoch)))
 }
 
-#[cfg(feature = "screenshot")]
 fn ensure_iframe_layout_inc(
     gs: &JsState,
     dom: &DomTree,
@@ -817,19 +884,16 @@ fn ensure_iframe_layout_inc(
         vw.to_bits(),
         vh.to_bits(),
     );
-    // Preserve an already-materialized paint/legacy run on the same epoch.
-    if gs
-        .iframe_layout_cache
-        .borrow()
-        .as_ref()
-        .is_some_and(|(e, r, cw, ch, _, _, run, _)| {
-            *e == epoch && *r == root && *cw == vwb && *ch == vhb && !is_empty_layout_marker(run)
-        })
-    {
+    if has_materialized_iframe_layout(gs, epoch, root, vwb, vhb) {
         return false;
     }
     let (css_key, font_hint_key, parsed) = iframe_resolve_sheet_fast(gs, dom, root, vw, vh);
     if !parsed.2.is_empty() {
+        return false;
+    }
+    let (shadow_groups_key, shadow_groups, shadow_has_props) =
+        iframe_resolve_shadow_groups(gs, dom, root, vw, vh);
+    if shadow_has_props {
         return false;
     }
     *gs.iframe_layout_cache.borrow_mut() = None;
@@ -853,18 +917,10 @@ fn ensure_iframe_layout_inc(
             if slot.style_epoch != epoch
                 || slot.style_viewport != (raw_vwb, vhb)
                 || slot.session.last_css_key() != Some(css_key)
+                || slot.last_shadow_groups_key != shadow_groups_key
             {
-                diting_css::props::with_session_props(Some(&parsed.2), &[], || {
-                    slot.session.sync_styles(
-                        dom,
-                        &parsed.0,
-                        &parsed.1,
-                        None,
-                        &[],
-                        (vw, vh),
-                        Some(css_key),
-                    );
-                });
+                sync_iframe_slot_styles(slot, dom, &parsed, &shadow_groups, (vw, vh), css_key);
+                slot.last_shadow_groups_key = shadow_groups_key;
             }
             let d_st = t_st.map(|t| t.elapsed());
             let t_ly = trace.then(std::time::Instant::now);
@@ -903,20 +959,23 @@ fn ensure_iframe_layout_inc(
             let d_pk = t_pk.map(|t| t.elapsed());
             let out = slot.session.output();
             if let Some(t0) = t0 {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "[layout-trace] iframe root={} total={:?} st={:?} ly={:?} pk={:?} inc={} dirty_rects={} rects={} taffy_caches={}\n",
-                        root.raw(),
-                        t0.elapsed(),
-                        d_st.unwrap_or_default(),
-                        d_ly.unwrap_or_default(),
-                        d_pk.unwrap_or_default(),
-                        slot.session.last_used_incremental_solve(),
-                        slot.dirty_visual_rects.len(),
-                        out.rects.len(),
-                        slot.session.live_taffy_cache_count(),
-                    ),
+                eprintln!(
+                    "[layout-trace] iframe root={} vp={}x{} ns={} sb={} wf={:#x} sh={} total={:?} st={:?} ly={:?} pk={:?} inc={} dirty_rects={} rects={} taffy_caches={}",
+                    root.raw(),
+                    vw,
+                    vh,
+                    no_scroll,
+                    sb_hidden,
+                    web_fonts_key,
+                    shadow_groups.len(),
+                    t0.elapsed(),
+                    d_st.unwrap_or_default(),
+                    d_ly.unwrap_or_default(),
+                    d_pk.unwrap_or_default(),
+                    slot.session.last_used_incremental_solve(),
+                    slot.dirty_visual_rects.len(),
+                    out.rects.len(),
+                    slot.session.live_taffy_cache_count(),
                 );
             }
             out.text_ink_extent
@@ -937,7 +996,6 @@ fn ensure_iframe_layout_inc(
 
 /// Zero-clone access to an iframe's persistent [`IncrementalLayoutOutput`] and
 /// [`SharedStylesRef`] without materializing `HashMap<NodeId, ComputedStyle>`.
-#[cfg(feature = "screenshot")]
 pub(crate) fn with_iframe_layout_shared<R>(
     gs: &JsState,
     dom: &DomTree,
@@ -958,7 +1016,6 @@ pub(crate) fn with_iframe_layout_shared<R>(
 
 /// Return a warm materialized iframe layout run if one is already cached for
 /// `(epoch, root, vw, vh, no_scroll)` without triggering a fresh solve.
-#[cfg(feature = "screenshot")]
 pub(crate) fn cached_iframe_layout_run(
     gs: &JsState,
     dom: &DomTree,
@@ -982,7 +1039,6 @@ pub(crate) fn cached_iframe_layout_run(
 /// Style-only cascade over an orphan iframe subtree, memoized per `(epoch,
 /// root, vw, vh)` in [`JsState::iframe_style_cache`]. Avoids running Taffy
 /// layout when callers only read non-layout CSS properties or custom properties.
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_styles_only(
     gs: &JsState,
     dom: &DomTree,
@@ -1020,7 +1076,6 @@ pub(crate) fn iframe_styles_only(
 
 /// Full paint-bearing layout run over an orphan iframe subtree (used for
 /// screenshot painting in [`super::super::band`]).
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_layout_run_paint(
     gs: &JsState,
     dom: &DomTree,
@@ -1033,7 +1088,6 @@ pub(crate) fn iframe_layout_run_paint(
 }
 
 /// Geometry-only style+layout run over an orphan iframe subtree.
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_layout_run_opts(
     gs: &JsState,
     dom: &DomTree,
@@ -1049,7 +1103,6 @@ pub(crate) fn iframe_layout_run_opts(
 /// upgrading to paint collect when `nid` is an `<svg>` descendant whose
 /// bounding box is populated by SVG compilation (mirroring main-document
 /// [`super::ensure_paint_layout_run`] in `dom_style.rs`).
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_layout_run_for_node(
     gs: &JsState,
     dom: &DomTree,
@@ -1071,7 +1124,6 @@ pub(crate) fn iframe_layout_run_for_node(
 /// paint_ready) in [`JsState::iframe_layout_cache`]. When `need_paint` is
 /// `false`, decodes image dimensions only and skips paint-item collection
 /// (`layout_collect_geometry`) while still returning `text_ink_extent`.
-#[cfg(feature = "screenshot")]
 pub(crate) fn iframe_layout_run_opts_with_ink(
     gs: &JsState,
     dom: &DomTree,
@@ -1084,7 +1136,6 @@ pub(crate) fn iframe_layout_run_opts_with_ink(
     iframe_layout_run_inner(gs, dom, root, vw, vh, no_scroll, need_paint, true, None)
 }
 
-#[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
 fn iframe_layout_run_inner(
     gs: &JsState,
@@ -1127,20 +1178,12 @@ fn iframe_layout_run_inner(
         && base_url.is_none_or(str::is_empty)
         && ensure_iframe_layout_inc(gs, dom, root, vw, vh, no_scroll)
     {
-        let (rects_packed, paint_order, styles_map, local_packed, ink) = {
-            let mut sessions = gs.incremental_sessions.borrow_mut();
-            let slot = sessions.iframe_slot_mut(root);
-            slot.pack_output(epoch, vwb, vhb, false)
-        };
-        let run = std::rc::Rc::new((
-            rects_packed,
-            paint_order,
-            styles_map,
-            Vec::new(),
-            local_packed,
-            Vec::new(),
-            Vec::new(),
-        ));
+        let (r, po, st, lg, ink) = gs
+            .incremental_sessions
+            .borrow_mut()
+            .iframe_slot_mut(root)
+            .pack_output(epoch, vwb, vhb, false);
+        let run = Rc::new((r, po, st, Vec::new(), lg, Vec::new(), Vec::new()));
         *gs.iframe_layout_cache.borrow_mut() = Some((
             epoch,
             root,
@@ -1148,7 +1191,7 @@ fn iframe_layout_run_inner(
             vhb,
             false,
             ink,
-            std::rc::Rc::clone(&run),
+            Rc::clone(&run),
             eff_base_key.to_string(),
         ));
         return (run, ink);
@@ -1282,56 +1325,50 @@ fn iframe_layout_run_inner(
                 });
                 if reuse {
                     if need_paint {
-                        IFRAME_GEOM_CACHE.with(|cell| {
-                            let mut guard = cell.borrow_mut();
-                            let entry = guard.as_mut().expect("freshness checked above");
-                            super::upgrade_solved_images(gs, &mut entry.solved);
+                        IFRAME_GEOM_CACHE.with(|c| {
+                            super::upgrade_solved_images(
+                                gs,
+                                &mut c.borrow_mut().as_mut().expect("checked").solved,
+                            );
                         });
                     }
-                    let fast_repacked = if !need_paint {
-                        IFRAME_GEOM_CACHE.with(|cell| {
-                            let guard = cell.borrow();
-                            let entry = guard.as_ref().expect("freshness checked above");
-                            entry.solved.annotate_styles_shared(&mut styles_map);
-                            entry
-                                .cached_geom
-                                .as_ref()
-                                .and_then(|(d, r, po, lg, c_ink)| {
-                                    (*d == geom_digest && (!need_ink || c_ink.0 >= 0.0)).then(
-                                        || {
+                    let fast_hit = (!need_paint)
+                        .then(|| {
+                            IFRAME_GEOM_CACHE.with(|c| {
+                                let guard = c.borrow();
+                                let e = guard.as_ref().expect("checked");
+                                e.solved.annotate_styles_shared(&mut styles_map);
+                                e.cached_geom.as_ref().and_then(|(d, r, po, lg, ci)| {
+                                    (*d == geom_digest && (!need_ink || ci.0 >= 0.0)).then(|| {
+                                        (
                                             (
-                                                (
-                                                    Rc::clone(r),
-                                                    Vec::new(),
-                                                    po.clone(),
-                                                    Rc::clone(lg),
-                                                    Vec::new(),
-                                                    Vec::new(),
-                                                ),
-                                                *c_ink,
-                                            )
-                                        },
-                                    )
+                                                Rc::clone(r),
+                                                Vec::new(),
+                                                po.clone(),
+                                                Rc::clone(lg),
+                                                Vec::new(),
+                                                Vec::new(),
+                                            ),
+                                            *ci,
+                                        )
+                                    })
                                 })
+                            })
                         })
-                    } else {
-                        None
-                    };
-                    if let Some(hit) = fast_repacked {
-                        hit
-                    } else {
-                        let out = IFRAME_GEOM_CACHE.with(|cell| {
-                            let guard = cell.borrow();
-                            let entry = guard.as_ref().expect("freshness checked above");
+                        .flatten();
+                    fast_hit.unwrap_or_else(|| {
+                        let out = IFRAME_GEOM_CACHE.with(|c| {
+                            let guard = c.borrow();
+                            let e = guard.as_ref().expect("checked");
                             if need_paint {
-                                entry.solved.annotate_styles_shared(&mut styles_map);
+                                e.solved.annotate_styles_shared(&mut styles_map);
                             }
-                            collect_from(&entry.solved, &styles_map)
+                            collect_from(&e.solved, &styles_map)
                         });
                         if !need_paint {
-                            IFRAME_GEOM_CACHE.with(|cell| {
-                                if let Some(entry) = cell.borrow_mut().as_mut() {
-                                    entry.cached_geom = Some((
+                            IFRAME_GEOM_CACHE.with(|c| {
+                                if let Some(e) = c.borrow_mut().as_mut() {
+                                    e.cached_geom = Some((
                                         geom_digest,
                                         Rc::clone(&out.0.0),
                                         out.0.2.clone(),
@@ -1342,12 +1379,9 @@ fn iframe_layout_run_inner(
                             });
                         }
                         out
-                    }
+                    })
                 } else {
-                    // Drop stale cached geometry before rebuilding to avoid 2x peak.
-                    IFRAME_GEOM_CACHE.with(|cell| {
-                        *cell.borrow_mut() = None;
-                    });
+                    IFRAME_GEOM_CACHE.with(|c| *c.borrow_mut() = None);
                     let decode_mode = if need_paint {
                         diting_layout::ImageDecodeMode::FullRgba
                     } else {
@@ -1381,8 +1415,8 @@ fn iframe_layout_run_inner(
                             out.1,
                         )
                     });
-                    IFRAME_GEOM_CACHE.with(|cell| {
-                        *cell.borrow_mut() = Some(IframeGeomCacheEntry {
+                    IFRAME_GEOM_CACHE.with(|c| {
+                        *c.borrow_mut() = Some(IframeGeomCacheEntry {
                             tree_id,
                             root,
                             struct_epoch,
@@ -1600,6 +1634,82 @@ mod tests {
         assert!(
             px[0] > 210 && px[1] < 50 && px[2] < 50,
             "base_url=None cache entry must not poison subsequent Some(iframe_doc_url) paint; got {px:?}"
+        );
+    }
+
+    #[test]
+    fn wave23a_iframe_incremental_shadow_style_and_adopted_sheet_isolation() {
+        clear_thread_iframe_caches();
+        let dom = parse_html("<!doctype html><html><body></body></html>");
+        let root = make_el(&dom, "html", &[]);
+        let head = make_el(&dom, "head", &[]);
+        let outer_style = make_el(&dom, "style", &[]);
+        let outer_txt = dom.new_node(diting_dom::NodeData::Text {
+            contents: ".box { width: 300px; color: #ff0000; }".into(),
+        });
+        dom.append_child(outer_style, outer_txt);
+        dom.append_child(head, outer_style);
+        let body = make_el(&dom, "body", &[("style", "margin:0;padding:0")]);
+        let host = make_el(&dom, "x-widget", &[]);
+        dom.append_child(root, head);
+        dom.append_child(root, body);
+        dom.append_child(body, host);
+
+        let sr = dom
+            .attach_shadow_root(host, diting_dom::ShadowRootMode::Open)
+            .unwrap();
+        let inner = make_el(&dom, "div", &[("class", "box")]);
+        dom.append_child(sr, inner);
+
+        let gs = JsState::new();
+        let sid = {
+            let mut store = gs.dom_core.constructed_sheets.borrow_mut();
+            let sid = store.alloc_id();
+            store.upsert(
+                sid,
+                ":host { display: block; } .box { width: 120px; height: 40px; color: #008800; }",
+                None,
+                false,
+            );
+            sid
+        };
+        dom.set_shadow_adopted_sheets(sr, &[sid]);
+
+        // Initial style + layout run must apply adopted shadow sheet & block outer `.box`.
+        let ok0 = with_iframe_layout_shared(&gs, &dom, root, 400.0, 300.0, true, |out, st| {
+            let cs = st.get(&inner).expect("shadow inner styled");
+            assert_eq!(
+                cs.color,
+                Some(diting_css::Color(0, 136, 0, 255)),
+                "outer red must not leak into shadow"
+            );
+            assert_eq!(out.rects[&inner].width, 120.0);
+            assert_eq!(out.rects[&inner].height, 40.0);
+            true
+        });
+        assert_eq!(ok0, Some(true));
+
+        // Add a second sibling inside the shadow root and verify incremental layout stays warm.
+        let inner2 = make_el(&dom, "div", &[("class", "box")]);
+        dom.append_child(sr, inner2);
+        let ok1 = with_iframe_layout_shared(&gs, &dom, root, 400.0, 300.0, true, |out, st| {
+            assert_eq!(
+                st.get(&inner2).unwrap().color,
+                Some(diting_css::Color(0, 136, 0, 255))
+            );
+            assert_eq!(out.rects[&inner2].width, 120.0);
+            assert_eq!(out.rects[&inner2].y, 40.0);
+            true
+        });
+        assert_eq!(ok1, Some(true));
+        let inc_used = gs
+            .incremental_sessions
+            .borrow()
+            .iframe_slot(root)
+            .is_some_and(|s| s.session.last_used_incremental_solve());
+        assert!(
+            inc_used,
+            "shadow DOM append inside iframe must stay incremental"
         );
     }
 }

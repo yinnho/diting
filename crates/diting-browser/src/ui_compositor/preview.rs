@@ -869,6 +869,7 @@ mod enabled {
                 code,
                 text,
                 modifiers,
+                repeat,
             } => {
                 if target_ok(&session) {
                     handle.send(SessionCmd::Key {
@@ -877,6 +878,7 @@ mod enabled {
                         code,
                         text,
                         modifiers,
+                        repeat,
                     })
                 } else {
                     true

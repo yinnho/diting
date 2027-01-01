@@ -116,7 +116,7 @@ fn populate_hc_fast_entry(
     let owner_id = diting_dom::NodeId::new(owner_nid as u32);
     let has_shadow = rv.has_shadow_roots();
     let has_tmpl = rv.has_template_hosts();
-    let root_nid = if !has_shadow && !has_tmpl {
+    let root_nid = if !has_tmpl {
         rv.root_of_fast(owner_id).raw() as i32
     } else {
         crate::dom_wrapper::dom_subtree_root_in_view(rv, owner_nid, has_shadow, has_tmpl)
@@ -397,28 +397,28 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
     };
 
     let dense_idx = crate::dom_wrapper::DomWrapperTable::dense_index(nid);
-    let absent = if let Some(idx) = dense_idx {
-        if !t.has_live_bit(idx) {
-            Ok(None)
-        } else {
-            t.get_ref_dense_live(scope, idx, nid)
+    if let Some(idx) = dense_idx {
+        if t.has_live_bit(idx) {
+            match t.get_ref_dense_live(scope, idx, nid) {
+                Ok(Some(obj)) => return Some(Some(obj.into())),
+                Ok(None) => {}
+                Err(()) => {
+                    if tag_id == 0 {
+                        return None;
+                    }
+                    let _ = t.get(scope, nid);
+                }
+            }
         }
     } else {
-        t.get_ref(scope, nid)
-    };
-    match absent {
-        Ok(Some(obj)) => return Some(Some(obj.into())),
-        Ok(None) => {}
-        Err(()) => {
-            if tag_id == 0 {
-                return None;
-            }
-            let _ = t.get(scope, nid);
-            if has_overrides {
-                drop(t);
-                return hc_idx_simple_resolve_overrides(
-                    scope, st, tbl, nid, tag_id, root_nid, false,
-                );
+        match t.get_ref(scope, nid) {
+            Ok(Some(obj)) => return Some(Some(obj.into())),
+            Ok(None) => {}
+            Err(()) => {
+                if tag_id == 0 {
+                    return None;
+                }
+                let _ = t.get(scope, nid);
             }
         }
     }

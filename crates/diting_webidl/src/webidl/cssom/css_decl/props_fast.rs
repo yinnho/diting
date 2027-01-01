@@ -476,6 +476,11 @@ fn try_hot_prop_set_no_scope(
     if fp.has_membrane() {
         return None;
     }
+    if crate::webidl::anim::anim_transition::is_transition_watched_prop(kebab)
+        && crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_realm(realm, nid)
+    {
+        return None;
+    }
     let has_cr = fast_style_attr_realm_state(isolate, nid)?;
 
     let (existed, attr_text_opt): (bool, Option<String>) = {

@@ -1237,49 +1237,6 @@ pub(crate) fn parse_media_query_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn contains_bare_host(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 5 <= bytes.len() {
-        if &bytes[i..i + 5] == b":host" {
-            let next = bytes.get(i + 5).copied();
-            let blocked = matches!(
-                next,
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
-            );
-            if !blocked {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn replace_bare_host(s: &str, replacement: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 5 <= bytes.len() && &bytes[i..i + 5] == b":host" {
-            let next = bytes.get(i + 5).copied();
-            let blocked = matches!(
-                next,
-                Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'(' | b'-')
-            );
-            if !blocked {
-                out.push_str(replacement);
-                i += 5;
-                continue;
-            }
-        }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 pub(crate) fn parse_array_index(s: &str) -> Option<u32> {
     let idx = s.parse::<u32>().ok()?;
     if idx < u32::MAX && idx.to_string() == s {

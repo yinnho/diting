@@ -52,6 +52,10 @@ impl CompiledRule {
         let mut scratch: Vec<RuleKey<'a>> = Vec::new();
         self.for_each_selector_list(|list| {
             for sel in list.slice() {
+                if let Some(rk) = rightmost_key(sel) {
+                    f(Some(rk));
+                    continue;
+                }
                 scratch.clear();
                 if collect_rightmost_keys(sel, &mut scratch, 0) {
                     for k in scratch.drain(..) {

@@ -23,14 +23,57 @@ const PRIV_IFRAME_FRAME_EL: &[u8] = b"diting#iframeFrameEl";
 /// Disjoint from `DOM_PACKED_FIELD_COUNT` (3), never exposed to user JS.
 pub(super) const LOC_GETTER_SLOT_FIELDS: usize = 2;
 
-struct CachedParsedUrl {
-    raw: String,
-    parsed: Option<UrlComponents>,
-}
+use crate::realm_state::CachedParsedUrl;
 
 thread_local! {
-    static FRAME_LOC_URL_CACHE: RefCell<[Option<CachedParsedUrl>; 4]> =
+    static FRAME_LOC_URL_CACHE_FALLBACK: RefCell<[Option<CachedParsedUrl>; 4]> =
         const { RefCell::new([None, None, None, None]) };
+}
+
+#[inline]
+fn lookup_mru_slot(
+    cache: &mut [Option<CachedParsedUrl>; 4],
+    raw: &str,
+    op: i32,
+    out_buf: &mut [u8; 512],
+) -> Option<Result<usize, String>> {
+    if let Some(entry) = cache[0].as_ref()
+        && entry.raw == raw
+    {
+        let val = select_component_field(raw, entry.parsed.as_ref(), op);
+        return Some(copy_field_into(val, out_buf));
+    }
+    for idx in 1..4 {
+        let matched = cache[idx].as_ref().is_some_and(|e| e.raw == raw);
+        if matched {
+            let entry = cache[idx].take();
+            let mut i = idx;
+            while i > 0 {
+                cache[i] = cache[i - 1].take();
+                i -= 1;
+            }
+            cache[0] = entry;
+            let entry_ref = cache[0].as_ref().unwrap();
+            let val = select_component_field(raw, entry_ref.parsed.as_ref(), op);
+            return Some(copy_field_into(val, out_buf));
+        }
+    }
+    None
+}
+
+#[inline]
+fn insert_mru_slot(
+    cache: &mut [Option<CachedParsedUrl>; 4],
+    raw: &str,
+    parsed: Option<UrlComponents>,
+) {
+    cache[3] = cache[2].take();
+    cache[2] = cache[1].take();
+    cache[1] = cache[0].take();
+    cache[0] = Some(CachedParsedUrl {
+        raw: raw.to_string(),
+        parsed,
+    });
 }
 
 #[inline]
@@ -95,42 +138,25 @@ fn finish_buf<'b>(res: Result<usize, String>, out_buf: &'b [u8; 512]) -> StackOr
     }
 }
 
-/// Look up (or parse & insert into the 4-slot MRU TLS cache) `raw` and extract
-/// location field `op` (`0..=8`) with ZERO heap allocation when the result fits
-/// in `out_buf` (512 bytes). Never holds a `RefCell` borrow across `parse_url`
-/// or any V8 call.
+/// Look up (or parse & insert into the 4-slot per-realm MRU cache) `raw` and
+/// extract location field `op` (`0..=8`) with ZERO TLS and ZERO heap allocation
+/// when the result fits in `out_buf` (512 bytes). Never holds a `RefCell` borrow
+/// across `parse_url` or any V8 call.
 fn lookup_cached_url_field<'b>(
+    scope_opt: Option<&v8::Isolate>,
     raw: &str,
     op: i32,
     out_buf: &'b mut [u8; 512],
 ) -> StackOrHeapStr<'b> {
-    let hit = FRAME_LOC_URL_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        // Fast check slot 0 (most-recently-used URL).
-        if let Some(entry) = cache[0].as_ref()
-            && entry.raw == raw
-        {
-            let val = select_component_field(raw, entry.parsed.as_ref(), op);
-            return Some(copy_field_into(val, out_buf));
-        }
-        // Scan slots 1..4 and promote hit to slot 0 (MRU).
-        for idx in 1..4 {
-            let matched = cache[idx].as_ref().is_some_and(|e| e.raw == raw);
-            if matched {
-                let entry = cache[idx].take();
-                let mut i = idx;
-                while i > 0 {
-                    cache[i] = cache[i - 1].take();
-                    i -= 1;
-                }
-                cache[0] = entry;
-                let entry_ref = cache[0].as_ref().unwrap();
-                let val = select_component_field(raw, entry_ref.parsed.as_ref(), op);
-                return Some(copy_field_into(val, out_buf));
-            }
-        }
-        None
-    });
+    let hit = if let Some(iso) = scope_opt
+        && let Some(r) = crate::realm_state::with_active_realm_ref(iso, |st| {
+            lookup_mru_slot(&mut st.frame_loc_url_cache.borrow_mut(), raw, op, out_buf)
+        }) {
+        r
+    } else {
+        FRAME_LOC_URL_CACHE_FALLBACK
+            .with(|cell| lookup_mru_slot(&mut cell.borrow_mut(), raw, op, out_buf))
+    };
     if let Some(res) = hit {
         return finish_buf(res, out_buf);
     }
@@ -138,22 +164,25 @@ fn lookup_cached_url_field<'b>(
     // Parse outside any RefCell borrow.
     let parsed = parse_url(raw, "");
     let copied = copy_field_into(select_component_field(raw, parsed.as_ref(), op), out_buf);
-    FRAME_LOC_URL_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        cache[3] = cache[2].take();
-        cache[2] = cache[1].take();
-        cache[1] = cache[0].take();
-        cache[0] = Some(CachedParsedUrl {
-            raw: raw.to_string(),
-            parsed,
+    let mut slot_parsed = Some(parsed);
+    if let Some(iso) = scope_opt {
+        let _ = crate::realm_state::with_active_realm_ref(iso, |st| {
+            if let Some(p) = slot_parsed.take() {
+                insert_mru_slot(&mut st.frame_loc_url_cache.borrow_mut(), raw, p);
+            }
         });
-    });
+    }
+    if let Some(p) = slot_parsed {
+        FRAME_LOC_URL_CACHE_FALLBACK.with(|cell| {
+            insert_mru_slot(&mut cell.borrow_mut(), raw, p);
+        });
+    }
     finish_buf(copied, out_buf)
 }
 
 /// Pure-Rust cached `new URL(raw).origin` helper for `page_origin`.
 pub(super) fn parse_url_cached_origin(raw: &str) -> Option<String> {
-    let hit = FRAME_LOC_URL_CACHE.with(|cell| {
+    let hit = FRAME_LOC_URL_CACHE_FALLBACK.with(|cell| {
         let cache = cell.borrow();
         for entry in cache.iter().flatten() {
             if entry.raw == raw {
@@ -167,15 +196,8 @@ pub(super) fn parse_url_cached_origin(raw: &str) -> Option<String> {
     }
     let parsed = parse_url(raw, "");
     let origin_opt = parsed.as_ref().map(|c| c.origin.clone());
-    FRAME_LOC_URL_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        cache[3] = cache[2].take();
-        cache[2] = cache[1].take();
-        cache[1] = cache[0].take();
-        cache[0] = Some(CachedParsedUrl {
-            raw: raw.to_string(),
-            parsed,
-        });
+    FRAME_LOC_URL_CACHE_FALLBACK.with(|cell| {
+        insert_mru_slot(&mut cell.borrow_mut(), raw, parsed);
     });
     origin_opt
 }
@@ -266,7 +288,7 @@ pub(super) fn frame_loc_field_v8<'s>(
     }
 
     let mut out_buf = [0u8; 512];
-    let res = lookup_cached_url_field(u, op, &mut out_buf);
+    let res = lookup_cached_url_field(Some(scope), u, op, &mut out_buf);
     str_to_v8_fast(scope, res.as_str())
 }
 
@@ -282,7 +304,7 @@ pub(super) fn frame_loc_href_rust(
         return "about:srcdoc".to_string();
     }
     let mut out_buf = [0u8; 512];
-    lookup_cached_url_field(u, 0, &mut out_buf)
+    lookup_cached_url_field(Some(scope), u, 0, &mut out_buf)
         .as_str()
         .to_string()
 }
@@ -369,10 +391,10 @@ mod tests {
                         crate::webidl::core::v8_util::prop_str_lossy(scope, js_url, fname)
                             .unwrap_or_default();
                     let mut buf = [0u8; 512];
-                    let actual_1 = lookup_cached_url_field(raw, op, &mut buf)
+                    let actual_1 = lookup_cached_url_field(Some(scope), raw, op, &mut buf)
                         .as_str()
                         .to_string();
-                    let actual_2 = lookup_cached_url_field(raw, op, &mut buf)
+                    let actual_2 = lookup_cached_url_field(Some(scope), raw, op, &mut buf)
                         .as_str()
                         .to_string();
                     assert_eq!(actual_1, expected, "cold mismatch for {raw} .{fname}");
@@ -383,16 +405,17 @@ mod tests {
             // Invalid URL fallback parity
             let mut buf = [0u8; 512];
             assert_eq!(
-                lookup_cached_url_field("://not-a-valid-url", 0, &mut buf).as_str(),
+                lookup_cached_url_field(Some(scope), "://not-a-valid-url", 0, &mut buf).as_str(),
                 "://not-a-valid-url"
             );
             assert_eq!(
-                lookup_cached_url_field("://not-a-valid-url", 6, &mut buf).as_str(),
+                lookup_cached_url_field(Some(scope), "://not-a-valid-url", 6, &mut buf).as_str(),
                 "/"
             );
             for op in [1, 2, 3, 4, 5, 7, 8] {
                 assert_eq!(
-                    lookup_cached_url_field("://not-a-valid-url", op, &mut buf).as_str(),
+                    lookup_cached_url_field(Some(scope), "://not-a-valid-url", op, &mut buf)
+                        .as_str(),
                     ""
                 );
             }

@@ -151,8 +151,9 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    if !crate::webidl::dom::custom_elements_core::ce_upgrade_target_definitely_null()
+        && let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
     {
         rv.set(upg);
         return;
@@ -172,16 +173,16 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         });
     if let Some(ce) = ce_opt
-        && let Some(by_ctor) =
-            get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        && let Some(tag_v) = by_ctor
-            .get(scope, nt)
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        && let Some(rid) =
+            crate::webidl::dom::custom_elements::ce_registry_store::ce_registry_id_existing(
+                scope, ce,
+            )
+        && let Some(def) =
+            crate::webidl::dom::custom_elements::ce_registry_store::ce_get_def_by_ctor(
+                scope, rid, nt,
+            )
     {
-        let tag_lc = tag_v
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-            .unwrap_or_default();
+        let tag_lc = def.name.to_ascii_lowercase();
         let tv = v8_str(scope, &tag_lc);
         if let Some(nid_i) =
             crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
@@ -200,18 +201,20 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
                         owner_doc,
                     );
                 }
-                if let Ok(nto) = Local::<v8::Object>::try_from(nt) {
-                    if let Some(nt_p) = get_prop(scope, nto, "prototype").filter(|v| v.is_object())
-                    {
-                        let _ = fresh_o.set_prototype(scope, nt_p);
-                    }
+                let nt_p = Local::new(scope, &def.proto);
+                let _ = fresh_o.set_prototype(scope, nt_p.into());
+                if def.form_associated
+                    && let Ok(nto) = Local::<v8::Object>::try_from(nt)
+                {
                     crate::webidl::window::face::face_mark_if_needed(scope, global, fresh_o, nto);
                 }
-                let _ = call_global(
+                crate::webidl::dom::custom_elements_core::ce_set_upgraded_with_rid(
                     scope,
-                    global,
-                    "_ceSetUpgraded",
-                    &[fresh_o.into(), ce.into()],
+                    nid_i,
+                    Some(rid),
+                );
+                crate::webidl::dom::custom_elements::ce_registry_store::ce_bind_node_def(
+                    scope, nid_i, rid, def.def_id,
                 );
                 rv.set(fresh_o.into());
                 return;
@@ -239,8 +242,9 @@ webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    if !crate::webidl::dom::custom_elements_core::ce_upgrade_target_definitely_null()
+        && let Some(upg) = get_prop(scope, global, "__ceUpgradeTarget")
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
     {
         rv.set(upg);
         return;
@@ -260,21 +264,17 @@ webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args, mut rv) {
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         });
     if let Some(ce) = ce_opt
-        && let Some(by_ctor) =
-            get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        && let Some(ext_map) =
-            get_prop(scope, ce, "_extendsByCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        && let Some(is_v) = by_ctor
-            .get(scope, nt)
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        && let Some(ext_v) = ext_map
-            .get(scope, nt)
-            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+        && let Some(rid) =
+            crate::webidl::dom::custom_elements::ce_registry_store::ce_registry_id_existing(
+                scope, ce,
+            )
+        && let Some(def) =
+            crate::webidl::dom::custom_elements::ce_registry_store::ce_get_def_by_ctor(
+                scope, rid, nt,
+            )
+        && let Some(ext) = def.extends.as_deref()
     {
-        let tag_lc = ext_v
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-            .unwrap_or_default();
+        let tag_lc = ext.to_ascii_lowercase();
         let tv = v8_str(scope, &tag_lc);
         if let Some(nid_i) =
             crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
@@ -293,19 +293,22 @@ webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args, mut rv) {
                         owner_doc,
                     );
                 }
-                def_own_hidden(scope, fresh_o, "_ceIs", is_v);
-                if let Ok(nto) = Local::<v8::Object>::try_from(nt) {
-                    if let Some(nt_p) = get_prop(scope, nto, "prototype").filter(|v| v.is_object())
-                    {
-                        let _ = fresh_o.set_prototype(scope, nt_p);
-                    }
+                let is_v = v8_str(scope, &def.name);
+                def_own_hidden(scope, fresh_o, "_ceIs", is_v.into());
+                let nt_p = Local::new(scope, &def.proto);
+                let _ = fresh_o.set_prototype(scope, nt_p.into());
+                if def.form_associated
+                    && let Ok(nto) = Local::<v8::Object>::try_from(nt)
+                {
                     crate::webidl::window::face::face_mark_if_needed(scope, global, fresh_o, nto);
                 }
-                let _ = call_global(
+                crate::webidl::dom::custom_elements_core::ce_set_upgraded_with_rid(
                     scope,
-                    global,
-                    "_ceSetUpgraded",
-                    &[fresh_o.into(), ce.into()],
+                    nid_i,
+                    Some(rid),
+                );
+                crate::webidl::dom::custom_elements::ce_registry_store::ce_bind_node_def(
+                    scope, nid_i, rid, def.def_id,
                 );
                 rv.set(fresh_o.into());
                 return;
@@ -413,17 +416,173 @@ fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
     Some(val)
 }
 
+#[inline]
+fn ascii_lower_stack<'a>(s: &'a str, buf: &'a mut [u8; 48]) -> Option<&'a str> {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Some(s);
+    }
+    if s.len() > buf.len() {
+        return None;
+    }
+    for (d, &b) in buf[..s.len()].iter_mut().zip(s.as_bytes()) {
+        *d = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..s.len()]).ok()
+}
+
+#[inline]
+fn fast_dom_attr_get_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    cn: &str,
+) -> Option<Option<Local<'s, v8::String>>> {
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)?;
+    if nid < 0
+        || (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0
+        || crate::dom_wrapper::has_surrogate_attrs(scope)
+    {
+        return None;
+    }
+    let mut lc_buf = [0u8; 48];
+    let lookup = if (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+        ascii_lower_stack(cn, &mut lc_buf)?
+    } else {
+        cn
+    };
+    let mut stack_buf = [0u8; 64];
+    let mut stack_len: Option<usize> = None;
+    let mut heap_opt: Option<String> = None;
+    let found = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            let val = n.get_attribute(lookup)?;
+            if val.len() <= stack_buf.len() {
+                stack_buf[..val.len()].copy_from_slice(val.as_bytes());
+                stack_len = Some(val.len());
+            } else {
+                heap_opt = Some(val.to_string());
+            }
+            Some(())
+        })
+        .flatten()
+        .is_some()
+    })?;
+    if !found {
+        return Some(None);
+    }
+    if let Some(len) = stack_len {
+        let s = std::str::from_utf8(&stack_buf[..len]).unwrap_or("");
+        return Some(Some(v8_str(scope, s)));
+    }
+    Some(heap_opt.map(|s| v8_str(scope, &s)))
+}
+
+#[inline]
+fn fast_dom_attr_has(
+    scope: &v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    cn: &str,
+) -> Option<bool> {
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)?;
+    if nid < 0 || (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 {
+        return None;
+    }
+    let mut lc_buf = [0u8; 48];
+    let lookup = if (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+        ascii_lower_stack(cn, &mut lc_buf)?
+    } else {
+        cn
+    };
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            n.get_attribute(lookup).is_some()
+        })
+        .unwrap_or(false)
+    })
+}
+
 webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
-    let raw = args.data().to_rust_string_lossy(scope);
+    let mut raw_buf = [0u8; 128];
+    let raw_owned: String;
+    let raw: &str = match Local::<v8::String>::try_from(args.data())
+        .ok()
+        .and_then(|s| crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut raw_buf))
+    {
+        Some(a) => a,
+        None => {
+            raw_owned = args.data().to_rust_string_lossy(scope);
+            &raw_owned
+        }
+    };
     let mut parts = raw.split('\x1f');
     let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let cn = parts.next().unwrap_or_default();
     let this = args.this();
     match mode {
-        2 => rv.set_bool(el_has_attr(scope, this, cn)),
+        2 => {
+            let has = fast_dom_attr_has(scope, this, cn)
+                .unwrap_or_else(|| el_has_attr(scope, this, cn));
+            rv.set_bool(has);
+        }
         3 => {
-            let Some(v) = el_get_attr(scope, this, cn) else {
-                rv.set(v8_str(scope, "").into());
+            // fast-path: non-proxy packed element reads attribute directly from DomTree;
+            // proxy/non-packed/long/non-ASCII values fall back to `el_get_attr`.
+            let val_opt = if let Some((nid, brand)) =
+                crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                && nid >= 0
+                && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+                && !crate::dom_wrapper::has_surrogate_attrs(scope)
+            {
+                let mut lc_buf = [0u8; 48];
+                let lookup_opt = if (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0 {
+                    ascii_lower_stack(cn, &mut lc_buf)
+                } else {
+                    Some(cn)
+                };
+                let mut kw_buf = [0u8; 32];
+                let mut kw_len: Option<usize> = None;
+                let mut hit_kw: Option<&str> = None;
+                let ok = lookup_opt.and_then(|lookup| {
+                    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                        h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                            let v = n.get_attribute(lookup)?;
+                            if v.len() <= kw_buf.len() && v.is_ascii() {
+                                for (d, &b) in kw_buf[..v.len()].iter_mut().zip(v.as_bytes()) {
+                                    *d = b.to_ascii_lowercase();
+                                }
+                                kw_len = Some(v.len());
+                            }
+                            Some(())
+                        })
+                        .flatten()
+                        .is_some()
+                    })
+                });
+                if ok == Some(false) {
+                    rv.set(crate::webidl::core::v8_util::istr(scope, b"").into());
+                    return;
+                }
+                if let Some(len) = kw_len {
+                    let lv = std::str::from_utf8(&kw_buf[..len]).unwrap_or("");
+                    for kw in parts {
+                        if kw == lv {
+                            hit_kw = Some(kw);
+                            break;
+                        }
+                    }
+                    rv.set(
+                        hit_kw
+                            .map(|k| v8_str(scope, k))
+                            .unwrap_or_else(|| crate::webidl::core::v8_util::istr(scope, b""))
+                            .into(),
+                    );
+                    return;
+                }
+                el_get_attr(scope, this, cn)
+            } else {
+                el_get_attr(scope, this, cn)
+            };
+            let Some(v) = val_opt else {
+                rv.set(crate::webidl::core::v8_util::istr(scope, b"").into());
                 return;
             };
             let lv = v.to_ascii_lowercase();
@@ -431,7 +590,7 @@ webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
                 rv.set(v8_str(scope, &lv).into());
                 return;
             }
-            rv.set(v8_str(scope, "").into());
+            rv.set(crate::webidl::core::v8_util::istr(scope, b"").into());
         }
         4 => {
             let umin = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
@@ -444,6 +603,14 @@ webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
             rv.set_double(out);
         }
         _ => {
+            if let Some(fast_v) = fast_dom_attr_get_value(scope, this, cn) {
+                rv.set(
+                    fast_v
+                        .unwrap_or_else(|| crate::webidl::core::v8_util::istr(scope, b""))
+                        .into(),
+                );
+                return;
+            }
             let v = el_get_attr(scope, this, cn).unwrap_or_default();
             rv.set(v8_str(scope, &v).into());
         }
@@ -451,7 +618,18 @@ webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_html_attr_set(scope, args) -> Option<()> {
-    let raw = args.data().to_rust_string_lossy(scope);
+    let mut raw_buf = [0u8; 128];
+    let raw_owned: String;
+    let raw: &str = match Local::<v8::String>::try_from(args.data())
+        .ok()
+        .and_then(|s| crate::dom_wrapper::v8_str_ascii_fast(scope, s, &mut raw_buf))
+    {
+        Some(a) => a,
+        None => {
+            raw_owned = args.data().to_rust_string_lossy(scope);
+            &raw_owned
+        }
+    };
     let mut parts = raw.split('\x1f');
     let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let cn = parts.next().unwrap_or_default();

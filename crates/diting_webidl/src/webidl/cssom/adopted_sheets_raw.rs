@@ -6,7 +6,6 @@
 //! `data-diting-css-host` token machinery.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 use v8::{self, Local};
 
@@ -16,13 +15,28 @@ use crate::webidl::cssom::css_rules_parse::scan_css;
 pub(super) const PRIV_RAW_REPLACE_CSS: &[u8] = b"diting:adopted_raw_css";
 
 struct RawCssEntry {
+    hash: u64,
+    raw_css: Box<str>,
+    base_url: Box<str>,
     expected_rules: u32,
     resolved_css: Arc<str>,
 }
 
 thread_local! {
-    static RAW_CSS_CACHE: RefCell<HashMap<(String, String), Arc<RawCssEntry>>> =
-        RefCell::new(HashMap::new());
+    static RAW_CSS_CACHE: RefCell<Vec<Arc<RawCssEntry>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn fnv1a_pair(a: &str, b: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in a.as_bytes() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ 0xff).wrapping_mul(0x0000_0100_0000_01b3);
+    for &byte in b.as_bytes() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[inline]
@@ -89,7 +103,11 @@ fn build_raw_css_entry(
         }
         lines.push(t);
     }
+    let base_s = base_url_opt.unwrap_or("");
     Some(RawCssEntry {
+        hash: fnv1a_pair(raw_css, base_s),
+        raw_css: raw_css.into(),
+        base_url: base_s.into(),
         expected_rules: rules_len,
         resolved_css: Arc::from(lines.join("\n")),
     })
@@ -97,7 +115,8 @@ fn build_raw_css_entry(
 
 /// Fast path for `replaceSync(rawCss)` constructed stylesheets: validates the
 /// raw CSS once per `(raw_css, base_url)` pair and returns a shared `Arc<str>`
-/// with zero `CSSStyleDeclaration` materialization.
+/// with zero `CSSStyleDeclaration` materialization and zero heap allocations
+/// on warm ASCII cache hits (`<= 4096` bytes).
 pub(super) fn try_extract_raw_css(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -105,27 +124,42 @@ pub(super) fn try_extract_raw_css(
     rules_len: u32,
     base_url_opt: Option<&str>,
 ) -> Option<Arc<str>> {
-    let raw_v = priv_get(scope, sheet, PRIV_RAW_REPLACE_CSS).filter(|v| v.is_string())?;
-    let cache_key = (
-        raw_v.to_rust_string_lossy(scope),
-        base_url_opt.unwrap_or("").to_string(),
-    );
-    let entry = if let Some(hit) = RAW_CSS_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+    let raw_v = priv_get(scope, sheet, PRIV_RAW_REPLACE_CSS)?;
+    let raw_s = Local::<v8::String>::try_from(raw_v).ok()?;
+    let mut stack_buf = [0u8; 4096];
+    let raw_owned: String;
+    let raw_str: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, raw_s, &mut stack_buf) {
+        Some(a) => a,
+        None => {
+            raw_owned = raw_s.to_rust_string_lossy(scope);
+            &raw_owned
+        }
+    };
+    let base_s = base_url_opt.unwrap_or("");
+    let hash = fnv1a_pair(raw_str, base_s);
+    let entry = if let Some(hit) = RAW_CSS_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|e| {
+                e.hash == hash && e.raw_css.as_ref() == raw_str && e.base_url.as_ref() == base_s
+            })
+            .cloned()
+    }) {
         hit
     } else {
         let built = Arc::new(build_raw_css_entry(
             scope,
             global,
-            &cache_key.0,
+            raw_str,
             rules_len,
             base_url_opt,
         )?);
         RAW_CSS_CACHE.with(|c| {
-            let mut m = c.borrow_mut();
-            if m.len() >= 128 {
-                m.clear();
+            let mut v = c.borrow_mut();
+            if v.len() >= 128 {
+                v.clear();
             }
-            m.insert(cache_key, Arc::clone(&built));
+            v.push(Arc::clone(&built));
         });
         built
     };

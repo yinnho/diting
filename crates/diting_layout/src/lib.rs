@@ -92,6 +92,7 @@ mod style_tree_full;
 mod style_tree_hash;
 mod style_tree_meta;
 mod style_tree_shadow;
+mod style_tree_shadow_inc;
 mod style_tree_var;
 mod text_ctx;
 mod text_run;
@@ -99,10 +100,10 @@ pub use cascade::{
     AnimCustomOverrides, ContainerPlan, compute_styles, compute_styles_gated,
     compute_styles_gated_shared, compute_styles_shadow_scoped, compute_styles_shadow_scoped_cached,
     compute_styles_shadow_scoped_cached_shared, compute_styles_shadow_scoped_shared,
-    compute_styles_timed, compute_styles_timed_shared, compute_styles_timed_within,
-    compute_styles_timed_within_cached, compute_styles_timed_within_cached_shared,
-    compute_styles_timed_within_shared, container_plan, container_rules_have_candidates,
-    with_anim_custom_overrides,
+    compute_styles_shadow_scoped_within_cached_shared, compute_styles_timed,
+    compute_styles_timed_shared, compute_styles_timed_within, compute_styles_timed_within_cached,
+    compute_styles_timed_within_cached_shared, compute_styles_timed_within_shared, container_plan,
+    container_rules_have_candidates, with_anim_custom_overrides,
 };
 pub use composed::{
     shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_scoped_style_roots_with_edits,
@@ -129,6 +130,7 @@ pub use style_memo::{
     last_cascade_layout_identity, last_cascade_layout_identity_within, purge_iframe_style_memo,
 };
 pub use style_tree::{SharedStyleMap, StyleNodeMeta, StyleTree, style_inherited_hash};
+pub use style_tree_shadow_inc::ShadowStyleGroup;
 pub use svg::{SvgDescendantGeoms, compute_svg_descendant_geoms};
 #[cfg(test)]
 use text_run::{

@@ -797,7 +797,26 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
                 })
                 .unwrap_or_else(|| v8::Number::new(scope, 0.0).into())
         };
-    rctx.set_index(scope, 5, ts);
+    let frame_ms = f64::from(
+        crate::document::raf_frame_ms(scope)
+            .unwrap_or(RAF_FRAME_MS)
+            .clamp(1, 1000),
+    );
+    let prev_last = rctx
+        .get_index(scope, 5)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(-1.0);
+    let now_val = ts.number_value(scope).unwrap_or(0.0);
+    let next_anchor = if prev_last >= 0.0
+        && now_val >= prev_last + frame_ms - 2.0
+        && now_val < prev_last + frame_ms * 2.0
+    {
+        prev_last + frame_ms
+    } else {
+        now_val
+    };
+    rctx.set_index(scope, 5, v8::Number::new(scope, next_anchor).into());
     rctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
     let pending = idx_map(scope, rctx, 2)?;
     let pending_size = pending.size();
@@ -1048,9 +1067,13 @@ fn ensure_raf_scheduled_inner(
                 // setTimeout so pending timers and animation sweeps are not starved.
                 frame_ms
             } else {
-                (last_ms + f64::from(frame_ms) - now_ms)
-                    .clamp(1.0, f64::from(frame_ms))
-                    .ceil() as i32
+                let rem = last_ms + f64::from(frame_ms) - now_ms;
+                let rounded = if frame_ms >= 16 {
+                    rem.floor()
+                } else {
+                    rem.ceil()
+                };
+                rounded.clamp(1.0, f64::from(frame_ms)) as i32
             }
         } else {
             frame_ms

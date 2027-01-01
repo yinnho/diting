@@ -27,8 +27,7 @@ use v8::Local;
 use crate::dom_core::DomCore;
 use crate::dom_wrapper::{with_fast_realm, with_fast_realm_mut};
 use crate::webidl::core::convert::throw_type_error;
-use crate::webidl::core::v8_util::{as_fn, as_map, as_obj, istr, prop_obj};
-use crate::webidl::fetch::blob_form::v8_str;
+use crate::webidl::core::v8_util::{as_fn, as_obj, istr, prop_obj};
 use crate::webidl::html::htmlelem_core::def_own_hidden;
 
 const PRIV_CE_RID_BYTES: &[u8] = b"diting#ceRid";
@@ -789,44 +788,6 @@ pub(crate) fn ce_insert_def(
     .flatten()
 }
 
-fn get_or_init_compat_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    reg: Local<'_, v8::Object>,
-    key: &str,
-    key_b: &[u8],
-) -> Local<'s, v8::Map> {
-    let k = istr(scope, key_b);
-    if let Some(m) = reg.get(scope, k.into()).and_then(as_map) {
-        return m;
-    }
-    let m = v8::Map::new(scope);
-    def_own_hidden(scope, reg, key, m.into());
-    m
-}
-
-/// Populate cold-path hidden JS compat maps (`_registry`, `_byCtor`, and
-/// `_extendsByCtor` when `extends` is present) ONLY during `define()` so
-/// unowned external readers (`htmlelem_core`, `iframe_win_native`,
-/// `domcore_elem_ext`, `domcore_move_before`, `iframe_cleanup_extra`) keep
-/// working with zero hot-path overhead in `custom_elements*`.
-pub(crate) fn sync_compat_js_maps_on_define(
-    scope: &mut v8::PinScope<'_, '_>,
-    reg: Local<'_, v8::Object>,
-    name_v: Local<'_, v8::Value>,
-    cls_v: Local<'_, v8::Value>,
-    extends: Option<&str>,
-) {
-    let m_reg = get_or_init_compat_map(scope, reg, "_registry", b"_registry");
-    let _ = m_reg.set(scope, name_v, cls_v);
-    let m_ctor = get_or_init_compat_map(scope, reg, "_byCtor", b"_byCtor");
-    let _ = m_ctor.set(scope, cls_v, name_v);
-    if let Some(ext) = extends {
-        let m_ext = get_or_init_compat_map(scope, reg, "_extendsByCtor", b"_extendsByCtor");
-        let ext_s = v8_str(scope, ext);
-        let _ = m_ext.set(scope, cls_v, ext_s.into());
-    }
-}
-
 pub(crate) fn ce_push_when_defined(
     scope: &mut v8::PinScope<'_, '_>,
     rid: u32,
@@ -1291,15 +1252,6 @@ pub(crate) fn stamp_iframe_ce_ctx(
     });
 }
 
-fn clear_compat_js_maps_on_reg(scope: &mut v8::PinScope<'_, '_>, reg: Local<'_, v8::Object>) {
-    for key_b in [b"_registry" as &[u8], b"_byCtor", b"_extendsByCtor"] {
-        let k = istr(scope, key_b);
-        if let Some(m) = reg.get(scope, k.into()).and_then(as_map) {
-            m.clear();
-        }
-    }
-}
-
 /// Synchronously purge an iframe window's own `CustomElementRegistry` on
 /// iframe disposal (even if no child `v8::Context` was ever created).
 pub(crate) fn purge_iframe_ce_for_win(
@@ -1313,7 +1265,6 @@ pub(crate) fn purge_iframe_ce_for_win(
     if prop_obj(scope, top_g, "customElements").is_some_and(|mc| mc.strict_equals(cer.into())) {
         return;
     }
-    clear_compat_js_maps_on_reg(scope, cer);
     let Some(rid) = ce_registry_id_existing(scope, cer) else {
         return;
     };
@@ -1332,24 +1283,6 @@ pub(crate) fn purge_iframe_ce_for_win(
 pub(crate) fn purge_iframe_ce_by_ctx_id(scope: &mut v8::PinScope<'_, '_>, ctx_id: u32) {
     if ctx_id == 0 {
         return;
-    }
-    let regs_to_clear: Vec<Local<v8::Object>> = with_fast_realm_mut(scope, |scope, st| {
-        let store = st.ce_registries.borrow();
-        store
-            .registries
-            .values()
-            .filter(|r| r.owner_iframe_ctx_id == ctx_id)
-            .filter_map(|r| {
-                r.strong_bound_reg
-                    .as_ref()
-                    .map(|g| Local::new(scope, g))
-                    .or_else(|| r.weak_reg.as_ref().and_then(|w| w.to_local(scope)))
-            })
-            .collect()
-    })
-    .unwrap_or_default();
-    for reg_obj in regs_to_clear {
-        clear_compat_js_maps_on_reg(scope, reg_obj);
     }
     let _ = with_fast_realm(scope, |st| {
         let mut store = st.ce_registries.borrow_mut();

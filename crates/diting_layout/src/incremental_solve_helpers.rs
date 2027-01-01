@@ -2,6 +2,7 @@
 //! dirty filtering, and local style collection helpers for
 //! [`crate::incremental_solve::PersistentLayoutSession`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use diting_css::{ComputedStyle, Display as CssDisplay, Overflow, PositionMode};
@@ -21,10 +22,9 @@ use crate::text_run::TextLeaf;
 #[path = "incremental_solve_oof.rs"]
 mod oof;
 pub(crate) use oof::{
-    ImgHydrateCtx, IncrementalStyleOverrides, OofToggleOp, compute_style_overrides,
-    detect_oof_child_toggles, exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx,
-    hydrate_subtree_imgs, partition_raw_dirty_nodes, purge_taffy_subtree_side_maps,
-    run_incremental_taffy_solve,
+    IncrementalStyleOverrides, OofToggleOp, compute_style_overrides, detect_oof_child_toggles,
+    exceeds_mass_active_dirty_budget, find_icb_oof_insert_idx, partition_raw_dirty_nodes,
+    purge_taffy_subtree_side_maps, run_incremental_taffy_solve,
 };
 
 /// Parent-applied Taffy child style fields carried across an in-place splice
@@ -654,6 +654,9 @@ fn style_is_incremental_safe(
     within_sr: Option<NodeId>,
     allow_external_abs: bool,
 ) -> bool {
+    if s.display == Some(CssDisplay::None) && !matches!(within_sr, Some(sr) if id == sr) {
+        return true;
+    }
     let allow_abs = s.position == Some(PositionMode::Absolute)
         && (allow_external_abs
             || match within_sr {
@@ -662,8 +665,7 @@ fn style_is_incremental_safe(
                 Some(_) => has_definite_oof_insets(s),
                 None => {
                     has_definite_oof_insets(s)
-                        || find_oof_cb_dom(tree, styles, id, root_id)
-                            .is_some_and(|cb| cb != root_id)
+                        || find_oof_cb_dom(tree, styles, id, root_id).is_none_or(|cb| cb != root_id)
                 }
             });
     let allow_fixed = s.position == Some(PositionMode::Fixed)
@@ -998,6 +1000,15 @@ pub(crate) fn validate_and_collect_splice_doms(
                 continue;
             };
             if node.is_element() {
+                if nid != sr
+                    && styles
+                        .get(&nid)
+                        .is_some_and(|s| s.display == Some(CssDisplay::None))
+                    && !dom_to_taffy.contains_key(&nid)
+                    && !solved.flattened.contains_key(&nid)
+                {
+                    continue;
+                }
                 if !check_elem(nid, Some(node)) {
                     return false;
                 }
@@ -1020,6 +1031,15 @@ pub(crate) fn validate_and_collect_splice_doms(
             return false;
         }
         if tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+            if nid != sr
+                && styles
+                    .get(&nid)
+                    .is_some_and(|s| s.display == Some(CssDisplay::None))
+                && !dom_to_taffy.contains_key(&nid)
+                && !solved.flattened.contains_key(&nid)
+            {
+                continue;
+            }
             if !check_elem(nid, None) {
                 return false;
             }
@@ -1319,5 +1339,84 @@ impl SolvedGeometry {
             }
         }
         out
+    }
+}
+
+/// Bundled image-hydration inputs forwarded from `sync_layout_incremental_with_network`.
+#[derive(Clone, Copy)]
+pub(crate) struct ImgHydrateCtx<'a> {
+    pub(crate) image_cache: &'a crate::image::PersistentImageCache,
+    pub(crate) decode_mode: crate::layout_solve::ImageDecodeMode,
+    pub(crate) network_bytes: Option<&'a HashMap<String, Arc<Vec<u8>>>>,
+    pub(crate) base_url: Option<&'a str>,
+}
+
+/// Hydrate `solved.images` (and `solved.img_srcs` for lazy RGBA upgrade) for
+/// any `<img>` nodes inside `subtree_doms` before incremental subtree rebuild,
+/// matching `solve_pass`'s image pre-pass bit-for-bit.
+pub(crate) fn hydrate_subtree_imgs(
+    tree: &DomTree,
+    subtree_doms: &[NodeId],
+    viewport_width: f32,
+    img_ctx: ImgHydrateCtx<'_>,
+    solved: &mut SolvedGeometry,
+) {
+    let mut img_nodes: Vec<NodeId> = Vec::new();
+    {
+        let view = tree.read_view();
+        for &dom_id in subtree_doms {
+            if view
+                .get(dom_id)
+                .and_then(|n| n.as_element())
+                .is_some_and(|e| e.local.as_str() == "img")
+            {
+                img_nodes.push(dom_id);
+            }
+        }
+    }
+    if img_nodes.is_empty() {
+        return;
+    }
+    let dims_only = img_ctx.decode_mode == crate::layout_solve::ImageDecodeMode::DimensionsOnly;
+    for id in img_nodes {
+        let Some(src) =
+            crate::replaced::resolve_img_source(tree, id, viewport_width, img_ctx.base_url)
+        else {
+            solved.images.remove(&id);
+            continue;
+        };
+        if dims_only {
+            if let Some((w, h)) = img_ctx
+                .image_cache
+                .resolve_dimensions(&src, img_ctx.network_bytes)
+            {
+                solved
+                    .images
+                    .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
+            } else {
+                solved.images.remove(&id);
+            }
+            if solved.images_dims_only {
+                if let Some(slot) = solved.img_srcs.iter_mut().find(|(k, _)| *k == id) {
+                    slot.1 = src;
+                } else {
+                    solved.img_srcs.push((id, src));
+                }
+            }
+        } else if let Some(img) = img_ctx
+            .image_cache
+            .resolve_rgba(&src, img_ctx.network_bytes)
+        {
+            solved.images.insert(id, (*img).clone());
+        } else if let Some((w, h)) = img_ctx
+            .image_cache
+            .resolve_dimensions(&src, img_ctx.network_bytes)
+        {
+            solved
+                .images
+                .insert(id, crate::image::DecodedImage::dimensions_only(w, h));
+        } else {
+            solved.images.remove(&id);
+        }
     }
 }

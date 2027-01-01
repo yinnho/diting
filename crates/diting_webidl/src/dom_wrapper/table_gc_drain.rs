@@ -129,6 +129,52 @@ fn check_dense_live_or_arm(
     }
 }
 
+/// Collect all owned subtree NIDs of a newly proved-dead watched root into
+/// `cr_buf` only when `creation_realms` has tracked node/attr overrides.
+#[cold]
+#[inline(never)]
+fn collect_dead_watch_cr_nids(
+    view: &diting_dom::DomReadView<'_>,
+    root_id: diting_dom::NodeId,
+    has_shadow: bool,
+    has_tmpl: bool,
+    shadow_check: ShadowHostCheck,
+    cr_buf: &mut Vec<i32>,
+) {
+    let cap = view.node_slot_count().min(200_000);
+    let mut steps = 0usize;
+    let mut stack = vec![root_id];
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > cap {
+            break;
+        }
+        cr_buf.push(cur.raw() as i32);
+        let Some(node) = view.get(cur) else {
+            continue;
+        };
+        if has_shadow
+            && shadow_check.may_contain(cur)
+            && let Some(sr) = view.shadow_root(cur)
+        {
+            stack.push(sr);
+        }
+        if has_tmpl
+            && let diting_dom::NodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } = &node.data
+        {
+            stack.push(*tc);
+        }
+        let mut child = node.first_child;
+        while let Some(cid) = child {
+            stack.push(cid);
+            child = view.get(cid).and_then(|c| c.next_sibling);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_watches_batch(
     tbl: &mut DomWrapperTable,
@@ -209,13 +255,7 @@ pub(super) fn drain_watches_batch(
         }
         let has_children = root_node.first_child.is_some();
         let next_major_age = w.major_age.saturating_add(plan.major_delta);
-        let arm_w = if !epochs_hooked {
-            true
-        } else if plan.major_delta > 0 {
-            next_major_age >= 2
-        } else {
-            plan.arm_old_survivors
-        };
+        let arm_w = !epochs_hooked || next_major_age >= 2;
         if watch_fast_ok && w.wrap_epoch == cur_wrap_epoch && w.attach_epoch == cur_attach_epoch {
             if fast_dense {
                 let live_words = tbl.live_bits.len();
@@ -242,25 +282,32 @@ pub(super) fn drain_watches_batch(
                 let mut any_live = false;
                 if start < end {
                     for (off, &wnid) in watch_nids[start..end].iter().enumerate() {
-                        if check_dense_live_fast(dense, live_bits, live_words, wnid)
-                            && dom_subtree_root_view(view, wnid, has_shadow, has_tmpl) == w.root
-                        {
-                            if arm_w {
-                                let _ =
-                                    check_dense_live_or_arm(dense, live_bits, live_words, pg, wnid);
+                        if check_dense_live_fast(dense, live_bits, live_words, wnid) {
+                            let wn_root = if !has_tmpl {
+                                view.root_of_fast(diting_dom::NodeId::new(wnid as u32))
+                                    .raw() as i32
                             } else {
-                                watch_requeue.push(
-                                    w.root,
-                                    &watch_nids[start + off..end],
-                                    w.wrap_epoch,
-                                    w.attach_epoch,
-                                    w.scav_age,
-                                    next_major_age,
-                                    plan.on_scavenge,
-                                );
+                                dom_subtree_root_view(view, wnid, has_shadow, has_tmpl)
+                            };
+                            if wn_root == w.root {
+                                if arm_w {
+                                    let _ = check_dense_live_or_arm(
+                                        dense, live_bits, live_words, pg, wnid,
+                                    );
+                                } else {
+                                    watch_requeue.push(
+                                        w.root,
+                                        &watch_nids[start + off..end],
+                                        w.wrap_epoch,
+                                        w.attach_epoch,
+                                        w.scav_age,
+                                        next_major_age,
+                                        plan.on_scavenge,
+                                    );
+                                }
+                                any_live = true;
+                                break;
                             }
-                            any_live = true;
-                            break;
                         }
                     }
                 }
@@ -268,6 +315,16 @@ pub(super) fn drain_watches_batch(
                     let sdoc = tbl.single_doc_root;
                     if sdoc == w.root || sdoc == -2 {
                         tbl.remove_doc_root_nid(w.root);
+                    }
+                    if has_cr {
+                        collect_dead_watch_cr_nids(
+                            view,
+                            root_id,
+                            has_shadow,
+                            has_tmpl,
+                            shadow_check,
+                            cr_buf,
+                        );
                     }
                     if has_children && first_non_leaf_idx.is_none() {
                         *first_non_leaf_idx = Some(roots_to_free.len());
@@ -293,29 +350,45 @@ pub(super) fn drain_watches_batch(
             let mut any_live = false;
             if start < end {
                 for (off, &wnid) in watch_nids[start..end].iter().enumerate() {
-                    if tbl.is_live_or_arm(wnid, false)
-                        && dom_subtree_root_view(view, wnid, has_shadow, has_tmpl) == w.root
-                    {
-                        if arm_w {
-                            let _ = tbl.is_live_or_arm(wnid, true);
+                    if tbl.is_live_or_arm(wnid, false) {
+                        let wn_root = if !has_tmpl {
+                            view.root_of_fast(diting_dom::NodeId::new(wnid as u32))
+                                .raw() as i32
                         } else {
-                            watch_requeue.push(
-                                w.root,
-                                &watch_nids[start + off..end],
-                                w.wrap_epoch,
-                                w.attach_epoch,
-                                w.scav_age,
-                                next_major_age,
-                                plan.on_scavenge,
-                            );
+                            dom_subtree_root_view(view, wnid, has_shadow, has_tmpl)
+                        };
+                        if wn_root == w.root {
+                            if arm_w {
+                                let _ = tbl.is_live_or_arm(wnid, true);
+                            } else {
+                                watch_requeue.push(
+                                    w.root,
+                                    &watch_nids[start + off..end],
+                                    w.wrap_epoch,
+                                    w.attach_epoch,
+                                    w.scav_age,
+                                    next_major_age,
+                                    plan.on_scavenge,
+                                );
+                            }
+                            any_live = true;
+                            break;
                         }
-                        any_live = true;
-                        break;
                     }
                 }
             }
             if !any_live {
                 tbl.remove_doc_root_nid(w.root);
+                if has_cr {
+                    collect_dead_watch_cr_nids(
+                        view,
+                        root_id,
+                        has_shadow,
+                        has_tmpl,
+                        shadow_check,
+                        cr_buf,
+                    );
+                }
                 if has_children && first_non_leaf_idx.is_none() {
                     *first_non_leaf_idx = Some(roots_to_free.len());
                 }

@@ -33,15 +33,16 @@ use diting_dom::{DomTree, NodeData, NodeId};
 
 use self::attrs::{match_hot_start_tag, read_u64_le_at};
 use self::pool_attrs::{
-    parse_quoted_attr_val, parse_tag_attrs_cold_masked, parse_tag_attrs_masked,
+    ParseBufPool, contains_amp_cr_or_nul_fast, find_stop_swar2_neon, parse_quoted_attr_val,
+    parse_tag_attrs_cold_masked, parse_tag_attrs_masked,
 };
 use self::simd::{HoistedByteScanner, find_special_lemire};
 use super::fast_html_tables::{
     SvgTagKind, TAG_CHAR_TABLE, TAG_FLAG_A, TAG_FLAG_BTN, TAG_FLAG_CLOSES_P, TAG_FLAG_DD_DT,
     TAG_FLAG_DETAILS, TAG_FLAG_FORM, TAG_FLAG_HEADING, TAG_FLAG_IMG, TAG_FLAG_INPUT, TAG_FLAG_LI,
-    TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, contains_amp_cr_or_nul,
-    copy_str_fast, decode_html_text_known_special, find_bogus_comment_end, find_comment_end,
-    find_stop_or_nul, is_safe_context_tag, lookup_start_tag, lookup_svg_start_tag,
+    TAG_FLAG_P, TAG_FLAG_SELECT_OPT, TAG_HTML_FLAG_MASK, TagClass, copy_str_fast,
+    decode_html_text_known_special, find_bogus_comment_end, find_comment_end, find_stop_or_nul,
+    is_safe_context_tag, lookup_start_tag, lookup_svg_start_tag,
 };
 use crate::dom_wrapper::{
     HTML_HAS_ANY_TAG, HTML_HAS_CUSTOM_ELEM, HTML_HAS_DETAILS, HTML_HAS_IMG, HTML_HAS_INPUT,
@@ -209,6 +210,7 @@ pub(crate) struct FastParseScratch {
     attrs_buf: Vec<Attribute>,
     ids: Vec<NodeId>,
     top_roots: Vec<NodeId>,
+    pool: ParseBufPool,
     atom_data_id: LocalName,
     atom_data_priority: LocalName,
     atom_focusable: LocalName,
@@ -221,6 +223,7 @@ impl FastParseScratch {
             attrs_buf: Vec::with_capacity(16),
             ids: Vec::new(),
             top_roots: Vec::new(),
+            pool: ParseBufPool::default(),
             atom_data_id: LocalName::from("data-id"),
             atom_data_priority: LocalName::from("data-priority"),
             atom_focusable: LocalName::from("focusable"),
@@ -435,7 +438,7 @@ fn parse_into_scratch(scratch: &mut FastParseScratch, html: &str) -> Option<Fast
     if html.len() > (u32::MAX as usize) {
         return None;
     }
-    if !contains_amp_cr_or_nul(html.as_bytes()) {
+    if !contains_amp_cr_or_nul_fast(html.as_bytes()) {
         parse_into_scratch_fast(scratch, html)
     } else {
         parse_into_scratch_slow(scratch, html)
@@ -460,7 +463,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
 ) -> Option<FastParseStats> {
     let bytes = html.as_bytes();
     let len = bytes.len();
-    scratch.nodes.clear();
+    scratch.pool.recycle_batch_nodes(&mut scratch.nodes);
     scratch.attrs_buf.clear();
     let est = (len / 12).clamp(8, 16384);
     if scratch.nodes.capacity() < est {
@@ -491,12 +494,12 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
         if bytes[pos] != b'<' {
             let start = pos;
             let contents = if NO_SPECIAL {
-                pos = scanner.find_lt(bytes, pos);
+                pos = find_stop_swar2_neon::<b'<'>(bytes, pos, scanner);
                 if table_ctx != TABLE_CTX_NONE && !bytes[start..pos].iter().all(|&b| is_ascii_ws(b))
                 {
                     return None;
                 }
-                copy_str_fast(ascii_bounded_str(html, start, pos))
+                scratch.pool.alloc_str(ascii_bounded_str(html, start, pos))
             } else {
                 let hit = scanner.find_special_lt(bytes, pos);
                 let (end_pos, has_special) = if hit < len {
@@ -524,7 +527,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 if has_special {
                     decode_html_text_known_special(text_raw)?
                 } else {
-                    copy_str_fast(text_raw)
+                    scratch.pool.alloc_str(text_raw)
                 }
             };
             push_batch_text(
@@ -561,7 +564,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 return None;
             }
             let end = find_comment_end::<NO_SPECIAL>(bytes, body_start)?;
-            let contents = copy_str_fast(ascii_bounded_str(html, body_start, end));
+            let contents = scratch
+                .pool
+                .alloc_str(ascii_bounded_str(html, body_start, end));
             push_batch_node(
                 &mut scratch.nodes,
                 BatchNodeData::Comment(contents),
@@ -578,7 +583,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             if end > after_lt + 1 && bytes[end - 1] == b'?' {
                 return None;
             }
-            let contents = copy_str_fast(ascii_bounded_str(html, after_lt, end));
+            let contents = scratch
+                .pool
+                .alloc_str(ascii_bounded_str(html, after_lt, end));
             push_batch_node(
                 &mut scratch.nodes,
                 BatchNodeData::Comment(contents),
@@ -771,6 +778,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     i,
                     is_input_tag,
                     scanner,
+                    &mut scratch.pool,
                     &mut stats,
                     &mut name_buf,
                     &mut scratch.attrs_buf,
@@ -812,7 +820,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 let mut lead_text: Option<(usize, usize)> = None;
                 if i < len && bytes[i] != b'<' {
                     let hit = if NO_SPECIAL {
-                        scanner.find_lt(bytes, i)
+                        find_stop_swar2_neon::<b'<'>(bytes, i, scanner)
                     } else {
                         scanner.find_special_lt(bytes, i)
                     };
@@ -823,7 +831,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                                 & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
                                 == cw
                         {
-                            let contents = copy_str_fast(ascii_bounded_str(html, i, hit));
+                            let contents = scratch.pool.alloc_str(ascii_bounded_str(html, i, hit));
                             push_batch_sole_text_child(&mut scratch.nodes, elem_idx, contents);
                             pos = hit + 2 + tlen + 1;
                             continue;
@@ -863,7 +871,9 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 open_len += 1;
                 cur_parent = elem_idx;
                 if let Some((t_start, t_end)) = lead_text {
-                    let contents = copy_str_fast(ascii_bounded_str(html, t_start, t_end));
+                    let contents = scratch
+                        .pool
+                        .alloc_str(ascii_bounded_str(html, t_start, t_end));
                     let tidx = push_batch_first_text_child(&mut scratch.nodes, elem_idx, contents);
                     cur_first_child = tidx;
                     cur_last_child = tidx;
@@ -1010,6 +1020,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     i,
                     is_input_tag,
                     scanner,
+                    &mut scratch.pool,
                     &mut stats,
                     &mut name_buf,
                     &mut scratch.attrs_buf,
@@ -1024,6 +1035,7 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                     i,
                     is_input_tag,
                     scanner,
+                    &mut scratch.pool,
                     &mut stats,
                     &mut name_buf,
                     &mut scratch.attrs_buf,
@@ -1246,7 +1258,13 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
     }
 
     with_fast_scratch(scratch_cell, |scratch| {
-        let stats = parse_into_scratch(scratch, html)?;
+        scratch.pool.take_from_dom(dom);
+        let parsed = parse_into_scratch(scratch, html);
+        let Some(stats) = parsed else {
+            scratch.pool.recycle_batch_nodes(&mut scratch.nodes);
+            scratch.pool.return_to_dom(dom);
+            return None;
+        };
         let new_has_named_doc_item =
             stats.has_named_attr && ((stats.html_flags & HTML_HAS_IMG) != 0 || stats.has_form_tag);
         let has_style_elem = (stats.html_flags & HTML_HAS_STYLE) != 0;
@@ -1272,6 +1290,7 @@ pub(crate) fn try_fast_replace_fragment_into_with_old_summary(
                 has_style_elem,
             );
         }
+        scratch.pool.return_to_dom(dom);
         Some(stats)
     })
 }
@@ -1349,8 +1368,14 @@ pub(crate) fn try_fast_parse_detached_html(
     }
 
     with_fast_scratch(scratch_cell, |scratch| {
+        scratch.pool.take_from_dom(dom);
         let stats = if !rest.is_empty() {
-            parse_into_scratch(scratch, rest)?
+            let Some(st) = parse_into_scratch(scratch, rest) else {
+                scratch.pool.recycle_batch_nodes(&mut scratch.nodes);
+                scratch.pool.return_to_dom(dom);
+                return None;
+            };
+            st
         } else {
             FastParseStats::default()
         };
@@ -1380,6 +1405,7 @@ pub(crate) fn try_fast_parse_detached_html(
             materialize_parsed_into_dom(dom, scratch);
             attach_top_roots(dom, body, &scratch.top_roots, false, has_style_elem);
         }
+        scratch.pool.return_to_dom(dom);
         dom.append_child(target, head);
         dom.append_child(target, body);
         Some(DomDetachedHtmlResult {
@@ -2098,5 +2124,84 @@ mod tests {
         ));
         let u_ref = ref_dom.get_element_by_id("u").unwrap();
         assert_eq!(dom.inner_html(u), ref_dom.inner_html(u_ref));
+    }
+
+    #[test]
+    fn wave23b_extended_hot_attrs_and_pooled_replace_bulk_free_cycle() {
+        for ok in [
+            r#"<input class="new-todo" placeholder="What needs to be done?" disabled>"#,
+            r#"<input disabled class="x" placeholder="hi">"#,
+            r#"<input disabled >"#,
+            r#"<div role="listitem" slot="body"><span>ok</span></div>"#,
+            r#"<button role="button" disabled></button>"#,
+            r#"<input disabled="disabled" placeholder="p">"#,
+        ] {
+            assert_fragment_parity(ok, true);
+        }
+        for dup in [
+            r#"<input placeholder="a" placeholder="b">"#,
+            r#"<input disabled disabled>"#,
+            r#"<div role="a" role="b"></div>"#,
+            r#"<div slot="a" slot="b"></div>"#,
+        ] {
+            assert_fragment_parity(dup, false);
+        }
+
+        // End-to-end pooled innerHTML replace + bulk_free cycle (mimics TodoMVC-jQuery).
+        let mut real_html = String::with_capacity(42_000);
+        for i in 0..100 {
+            let cls = if i % 2 == 0 { " completed" } else { "" };
+            let chk = if i % 2 == 0 { "checked" } else { "" };
+            let prio = i % 3;
+            real_html.push_str(&format!(
+                "\n            <li class=\"{cls}\" data-id=\"da727230-2bc8-4f73-b0df-bfe6697a07{i:02}\" data-priority=\"{prio}\">\n                <div class=\"view\">\n                    <input class=\"toggle\" type=\"checkbox\" {chk}>\n                    <label>Something to do {i}</label>\n                    <button class=\"destroy\"></button>\n                </div>\n                <input class=\"edit\" value=\"Something to do {i}\">\n            </li>"
+            ));
+        }
+        let dom =
+            diting_dom::parse_html("<!doctype html><html><body><ul id='u'></ul></body></html>");
+        let u = dom.get_element_by_id("u").unwrap();
+        let scratch = RefCell::new(FastParseScratch::new());
+        let mut last_roots: Vec<NodeId> = Vec::new();
+        // Warmup 2 iterations so pool reaches steady state.
+        for iter in 0..2 {
+            assert!(
+                try_fast_replace_fragment_into_with_old_summary(
+                    Some(&scratch),
+                    &dom,
+                    u,
+                    &real_html,
+                    iter > 0,
+                    Some((0, 0, false)),
+                    true,
+                )
+                .is_some()
+            );
+            if !last_roots.is_empty() {
+                dom.free_detached_subtrees_bulk(&last_roots);
+            }
+            last_roots = dom.children(u);
+        }
+        let iters = 100u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            assert!(
+                try_fast_replace_fragment_into_with_old_summary(
+                    Some(&scratch),
+                    &dom,
+                    u,
+                    &real_html,
+                    true,
+                    Some((0, 0, false)),
+                    true,
+                )
+                .is_some()
+            );
+            dom.free_detached_subtrees_bulk(&last_roots);
+            last_roots = dom.children(u);
+        }
+        let per_cycle_us = t0.elapsed().as_micros() as f64 / f64::from(iters);
+        eprintln!(
+            "wave23b pooled 100-item parse+materialize+bulk_free cycle: {per_cycle_us:.1} us/iter"
+        );
     }
 }

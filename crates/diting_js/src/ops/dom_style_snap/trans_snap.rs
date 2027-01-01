@@ -117,9 +117,28 @@ fn transform_cow(s: &diting_css::ComputedStyle) -> Cow<'static, str> {
     if s.transform.is_none() && s.transform_3d.is_none() {
         return Cow::Borrowed("none");
     }
-    computed_style_value(s, "transform", None, None)
-        .map(Cow::Owned)
-        .unwrap_or(Cow::Borrowed("none"))
+    if let Some(v) = computed_style_value(s, "transform", None, None) {
+        return Cow::Owned(v);
+    }
+    if let Some(t) = s.transform.as_ref() {
+        let tx = spell_dim_cow(&Some(t.tx), None);
+        let ty = spell_dim_cow(&Some(t.ty), None);
+        let linear_ident = (t.a - 1.0).abs() < 1e-6
+            && t.b.abs() < 1e-6
+            && t.c.abs() < 1e-6
+            && (t.d - 1.0).abs() < 1e-6;
+        if linear_ident {
+            return Cow::Owned(format!("translate({tx}, {ty})"));
+        }
+        return Cow::Owned(format!(
+            "translate({tx}, {ty}) matrix({}, {}, {}, {}, 0, 0)",
+            format_num_cow(t.a),
+            format_num_cow(t.b),
+            format_num_cow(t.c),
+            format_num_cow(t.d),
+        ));
+    }
+    Cow::Borrowed("none")
 }
 
 /// True iff any of the 4 inset properties (`left`/`top`/`right`/`bottom`)

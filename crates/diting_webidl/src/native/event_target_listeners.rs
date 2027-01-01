@@ -51,23 +51,7 @@ pub(in crate::native) const F_REMOVED: u16 = 1 << 3;
 pub(in crate::native) const F_HAS_INC: u16 = 1 << 4;
 pub(in crate::native) const F_ON_PROP: u16 = 1 << 5;
 
-thread_local! {
-    static LISTENER_MUT_EPOCH: Cell<u64> = const { Cell::new(1) };
-}
-
-/// Monotonic thread-local mutation counter bumped whenever any listener or
-/// `on*` property handler is added, updated, or removed. Allows `dispatchEvent`
-/// to keep capture-phase bucket caches and `DomWrapperTable::listener_bits`
-/// skips valid across listener callbacks that do not mutate registrations.
-#[inline(always)]
-pub(in crate::native) fn listener_mut_epoch() -> u64 {
-    LISTENER_MUT_EPOCH.with(Cell::get)
-}
-
-#[inline(always)]
-fn bump_listener_mut_epoch() {
-    LISTENER_MUT_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
-}
+pub(in crate::native) use crate::realm_state::{bump_listener_mut_epoch, listener_mut_epoch};
 
 #[inline]
 fn sync_dom_listener_bit(
@@ -703,6 +687,7 @@ impl<'a> TypeBucketHandle<'a> {
     #[inline]
     pub(in crate::native) fn mark_entry_removed_in_dispatch(
         self,
+        scope: &v8::Isolate,
         entry: ListenerEntryHandle<'a>,
     ) -> bool {
         let e = entry.as_ref();
@@ -716,7 +701,7 @@ impl<'a> TypeBucketHandle<'a> {
         let st = self.store.as_ref();
         st.total_live.set(st.total_live.get().saturating_sub(1));
         st.needs_compact.set(true);
-        bump_listener_mut_epoch();
+        bump_listener_mut_epoch(scope);
         true
     }
 }
@@ -1095,7 +1080,7 @@ pub(in crate::native) fn add_listener<'a>(
     }
     let res = append_entry(scope, st, b, cb, incumbent, flags, iso_world);
     if res.is_some() {
-        bump_listener_mut_epoch();
+        bump_listener_mut_epoch(scope);
         if st.total_live.get() == 1 {
             sync_dom_listener_bit(scope, store._root, true);
         }
@@ -1142,7 +1127,7 @@ fn remove_matching<'a>(
             } else {
                 st.needs_compact.set(true);
             }
-            bump_listener_mut_epoch();
+            bump_listener_mut_epoch(scope);
             if new_total == 0 {
                 sync_dom_listener_bit(scope, store._root, false);
             }
@@ -1216,7 +1201,7 @@ pub(in crate::native) fn sync_on_handler<'a>(
                     e.incumbent.clear(scope);
                     e.flags.set(f & !F_HAS_INC);
                 }
-                bump_listener_mut_epoch();
+                bump_listener_mut_epoch(scope);
                 return;
             }
             cur = unsafe { e.next.get_ptr() };
@@ -1224,7 +1209,7 @@ pub(in crate::native) fn sync_on_handler<'a>(
 
         let flags = F_ON_PROP | if has_inc { F_HAS_INC } else { 0 };
         if append_entry(scope, st, b, stored, incumbent, flags, iso_world).is_some() {
-            bump_listener_mut_epoch();
+            bump_listener_mut_epoch(scope);
             if st.total_live.get() == 1 {
                 sync_dom_listener_bit(scope, store._root, true);
             }
@@ -1271,7 +1256,7 @@ pub(in crate::native) fn sync_on_handler<'a>(
             if st.dispatch_depth.get() == 0 && b.live_count.get() == 0 {
                 store.unlink_empty_bucket(scope, bucket.ptr);
             }
-            bump_listener_mut_epoch();
+            bump_listener_mut_epoch(scope);
             if st.total_live.get() == 0 {
                 sync_dom_listener_bit(scope, store._root, false);
             }

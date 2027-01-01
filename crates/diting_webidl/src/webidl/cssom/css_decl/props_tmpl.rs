@@ -779,16 +779,31 @@ fn ensure_shared_decl_tmpl_handle(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
 ) -> Option<ArenaHandle> {
+    if let Some(Some(h)) = with_realm_fast(scope, |realm| {
+        let h = realm.css_decl_tmpl_handle.get()?;
+        realm
+            .css_decls
+            .borrow()
+            .get(h)
+            .is_some_and(|st| st.tmpl_slot.is_some())
+            .then_some(h)
+    }) {
+        return Some(h);
+    }
     if let Some(h) = priv_get(scope, top_global, PRIV_DECL_TMPL_HANDLE)
         .and_then(|v| Local::<v8::Int32>::try_from(v).ok())
         .and_then(|i| ArenaHandle::from_raw(i.value()))
     {
         let valid = with_realm_fast(scope, |realm| {
-            realm
+            let ok = realm
                 .css_decls
                 .borrow()
                 .get(h)
-                .is_some_and(|st| st.tmpl_slot.is_some())
+                .is_some_and(|st| st.tmpl_slot.is_some());
+            if ok {
+                realm.css_decl_tmpl_handle.set(Some(h));
+            }
+            ok
         })
         .unwrap_or(false);
         if valid {
@@ -806,9 +821,36 @@ fn ensure_shared_decl_tmpl_handle(
     };
     let realm = ensure_realm_from_scope(scope)?;
     let h = realm.css_decls.borrow_mut().alloc(scope, top_global, state);
+    realm.css_decl_tmpl_handle.set(Some(h));
     let hv: Local<v8::Value> = v8::Integer::new(scope, h.raw()).into();
     priv_set(scope, top_global, PRIV_DECL_TMPL_HANDLE, hv);
     Some(h)
+}
+
+#[inline]
+fn css_decl_top_proto_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_g: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(Some(p)) = with_realm_fast(scope, |realm| {
+        realm
+            .css_decl_top_proto
+            .borrow()
+            .as_ref()
+            .and_then(|(g, p)| {
+                Local::new(scope, g)
+                    .strict_equals(top_g.into())
+                    .then(|| Local::new(scope, p))
+            })
+    }) {
+        return Some(p);
+    }
+    let p = css_decl_proto(scope, top_g)?;
+    let _ = with_realm_fast(scope, |realm| {
+        *realm.css_decl_top_proto.borrow_mut() =
+            Some((v8::Global::new(scope, top_g), v8::Global::new(scope, p)));
+    });
+    Some(p)
 }
 
 /// Allocate a `CSSStyleDeclaration` directly from the cached standalone
@@ -935,16 +977,56 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
             owner
                 .and_then(as_obj)
                 .and_then(|o| {
-                    crate::webidl::core::v8_util::owner_doc_get(scope, o.into())
+                    if let Some(d) = crate::webidl::core::v8_util::owner_doc_get(scope, o.into())
                         .and_then(as_obj)
-                        .or_else(|| get_prop(scope, o, "ownerDocument").and_then(as_obj))
+                    {
+                        return Some(d);
+                    }
+                    // fast-path: non-packed/proxy/unconnected owners fall back to `get_prop("ownerDocument")`.
+                    if !o.is_proxy()
+                        && let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(o)
+                        && nid >= 0
+                    {
+                        let walk = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+                            if h.is_connected(nid) {
+                                return (true, -1i32);
+                            }
+                            let view = h.0.read_view();
+                            let mut cur = diting_dom::NodeId::new(nid as u32);
+                            for _ in 0..256 {
+                                let Some(p) = view.get(cur).and_then(|n| n.parent) else {
+                                    break;
+                                };
+                                cur = p;
+                            }
+                            (false, cur.raw() as i32)
+                        });
+                        match walk {
+                            Some((true, _)) => return None,
+                            Some((false, top_nid))
+                                if top_nid >= 0
+                                    && crate::dom_wrapper::is_doc_root_nid(scope, top_nid) =>
+                            {
+                                if let Some(d) =
+                                    crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, top_nid)
+                                {
+                                    return Some(d);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    get_prop(scope, o, "ownerDocument").and_then(as_obj)
                 })
                 .and_then(|d| {
-                    if let Some(cached) = crate::webidl::core::v8_util::priv_get_obj(
+                    let pk = crate::realm_state::cached_extra_priv(
                         scope,
-                        d,
+                        5,
                         b"diting#iframeCssDeclProto",
-                    ) {
+                    );
+                    if !d.is_proxy()
+                        && let Some(cached) = d.get_private(scope, pk).and_then(as_obj)
+                    {
                         return Some(cached);
                     }
                     let ip = get_prop(scope, d, "_win")
@@ -953,14 +1035,18 @@ pub(crate) fn create_decl_raw_with_kind<'s>(
                         .and_then(as_obj)
                         .and_then(|c| get_prop(scope, c, "prototype"))
                         .and_then(as_obj)?;
-                    priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
+                    if !d.is_proxy() {
+                        let _ = d.set_private(scope, pk, ip.into());
+                    } else {
+                        priv_set(scope, d, b"diting#iframeCssDeclProto", ip.into());
+                    }
                     Some(ip)
                 })
         } else {
             None
         };
     let target_proto = iframe_proto
-        .or_else(|| css_decl_proto(scope, top_g))
+        .or_else(|| css_decl_top_proto_fast(scope, top_g))
         .or_else(|| css_decl_proto(scope, global))?;
     let raw = alloc_style_decl_for_proto(scope, global, target_proto, rule_kind == RK_PAGE)?;
     let has_owner = owner.is_some_and(|v| !v.is_null_or_undefined());

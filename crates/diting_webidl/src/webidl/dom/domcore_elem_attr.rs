@@ -430,6 +430,15 @@ fn snapshot_special_attr<'s>(
     n_s: &str,
     check_had_on: bool,
 ) -> SpecialAttrSnap<'s> {
+    if (n_s == "class" || n_s == "style")
+        && nid_opt.is_some_and(|nid| {
+            crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_scope(scope, nid)
+        })
+    {
+        crate::webidl::anim::anim_transition::ensure_before_change_snapshot_for_mutation(
+            scope, global, this,
+        );
+    }
     let old_input_type = (n_s == "type")
         .then(|| normalized_input_type(scope, this))
         .flatten();

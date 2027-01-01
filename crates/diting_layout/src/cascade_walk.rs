@@ -250,6 +250,7 @@ pub(crate) fn build_cascade_buckets(
         let (ml, tm) = crate::style_tree_shadow::match_shadow_scoped_rows(
             tree,
             &rule_selectors,
+            within_root,
             shadow_ranges,
             gated.is_some(),
             css_key,

@@ -15,7 +15,7 @@ use diting_runtime::vm::{
     realm_attachment_from_scope,
 };
 
-use crate::arena::NativeArena;
+use crate::arena::{ArenaHandle, NativeArena};
 use crate::document::{Document, RealmSharedHandles, ResourceTimingRecord, ScriptCtxRegistry};
 use crate::dom_core::DomCore;
 use crate::dom_wrapper::DomWrapperTable;
@@ -31,6 +31,34 @@ use crate::webidl::html::transfer_usp::{UrlSearchParamsState, UspIterState};
 use crate::webidl::iframe::iframe_context::IframeContextRegistry;
 use crate::webidl::worker::worker_module_v8::WorkerModuleRegistry;
 use crate::webidl::worker::worklet::WorkletRegistry;
+
+/// Active non-shadow `EventTarget.dispatchEvent` path entry for zero-allocation
+/// lazy `Event.prototype.composedPath()` materialization (stored per-realm).
+pub(crate) struct ActiveDispatchPathEntry {
+    pub(crate) token: i32,
+    pub(crate) first_override: Option<v8::Global<v8::Object>>,
+    pub(crate) nids: Vec<i32>,
+    pub(crate) append_global: bool,
+    pub(crate) tail: Vec<v8::Global<v8::Object>>,
+}
+
+/// Cached parsed iframe URL for `iframe_loc_fast` (4-slot per-realm MRU).
+pub(crate) struct CachedParsedUrl {
+    pub(crate) raw: String,
+    pub(crate) parsed: Option<UrlComponents>,
+}
+
+/// Cached form-control NID snapshot for `HTMLFormControlsCollection.namedItem`.
+pub(crate) struct CtrlNidEntry {
+    pub(crate) key: (u64, i32, u64, u64, i32, u32),
+    pub(crate) nids: Vec<i32>,
+}
+
+#[derive(Default)]
+pub(crate) struct CtrlNidCache {
+    pub(crate) next: usize,
+    pub(crate) entries: [Option<CtrlNidEntry>; 4],
+}
 
 /// All WebIDL/DOM per-realm state owned by one browsing-context `Vm`.
 pub struct WebidlRealmState {
@@ -139,9 +167,50 @@ pub struct WebidlRealmState {
     /// 0=`diting#ev-state`, 1=`diting#et-listeners`, 2=`diting#event-hooks`,
     /// 3=`diting#current-event`, 4=`diting#et-proto`.
     pub(crate) ev_priv_cache: RefCell<[Option<v8::Global<v8::Private>>; 5]>,
+    /// Extra cached `v8::Private` handles for hot iframe/DOM/CSSOM/CSP paths
+    /// (zero TLS, zero `StringTable::TryLookupKey`):
+    /// 0=`diting#iframeBlocked`, 1=`diting#iframeWin`, 2=`diting#iframeWinProxy`,
+    /// 3=`diting#classList`, 4=`diting#elStyle`, 5=`diting#iframeCssDeclProto`,
+    /// 6=`diting#iframeHasCsp`, 7=`diting#frameOn`, 8=`diting#g:incumbentWindow`.
+    pub(crate) ev_extra_privs: RefCell<[Option<v8::Global<v8::Private>>; 9]>,
+    /// Cached internalized `v8::String` keys for `addEventListener` / `removeEventListener`
+    /// options dictionaries: `[capture, once, passive, signal]`.
+    pub(crate) ev_opts_keys: RefCell<Option<[v8::Global<v8::String>; 4]>>,
+    /// Cached internalized `v8::String` keys for hot Event/Iframe dispatch paths:
+    /// 0=`_ditingClickInProgress`, 1=`_domainSet`, 2=`navigator`,
+    /// 3=`userActivation`, 4=`_hasBeenActive`, 5=`_isActive`,
+    /// 6=`parent`, 7=`defaultView`, 8=`__windowOnHandlers`.
+    pub(crate) ev_misc_keys: RefCell<Option<[v8::Global<v8::String>; 9]>>,
+    /// Cached native-hooks flag (`-1`=unknown, `0`=custom JS hooks, `1`=native hooks)
+    /// paired with the global object on which `hooks_set` registered them.
+    pub(crate) ev_hooks_is_native: Cell<i8>,
+    pub(crate) ev_hooks_global: RefCell<Option<v8::Global<v8::Object>>>,
+    /// Cached `(global, EventTarget.prototype)` pair for `event_target::receiver`.
+    pub(crate) ev_et_proto: RefCell<Option<(v8::Global<v8::Object>, v8::Global<v8::Value>)>>,
+    /// Monotonic per-realm listener mutation epoch (zero TLS on hot `dispatchEvent`).
+    pub(crate) listener_mut_epoch: Cell<u64>,
+    /// Active non-shadow dispatch path stack + token cursor (zero TLS).
+    pub(crate) active_dispatch_paths: RefCell<Vec<ActiveDispatchPathEntry>>,
+    pub(crate) next_active_path_token: Cell<i32>,
+    /// 1-slot per-realm cache for `doc_has_csp_cached` `(tree_id, struct_epoch, val)`.
+    pub(crate) csp_flag_cache: Cell<(u64, u64, u8)>,
+    /// 4-slot per-realm MRU parsed-URL cache for `iframe_loc_fast`.
+    pub(crate) frame_loc_url_cache: RefCell<[Option<CachedParsedUrl>; 4]>,
+    /// 4-slot per-realm form-control NID cache for `collections_static_nl`.
+    pub(crate) ctrl_nid_cache: RefCell<CtrlNidCache>,
+    /// Cached `CSSStyleDeclaration` shared `ObjectTemplate` arena handle + top prototype.
+    pub(crate) css_decl_tmpl_handle: Cell<Option<ArenaHandle>>,
+    pub(crate) css_decl_top_proto:
+        RefCell<Option<(v8::Global<v8::Object>, v8::Global<v8::Object>)>>,
     /// Reusable per-realm scratch pools for DOM wrapper GC/demotion (zero TLS).
     pub(crate) demote_free_pool: RefCell<Vec<diting_dom::NodeId>>,
     pub(crate) checked_roots_pool: RefCell<crate::dom_wrapper::FxIntSet>,
+    /// Per-NID bitset marking elements whose `PRIV_TRANS_LAST` before-change
+    /// snapshot is already populated (O(1) fast-API bypass check).
+    pub(crate) trans_snap_bits: RefCell<Vec<u64>>,
+    /// Connected elements newly inserted in the current JS turn before
+    /// `cb_anim_microtask_drain`, suppressing spurious spawn-turn transitions.
+    pub(crate) trans_inserted_nids: RefCell<crate::dom_wrapper::FxIntSet>,
 }
 
 impl Default for WebidlRealmState {
@@ -168,6 +237,59 @@ impl WebidlRealmState {
     /// this realm (returns `false` once idle so static pages consume 0% CPU).
     pub fn has_active_css_animations(&self) -> bool {
         self.active_css_anims.get() > 0 || self.has_css_transitions.borrow().get()
+    }
+
+    pub(crate) fn has_trans_snap_bit(&self, nid: i32) -> bool {
+        if nid < 0 {
+            return false;
+        }
+        let u = nid as usize;
+        let bits = self.trans_snap_bits.borrow();
+        bits.get(u >> 6)
+            .is_some_and(|w| (w & (1u64 << (u & 63))) != 0)
+    }
+
+    pub(crate) fn set_trans_snap_bit(&self, nid: i32, set: bool) {
+        if nid < 0 {
+            return;
+        }
+        let u = nid as usize;
+        let word = u >> 6;
+        let mask = 1u64 << (u & 63);
+        let mut bits = self.trans_snap_bits.borrow_mut();
+        if set {
+            if bits.len() <= word {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= mask;
+        } else if let Some(w) = bits.get_mut(word) {
+            *w &= !mask;
+        }
+    }
+
+    pub(crate) fn is_trans_inserted_this_turn(&self, nid: i32) -> bool {
+        let s = self.trans_inserted_nids.borrow();
+        !s.is_empty() && s.contains(&nid)
+    }
+
+    pub(crate) fn mark_trans_inserted_this_turn(&self, nid: i32) {
+        if nid >= 0 {
+            self.trans_inserted_nids.borrow_mut().insert(nid);
+        }
+    }
+
+    pub(crate) fn clear_trans_inserted_this_turn(&self, nid: i32) {
+        let mut s = self.trans_inserted_nids.borrow_mut();
+        if !s.is_empty() {
+            s.remove(&nid);
+        }
+    }
+
+    pub(crate) fn clear_all_trans_inserted(&self) {
+        let mut s = self.trans_inserted_nids.borrow_mut();
+        if !s.is_empty() {
+            s.clear();
+        }
     }
 
     /// Current `requestAnimationFrame` cadence in milliseconds (default `8`).
@@ -251,8 +373,24 @@ impl WebidlRealmState {
             ev_init_keys: RefCell::new(None),
             has_stamped_incumbent: Cell::new(false),
             ev_priv_cache: RefCell::new([const { None }; 5]),
+            ev_extra_privs: RefCell::new([const { None }; 9]),
+            ev_opts_keys: RefCell::new(None),
+            ev_misc_keys: RefCell::new(None),
+            ev_hooks_is_native: Cell::new(-1),
+            ev_hooks_global: RefCell::new(None),
+            ev_et_proto: RefCell::new(None),
+            listener_mut_epoch: Cell::new(1),
+            active_dispatch_paths: RefCell::new(Vec::new()),
+            next_active_path_token: Cell::new(1),
+            csp_flag_cache: Cell::new((0, 0, 0)),
+            frame_loc_url_cache: RefCell::new([const { None }; 4]),
+            ctrl_nid_cache: RefCell::new(CtrlNidCache::default()),
+            css_decl_tmpl_handle: Cell::new(None),
+            css_decl_top_proto: RefCell::new(None),
             demote_free_pool: RefCell::new(Vec::new()),
             checked_roots_pool: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
+            trans_snap_bits: RefCell::new(Vec::new()),
+            trans_inserted_nids: RefCell::new(crate::dom_wrapper::FxIntSet::default()),
         }
     }
 
@@ -266,6 +404,8 @@ impl WebidlRealmState {
 
     pub fn set_dom_tree(&self, dom: Option<diting_dom::DomTree>) {
         *self.dom_tree.borrow_mut() = dom;
+        self.trans_snap_bits.borrow_mut().clear();
+        self.trans_inserted_nids.borrow_mut().clear();
     }
 
     pub fn set_document(&self, doc: Rc<Document>) {
@@ -326,9 +466,25 @@ impl WebidlRealmState {
         *self.ev_init_keys.borrow_mut() = None;
         self.has_stamped_incumbent.set(false);
         *self.ev_priv_cache.borrow_mut() = [const { None }; 5];
+        *self.ev_extra_privs.borrow_mut() = [const { None }; 9];
+        *self.ev_opts_keys.borrow_mut() = None;
+        *self.ev_misc_keys.borrow_mut() = None;
+        self.ev_hooks_is_native.set(-1);
+        *self.ev_hooks_global.borrow_mut() = None;
+        *self.ev_et_proto.borrow_mut() = None;
+        self.listener_mut_epoch.set(1);
+        self.active_dispatch_paths.borrow_mut().clear();
+        self.next_active_path_token.set(1);
+        self.csp_flag_cache.set((0, 0, 0));
+        *self.frame_loc_url_cache.borrow_mut() = [const { None }; 4];
+        *self.ctrl_nid_cache.borrow_mut() = CtrlNidCache::default();
+        self.css_decl_tmpl_handle.set(None);
+        *self.css_decl_top_proto.borrow_mut() = None;
         if let Ok(mut v) = self.demote_free_pool.try_borrow_mut() {
             v.clear();
         }
+        self.trans_snap_bits.borrow_mut().clear();
+        self.trans_inserted_nids.borrow_mut().clear();
         if let Ok(mut s) = self.checked_roots_pool.try_borrow_mut() {
             s.clear();
         }
@@ -506,6 +662,241 @@ pub(crate) fn cached_ev_priv<'s>(
         st.ev_priv_cache.borrow_mut()[slot] = Some(v8::Global::new(scope, pk));
     });
     pk
+}
+
+/// Fast zero-TLS per-realm cached `v8::Private` handle for hot iframe/DOM/CSSOM/CSP
+/// slots (`0=iframeBlocked, 1=iframeWin, 2=iframeWinProxy, 3=classList,
+/// 4=elStyle, 5=iframeCssDeclProto, 6=iframeHasCsp, 7=frameOn, 8=incumbentWindow`).
+#[inline(always)]
+pub(crate) fn cached_extra_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot: usize,
+    name: &[u8],
+) -> v8::Local<'s, v8::Private> {
+    if let Some(Some(pk)) = with_active_realm_ref(scope, |st| {
+        st.ev_extra_privs.borrow()[slot]
+            .as_ref()
+            .map(|g| v8::Local::new(scope, g))
+    }) {
+        return pk;
+    }
+    cached_extra_priv_cold(scope, slot, name)
+}
+
+#[cold]
+#[inline(never)]
+fn cached_extra_priv_cold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot: usize,
+    name: &[u8],
+) -> v8::Local<'s, v8::Private> {
+    let k = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized).unwrap();
+    let pk = v8::Private::for_api(scope, Some(k));
+    let _ = with_active_realm_ref(scope, |st| {
+        st.ev_extra_privs.borrow_mut()[slot] = Some(v8::Global::new(scope, pk));
+    });
+    pk
+}
+
+/// Cached internalized `v8::String` keys `[bubbles, cancelable, composed, detail, isTrusted]`
+/// stored on `WebidlRealmState::ev_init_keys` (zero TLS).
+#[inline]
+pub(crate) fn cached_ev_init_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> [v8::Local<'s, v8::String>; 5] {
+    if let Some(Some(keys)) = with_active_realm_ref(scope, |st| {
+        st.ev_init_keys.borrow().as_ref().map(|ks| {
+            [
+                v8::Local::new(scope, &ks[0]),
+                v8::Local::new(scope, &ks[1]),
+                v8::Local::new(scope, &ks[2]),
+                v8::Local::new(scope, &ks[3]),
+                v8::Local::new(scope, &ks[4]),
+            ]
+        })
+    }) {
+        return keys;
+    }
+    let mk = |sc: &mut v8::PinScope<'s, '_>, b: &[u8]| {
+        v8::String::new_from_one_byte(sc, b, v8::NewStringType::Internalized).unwrap()
+    };
+    let keys = [
+        mk(scope, b"bubbles"),
+        mk(scope, b"cancelable"),
+        mk(scope, b"composed"),
+        mk(scope, b"detail"),
+        mk(scope, b"isTrusted"),
+    ];
+    let _ = with_active_realm_ref(scope, |st| {
+        *st.ev_init_keys.borrow_mut() = Some([
+            v8::Global::new(scope, keys[0]),
+            v8::Global::new(scope, keys[1]),
+            v8::Global::new(scope, keys[2]),
+            v8::Global::new(scope, keys[3]),
+            v8::Global::new(scope, keys[4]),
+        ]);
+    });
+    keys
+}
+
+/// Cached internalized `v8::String` keys `[capture, once, passive, signal]` for
+/// `EventTarget.prototype.{addEventListener, removeEventListener}` options.
+#[inline]
+pub(crate) fn cached_ev_opts_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> [v8::Local<'s, v8::String>; 4] {
+    if let Some(Some(keys)) = with_active_realm_ref(scope, |st| {
+        st.ev_opts_keys.borrow().as_ref().map(|ks| {
+            [
+                v8::Local::new(scope, &ks[0]),
+                v8::Local::new(scope, &ks[1]),
+                v8::Local::new(scope, &ks[2]),
+                v8::Local::new(scope, &ks[3]),
+            ]
+        })
+    }) {
+        return keys;
+    }
+    let mk = |sc: &mut v8::PinScope<'s, '_>, b: &[u8]| {
+        v8::String::new_from_one_byte(sc, b, v8::NewStringType::Internalized).unwrap()
+    };
+    let keys = [
+        mk(scope, b"capture"),
+        mk(scope, b"once"),
+        mk(scope, b"passive"),
+        mk(scope, b"signal"),
+    ];
+    let _ = with_active_realm_ref(scope, |st| {
+        *st.ev_opts_keys.borrow_mut() = Some([
+            v8::Global::new(scope, keys[0]),
+            v8::Global::new(scope, keys[1]),
+            v8::Global::new(scope, keys[2]),
+            v8::Global::new(scope, keys[3]),
+        ]);
+    });
+    keys
+}
+
+const EV_MISC_KEY_NAMES: [&[u8]; 9] = [
+    b"_ditingClickInProgress",
+    b"_domainSet",
+    b"navigator",
+    b"userActivation",
+    b"_hasBeenActive",
+    b"_isActive",
+    b"parent",
+    b"defaultView",
+    b"__windowOnHandlers",
+];
+
+/// Cached internalized `v8::String` key for hot Event/Iframe dispatch slots (`0..9`).
+#[inline(always)]
+pub(crate) fn cached_ev_misc_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot: usize,
+) -> v8::Local<'s, v8::String> {
+    if let Some(Some(k)) = with_active_realm_ref(scope, |st| {
+        st.ev_misc_keys
+            .borrow()
+            .as_ref()
+            .map(|ks| v8::Local::new(scope, &ks[slot]))
+    }) {
+        return k;
+    }
+    cached_ev_misc_key_cold(scope, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn cached_ev_misc_key_cold<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot: usize,
+) -> v8::Local<'s, v8::String> {
+    let ks = EV_MISC_KEY_NAMES
+        .map(|b| v8::String::new_from_one_byte(scope, b, v8::NewStringType::Internalized).unwrap());
+    let _ = with_active_realm_ref(scope, |st| {
+        *st.ev_misc_keys.borrow_mut() = Some([
+            v8::Global::new(scope, ks[0]),
+            v8::Global::new(scope, ks[1]),
+            v8::Global::new(scope, ks[2]),
+            v8::Global::new(scope, ks[3]),
+            v8::Global::new(scope, ks[4]),
+            v8::Global::new(scope, ks[5]),
+            v8::Global::new(scope, ks[6]),
+            v8::Global::new(scope, ks[7]),
+            v8::Global::new(scope, ks[8]),
+        ]);
+    });
+    ks[slot]
+}
+
+/// Zero-TLS check whether `diting#event-hooks` on `global` is the canonical
+/// native hooks object (`Some(true)`), a custom JS hooks object (`Some(false)`),
+/// or not yet cached for `global` (`None`).
+#[inline(always)]
+pub(crate) fn cached_ev_hooks_is_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+) -> Option<bool> {
+    with_active_realm_ref(scope, |st| {
+        let flag = st.ev_hooks_is_native.get();
+        if flag < 0 {
+            return None;
+        }
+        let matches = st
+            .ev_hooks_global
+            .borrow()
+            .as_ref()
+            .is_some_and(|g| v8::Local::new(scope, g).strict_equals(global.into()));
+        matches.then_some(flag != 0)
+    })
+    .flatten()
+}
+
+pub(crate) fn set_ev_hooks_is_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    is_native: Option<bool>,
+) {
+    let _ = with_active_realm_ref(scope, |st| match is_native {
+        Some(v) => {
+            st.ev_hooks_is_native.set(i8::from(v));
+            *st.ev_hooks_global.borrow_mut() = Some(v8::Global::new(scope, global));
+        }
+        None => {
+            st.ev_hooks_is_native.set(-1);
+            *st.ev_hooks_global.borrow_mut() = None;
+        }
+    });
+}
+
+/// Zero-TLS cached `EventTarget.prototype` lookup for `global`.
+#[inline]
+pub(crate) fn cached_ev_et_proto<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    with_active_realm_ref(scope, |st| {
+        st.ev_et_proto.borrow().as_ref().and_then(|(g, p)| {
+            v8::Local::new(scope, g)
+                .strict_equals(global.into())
+                .then(|| v8::Local::new(scope, p))
+        })
+    })
+    .flatten()
+}
+
+pub(crate) fn set_ev_et_proto(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    proto: v8::Local<'_, v8::Value>,
+) {
+    let _ = with_active_realm_ref(scope, |st| {
+        *st.ev_et_proto.borrow_mut() = Some((
+            v8::Global::new(scope, global),
+            v8::Global::new(scope, proto),
+        ));
+    });
 }
 
 #[cold]
@@ -822,4 +1213,49 @@ pub(crate) fn enter_xo_child_guard(
 
 pub fn realm_has_waapi_or_reg_props(scope: &v8::PinScope<'_, '_>) -> bool {
     with_active_realm_ref(scope, |st| st.has_waapi_or_reg_props.get()).unwrap_or(true)
+}
+
+thread_local! {
+    static LISTENER_MUT_EPOCH_FALLBACK: Cell<u64> = const { Cell::new(1) };
+}
+
+#[cold]
+#[inline(never)]
+fn listener_mut_epoch_fallback() -> u64 {
+    LISTENER_MUT_EPOCH_FALLBACK.with(Cell::get)
+}
+
+#[cold]
+#[inline(never)]
+fn bump_listener_mut_epoch_fallback() {
+    LISTENER_MUT_EPOCH_FALLBACK.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// Zero-TLS monotonic per-realm listener mutation epoch (falls back to TLS
+/// only when no [`WebidlRealmState`] is attached to the isolate).
+#[inline(always)]
+pub(crate) fn listener_mut_epoch(scope: &v8::Isolate) -> u64 {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+            return unsafe { &*rp }.listener_mut_epoch.get();
+        }
+    }
+    listener_mut_epoch_fallback()
+}
+
+/// Zero-TLS monotonic increment of the active realm's listener mutation epoch.
+#[inline(always)]
+pub(crate) fn bump_listener_mut_epoch(scope: &v8::Isolate) {
+    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(scope) {
+        let rp = fp.realm_state.get();
+        if !rp.is_null() {
+            // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+            let c = &unsafe { &*rp }.listener_mut_epoch;
+            c.set(c.get().wrapping_add(1));
+            return;
+        }
+    }
+    bump_listener_mut_epoch_fallback();
 }

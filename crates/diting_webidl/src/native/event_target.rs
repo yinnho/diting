@@ -211,8 +211,12 @@ pub(super) fn receiver<'a>(
             crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win),
         );
     }
-    let key = ev_priv_fast(scope, 4, b"diting#et-proto");
-    let et_proto = global.get_private(scope, key)?;
+    let et_proto = crate::realm_state::cached_ev_et_proto(scope, global).or_else(|| {
+        let key = ev_priv_fast(scope, 4, b"diting#et-proto");
+        let p = global.get_private(scope, key)?;
+        crate::realm_state::set_ev_et_proto(scope, global, p);
+        Some(p)
+    })?;
     let mut cur = raw.get_prototype(scope);
     while let Some(p) = cur {
         if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, et_proto) {
@@ -392,7 +396,9 @@ pub(super) fn current_incumbent<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'
     if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
         return cont;
     }
-    crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:incumbentWindow")
+    let pk = crate::realm_state::cached_extra_priv(scope, 8, b"diting#g:incumbentWindow");
+    global
+        .get_private(scope, pk)
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
         .unwrap_or_else(|| v8::undefined(scope).into())
 }
@@ -493,18 +499,15 @@ fn parse_options<'a>(
         return Some(o);
     }
     if let Ok(d) = Local::<v8::Object>::try_from(v) {
-        let get = |scope: &mut v8::PinScope<'a, '_>, n: &[u8]| {
-            let k = crate::webidl::core::v8_util::istr(scope, n);
-            d.get(scope, k.into())
-        };
-        o.capture = get(scope, b"capture")?.boolean_value(scope);
+        let [k_cap, k_once, k_pas, k_sig] = crate::realm_state::cached_ev_opts_keys(scope);
+        o.capture = d.get(scope, k_cap.into())?.boolean_value(scope);
         if want_signal {
-            o.once = get(scope, b"once")?.boolean_value(scope);
-            let pv = get(scope, b"passive")?;
+            o.once = d.get(scope, k_once.into())?.boolean_value(scope);
+            let pv = d.get(scope, k_pas.into())?;
             if !pv.is_undefined() {
                 o.passive = Some(pv.boolean_value(scope));
             }
-            let sig = get(scope, b"signal")?;
+            let sig = d.get(scope, k_sig.into())?;
             if !sig.is_undefined() {
                 if Local::<v8::Object>::try_from(sig).is_err() {
                     throw_type(
@@ -571,10 +574,15 @@ fn notify_unregistered_key<'a>(
     ty: EventTypeRef<'_>,
     ty_v8: Option<Local<'a, v8::String>>,
 ) {
+    let global = scope.get_current_context().global(scope);
+    if crate::realm_state::cached_ev_hooks_is_native(scope, global) == Some(true) {
+        return;
+    }
     let Some(h) = hooks(scope) else {
         return;
     };
     if crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h) {
+        crate::realm_state::set_ev_hooks_is_native(scope, global, Some(true));
         return;
     }
     if let Some(f) = hook_fn(scope, h, "unregistered") {
@@ -643,10 +651,15 @@ fn finish_add_listener<'a>(
     }
     // Host observation of registrations (animation check on native hooks, or
     // custom JS `registered` hook).
-    if let Some(h) = hooks(scope) {
+    let global = scope.get_current_context().global(scope);
+    if crate::realm_state::cached_ev_hooks_is_native(scope, global) == Some(true) {
+        if let Some(a) = ty_str {
+            crate::webidl::dom::event_hooks::eh_registered_direct(scope, global, target, a);
+        }
+    } else if let Some(h) = hooks(scope) {
         if crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h) {
+            crate::realm_state::set_ev_hooks_is_native(scope, global, Some(true));
             if let Some(a) = ty_str {
-                let global = scope.get_current_context().global(scope);
                 crate::webidl::dom::event_hooks::eh_registered_direct(scope, global, target, a);
             }
         } else if let Some(f) = hook_fn(scope, h, "registered") {
@@ -1075,8 +1088,13 @@ crate::webidl::core::v8_util::webidl_cb!(
 
 crate::webidl::core::v8_util::webidl_cb!(fn hooks_set(scope, args) {
     let global = scope.get_current_context().global(scope);
-    let key = private(scope, "diting#event-hooks");
-    global.set_private(scope, key, args.get(0));
+    let key = ev_priv_fast(scope, 2, b"diting#event-hooks");
+    let v = args.get(0);
+    global.set_private(scope, key, v);
+    let is_native = Local::<v8::Object>::try_from(v)
+        .ok()
+        .map(|ho| crate::webidl::dom::event_hooks::is_native_event_hooks(scope, ho));
+    crate::realm_state::set_ev_hooks_is_native(scope, global, is_native);
 });
 
 /// Dispatch `ev` on `target` directly in Rust when `target.dispatchEvent` is the
@@ -1156,6 +1174,7 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let proto_obj = ctor_fn.get(scope, pk.into()).expect("prototype");
     let key = private(scope, "diting#et-proto");
     global.set_private(scope, key, proto_obj);
+    crate::realm_state::set_ev_et_proto(scope, global, proto_obj);
     if let Ok(po) = Local::<v8::Object>::try_from(proto_obj) {
         let dk = s(scope, "dispatchEvent");
         if let Some(df) = po.get(scope, dk.into()) {

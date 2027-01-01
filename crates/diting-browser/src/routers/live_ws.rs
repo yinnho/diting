@@ -1168,6 +1168,7 @@ fn build_key_ops(
             text,
             modifiers,
             vk,
+            repeat: false,
             commands: Vec::new(),
         })
     };

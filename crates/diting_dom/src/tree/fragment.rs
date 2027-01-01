@@ -883,7 +883,31 @@ impl DomTree {
         let root_dirty =
             super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
         if top_roots_out.capacity() == 0 && n > 0 {
-            top_roots_out.reserve(n.min(64));
+            top_roots_out.reserve(n.min(128));
+        }
+        #[inline(always)]
+        unsafe fn write_batch_node_into(
+            slot: *mut Option<Node>,
+            parent: Option<NodeId>,
+            first_child: Option<NodeId>,
+            last_child: Option<NodeId>,
+            prev_sibling: Option<NodeId>,
+            next_sibling: Option<NodeId>,
+            child_count: u32,
+            data: BatchNodeData,
+        ) {
+            // SAFETY: Caller guarantees `slot` points to a free/uninitialized arena slot.
+            unsafe {
+                slot.write(Some(Node {
+                    parent,
+                    first_child,
+                    last_child,
+                    prev_sibling,
+                    next_sibling,
+                    child_count,
+                    data: data.into_node_data(),
+                }));
+            }
         }
         #[inline(always)]
         fn map_rel_id(ids: &[NodeId], rel: u32) -> Option<NodeId> {
@@ -946,17 +970,15 @@ impl DomTree {
                         let slot = arena_nodes.get_unchecked_mut(slot_idx);
                         debug_assert!(slot.is_none(), "free_list popped non-empty arena slot");
                         guard.consumed = i + 1;
-                        std::ptr::write(
+                        write_batch_node_into(
                             slot,
-                            Some(Node {
-                                parent,
-                                first_child,
-                                last_child,
-                                prev_sibling,
-                                next_sibling,
-                                child_count: spec.child_count,
-                                data: std::ptr::read(&spec.data).into_node_data(),
-                            }),
+                            parent,
+                            first_child,
+                            last_child,
+                            prev_sibling,
+                            next_sibling,
+                            spec.child_count,
+                            std::ptr::read(&spec.data),
                         );
                     }
                 }
@@ -1043,7 +1065,11 @@ impl DomTree {
             p.last_child = top_roots_out.last().copied();
             p.child_count = top_roots_out.len() as u32;
         }
-        inner.fast_aux.bump_link_topo();
+        super::alloc_pool::on_children_replaced_under(
+            &mut inner,
+            target,
+            target_first_child.is_some(),
+        );
 
         inner.live_nodes += n;
         // Mark `target` dirty ONCE (propagating descendant flags to ancestors

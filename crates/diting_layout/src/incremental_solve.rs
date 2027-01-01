@@ -17,7 +17,7 @@
 //!   alive for subsequent incremental frames.
 
 #[path = "incremental_solve_ext.rs"]
-mod ext;
+pub(crate) mod ext;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -264,6 +264,40 @@ impl PersistentLayoutSession {
             viewport,
             css_key,
         );
+        self.absorb_style_tree_deltas();
+        self.style_tree.styles()
+    }
+
+    /// Incrementally synchronize `StyleTree` against outer rules and per-ShadowRoot
+    /// scoped stylesheets (`<style>` + `adoptedStyleSheets`), keeping outer styles
+    /// isolated and clean ShadowRoots O(1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_styles_shadow_scoped(
+        &mut self,
+        tree: &DomTree,
+        outer_rules: &[diting_css::ParsedRule],
+        shadow_groups: &[crate::ShadowStyleGroup<'_>],
+        keyframes: &diting_css::KeyframesMap,
+        css_time: Option<f64>,
+        transitions: &[diting_css::CssTransition],
+        viewport: (f32, f32),
+        outer_css_key: Option<u64>,
+    ) -> &SharedStyleMap {
+        self.style_tree.recalc_incremental_shadow_scoped(
+            tree,
+            outer_rules,
+            shadow_groups,
+            keyframes,
+            css_time,
+            transitions,
+            viewport,
+            outer_css_key,
+        );
+        self.absorb_style_tree_deltas();
+        self.style_tree.styles()
+    }
+
+    fn absorb_style_tree_deltas(&mut self) {
         if self.style_tree.full_rebuild_last_sync {
             self.pending_full_rebuild = true;
             self.pending_dirty_layout.clear();
@@ -289,7 +323,6 @@ impl PersistentLayoutSession {
                 self.pending_removed.clear();
             }
         }
-        self.style_tree.styles()
     }
 
     /// Incrementally synchronize layout geometry and `dirty_visual_rects`
@@ -489,7 +522,6 @@ impl PersistentLayoutSession {
             Vec::new()
         };
         let solved = self.solved.as_ref().expect("solved present");
-        let d2t = candidate_stale_doms.map(|_| &self.dom_to_taffy);
         let ink = layout_collect_geometry_incremental_shared(
             tree,
             self.style_tree.styles(),
@@ -502,7 +534,7 @@ impl PersistentLayoutSession {
             removed,
             newly_flattened,
             candidate_stale_doms,
-            d2t,
+            Some(&self.dom_to_taffy),
             &mut self.collect_cache,
             &mut self.output.rects,
             &mut self.output.paint_order,
@@ -1257,19 +1289,6 @@ impl PersistentLayoutSession {
             solved_mut.collapsed_edges.remove(&rm);
         }
 
-        if !ext::attach_new_icb_oofs(
-            tree,
-            solved_mut,
-            &self.dom_to_taffy,
-            icb_node,
-            root_id,
-            &reparent_slot_swaps,
-            &new_icb_oofs,
-            &mut dirty_taffy,
-        ) {
-            return None;
-        }
-
         // Pure `OofHide` removes only non-static_pos OOF children: no remaining
         // box can change size or position, so skip Taffy solve completely!
         let mut ran_local_harvest = false;
@@ -1282,9 +1301,11 @@ impl PersistentLayoutSession {
                 &self.dom_to_taffy,
                 &local_node_map,
                 &reparent_slot_swaps,
+                &new_icb_oofs,
                 &reparent_roots,
                 &in_place_oof_shows,
                 icb_node,
+                root_id,
                 viewport,
                 &mut dirty_taffy,
             )?;

@@ -135,7 +135,9 @@ fn collect_geometry_shared_inner<'a>(
         cx.baseline_shifts.get(&node).copied().unwrap_or(0.0)
     };
     let mut dom_opt_cache: Option<Option<NodeId>> = prefetched.map(|(d, _)| d);
-    let spos = if cx.static_pos.is_empty() {
+    let may_have_spos = !cx.static_pos.is_empty()
+        && (!cx.has_static_pos_bits || out.cache.has_static_pos_node(node));
+    let spos = if !may_have_spos {
         None
     } else {
         let d = dom_opt_cache.unwrap_or_else(|| {
@@ -255,7 +257,7 @@ fn collect_geometry_shared_inner<'a>(
     }
 
     let mut child_xf = xf;
-    if cx.record_abs_by_node && out.cache.kid_to_flattened.contains_key(&node) {
+    if cx.record_abs_by_node && out.cache.is_flattened_kid(node) {
         let h_raw = match node_ctx {
             Some(TextLeaf::EmptyInline { content_h, .. })
                 if !cx.baseline_shifts.is_empty() && cx.baseline_shifts.contains_key(&node) =>

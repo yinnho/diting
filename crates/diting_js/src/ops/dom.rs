@@ -297,9 +297,23 @@ pub(super) fn add_css_transition_shared(
             .unwrap_or(diting_css::Easing::CubicBezier(0.25, 0.1, 0.25, 1.0));
         let gs = gs.borrow_mut();
         let mut list = gs.css_transitions.borrow_mut();
-        list.retain(|tr| !(tr.nid == nid.raw() as usize && tr.property == prop));
+        let mut starts = gs.css_transition_live_starts.borrow_mut();
+        let mut idx = 0usize;
+        while idx < list.len() {
+            if list[idx].nid == nid.raw() as usize && list[idx].property == prop {
+                list.remove(idx);
+                if idx < starts.len() {
+                    starts.remove(idx);
+                }
+            } else {
+                idx += 1;
+            }
+        }
         if list.len() >= 256 {
             list.remove(0);
+            if !starts.is_empty() {
+                starts.remove(0);
+            }
         }
         list.push(diting_css::CssTransition {
             nid: nid.raw() as usize,
@@ -311,10 +325,43 @@ pub(super) fn add_css_transition_shared(
             delay,
             easing,
         });
+        starts.push(std::time::Instant::now());
         gs.has_css_transitions.set(true);
+        drop(starts);
         drop(list);
         gs.drop_paint_only();
     }
+}
+
+/// Rebase registered transitions against their monotonic live start instants
+/// when rendering in live mode (`css_time.is_none()`), leaving the stored
+/// `CssTransition::start` (`0.0`) untouched for deterministic `/video` and
+/// `-t` screenshot renders.
+#[cfg(feature = "screenshot")]
+pub(crate) fn live_css_transitions_override(
+    gs: &super::state::JsState,
+) -> Option<Vec<diting_css::CssTransition>> {
+    if gs.css_time.is_some() {
+        return None;
+    }
+    let live_t = gs.live_css_time.get()?;
+    let list = gs.css_transitions.borrow();
+    if list.is_empty() {
+        return None;
+    }
+    let starts = gs.css_transition_live_starts.borrow();
+    let rebased = list
+        .iter()
+        .enumerate()
+        .map(|(i, tr)| {
+            let mut c = tr.clone();
+            if let Some(started_at) = starts.get(i) {
+                c.start = live_t - started_at.elapsed().as_secs_f64();
+            }
+            c
+        })
+        .collect();
+    Some(rebased)
 }
 
 /// The set_attribute arm of layout invalidation triage (Phase 5 刀11).

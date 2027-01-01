@@ -81,6 +81,11 @@ pub(in super::super) struct WatchRootBloom {
     unarmed: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
     old_gen: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
     queued: Box<[Cell<u64>; WATCH_BLOOM_WORDS]>,
+    /// 64-bit dirty-chunk summaries (1 bit per 8 words = 512 words total) so
+    /// flush/clear/sync only visit populated chunks instead of scanning all 4 KiB.
+    unarmed_chunks: Cell<u64>,
+    old_gen_chunks: Cell<u64>,
+    queued_chunks: Cell<u64>,
 }
 
 fn alloc_zero_words() -> Box<[Cell<u64>; WATCH_BLOOM_WORDS]> {
@@ -94,6 +99,9 @@ impl WatchRootBloom {
             unarmed: alloc_zero_words(),
             old_gen: alloc_zero_words(),
             queued: alloc_zero_words(),
+            unarmed_chunks: Cell::new(0),
+            old_gen_chunks: Cell::new(0),
+            queued_chunks: Cell::new(0),
         }
     }
 
@@ -108,6 +116,8 @@ impl WatchRootBloom {
         let (w, b) = Self::word_and_bit(root);
         let c = &self.unarmed[w];
         c.set(c.get() | b);
+        self.unarmed_chunks
+            .set(self.unarmed_chunks.get() | (1u64 << (w >> 3)));
     }
 
     #[inline(always)]
@@ -115,48 +125,91 @@ impl WatchRootBloom {
         let (w, b) = Self::word_and_bit(root);
         let c = &self.old_gen[w];
         c.set(c.get() | b);
+        self.old_gen_chunks
+            .set(self.old_gen_chunks.get() | (1u64 << (w >> 3)));
     }
 
     #[inline]
     pub(in super::super) fn flush_unarmed_to_queued(&self) {
-        for i in 0..WATCH_BLOOM_WORDS {
-            let v = self.unarmed[i].replace(0);
-            if v != 0 {
-                self.queued[i].set(self.queued[i].get() | v);
+        let mut mask = self.unarmed_chunks.replace(0);
+        if mask == 0 {
+            return;
+        }
+        self.queued_chunks.set(self.queued_chunks.get() | mask);
+        while mask != 0 {
+            let chunk = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = chunk << 3;
+            for i in base..base + 8 {
+                let v = self.unarmed[i].replace(0);
+                if v != 0 {
+                    self.queued[i].set(self.queued[i].get() | v);
+                }
             }
         }
     }
 
     #[inline]
     pub(in super::super) fn flush_all_to_queued(&self) {
-        for i in 0..WATCH_BLOOM_WORDS {
-            let v = self.unarmed[i].replace(0) | self.old_gen[i].replace(0);
-            if v != 0 {
-                self.queued[i].set(self.queued[i].get() | v);
+        let mut mask = self.unarmed_chunks.replace(0) | self.old_gen_chunks.replace(0);
+        if mask == 0 {
+            return;
+        }
+        self.queued_chunks.set(self.queued_chunks.get() | mask);
+        while mask != 0 {
+            let chunk = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = chunk << 3;
+            for i in base..base + 8 {
+                let v = self.unarmed[i].replace(0) | self.old_gen[i].replace(0);
+                if v != 0 {
+                    self.queued[i].set(self.queued[i].get() | v);
+                }
             }
         }
     }
 
     #[inline]
     pub(in super::super) fn clear_queued(&self) {
-        for i in 0..WATCH_BLOOM_WORDS {
-            if self.queued[i].get() != 0 {
-                self.queued[i].set(0);
+        let mut mask = self.queued_chunks.replace(0);
+        while mask != 0 {
+            let chunk = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = chunk << 3;
+            for i in base..base + 8 {
+                if self.queued[i].get() != 0 {
+                    self.queued[i].set(0);
+                }
             }
         }
     }
 
     pub(in super::super) fn clear_all(&self) {
-        for i in 0..WATCH_BLOOM_WORDS {
-            self.unarmed[i].set(0);
-            self.old_gen[i].set(0);
-            self.queued[i].set(0);
+        let mut mask = self.unarmed_chunks.replace(0)
+            | self.old_gen_chunks.replace(0)
+            | self.queued_chunks.replace(0);
+        while mask != 0 {
+            let chunk = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = chunk << 3;
+            for i in base..base + 8 {
+                self.unarmed[i].set(0);
+                self.old_gen[i].set(0);
+                self.queued[i].set(0);
+            }
         }
     }
 
     #[inline(always)]
     pub(in super::super) fn may_contain(&self, root: i32) -> bool {
+        let all = self.unarmed_chunks.get() | self.old_gen_chunks.get() | self.queued_chunks.get();
+        if all == 0 {
+            return false;
+        }
         let (w, b) = Self::word_and_bit(root);
+        if (all & (1u64 << (w >> 3))) == 0 {
+            return false;
+        }
         ((self.unarmed[w].get() | self.old_gen[w].get() | self.queued[w].get()) & b) != 0
     }
 
@@ -165,12 +218,23 @@ impl WatchRootBloom {
     /// inside unwatched detached fragments do not invalidate live watch epochs.
     #[inline]
     pub(in super::super) fn sync_to_dom_view(&self, view: &diting_dom::DomReadView<'_>) {
+        let mut mask =
+            self.unarmed_chunks.get() | self.old_gen_chunks.get() | self.queued_chunks.get();
+        if mask == 0 {
+            view.clear_watched_roots();
+            return;
+        }
         let mut combined = [0u64; WATCH_BLOOM_WORDS];
         let mut any = 0u64;
-        for (i, dst) in combined.iter_mut().enumerate() {
-            let v = self.unarmed[i].get() | self.old_gen[i].get() | self.queued[i].get();
-            *dst = v;
-            any |= v;
+        while mask != 0 {
+            let chunk = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = chunk << 3;
+            for i in base..base + 8 {
+                let v = self.unarmed[i].get() | self.old_gen[i].get() | self.queued[i].get();
+                combined[i] = v;
+                any |= v;
+            }
         }
         if any == 0 {
             view.clear_watched_roots();
@@ -183,7 +247,7 @@ impl WatchRootBloom {
 /// Per-isolate synchronous V8 GC epoch counters updated from V8's GC epilogue.
 #[derive(Default)]
 pub(in super::super) struct IsolateGcEpochs {
-    pub(super) scavenge_gen: Cell<u64>,
+    pub(in super::super) scavenge_gen: Cell<u64>,
     pub(in super::super) major_gen: Cell<u64>,
 }
 
@@ -496,7 +560,14 @@ impl PendingGcQueue {
         if let Ok(mut q) = self.queue.try_borrow_mut() {
             q.push(nid);
             self.flag.set(true);
-            self.needs_arm.set(true);
+            // When `IsolateGcEpochs` is hooked, Major GC progress is tracked
+            // exactly via `major_gen` / `major_age` — setting `needs_arm` here
+            // would poison the next Minor Scavenge into prematurely arming
+            // brand-new Young-Gen watches into `WeakArmed` in a self-sustaining
+            // `GlobalHandles::Create` + `CollectPhantomCallbackData` storm.
+            if !self.is_epochs_hooked() {
+                self.needs_arm.set(true);
+            }
             let wlen = self.watch_queue.try_borrow().map_or(0, |w| w.len());
             if q.len().saturating_add(wlen) >= PENDING_GC_AUTO_BATCH {
                 self.auto_drain_ready.set(true);
@@ -689,6 +760,7 @@ impl PendingGcQueue {
         pending: Vec<i32>,
         watches: Vec<UnarmedRootWatch>,
         watch_nids: Vec<i32>,
+        major_delta: u8,
         arm_old_survivors: bool,
     ) {
         if let Ok(mut q) = self.queue.try_borrow_mut() {
@@ -704,6 +776,7 @@ impl PendingGcQueue {
             wnq.extend(watch_nids);
             wq.extend(watches.into_iter().map(|mut w| {
                 w.start = w.start.saturating_add(base);
+                w.major_age = w.major_age.saturating_add(major_delta);
                 self.watch_bloom.note_old_gen(w.root);
                 w
             }));
@@ -903,7 +976,12 @@ impl super::DomWrapperTable {
     #[cold]
     #[inline(never)]
     pub(super) fn grow_dense_cold(&mut self, idx: usize) {
-        let new_len = idx + 1;
+        let min_len = idx + 1;
+        let new_len = if min_len < 4096 {
+            min_len.next_power_of_two().max(256)
+        } else {
+            ((min_len + 1023) & !1023).min(super::DENSE_SLOT_CAP)
+        };
         self.dense.resize_with(new_len, || None);
         let need_words = (new_len + 63) >> 6;
         if self.live_bits.len() < need_words {

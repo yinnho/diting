@@ -61,6 +61,26 @@ pub fn build_touch_op(phase: &str, x: f64, y: f64) -> Option<(NativeInputOp, boo
     Some((op, is_move))
 }
 
+/// Map `ui_compositor` wire modifier bits (`1 = Shift, 2 = Ctrl, 4 = Alt, 8 = Meta`)
+/// to the native V8/CDP input bitmask (`1 = Alt, 2 = Ctrl, 4 = Meta, 8 = Shift`).
+#[inline]
+pub fn map_ui_modifiers_to_v8(ui_mods: i64) -> i64 {
+    let mut out = 0i64;
+    if (ui_mods & 1) != 0 {
+        out |= 8; // Shift
+    }
+    if (ui_mods & 2) != 0 {
+        out |= 2; // Ctrl
+    }
+    if (ui_mods & 4) != 0 {
+        out |= 1; // Alt
+    }
+    if (ui_mods & 8) != 0 {
+        out |= 4; // Meta
+    }
+    out
+}
+
 /// Build the 1 or 2 [`NativeKeyEvent`] items for a `key` command (`down`, `up`,
 /// or `press` -> `down` + `up`). Returns `None` on unknown phase.
 pub fn build_key_events(
@@ -69,6 +89,7 @@ pub fn build_key_events(
     code_opt: Option<&str>,
     text_opt: Option<&str>,
     modifiers: i64,
+    repeat: bool,
 ) -> Option<Vec<NativeKeyEvent>> {
     match parse_key_phase(phase)? {
         KeyPhase::Down => Some(vec![build_key_event(
@@ -77,6 +98,7 @@ pub fn build_key_events(
             code_opt,
             text_opt,
             modifiers,
+            repeat,
         )]),
         KeyPhase::Up => Some(vec![build_key_event(
             NativeKeyKind::KeyUp,
@@ -84,10 +106,25 @@ pub fn build_key_events(
             code_opt,
             text_opt,
             modifiers,
+            false,
         )]),
         KeyPhase::Press => Some(vec![
-            build_key_event(NativeKeyKind::KeyDown, key, code_opt, text_opt, modifiers),
-            build_key_event(NativeKeyKind::KeyUp, key, code_opt, text_opt, modifiers),
+            build_key_event(
+                NativeKeyKind::KeyDown,
+                key,
+                code_opt,
+                text_opt,
+                modifiers,
+                repeat,
+            ),
+            build_key_event(
+                NativeKeyKind::KeyUp,
+                key,
+                code_opt,
+                text_opt,
+                modifiers,
+                false,
+            ),
         ]),
     }
 }
@@ -175,7 +212,7 @@ pub fn build_mouse_event(
         button_code,
         buttons,
         click_count: count,
-        modifiers,
+        modifiers: map_ui_modifiers_to_v8(modifiers as i64) as u64,
     })
 }
 
@@ -183,17 +220,21 @@ pub fn build_mouse_event(
 /// DOM `code`, Windows/DOM virtual-key code (`vk`), and printable `text` when
 /// omitted by the caller.
 ///
-/// Modifier bitmask matches the native V8 input layer:
-/// `1 = Alt`, `2 = Ctrl`, `4 = Meta`, `8 = Shift`.
+/// Wire modifier bitmask (`ui_compositor` protocol):
+/// `1 = Shift`, `2 = Ctrl`, `4 = Alt`, `8 = Meta`.
+/// Converted internally to the native V8 input bitmask (`1 = Alt`, `2 = Ctrl`,
+/// `4 = Meta`, `8 = Shift`).
 pub fn build_key_event(
     kind: NativeKeyKind,
     key: &str,
     code_opt: Option<&str>,
     text_opt: Option<&str>,
     modifiers: i64,
+    repeat: bool,
 ) -> NativeKeyEvent {
     let is_up = matches!(kind, NativeKeyKind::KeyUp);
-    let has_cmd_mod = (modifiers & 0b0111) != 0;
+    let v8_modifiers = map_ui_modifiers_to_v8(modifiers);
+    let has_cmd_mod = (v8_modifiers & 0b0111) != 0;
 
     let (norm_key, derived_code, vk, derived_text) = derive_key_spec(key);
     let code = code_opt
@@ -215,8 +256,9 @@ pub fn build_key_event(
         key: norm_key,
         code,
         text,
-        modifiers,
+        modifiers: v8_modifiers,
         vk,
+        repeat: !is_up && repeat,
         commands: Vec::new(),
     }
 }
@@ -302,4 +344,60 @@ fn punctuation_code_and_vk(ch: char) -> (&'static str, i64) {
         '`' | '~' => ("Backquote", 192),
         _ => ("", 0),
     }
+}
+
+pub(super) fn write_band_kind(
+    sink: &mut dyn super::shm::FrameSink,
+    kind: &diting::diting_js::ops::BandDirtyKind,
+    force_emit: bool,
+) -> std::io::Result<Option<super::shm::FrameWrite>> {
+    use diting::diting_js::ops::BandDirtyKind;
+    match kind {
+        BandDirtyKind::Unchanged => Ok(None),
+        BandDirtyKind::Full { rgba } => {
+            if force_emit {
+                sink.write_full_rgba_force_coalescing(rgba)
+            } else {
+                sink.write_full_rgba(rgba)
+            }
+        }
+        BandDirtyKind::SubRect { x, y, w, h, rgba } => {
+            sink.write_subrect_rgba(*x, *y, *w, *h, rgba)
+        }
+        BandDirtyKind::SubRects { rects } => {
+            let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
+                .iter()
+                .map(|r| (r.x, r.y, r.w, r.h, r.rgba.as_slice()))
+                .collect();
+            sink.write_subrects_rgba(&refs)
+        }
+        BandDirtyKind::ScrollShift {
+            shift_x,
+            shift_y,
+            strips,
+        } => {
+            let refs: Vec<(u32, u32, u32, u32, &[u8])> = strips
+                .iter()
+                .map(|s| (s.x, s.y, s.w, s.h, s.rgba.as_slice()))
+                .collect();
+            sink.apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
+        }
+        BandDirtyKind::GpuResident { dirty_rects } => sink.present_gpu_resident(dirty_rects),
+    }
+}
+
+pub(super) fn is_touch_move(cmd: &super::SessionCmd) -> bool {
+    matches!(cmd, super::SessionCmd::Touch { phase, .. } if phase == "move")
+}
+
+pub(super) fn is_mouse_move(cmd: &super::SessionCmd) -> bool {
+    matches!(cmd, super::SessionCmd::Mouse { phase, .. } if phase.eq_ignore_ascii_case("move"))
+}
+
+pub(super) fn is_timeout_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("js_timeout")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("terminated")
 }

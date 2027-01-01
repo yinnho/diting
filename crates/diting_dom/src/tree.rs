@@ -639,7 +639,8 @@ mod walk;
 pub use bulk_free::AdoptedSheetIds;
 pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,
-    DIRTY_STYLE_DESCENDANT, DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
+    DIRTY_MATCH_DESCENDANT, DIRTY_MATCH_MASK, DIRTY_MATCH_SELF, DIRTY_STYLE_DESCENDANT,
+    DIRTY_STYLE_MASK, DIRTY_STYLE_SELF, DIRTY_STYLE_SUBTREE,
 };
 pub use fragment::{BATCH_NONE, BatchNode, BatchNodeData};
 pub use read_view::DomReadView;
@@ -1343,21 +1344,26 @@ impl DomTree {
             let id_hash = track_id
                 .then(|| node.get_attribute_ns("", "id").map(id_index::fnv1a_64))
                 .flatten();
+            let text_ne = match &node.data {
+                NodeData::Text { contents } => Some(!contents.is_empty()),
+                _ => None,
+            };
             (
                 style_epoch::node_has_inline_style(node),
                 style_epoch::is_stylesheet_element(node),
-                node.is_text(),
+                text_ne,
                 id_hash,
                 check_input_digest(node),
                 node.parent,
             )
         };
-        let (was_style_attr, was_ss_elem, was_text, was_id_hash, was_check_digest, was_parent) =
+        let (was_style_attr, was_ss_elem, was_text_ne, was_id_hash, was_check_digest, was_parent) =
             snap(inner.nodes.get(id.index())?.as_ref()?);
         let exact_before = id_index::exact_attr_hash_before(&inner, id);
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
-        let (now_style_attr, now_ss_elem, now_text, now_id_hash, now_check_digest, now_parent) =
+        let (now_style_attr, now_ss_elem, now_text_ne, now_id_hash, now_check_digest, now_parent) =
             snap(inner.nodes.get(id.index())?.as_ref()?);
+        let (was_text, now_text) = (was_text_ne.is_some(), now_text_ne.is_some());
         if was_parent != now_parent {
             inner.fast_aux.bump_link_topo();
             if !inner.shadow_roots.is_empty() {
@@ -1384,21 +1390,13 @@ impl DomTree {
         let ss_elem_touched = was_ss_elem || now_ss_elem;
         let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;
         let has_subdocs = !inner.subdoc_roots.is_empty() || inner.within_match_cache.is_some();
-        let dirty_flags = if pure_check_toggle {
-            DIRTY_STYLE_SELF
-        } else {
-            DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF
-        };
-        dirty_bits::mark_dirty_inner(&mut inner, id, dirty_flags);
-        if (was_text || now_text)
-            && let Some(pid) = inner
-                .nodes
-                .get(id.index())
-                .and_then(Option::as_ref)
-                .and_then(|n| n.parent)
-        {
-            dirty_bits::mark_dirty_inner(&mut inner, pid, DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF);
-        }
+        dirty_bits::mark_node_mut_dirty_inner(
+            &mut inner,
+            id,
+            pure_check_toggle,
+            was_text_ne,
+            now_text_ne,
+        );
         if style_attr_changed || ss_elem_touched || text_may_affect_style || has_subdocs {
             let anc = style_epoch::ancestor_info_inner(&inner, id);
             if anc.connected {

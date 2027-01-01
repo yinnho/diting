@@ -273,6 +273,9 @@ pub(crate) fn tt_sink_flags(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> i32 {
+    if crate::webidl::security::csp_report::layout_host_has_doc_csp(scope) == Some(false) {
+        return 0;
+    }
     v8::tc_scope!(let tc, scope);
     let flags = prop_obj(tc, global, "_OPS")
         .and_then(|ops| call_method(tc, ops, "op_csp_tt_sink_required", &[]))

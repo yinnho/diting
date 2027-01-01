@@ -14,9 +14,10 @@ use super::event_target_dispatch_helpers::{
     has_click_in_progress, has_stamped_incumbent_now, inline_handler_key_fast, is_error_event_obj,
     is_legacy_anim_or_trans_event, legacy_event_type_alias, lookup_iframe_win_fallback_fast,
     mql_owner_type_error, push_cb_win_event, push_incumbent_override, report_listener_exc,
-    restore_cb_win_event, restore_incumbent_override, stamp_caught_err_loc,
+    resolve_dispatch_hooks, resolve_parent_hook, restore_cb_win_event, restore_incumbent_override,
+    stamp_caught_err_loc,
 };
-use crate::webidl::core::v8_util::{as_fn, as_obj, istr, priv_get_bool};
+use crate::webidl::core::v8_util::{as_fn, istr, priv_get_bool};
 use crate::webidl::dom::event_hooks::{self, PathTargetKind};
 use crate::webidl::iframe::iframe_context as ictx;
 use v8::Local;
@@ -520,7 +521,7 @@ fn invoke_for_type<'a>(
         found_listener = true;
         if is_once
             && let Some(b) = bucket
-            && b.mark_entry_removed_in_dispatch(entry)
+            && b.mark_entry_removed_in_dispatch(scope, entry)
         {
             notify_unregistered_custom(scope, h, native_hooks, target, ty);
         }
@@ -658,11 +659,12 @@ pub(super) fn dispatch_direct<'a>(
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
     let global = scope.get_current_context().global(scope);
     let (
-        [_ev_state_priv, et_listeners_priv, hooks_priv, cur_ev_priv],
+        [_, et_listeners_priv, hooks_priv, cur_ev_priv],
         has_win_event,
         has_stamped_incumbent,
+        hooks_nat,
     ) = fast_dispatch_realm_info(scope, global);
-    let h = global.get_private(scope, hooks_priv).and_then(as_obj);
+    let (h, native_hooks) = resolve_dispatch_hooks(scope, global, hooks_priv, hooks_nat);
     let Some(ev) = EventView::new(scope, evo) else {
         throw_type(
             scope,
@@ -717,8 +719,6 @@ pub(super) fn dispatch_direct<'a>(
     let mut final_rel_override: Option<Local<v8::Object>> = None;
     let mut saved_iwin_ev: Option<(Local<v8::Object>, Local<v8::Value>)> = None;
     let mut active_path_guard: Option<ActivePathGuard> = None;
-    let native_hooks =
-        h.is_some_and(|h_obj| crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h_obj));
     if !dead_unload {
         // HTML §6.4.4.1: trusted activation-triggering input events trigger user activation.
         if is_trusted {
@@ -775,7 +775,7 @@ pub(super) fn dispatch_direct<'a>(
         let used_fast_path = fast_path_opt.is_some();
         let mut fp = fast_path_opt.unwrap_or_else(|| {
             let mut p = vec![target];
-            if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
+            if let Some(pf) = resolve_parent_hook(scope, global, h, hooks_priv) {
                 let mut cur = target;
                 for _ in 0..4096 {
                     let u = v8::undefined(scope);
@@ -909,7 +909,7 @@ pub(super) fn dispatch_direct<'a>(
             let mut stopped = ev.truthy(scope, S_STOPPED);
             let is_legacy_ev = is_legacy_anim_or_trans_event(ty_s);
             let target_is_proxy = target.is_proxy();
-            let cap_listener_epoch = listeners::listener_mut_epoch();
+            let cap_listener_epoch = listeners::listener_mut_epoch(scope);
             let mut cap_empty_mask = 0u64;
             let mut cap_lists: [Option<TypeBucketHandle<'a>>; 32] = [None; 32];
             let mut fire = |sc: &mut v8::PinScope<'a, '_>, idx: usize, phase: i32, cap: bool| {
@@ -917,7 +917,7 @@ pub(super) fn dispatch_direct<'a>(
                     return true;
                 }
                 let kind = fp.kinds[idx];
-                let cur_l_ep = listeners::listener_mut_epoch();
+                let cur_l_ep = listeners::listener_mut_epoch(sc);
                 let dom_unchanged = !any_listener_ran
                     || on_key.is_none()
                     || (fp.path_dom_mut_epoch != 0
@@ -989,7 +989,7 @@ pub(super) fn dispatch_direct<'a>(
                 if cap
                     && is_empty
                     && idx < 32
-                    && listeners::listener_mut_epoch() == cap_listener_epoch
+                    && listeners::listener_mut_epoch(sc) == cap_listener_epoch
                 {
                     cap_empty_mask |= 1u64 << idx;
                 }
@@ -1039,7 +1039,9 @@ pub(super) fn dispatch_direct<'a>(
             final_rel_override = outcome.final_rel_override;
         }
     } // !dead_unload
-    drop(active_path_guard);
+    if let Some(g) = active_path_guard {
+        g.finish(scope);
+    }
     if scope.is_execution_terminating() {
         return None;
     }

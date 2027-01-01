@@ -1067,4 +1067,117 @@ mod wave14a_e2e_tests {
             "child iframe CE registries leaked in CeRegistryStore after iframe removal"
         );
     }
+
+    #[test]
+    fn wave23c_ce_no_compat_maps_adopted_sheets_and_shadow_retarget() {
+        let mut vm = boot_full_dom_vm();
+        let res = vm
+            .eval_string(
+                r#"
+                (() => {
+                    // 1. CE without legacy JS compat Maps (`_registry`/`_byCtor`/`_extendsByCtor`):
+                    //    autonomous ctor, customized built-in ctor, attachInternals, moveBefore.
+                    let moveCount = 0;
+                    class W23Auto extends HTMLElement {
+                        constructor() {
+                            super();
+                            this._int = this.attachInternals();
+                        }
+                        connectedMoveCallback() { moveCount++; }
+                    }
+                    class W23Div extends HTMLDivElement {}
+                    customElements.define('w23-auto', W23Auto);
+                    customElements.define('w23-div', W23Div, { extends: 'div' });
+
+                    const noCompatMaps =
+                        customElements._registry === undefined &&
+                        customElements._byCtor === undefined &&
+                        customElements._extendsByCtor === undefined;
+
+                    const a = new W23Auto();
+                    const d = new W23Div();
+                    const box1 = document.createElement('div');
+                    const box2 = document.createElement('div');
+                    document.body.appendChild(box1);
+                    document.body.appendChild(box2);
+                    box1.appendChild(a);
+                    box1.appendChild(d);
+                    box2.moveBefore(a, null);
+
+                    // 2. ShadowRoot adoptedStyleSheets assign + push + zero own properties
+                    const s1 = new CSSStyleSheet();
+                    s1.replaceSync('.t { color: red; }');
+                    const s2 = new CSSStyleSheet();
+                    s2.replaceSync('.b { color: blue; }');
+                    const s3 = new CSSStyleSheet();
+                    s3.replaceSync('.e { display: block; }');
+                    const host1 = document.createElement('div');
+                    document.body.appendChild(host1);
+                    const sr1 = host1.attachShadow({ mode: 'open' });
+                    sr1.adoptedStyleSheets = [s1, s2];
+                    sr1.adoptedStyleSheets.push(s3);
+                    const sr1OwnLen = Object.getOwnPropertyNames(sr1).length;
+                    const sr1SheetsLen = sr1.adoptedStyleSheets.length;
+                    const sr1Sheet2Eq = sr1.adoptedStyleSheets[2] === s3;
+                    sr1.adoptedStyleSheets.pop();
+                    const sr1AfterPop = sr1.adoptedStyleSheets.length;
+
+                    // 3. 3-level nested Shadow DOM retargeting + dataset.id + compareDocumentPosition
+                    const host2 = document.createElement('div');
+                    sr1.appendChild(host2);
+                    const sr2 = host2.attachShadow({ mode: 'open' });
+                    const innerBtn = document.createElement('button');
+                    innerBtn.setAttribute('data-id', '42');
+                    innerBtn.setAttribute('data-foo-bar', 'baz');
+                    sr2.appendChild(innerBtn);
+
+                    const seen = [];
+                    innerBtn.addEventListener('w23-ev', (e) => seen.push(e.target === innerBtn ? 'btn' : 'other'));
+                    sr2.addEventListener('w23-ev', (e) => seen.push(e.target === innerBtn ? 'btn' : 'other'));
+                    host2.addEventListener('w23-ev', (e) => seen.push(e.target === host2 ? 'host2' : 'other'));
+                    sr1.addEventListener('w23-ev', (e) => seen.push(e.target === host2 ? 'host2' : 'other'));
+                    host1.addEventListener('w23-ev', (e) => seen.push(e.target === host1 ? 'host1' : 'other'));
+                    window.addEventListener('w23-ev', (e) => seen.push(e.target === host1 ? 'host1' : 'other'));
+                    innerBtn.dispatchEvent(new CustomEvent('w23-ev', { bubbles: true, composed: true }));
+
+                    const posContains = box1.compareDocumentPosition(d);
+                    const posContainedBy = d.compareDocumentPosition(box1);
+                    const posFollowing = box1.compareDocumentPosition(box2);
+                    const posPreceding = box2.compareDocumentPosition(box1);
+                    const detached = document.createElement('span');
+                    const posDisconn = (box1.compareDocumentPosition(detached) & 1) !== 0;
+
+                    return JSON.stringify({
+                        noCompatMaps,
+                        autoTag: a.localName,
+                        autoInt: !!a._int,
+                        divTag: d.localName,
+                        divInst: d instanceof W23Div,
+                        divCeIs: d._ceIs,
+                        divIsAttrNull: d.getAttribute('is') === null,
+                        moveCount,
+                        sr1OwnLen,
+                        sr1SheetsLen,
+                        sr1Sheet2Eq,
+                        sr1AfterPop,
+                        seen: seen.join(','),
+                        dsId: innerBtn.dataset.id,
+                        dsCamel: innerBtn.dataset.fooBar,
+                        dsMiss: innerBtn.dataset.missing === undefined,
+                        containsOk: box1.contains(d) && !box1.contains(null) && box1.hasChildNodes() && !detached.hasChildNodes(),
+                        posContains,
+                        posContainedBy,
+                        posFollowing,
+                        posPreceding,
+                        posDisconn,
+                    });
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            res,
+            r#"{"noCompatMaps":true,"autoTag":"w23-auto","autoInt":true,"divTag":"div","divInst":true,"divCeIs":"w23-div","divIsAttrNull":true,"moveCount":1,"sr1OwnLen":0,"sr1SheetsLen":3,"sr1Sheet2Eq":true,"sr1AfterPop":2,"seen":"btn,btn,host2,host2,host1,host1","dsId":"42","dsCamel":"baz","dsMiss":true,"containsOk":true,"posContains":20,"posContainedBy":10,"posFollowing":4,"posPreceding":2,"posDisconn":true}"#
+        );
+    }
 }

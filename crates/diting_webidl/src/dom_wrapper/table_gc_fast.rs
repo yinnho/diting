@@ -250,7 +250,7 @@ impl DomWrapperTable {
 
     #[inline(always)]
     fn resolve_effective_rid(&self, nid: i32, dom_rid: u32) -> u32 {
-        if self.creation_realms.has_any_tracked_nodes_or_attrs() {
+        if self.creation_realms.tracked_node_count() != 0 {
             let tbl_rid = self.creation_realms.node_realm(nid);
             if tbl_rid != 0 { tbl_rid } else { dom_rid }
         } else {

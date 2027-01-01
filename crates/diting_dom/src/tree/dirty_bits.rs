@@ -21,13 +21,25 @@ pub const DIRTY_LAYOUT_SELF: u8 = 1 << 3;
 /// At least one strict descendant (including across shadow-root host edges)
 /// has a layout dirty bit set.
 pub const DIRTY_LAYOUT_DESCENDANT: u8 = 1 << 4;
+/// This node had a selector-relevant mutation (anything other than a pure
+/// inline `style="..."` attribute write), so shadow-root rule matching must
+/// re-probe its enclosing shadow root.
+pub const DIRTY_MATCH_SELF: u8 = 1 << 5;
+/// At least one strict descendant (including across shadow-root host edges)
+/// has `DIRTY_MATCH_SELF` set.
+pub const DIRTY_MATCH_DESCENDANT: u8 = 1 << 6;
+/// Internal sentinel passed to `mark_dirty_inner` for pure inline `style`
+/// attribute edits so `DIRTY_MATCH_*` is not stamped (never stored in `dirty_bits`).
+pub(crate) const MARK_SKIP_MATCH: u8 = 1 << 7;
 
 /// Bitmask covering all style dirty flags.
 pub const DIRTY_STYLE_MASK: u8 = DIRTY_STYLE_SELF | DIRTY_STYLE_SUBTREE | DIRTY_STYLE_DESCENDANT;
 /// Bitmask covering all layout dirty flags.
 pub const DIRTY_LAYOUT_MASK: u8 = DIRTY_LAYOUT_SELF | DIRTY_LAYOUT_DESCENDANT;
-/// Bitmask covering every dirty bit.
-pub const DIRTY_ALL_MASK: u8 = DIRTY_STYLE_MASK | DIRTY_LAYOUT_MASK;
+/// Bitmask covering selector-match dirty flags.
+pub const DIRTY_MATCH_MASK: u8 = DIRTY_MATCH_SELF | DIRTY_MATCH_DESCENDANT;
+/// Bitmask covering every stored dirty bit.
+pub const DIRTY_ALL_MASK: u8 = DIRTY_STYLE_MASK | DIRTY_LAYOUT_MASK | DIRTY_MATCH_MASK;
 
 #[inline]
 pub(crate) fn is_live_slot(inner: &DomTreeInner, id: NodeId) -> bool {
@@ -63,14 +75,63 @@ pub(crate) fn parent_or_shadow_host(inner: &DomTreeInner, id: NodeId) -> Option<
     }
 }
 
+/// Stamp style/layout/match dirty bits for a `DomTree::with_node_mut` edit,
+/// skipping `DIRTY_MATCH_*` on pure non-stylesheet text edits whose emptiness
+/// did not flip (so `:empty` and every CSS selector stays invariant).
+pub(crate) fn mark_node_mut_dirty_inner(
+    inner: &mut DomTreeInner,
+    id: NodeId,
+    pure_check_toggle: bool,
+    was_text_ne: Option<bool>,
+    now_text_ne: Option<bool>,
+) {
+    let pid_opt = (was_text_ne.is_some() || now_text_ne.is_some())
+        .then(|| {
+            inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.parent)
+        })
+        .flatten();
+    let skip_text_match = was_text_ne.is_some()
+        && was_text_ne == now_text_ne
+        && pid_opt.is_none_or(|pid| {
+            !inner
+                .nodes
+                .get(pid.index())
+                .and_then(Option::as_ref)
+                .is_some_and(super::style_epoch::is_stylesheet_element)
+        });
+    let dirty_flags = if pure_check_toggle {
+        DIRTY_STYLE_SELF
+    } else if skip_text_match {
+        DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF | MARK_SKIP_MATCH
+    } else {
+        DIRTY_STYLE_SELF | DIRTY_LAYOUT_SELF
+    };
+    mark_dirty_inner(inner, id, dirty_flags);
+    if let Some(pid) = pid_opt {
+        let pflags = DIRTY_STYLE_SELF
+            | DIRTY_LAYOUT_SELF
+            | if skip_text_match { MARK_SKIP_MATCH } else { 0 };
+        mark_dirty_inner(inner, pid, pflags);
+    }
+}
+
 /// Set `flags` on `id` and propagate `DIRTY_STYLE_DESCENDANT` /
 /// `DIRTY_LAYOUT_DESCENDANT` up the composed ancestor chain (parent + shadow
 /// host edges). Terminates early as soon as an ancestor already carries all
 /// propagated bits, giving O(depth) worst-case and O(1) amortized cost.
 #[inline]
 pub(crate) fn mark_dirty_inner(inner: &mut DomTreeInner, id: NodeId, flags: u8) {
-    if flags == 0 {
+    let skip_match = (flags & MARK_SKIP_MATCH) != 0;
+    let mut eff = flags & !MARK_SKIP_MATCH;
+    if eff == 0 {
         return;
+    }
+    if (eff & DIRTY_STYLE_MASK) != 0 && !skip_match {
+        eff |= DIRTY_MATCH_SELF;
     }
     let slot = id.index();
     if inner.generations.get(slot).copied() != Some(id.generation()) {
@@ -84,14 +145,17 @@ pub(crate) fn mark_dirty_inner(inner: &mut DomTreeInner, id: NodeId, flags: u8) 
     if inner.dirty_bits.len() < nodes_len {
         inner.dirty_bits.resize(nodes_len, 0);
     }
-    inner.dirty_bits[slot] |= flags;
+    inner.dirty_bits[slot] |= eff;
 
     let mut prop = 0u8;
-    if (flags & DIRTY_STYLE_MASK) != 0 {
+    if (eff & DIRTY_STYLE_MASK) != 0 {
         prop |= DIRTY_STYLE_DESCENDANT;
     }
-    if (flags & DIRTY_LAYOUT_MASK) != 0 {
+    if (eff & DIRTY_LAYOUT_MASK) != 0 {
         prop |= DIRTY_LAYOUT_DESCENDANT;
+    }
+    if (eff & DIRTY_MATCH_MASK) != 0 {
+        prop |= DIRTY_MATCH_DESCENDANT;
     }
     if prop == 0 {
         return;
@@ -145,11 +209,13 @@ pub(crate) fn mark_ancestor_chain_dirty_inner(
     if self_flags == 0 || !is_live_slot(inner, id) {
         return;
     }
+    let mut eff_self = self_flags & !MARK_SKIP_MATCH;
     let mut prop = 0u8;
-    if (self_flags & DIRTY_STYLE_MASK) != 0 {
-        prop |= DIRTY_STYLE_DESCENDANT;
+    if (eff_self & DIRTY_STYLE_MASK) != 0 {
+        eff_self |= DIRTY_MATCH_SELF;
+        prop |= DIRTY_STYLE_DESCENDANT | DIRTY_MATCH_DESCENDANT;
     }
-    if (self_flags & DIRTY_LAYOUT_MASK) != 0 {
+    if (eff_self & DIRTY_LAYOUT_MASK) != 0 {
         prop |= DIRTY_LAYOUT_DESCENDANT;
     }
 
@@ -165,10 +231,10 @@ pub(crate) fn mark_ancestor_chain_dirty_inner(
         let s = nid.index();
         ensure_slot(inner, s);
         if is_first {
-            inner.dirty_bits[s] |= self_flags;
+            inner.dirty_bits[s] |= eff_self;
             is_first = false;
         } else {
-            inner.dirty_bits[s] |= self_flags | prop;
+            inner.dirty_bits[s] |= eff_self | prop;
         }
         cur = parent_or_shadow_host(inner, nid);
     }
@@ -181,9 +247,11 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
     if mask == 0 || !is_live_slot(inner, root) {
         return;
     }
+    let mut eff_mask = mask;
     let mut desc_mask = 0u8;
     if (mask & DIRTY_STYLE_MASK) != 0 {
-        desc_mask |= DIRTY_STYLE_DESCENDANT;
+        eff_mask |= DIRTY_MATCH_MASK;
+        desc_mask |= DIRTY_STYLE_DESCENDANT | DIRTY_MATCH_DESCENDANT;
     }
     if (mask & DIRTY_LAYOUT_MASK) != 0 {
         desc_mask |= DIRTY_LAYOUT_DESCENDANT;
@@ -197,7 +265,7 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
     } = inner;
     let has_shadows = !shadow_roots_by_host.is_empty();
     let cap = nodes.len().saturating_add(16);
-    let check_mask = mask | desc_mask;
+    let check_mask = eff_mask | desc_mask;
     let clear_style = (mask & DIRTY_STYLE_MASK) != 0;
     let mut steps = 0usize;
     let mut stack_buf = [const { MaybeUninit::<NodeId>::uninit() }; 64];
@@ -222,7 +290,7 @@ pub(crate) fn clear_dirty_subtree_inner(inner: &mut DomTreeInner, root: NodeId, 
             continue;
         }
         if let Some(slot) = dirty_bits.get_mut(idx) {
-            *slot &= !mask;
+            *slot &= !eff_mask;
         }
         // Only descend into children / shadow root when a descendant bit
         // corresponding to `mask` was set (or `DIRTY_STYLE_SUBTREE` was set).
@@ -444,6 +512,13 @@ pub(crate) fn stamp_match_dirty_unscoped(
                 }
                 _ => {}
             }
+        }
+        if tmp.classes.is_empty()
+            && tmp.ids.is_empty()
+            && tmp.attrs.len() == 1
+            && tmp.attrs[0] == "style"
+        {
+            elem_flags |= MARK_SKIP_MATCH;
         }
         for &id in &tmp.elem_zones {
             mark_dirty_inner(inner, id, elem_flags);

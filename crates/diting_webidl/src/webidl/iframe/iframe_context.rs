@@ -107,20 +107,6 @@ pub(crate) fn is_global_xo_or_sb(
     priv_get(scope, global, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
 }
 
-/// Window and EventTarget methods installed as thin child-context-bound
-/// forwarders on `child_proto` (between `inner_global` and `win`) so bare
-/// global calls — in sloppy scripts, `"use strict"` scripts, and ES modules —
-/// coerce `this = undefined` to `child_proxy` rather than `top_global`.
-#[rustfmt::skip]
-const CHILD_BOUND_METHODS: &[&str] = &[
-    "addEventListener", "removeEventListener", "dispatchEvent", "when",
-    "postMessage", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
-    "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "matchMedia",
-    "getSelection", "fetch", "close", "focus", "blur", "scrollTo", "scroll", "scrollBy",
-    "reportError", "queueMicrotask", "structuredClone", "atob", "btoa",
-    "createImageBitmap", "requestIdleCallback", "cancelIdleCallback", "open", "stop", "print",
-];
-
 #[derive(Default)]
 pub(super) struct IframeGcState {
     pub(super) disposed_since_gc: u32,
@@ -462,7 +448,7 @@ pub(crate) fn ctx_id_of_win(
         .filter(|&id| id > 0)
 }
 
-webidl_cb!(fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
+webidl_cb!(pub(super) fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
     let orig = as_fn(args.data())?;
     let cur_global = scope.get_current_context().global(scope);
     let from_xo = is_global_xo_or_sb(scope, cur_global) || is_global_xo_or_sb(scope, args.this());
@@ -787,7 +773,20 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             let _ = child_proto.set_prototype(cscope, win.into());
             None
         };
-        install_fwd(cscope, child_proto, CHILD_BOUND_METHODS);
+        install_fwd(
+            cscope,
+            child_proto,
+            super::iframe_fast_apis::CHILD_BOUND_HOT,
+        );
+        if is_xo_or_sb {
+            install_fwd(
+                cscope,
+                child_proto,
+                super::iframe_fast_apis::CHILD_BOUND_LAZY,
+            );
+        } else {
+            super::iframe_fast_apis::install_lazy_child_bound_methods(cscope, child_proto, win);
+        }
 
         // Link the child context's global object prototype through a thin
         // WindowProperties Proxy so fresh V8 intrinsics and author globals
@@ -1342,7 +1341,7 @@ fn dispose_for_win_depth(
     super::iframe_cleanup::cleanup_nested_frame_regs(scope, top_global, Some(win));
     let tv = v8::Boolean::new(scope, true);
     priv_set(scope, win, PRIV_IFRAME_DISPOSED, tv.into());
-    super::iframe_proto::clear_child_proto_map(scope, win);
+    super::iframe_fast_apis::clear_child_proto_map_fast(scope, win);
     for slot in [b"diting#g:inputNatives" as &[u8], b"diting#xoFnCache"] {
         let pk = priv_key_bytes(scope, slot);
         let _ = win.delete_private(scope, pk);

@@ -14,7 +14,7 @@ use crate::flow_tree::FlowTree;
 use crate::incremental_solve_helpers::{
     choose_splice_root, collect_taffy_subtree, composed_parent_of, find_oof_cb_dom,
     find_strict_ancestor_in, has_definite_oof_insets, is_descendant_of_single,
-    is_valid_splice_root, mark_taffy_ancestors, node_is_incremental_safe,
+    is_opaque_replaced_leaf, is_valid_splice_root, mark_taffy_ancestors, node_is_incremental_safe,
     prune_nested_splice_roots, taffy_ancestor_matches, validate_and_collect_splice_doms,
 };
 use crate::layout_solve::SolvedGeometry;
@@ -521,33 +521,11 @@ fn is_oof_position(s: &ComputedStyle) -> bool {
     )
 }
 
-fn is_opaque_replaced(tree: &DomTree, id: NodeId) -> bool {
-    tree.with_node(id, |n| {
-        n.as_element().is_some_and(|e| {
-            matches!(
-                e.local.as_str(),
-                "svg"
-                    | "img"
-                    | "input"
-                    | "textarea"
-                    | "select"
-                    | "canvas"
-                    | "video"
-                    | "audio"
-                    | "iframe"
-                    | "object"
-                    | "embed"
-            )
-        })
-    })
-    .unwrap_or(false)
-}
-
-/// True when `d` is a newly inserted (not yet in `dom_to_taffy`), definite-inset
+/// True when `d` is a newly inserted (not yet in `dom_to_taffy`)
 /// out-of-flow box whose containing block is the initial containing block
-/// (`find_oof_cb_dom == None`, e.g. an `<canvas style="position:absolute;left:0;top:0">`
-/// appended directly to a `ShadowRoot`).
-pub(super) fn is_new_definite_icb_oof(
+/// (`find_oof_cb_dom == None`, e.g. a `<canvas style="position:absolute;left:0;top:0">`
+/// or `<ul class="filters" style="position:absolute;left:0;right:0">` inside a `ShadowRoot`).
+pub(super) fn is_new_icb_oof(
     tree: &DomTree,
     styles: &SharedStyleMap,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,
@@ -560,10 +538,14 @@ pub(super) fn is_new_definite_icb_oof(
     let Some(st) = styles.get(&d) else {
         return false;
     };
-    is_oof_position(st)
+    let pos_ok = match st.position {
+        Some(PositionMode::Absolute) => true,
+        Some(PositionMode::Fixed) => has_definite_oof_insets(st),
+        _ => false,
+    };
+    pos_ok
         && st.display != Some(CssDisplay::None)
         && !st.display_contents
-        && has_definite_oof_insets(st)
         && find_oof_cb_dom(tree, styles, d, root_id).is_none()
 }
 
@@ -595,7 +577,7 @@ pub(super) fn choose_splice_root_or_icb_oof(
     ) {
         return Some(sr);
     }
-    if is_new_definite_icb_oof(tree, styles, dom_to_taffy, dirty_dom, root_id) {
+    if is_new_icb_oof(tree, styles, dom_to_taffy, dirty_dom, root_id) {
         let parent = composed_parent_of(tree, dirty_dom)?;
         if parent != root_id {
             return choose_splice_root(
@@ -906,7 +888,7 @@ pub(super) fn validate_and_collect_splice_doms_with_icb_oofs(
             }
             return false;
         }
-        if nid != sr && is_new_definite_icb_oof(tree, styles, dom_to_taffy, nid, root_id) {
+        if nid != sr && is_new_icb_oof(tree, styles, dom_to_taffy, nid, root_id) {
             if !node_is_incremental_safe(tree, styles, nid, root_id, None) {
                 return false;
             }
@@ -931,12 +913,21 @@ pub(super) fn validate_and_collect_splice_doms_with_icb_oofs(
                 continue;
             };
             if node.is_element() {
+                if nid != sr
+                    && styles
+                        .get(&nid)
+                        .is_some_and(|s| s.display == Some(CssDisplay::None))
+                    && !dom_to_taffy.contains_key(&nid)
+                    && !solved.flattened.contains_key(&nid)
+                {
+                    continue;
+                }
                 if !check_elem(nid) {
                     out_new_icb_oofs.truncate(base_new);
                     return false;
                 }
                 out_doms.push(nid);
-                if is_opaque_replaced(tree, nid) {
+                if is_opaque_replaced_leaf(tree, nid) {
                     continue;
                 }
             }
@@ -954,12 +945,21 @@ pub(super) fn validate_and_collect_splice_doms_with_icb_oofs(
                 return false;
             }
             if tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
+                if nid != sr
+                    && styles
+                        .get(&nid)
+                        .is_some_and(|s| s.display == Some(CssDisplay::None))
+                    && !dom_to_taffy.contains_key(&nid)
+                    && !solved.flattened.contains_key(&nid)
+                {
+                    continue;
+                }
                 if !check_elem(nid) {
                     out_new_icb_oofs.truncate(base_new);
                     return false;
                 }
                 out_doms.push(nid);
-                if is_opaque_replaced(tree, nid) {
+                if is_opaque_replaced_leaf(tree, nid) {
                     continue;
                 }
             }
@@ -973,7 +973,7 @@ pub(super) fn validate_and_collect_splice_doms_with_icb_oofs(
 /// parent inside a spliced subtree directly into `icb_node` at their exact
 /// composed pre-order index so `paint_order` and layout match cold solve.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn attach_new_icb_oofs(
+pub(crate) fn attach_new_icb_oofs(
     tree: &DomTree,
     solved_mut: &mut SolvedGeometry,
     dom_to_taffy: &FxHashMap<NodeId, diting_taffy::tree::NodeId>,

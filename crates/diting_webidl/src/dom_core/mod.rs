@@ -173,8 +173,17 @@ impl ConstructedSheetStore {
         self.sheets.is_empty()
     }
 
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.next_rev
+    }
+
     pub fn retain_ids(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        let before = self.sheets.len();
         self.sheets.retain(|&id, _| keep(id));
+        if self.sheets.len() != before {
+            self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        }
     }
 
     /// Join active (non-disabled, non-empty) constructed sheets for a document

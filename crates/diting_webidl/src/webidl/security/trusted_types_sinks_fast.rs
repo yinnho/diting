@@ -186,6 +186,27 @@ fn iframe_csp_has_policies_fast(
         || non_empty_arr(scope, b"inheritedMetaPolicies")
 }
 
+#[inline]
+fn owner_doc_tt_unrestricted(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_doc: Local<'_, v8::Object>,
+) -> bool {
+    let pk = crate::realm_state::cached_extra_priv(scope, 6, b"diting#iframeHasCsp");
+    if !owner_doc.is_proxy()
+        && owner_doc
+            .get_private(scope, pk)
+            .is_some_and(|v| v.is_false())
+    {
+        return true;
+    }
+    if let Some(ic) = priv_get_obj(scope, owner_doc, b"diting#iframeCsp") {
+        !iframe_csp_has_policies_fast(scope, ic)
+    } else {
+        tt_sink_flags(scope, global) == 0
+    }
+}
+
 /// Exact fast-path check for `Element.prototype.innerHTML`: returns `true` iff
 /// neither an active iframe Policy Container nor the main document enforces or
 /// report-only checks Trusted Types sinks for `this` (`nid`). Mirrors
@@ -203,10 +224,7 @@ pub(in crate::webidl::security) fn is_tt_el_inner_html_unrestricted(
         return tt_sink_flags(scope, global) == 0;
     }
     if let Some(owner_doc) = owner_doc_get(scope, this.into()).and_then(as_obj) {
-        if let Some(ic) = priv_get_obj(scope, owner_doc, b"diting#iframeCsp") {
-            return !iframe_csp_has_policies_fast(scope, ic);
-        }
-        return tt_sink_flags(scope, global) == 0;
+        return owner_doc_tt_unrestricted(scope, global, owner_doc);
     }
     let walk = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
         if h.is_connected(nid) {
@@ -232,18 +250,14 @@ pub(in crate::webidl::security) fn is_tt_el_inner_html_unrestricted(
         Some((false, top_nid, _))
             if top_nid >= 0 && crate::dom_wrapper::is_doc_root_nid(scope, top_nid) =>
         {
-            let k = istr(scope, b"_ownerDoc");
-            let Some(owner_doc) = crate::dom_wrapper::wrapper_get_fast(scope, top_nid)
-                .and_then(|r| r.get(scope, k.into()))
-                .and_then(as_obj)
-            else {
-                return false;
-            };
-            if let Some(ic) = priv_get_obj(scope, owner_doc, b"diting#iframeCsp") {
-                !iframe_csp_has_policies_fast(scope, ic)
-            } else {
-                tt_sink_flags(scope, global) == 0
-            }
+            let owner_doc_opt = crate::dom_wrapper::iframe_fast_doc_for_root_nid(scope, top_nid)
+                .or_else(|| {
+                    let k = istr(scope, b"_ownerDoc");
+                    crate::dom_wrapper::wrapper_get_fast(scope, top_nid)
+                        .and_then(|r| r.get(scope, k.into()))
+                        .and_then(as_obj)
+                });
+            owner_doc_opt.is_some_and(|od| owner_doc_tt_unrestricted(scope, global, od))
         }
         Some((false, top_nid, top_nt)) if top_nt != 11 => {
             let rid = crate::dom_wrapper::node_creation_realm(scope, top_nid);

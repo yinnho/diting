@@ -12,7 +12,7 @@ use super::domcore_elem_box::install_element_box_and_mutators;
 use super::domcore_elem_query::install_element_aria_and_shadow;
 use super::domcore_node::nid_i32;
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get, priv_get_fn, priv_get_obj,
+    as_arr, as_obj, idx_bool, idx_obj, idx_u32, priv_get, priv_get_fn, priv_get_obj,
     priv_get_val_obj, priv_set, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
@@ -718,51 +718,30 @@ webidl_cb!(fn cb_el_blur(scope, args) {
 
 // ---------- Popover API -----------------------------------------------------
 
-fn popover_attr_value<'s>(
+fn find_popover_attr_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
+) -> Option<(Local<'s, v8::String>, Local<'s, v8::Value>)> {
     let pk = v8_str(scope, "popover");
     let v = call_method(scope, el, "getAttribute", &[pk.into()])?;
     if !v.is_null() {
-        return Some(v);
+        return Some((pk, v));
     }
-    if let Some(nid_i) = nid_i32(scope, el) {
-        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
-            .unwrap_or_default();
-        for name in names {
-            if name.eq_ignore_ascii_case("popover") {
-                let nv = v8_str(scope, &name);
-                let hit = call_method(scope, el, "getAttribute", &[nv.into()])?;
-                return if hit.is_null() { None } else { Some(hit) };
-            }
-        }
-    }
-    None
+    let nid_i = nid_i32(scope, el)?;
+    let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+        .unwrap_or_default();
+    let name = names
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case("popover"))?;
+    let nv = v8_str(scope, &name);
+    let hit = call_method(scope, el, "getAttribute", &[nv.into()])?;
+    (!hit.is_null()).then_some((nv, hit))
 }
 
-fn popover_remove_attr(
-    scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) {
-    let pk = v8_str(scope, "popover");
-    if call_method(scope, el, "getAttribute", &[pk.into()]).is_some_and(|v| !v.is_null()) {
-        let _ = call_method(scope, el, "removeAttribute", &[pk.into()]);
-        return;
-    }
-    if let Some(nid_i) = nid_i32(scope, el) {
-        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
-            .unwrap_or_default();
-        for name in names {
-            if name.eq_ignore_ascii_case("popover") {
-                let nv = v8_str(scope, &name);
-                let _ = call_method(scope, el, "removeAttribute", &[nv.into()]);
-                return;
-            }
-        }
-    }
+fn is_popover_showing(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    get_prop(scope, el, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing")
 }
 
 fn check_popover_validity(
@@ -885,9 +864,7 @@ pub(crate) fn popover_type_maybe_changed(
     prev_type: Local<'_, v8::Value>,
 ) {
     let new_type = get_prop(scope, el, "popover").unwrap_or_else(|| v8::null(scope).into());
-    let showing = get_prop(scope, el, "_popoverState")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    let showing = is_popover_showing(scope, el);
     if showing && !prev_type.strict_equals(new_type) {
         if let Some(bev) =
             make_pop_toggle_ev(scope, global, "beforetoggle", "open", "closed", false)
@@ -900,14 +877,12 @@ pub(crate) fn popover_type_maybe_changed(
         sync_popover_open(scope, global, el, false);
         schedule_popover_toggle(scope, global, el, false);
     } else if !showing && new_type.is_null() && !prev_type.is_null() {
-        // Removing the `popover` attribute clears the element's PopoverData,
-        // cancelling any stale queued popover toggle task.
         let _ = bump_popover_toggle_gen(scope, el);
     }
 }
 
-webidl_cb!(fn cb_popover_get(scope, global, args, mut rv) {
-    let Some(raw) = popover_attr_value(scope, global, args.this()) else {
+webidl_cb!(fn cb_popover_get(scope, args, mut rv) {
+    let Some((_, raw)) = find_popover_attr_key(scope, args.this()) else {
         rv.set_null();
         return;
     };
@@ -924,11 +899,11 @@ webidl_cb!(fn cb_popover_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_popover_set(scope, args) -> Option<()> {
-    let this = args.this();
-    let v = args.get(0);
-    let global = scope.get_current_context().global(scope);
+    let (this, v) = (args.this(), args.get(0));
     if v.is_null_or_undefined() {
-        popover_remove_attr(scope, global, this);
+        if let Some((k, _)) = find_popover_attr_key(scope, this) {
+            let _ = call_method(scope, this, "removeAttribute", &[k.into()]);
+        }
         return None;
     }
     let vs = v.to_string(scope)?;
@@ -985,9 +960,7 @@ webidl_cb!(fn cb_toggle_popover(scope, args, mut rv) {
     if let Some(oo) = as_obj(force) {
         force = get_prop(scope, oo, "force").unwrap_or_else(|| v8::undefined(scope).into());
     }
-    let showing = get_prop(scope, this, "_popoverState")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    let showing = is_popover_showing(scope, this);
     if showing && (force.is_null_or_undefined() || force.is_false()) {
         if call_method(scope, this, "hidePopover", &[]).is_none() {
             return;
@@ -997,24 +970,28 @@ webidl_cb!(fn cb_toggle_popover(scope, args, mut rv) {
     {
         return;
     }
-    let now_showing = get_prop(scope, this, "_popoverState")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
-    rv.set_bool(now_showing);
+    rv.set_bool(is_popover_showing(scope, this));
 });
 
 // ---------- attachInternals & dataset Proxy ---------------------------------
 
 webidl_cb!(fn cb_attach_internals(scope, args, mut rv) {
-    let this = args.this();
-    let global = scope.get_current_context().global(scope);
-    let reg = prop_obj(scope, global, "customElements")
-        .and_then(|ce| get_prop(scope, ce, "_registry"))
-        .and_then(as_map);
-    let ln = get_prop(scope, this, "localName").unwrap_or_else(|| v8_str(scope, "").into());
-    let has_def = reg
-        .and_then(|r| r.get(scope, ln))
-        .is_some_and(|v| !v.is_null_or_undefined() && v.boolean_value(scope));
+    use super::custom_elements::ce_registry_store as ce_store;
+    let (this, global) = (args.this(), scope.get_current_context().global(scope));
+    let has_def = ce_store::ce_store_has_any_defs(scope)
+        && (nid_i32(scope, this).is_some_and(|nid| {
+            crate::dom_wrapper::with_fast_realm(scope, |st| {
+                st.ce_registries.borrow().node_defs.contains_key(&nid)
+            })
+            .unwrap_or(false)
+        }) || prop_obj(scope, global, "customElements")
+            .and_then(|ce| ce_store::ce_registry_id_existing(scope, ce))
+            .and_then(|rid| {
+                let ln =
+                    get_prop(scope, this, "localName").unwrap_or_else(|| v8_str(scope, "").into());
+                ce_store::ce_get_ctor_by_v8_name(scope, rid, ln)
+            })
+            .is_some());
     if !has_def {
         svg_throw_dom(
             scope,
@@ -1185,25 +1162,88 @@ fn ds_rm_attr(
     }
 }
 
-webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
-    let target = args.get(0);
-    let k = args.get(1);
-    let receiver = args.get(2);
-    let global = scope.get_current_context().global(scope);
-    if k.is_string()
-        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope))
+#[inline]
+fn try_ds_px_get_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+    ks: Local<'_, v8::String>,
+) -> Option<Option<Local<'s, v8::Value>>> {
+    let (nid, brand) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)?;
+    if nid < 0
+        || (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0
+        || crate::dom_wrapper::has_surrogate_attrs(scope)
     {
-        let key_str = ks.to_rust_string_lossy(scope);
-        if !has_hyphen_ascii_lower(&key_str) {
-            let an = camel_to_data_attr(&key_str);
-            let attr = v8_str(scope, &an);
-            if let Some(v) = ds_get_attr(scope, global, el, attr.into()).filter(|x| !x.is_null()) {
+        return None;
+    }
+    let mut kbuf = [0u8; 48];
+    let k_ascii = crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut kbuf)?;
+    if has_hyphen_ascii_lower(k_ascii) {
+        return Some(None);
+    }
+    let mut abuf = [0u8; 104];
+    abuf[..5].copy_from_slice(b"data-");
+    let mut alen = 5usize;
+    for &b in k_ascii.as_bytes() {
+        if b.is_ascii_uppercase() {
+            abuf[alen] = b'-';
+            abuf[alen + 1] = b.to_ascii_lowercase();
+            alen += 2;
+        } else {
+            abuf[alen] = b;
+            alen += 1;
+        }
+    }
+    let an = std::str::from_utf8(&abuf[..alen]).ok()?;
+    let (mut vbuf, mut vlen, mut vheap) = ([0u8; 64], None, None);
+    let hit = crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            let val = n.get_attribute_ns("", an)?;
+            if val.len() <= vbuf.len() {
+                vbuf[..val.len()].copy_from_slice(val.as_bytes());
+                vlen = Some(val.len());
+            } else {
+                vheap = Some(val.to_string());
+            }
+            Some(())
+        })
+        .flatten()
+        .is_some()
+    })?;
+    if !hit {
+        return Some(None);
+    }
+    let s_v = if let Some(len) = vlen {
+        v8_str(scope, std::str::from_utf8(&vbuf[..len]).unwrap_or(""))
+    } else {
+        v8_str(scope, vheap.as_deref().unwrap_or(""))
+    };
+    Some(Some(s_v.into()))
+}
+
+webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
+    let (target, k, receiver) = (args.get(0), args.get(1), args.get(2));
+    if let Ok(ks) = Local::<v8::String>::try_from(k)
+        && let Some(el) = ds_elem(scope, target)
+    {
+        if let Some(res) = try_ds_px_get_fast(scope, el, ks) {
+            if let Some(v) = res {
                 rv.set(v);
                 return;
+            }
+        } else {
+            let global = scope.get_current_context().global(scope);
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let attr = v8_str(scope, &camel_to_data_attr(&key_str));
+                if let Some(v) = ds_get_attr(scope, global, el, attr.into()).filter(|x| !x.is_null()) {
+                    rv.set(v);
+                    return;
+                }
             }
         }
     }
     if let Some(to) = as_obj(target) {
+        let global = scope.get_current_context().global(scope);
         rv_opt(&mut rv, reflect_get(scope, global, to, k, receiver));
     }
 });

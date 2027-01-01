@@ -188,23 +188,20 @@ fn try_fast_construct_iframe_event<'s>(
     let mut composed = false;
     let mut detail: Option<Local<v8::Value>> = None;
     if let Some(dict) = dict_opt {
-        let kb = istr(scope, b"bubbles");
+        let [kb, kc, kp, kd, _] = crate::realm_state::cached_ev_init_keys(scope);
         let Some(bv) = dict.get(scope, kb.into()) else {
             return true;
         };
         bubbles = bv.boolean_value(scope);
-        let kc = istr(scope, b"cancelable");
         let Some(cv) = dict.get(scope, kc.into()) else {
             return true;
         };
         cancelable = cv.boolean_value(scope);
-        let kp = istr(scope, b"composed");
         let Some(pv) = dict.get(scope, kp.into()) else {
             return true;
         };
         composed = pv.boolean_value(scope);
         if kind == CTOR_FAST_CUSTOM_EVENT {
-            let kd = istr(scope, b"detail");
             let Some(dv) = dict.get(scope, kd.into()) else {
                 return true;
             };

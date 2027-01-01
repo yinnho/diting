@@ -158,34 +158,44 @@ webidl_cb!(fn cb_el_class_name_get(scope, args, mut rv) {
 
 pub(crate) use super::domcore_elem_fast_api::FAST_EL_CLASS_NAME_SET;
 
-/// 1-slot per-thread cache for `doc_has_csp_fast` keyed by `(tree_id, struct_epoch)`,
-/// eliminating V8 `_OPS.op_csp_doc_report_only_check` round-trips on connected
-/// `className` / `classList` mutations when no `<meta>` CSP has been added.
+/// 1-slot per-realm cache for `doc_has_csp_fast` keyed by `(tree_id, struct_epoch)`,
+/// eliminating V8 `_OPS.op_csp_doc_report_only_check` round-trips and TLS hits
+/// on connected `className` / `classList` mutations when no CSP is active.
 pub(crate) fn doc_has_csp_cached(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> bool {
-    if crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some() {
-        return true;
+    let is_main = crate::dom_wrapper::cached_main_doc_fast(scope)
+        .is_some_and(|md| doc.strict_equals(md.into()));
+    if !is_main
+        && (crate::dom_wrapper::iframe_fast_doc_iframe_el(scope, doc).is_some()
+            || crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some())
+    {
+        let pk = crate::realm_state::cached_extra_priv(scope, 6, b"diting#iframeHasCsp");
+        return doc
+            .get_private(scope, pk)
+            .filter(|v| v.is_boolean())
+            .is_none_or(|v| v.boolean_value(scope));
     }
     let key_opt =
         crate::dom_direct::with_dom_tree_ref(scope, |h| (h.0.tree_id(), h.0.structure_epoch()));
-    thread_local! {
-        static CSP_FLAG_CACHE: std::cell::Cell<(u64, u64, u8)> =
-            const { std::cell::Cell::new((0, 0, 0)) };
-    }
-    if let Some((tid, se)) = key_opt {
-        let (ctid, cse, val) = CSP_FLAG_CACHE.with(std::cell::Cell::get);
-        if ctid == tid && cse == se && val != 0 {
-            return val == 2;
-        }
+    if let Some((tid, se)) = key_opt
+        && let Some((ctid, cse, val)) =
+            crate::realm_state::with_active_realm_ref(scope, |st| st.csp_flag_cache.get())
+        && ctid == tid
+        && cse == se
+        && val != 0
+    {
+        return val == 2;
     }
     let has = get_prop(scope, global, "_OPS")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .is_some_and(|ops| crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops));
     if let Some((tid, se)) = key_opt {
-        CSP_FLAG_CACHE.with(|c| c.set((tid, se, if has { 2 } else { 1 })));
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.csp_flag_cache.set((tid, se, if has { 2 } else { 1 }));
+        });
     }
     has
 }
@@ -218,6 +228,12 @@ pub(crate) fn el_class_name_set_impl(
             } else {
                 val_s.to_rust_cow_lossy(scope, &mut buf)
             };
+        if crate::webidl::anim::anim_transition::may_need_mutation_trans_snap_scope(scope, nid) {
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot_for_mutation(
+                scope, global, this,
+            );
+        }
         let check_realm = crate::dom_wrapper::has_creation_realms(scope);
         if let Some((existed, w)) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             let ex = check_realm && crate::dom_direct::DirectDom(dom).has_attribute(nid, "class");
@@ -421,113 +437,6 @@ use crate::dom_wrapper::{
     HTML_HAS_STYLE_ATTR, HTML_HAS_TEMPLATE, bytes_may_have_is_attr, scan_inner_html_flags,
 };
 
-/// Find registered descendant `<iframe>` / `<frame>` elements under `root_nid`
-/// (excluding `root_nid`). When `<= 32` frames are registered in `ir_state[1]`,
-/// checks each frame by O(depth) upward `parent` walk instead of scanning every
-/// descendant of `root_nid` (eliminating 480k-node walks inside single-iframe pages).
-fn collect_descendant_iframe_nids(
-    scope: &mut v8::PinScope<'_, '_>,
-    top_g: Local<'_, v8::Object>,
-    root_nid: i32,
-) -> Vec<i32> {
-    if let Some(ir_st) = super::domcore_node::sr_slot_arr(scope, top_g)
-        .and_then(|a| a.get_index(scope, 5))
-        .and_then(crate::webidl::core::v8_util::as_arr)
-        && let Some(fregs) = crate::webidl::core::v8_util::idx_set(scope, ir_st, 1)
-    {
-        if fregs.size() == 0 {
-            return Vec::new();
-        }
-        let regs_arr = fregs.as_array(scope);
-        let mut reg_nids: Vec<i32> = Vec::new();
-        let mut overflow = false;
-        'outer: for ri in 0..regs_arr.length() {
-            let Some(reg) = crate::webidl::core::v8_util::idx_arr(scope, regs_arr, ri) else {
-                continue;
-            };
-            for i in 0..reg.length() {
-                if reg_nids.len() >= 32 {
-                    overflow = true;
-                    break 'outer;
-                }
-                if let Some(f) = crate::webidl::core::v8_util::idx_obj(scope, reg, i)
-                    && let Some(fnid) = crate::dom_wrapper::dom_node_nid(scope, f)
-                    && fnid >= 0
-                {
-                    reg_nids.push(fnid);
-                }
-            }
-        }
-        if !overflow {
-            if reg_nids.is_empty() {
-                return Vec::new();
-            }
-            let target = diting_dom::NodeId::new(root_nid as u32);
-            return crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-                let rv = h.0.read_view();
-                let mut out = Vec::new();
-                for fnid in reg_nids {
-                    let mut cur = rv
-                        .get(diting_dom::NodeId::new(fnid as u32))
-                        .and_then(|n| n.parent);
-                    for _ in 0..256 {
-                        let Some(p) = cur else { break };
-                        if p == target {
-                            out.push(fnid);
-                            break;
-                        }
-                        cur = rv.get(p).and_then(|n| n.parent);
-                    }
-                }
-                out
-            })
-            .unwrap_or_default();
-        }
-    }
-    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-        let rv = h.0.read_view();
-        let Some(first) = rv
-            .get(diting_dom::NodeId::new(root_nid as u32))
-            .and_then(|n| n.first_child)
-        else {
-            return Vec::new();
-        };
-        let cap = rv.node_slot_count();
-        let mut stack = Vec::with_capacity(16);
-        let mut cur = Some(first);
-        while let Some(cid) = cur {
-            if stack.len() >= cap {
-                break;
-            }
-            stack.push(cid);
-            cur = rv.get(cid).and_then(|n| n.next_sibling);
-        }
-        let mut out = Vec::new();
-        let mut steps = 0usize;
-        while let Some(id) = stack.pop() {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            if let Some(node) = rv.get(id)
-                && let diting_dom::NodeData::Element { name, .. } = &node.data
-            {
-                let loc = name.local.as_str();
-                if loc.eq_ignore_ascii_case("iframe") || loc.eq_ignore_ascii_case("frame") {
-                    out.push(id.raw() as i32);
-                }
-                let mut c = node.first_child;
-                while let Some(cid) = c {
-                    stack.push(cid);
-                    c = rv.get(cid).and_then(|n| n.next_sibling);
-                }
-            }
-        }
-        out
-    })
-    .unwrap_or_default()
-}
-
 #[inline]
 fn resolve_top_global<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -722,7 +631,7 @@ fn set_element_html_native_impl(
         let tg = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
             .unwrap_or(global);
         top_g_opt = Some(tg);
-        collect_descendant_iframe_nids(scope, tg, nid_i)
+        crate::webidl::iframe::iframe_fast_apis::collect_descendant_iframe_nids(scope, tg, nid_i)
     } else {
         Vec::new()
     };
@@ -1351,36 +1260,52 @@ webidl_cb!(fn cb_el_sib_elem_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_el_class_list_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some(cl) = priv_get(scope, this, b"diting#classList").filter(|v| v.is_object()) {
+    let is_p = this.is_proxy();
+    let pk = (!is_p).then(|| crate::realm_state::cached_extra_priv(scope, 3, b"diting#classList"));
+    let hit = if let Some(pk) = pk {
+        this.get_private(scope, pk).filter(|v| v.is_object())
+    } else {
+        priv_get(scope, this, b"diting#classList").filter(|v| v.is_object())
+    };
+    if let Some(cl) = hit {
         rv.set(cl);
         return;
     }
     let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    if let Some(inst) = super::dom_tokens_life::make_class_list_native(scope, global, this) {
-        priv_set(scope, this, b"diting#classList", inst.into());
-        rv.set(inst.into());
-        return;
-    }
-    if let Some(dtl) = get_prop(scope, global, "DOMTokenList")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    let inst_opt = super::dom_tokens_life::make_class_list_native(scope, global, this).or_else(|| {
+        let dtl = get_prop(scope, global, "DOMTokenList")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
         let ck = v8_str(scope, "class");
-        if let Some(inst) = dtl.new_instance(scope, &[this.into(), ck.into()]) {
+        dtl.new_instance(scope, &[this.into(), ck.into()])
+    });
+    if let Some(inst) = inst_opt {
+        if let Some(pk) = pk {
+            let _ = this.set_private(scope, pk, inst.into());
+        } else {
             priv_set(scope, this, b"diting#classList", inst.into());
-            rv.set(inst.into());
         }
+        rv.set(inst.into());
     }
 });
 
 webidl_cb!(fn cb_el_style_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some(s) = get_prop(scope, this, "_style").filter(|v| !v.is_undefined()) {
+    let pk = (!this.is_proxy()).then(|| crate::realm_state::cached_extra_priv(scope, 4, b"diting#elStyle"));
+    if let Some(pk) = pk {
+        if let Some(s) = this.get_private(scope, pk).filter(|v| !v.is_undefined()) {
+            rv.set(s);
+            return;
+        }
+    } else if let Some(s) = get_prop(scope, this, "_style").filter(|v| !v.is_undefined()) {
         rv.set(s);
         return;
     }
     let global = scope.get_current_context().global(scope);
     if let Some(decl) = crate::webidl::cssom::css_decl::create_decl_raw(scope, global, Some(this.into()))
         && let Some(prox) = crate::webidl::cssom::css_dom::wrap_style_proxy_direct(scope, global, decl) {
+            if let Some(pk) = pk {
+                let _ = this.set_private(scope, pk, prox.into());
+            }
             def_own_hidden(scope, this, "_style", prox.into());
             rv.set(prox.into());
         }

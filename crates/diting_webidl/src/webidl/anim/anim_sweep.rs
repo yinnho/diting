@@ -243,6 +243,9 @@ webidl_cb!(pub(crate) fn cb_anim_microtask_drain(scope, global, args) -> Option<
                 }
             }
         }
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.clear_all_trans_inserted();
+    });
 });
 
 fn schedule_anim_with_state(
@@ -264,6 +267,15 @@ fn schedule_anim_with_state(
         st_set_i32(scope, state, ST_ANIM_INSERT_GEN, g);
         let gv = v8::Integer::new(scope, g);
         priv_set(scope, root, PRIV_ANIM_INS_STAMP, gv.into());
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(root)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, root))
+            && nid >= 0
+        {
+            let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                st.mark_trans_inserted_this_turn(nid);
+            });
+        }
     }
     if let Some(pending) = st_set(scope, state, ST_ANIM_PENDING) {
         let _ = pending.add(scope, root.into());

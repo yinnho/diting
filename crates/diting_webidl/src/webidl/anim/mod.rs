@@ -10,5 +10,6 @@ pub(crate) mod anim_math;
 pub(crate) mod anim_state;
 pub(crate) mod anim_sweep;
 pub(crate) mod anim_trans_flush;
+pub(crate) mod anim_trans_snap;
 pub(crate) mod anim_transition;
 pub(crate) mod anim_val;

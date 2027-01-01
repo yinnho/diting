@@ -693,6 +693,32 @@ pub fn compute_styles_shadow_scoped_cached_shared(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn compute_styles_shadow_scoped_within_cached_shared(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    root: NodeId,
+    transitions: &[diting_css::CssTransition],
+    shadow_ranges: &[(usize, usize, Vec<NodeId>)],
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> SharedStyleMap {
+    compute_styles_impl(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        Some(root),
+        transitions,
+        None,
+        shadow_ranges,
+        viewport,
+        css_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn compute_styles_gated_shared(
     tree: &DomTree,
     rules: &[diting_css::ParsedRule],

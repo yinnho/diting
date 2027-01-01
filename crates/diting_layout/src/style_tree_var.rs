@@ -30,6 +30,7 @@ pub(crate) fn new_style_tree(within_root: Option<NodeId>) -> StyleTree {
         styles: FxHashMap::default(),
         meta: StyleMetaTable::new(),
         buckets: None,
+        shadow_inc: None,
         rules_len: 0,
         css_key: None,
         effective_css_key: 0,
@@ -85,6 +86,7 @@ pub(crate) fn clear_style_tree(st: &mut StyleTree) {
     }
     st.meta.clear_and_shrink();
     st.buckets = None;
+    st.shadow_inc = None;
     st.rules_len = 0;
     st.css_key = None;
     st.effective_css_key = 0;

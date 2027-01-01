@@ -373,6 +373,15 @@ impl Page {
         }
     }
 
+    /// Drain the active realm's explicit microtask queue bounded by `timeout`.
+    pub fn drain_microtasks(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        if let Some(js) = &mut self.js {
+            js.drain_microtasks(timeout)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Advance the live CSS animation/transition clock on a compositor frame.
     pub fn sync_live_css_animations(&mut self) -> bool {
         self.js

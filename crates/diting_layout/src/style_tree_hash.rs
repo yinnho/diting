@@ -544,6 +544,7 @@ pub(crate) const CLEAN_PARENT_TAG: u64 = 1u64 << 63;
 /// Canonical inherited-fields face `(face_id | INHERIT_FACE_TAG, has_var_inherit)`.
 pub(crate) type InheritFace = (u64, bool);
 
+#[derive(Clone)]
 struct ShareKeyEntry {
     parent_share_id: u64,
     root_fs_bits: u32,
@@ -554,6 +555,7 @@ struct ShareKeyEntry {
     canonical_idx: usize,
 }
 
+#[derive(Clone)]
 struct PseudoShareEntry {
     host_share_id: u64,
     kind: u8,
@@ -569,6 +571,7 @@ struct PseudoShareEntry {
 /// non-inherited property uses `inherit`, canonicalize equal outputs
 /// (`*a == *b`) across tree depths, and share element-independent
 /// `::before`/`::after` pseudos plus finalized `with_pseudos` `Arc`s.
+#[derive(Clone)]
 pub(crate) struct StyleShareCache {
     index: FxHashMap<u64, usize>,
     key_entries: Vec<ShareKeyEntry>,

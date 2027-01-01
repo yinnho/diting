@@ -193,6 +193,19 @@ impl super::JsRuntime {
         outcome
     }
 
+    /// Drain the active realm's explicit V8 microtask queue bounded by `timeout`.
+    pub fn drain_microtasks(&mut self, timeout: std::time::Duration) -> Result<(), String> {
+        self.heal_before_entry();
+        let token = self.arm_watchdog(timeout);
+        self.runtime.with_active_scope(|scope| {
+            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+        });
+        if self.disarm_watchdog(token) {
+            return Err("JS_TIMEOUT: microtask checkpoint timed out".to_string());
+        }
+        Ok(())
+    }
+
     /// Advance the live CSS animation/transition clock on a compositor frame,
     /// returning `true` while any tracked CSS `@keyframes` animation or CSS
     /// transition is actively running.
