@@ -5,10 +5,11 @@
 [profile.ci]
 retries = 2
 
-# DOM mutation-cycle contracts measure wall-clock microseconds. Under
-# nextest's process-per-test parallelism they otherwise race the whole suite
-# for CPU and can fail even when the engine is fast; reserving the scheduler
-# keeps the smoke ceiling meaningful without raising it.
+# DOM mutation-cycle contracts and the timer-drain speed contract measure
+# wall-clock budgets. Under nextest's process-per-test parallelism they
+# otherwise race the whole suite for CPU on shared CI runners and can fail
+# even when the engine is fast; reserving the scheduler keeps the smoke
+# ceilings meaningful without loosening them.
 [[profile.ci.overrides]]
-filter = 'test(contract_perf_)'
+filter = 'test(contract_perf_) | test(boot_timer_backlog_drains_at_pass_speed)'
 threads-required = 'num-test-threads'
