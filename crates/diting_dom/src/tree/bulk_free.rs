@@ -231,8 +231,17 @@ fn free_taken_node_cold_within_roots(
         st.check_within_match_nodes = false;
         st.cleared_within_cache = true;
     } else if is_subdoc && st.within_match_root.is_some() {
-        inner.within_match_dirty.set_full();
-        st.check_within_match_nodes = false;
+        // Freeing an unrelated detached iframe subdoc_root (e.g. a prior
+        // benchmark iteration's GC-dead iframe) cannot alter `:root` or any
+        // match inside the active detached `within_match_cache`.
+        let affects_within = inner
+            .within_match_cache
+            .as_ref()
+            .is_none_or(|c| !c.root_is_detached || c.cached_nodes.contains(&id));
+        if affects_within {
+            inner.within_match_dirty.set_full();
+            st.check_within_match_nodes = false;
+        }
     }
 }
 

@@ -358,6 +358,18 @@ impl MatchDirty {
         if self.full || old == new {
             return;
         }
+        #[inline]
+        fn push_unique_lower(dst: &mut Vec<String>, raw: &str) {
+            if dst
+                .iter()
+                .rev()
+                .take(64)
+                .any(|e| e.eq_ignore_ascii_case(raw))
+            {
+                return;
+            }
+            dst.push(raw.to_ascii_lowercase());
+        }
         if self.attrs.len() >= DIRTY_VEC_CAP
             || self.classes.len() >= DIRTY_VEC_CAP
             || self.ids.len() >= DIRTY_VEC_CAP
@@ -365,44 +377,41 @@ impl MatchDirty {
             self.overflow_to_full();
             return;
         }
-        let lower = name.to_ascii_lowercase();
         // A qualified name (`xlink:href`) is matched by its local part.
-        if let Some((_, local)) = lower.rsplit_once(':') {
-            self.attrs.push(local.to_string());
+        if let Some((_, local)) = name.rsplit_once(':') {
+            push_unique_lower(&mut self.attrs, local);
         }
-        match lower.as_str() {
-            "class" => {
-                let old_s = old.unwrap_or("").trim_ascii();
-                let new_s = new.unwrap_or("").trim_ascii();
-                if old_s.is_empty() {
-                    self.classes
-                        .extend(new_s.split_ascii_whitespace().map(str::to_ascii_lowercase));
-                } else if new_s.is_empty() {
-                    self.classes
-                        .extend(old_s.split_ascii_whitespace().map(str::to_ascii_lowercase));
-                } else if !old_s.bytes().any(|b| b.is_ascii_whitespace())
-                    && !new_s.bytes().any(|b| b.is_ascii_whitespace())
-                {
-                    if old_s != new_s {
-                        self.classes.push(old_s.to_ascii_lowercase());
-                        self.classes.push(new_s.to_ascii_lowercase());
-                    }
-                } else {
-                    let a: FxHashSet<&str> = old_s.split_ascii_whitespace().collect();
-                    let b: FxHashSet<&str> = new_s.split_ascii_whitespace().collect();
-                    self.classes
-                        .extend(a.symmetric_difference(&b).map(|t| t.to_ascii_lowercase()));
+        if name.eq_ignore_ascii_case("class") {
+            let old_s = old.unwrap_or("").trim_ascii();
+            let new_s = new.unwrap_or("").trim_ascii();
+            if old_s.is_empty() {
+                for tok in new_s.split_ascii_whitespace() {
+                    push_unique_lower(&mut self.classes, tok);
+                }
+            } else if new_s.is_empty() {
+                for tok in old_s.split_ascii_whitespace() {
+                    push_unique_lower(&mut self.classes, tok);
+                }
+            } else if !old_s.bytes().any(|b| b.is_ascii_whitespace())
+                && !new_s.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                if old_s != new_s {
+                    push_unique_lower(&mut self.classes, old_s);
+                    push_unique_lower(&mut self.classes, new_s);
+                }
+            } else {
+                let a: FxHashSet<&str> = old_s.split_ascii_whitespace().collect();
+                let b: FxHashSet<&str> = new_s.split_ascii_whitespace().collect();
+                for tok in a.symmetric_difference(&b) {
+                    push_unique_lower(&mut self.classes, tok);
                 }
             }
-            "id" => self.ids.extend(
-                [old, new]
-                    .into_iter()
-                    .flatten()
-                    .map(|v| v.to_ascii_lowercase()),
-            ),
-            _ => {}
+        } else if name.eq_ignore_ascii_case("id") {
+            for v in [old, new].into_iter().flatten() {
+                push_unique_lower(&mut self.ids, v);
+            }
         }
-        self.attrs.push(lower);
+        push_unique_lower(&mut self.attrs, name);
         if self.attrs.len() > DIRTY_VEC_CAP
             || self.classes.len() > DIRTY_VEC_CAP
             || self.ids.len() > DIRTY_VEC_CAP
@@ -1403,21 +1412,24 @@ pub(super) fn route_affected_rules(
     for &r in affected {
         let rule = &rules[r];
         let flags = rule.dep_flags;
-        let state_info = if flags.state() || flags.wild() {
+        let has_live_or_wild = flags.live() || flags.wild();
+        let state_info = if flags.state() || has_live_or_wild {
             deps.state_rule_info(r)
         } else {
             None
         };
         if flags.zone_unsafe()
             || (dirty.state && flags.state())
-            || (live_wide && flags.wild() && state_info.is_some_and(StateRuleInfo::depends_on_live))
+            || (live_wide
+                && has_live_or_wild
+                && state_info.is_some_and(StateRuleInfo::depends_on_live))
         {
             out.wide.push(r);
             continue;
         }
         let mut routed_state = false;
         if scoped_state
-            && (flags.state() || (scoped_live && flags.wild()))
+            && (flags.state() || (scoped_live && has_live_or_wild))
             && let Some(info) = state_info
         {
             match info.reach_for(dirty.state_kinds, dirty.state_ancestors) {

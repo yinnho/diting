@@ -78,11 +78,10 @@ pub(in crate::selector::match_index) fn rule_gate_masks_full(
     let mut gp = Bloom128::ZERO;
     let mut req_state = 0u8;
 
-    let mut fold_plan = |plan: &FastListPlan, c: Bloom128, p: Bloom128, g: Bloom128| {
+    let mut fold_plan = |plan: &FastListPlan, c: Bloom128, p: Bloom128, g: Bloom128, st: u8| {
         if matches!(plan, FastListPlan::Never) {
             return;
         }
-        let st = plan.common_state_mask();
         if !any {
             any = true;
             cum = c;
@@ -101,6 +100,7 @@ pub(in crate::selector::match_index) fn rule_gate_masks_full(
         rh.plain_common_mask,
         rh.plain_parent_mask,
         rh.plain_gp_mask,
+        rh.plain_common_state,
     );
     if let Some(pp) = rh.pseudo_plans.as_deref() {
         fold_plan(
@@ -108,12 +108,14 @@ pub(in crate::selector::match_index) fn rule_gate_masks_full(
             pp.before_common_mask,
             pp.before_parent_mask,
             pp.before_gp_mask,
+            pp.before_common_state,
         );
         fold_plan(
             &pp.after_plan,
             pp.after_common_mask,
             pp.after_parent_mask,
             pp.after_gp_mask,
+            pp.after_common_state,
         );
     }
     any.then_some((cum, parent, gp, req_state))
@@ -158,6 +160,7 @@ fn selector_is_root_only(selector: &Selector<DitingSelector>, depth: u8) -> bool
 /// Compact pre-extracted rightmost bucket key stored once per leader rule on
 /// [`super::super::probe::RuleIndex`] so [`super::super::probe::SubBuckets::build`]
 /// never re-walks selectors or calls `CompiledRule::for_each_rightmost_key`.
+#[derive(PartialEq, Eq)]
 pub(in crate::selector::match_index) enum PrecomputedBucketKey {
     Id(Box<str>),
     Class(Box<str>),
@@ -820,11 +823,17 @@ impl RuleBuckets {
                 let clen = cb.len();
                 let mut i = 0usize;
                 while i < clen {
-                    while i < clen && is_html_ascii_ws(cb[i]) {
+                    while i < clen && cb[i] <= b' ' && is_html_ascii_ws(cb[i]) {
                         i += 1;
                     }
                     let start = i;
-                    while i < clen && !is_html_ascii_ws(cb[i]) {
+                    loop {
+                        while i < clen && cb[i] > b' ' {
+                            i += 1;
+                        }
+                        if i >= clen || is_html_ascii_ws(cb[i]) {
+                            break;
+                        }
                         i += 1;
                     }
                     if start < i {

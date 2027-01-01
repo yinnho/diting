@@ -491,7 +491,7 @@ impl DomTree {
                 seen.insert(sel_str, ri);
             }
             leader_of.push(ri_u32);
-            let kstart = bucket_keys.len() as u32;
+            let kstart = bucket_keys.len();
             bucket_compiled_rule_recording(
                 rule,
                 ri_u32,
@@ -499,8 +499,21 @@ impl DomTree {
                 &mut buckets,
                 Some(&mut bucket_keys),
             );
-            let klen = (bucket_keys.len() - kstart as usize).min(u16::MAX as usize) as u16;
-            bucket_key_spans.push((kstart, klen));
+            // Deduplicate repeated keys on multi-branch rules sharing one key
+            // (e.g. `.cls:lang(ja), .cls:lang(ko), .cls:lang(zh)`) so `kl == 1`
+            // unlocks `reduce_by_single_bucket_key` and trims `SubBuckets::build`.
+            let mut write = kstart;
+            for read in kstart..bucket_keys.len() {
+                if !bucket_keys[kstart..write].contains(&bucket_keys[read]) {
+                    if write != read {
+                        bucket_keys.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            bucket_keys.truncate(write);
+            let klen = (write - kstart).min(u16::MAX as usize) as u16;
+            bucket_key_spans.push((kstart as u32, klen));
         }
         buckets.compact();
 
@@ -523,22 +536,24 @@ impl DomTree {
             })
             .unwrap_or_default()
         };
-        let common_masks = |list: &[SelectorBloomFilter]| -> (Bloom128, Bloom128, Bloom128) {
+        let common_masks = |list: &[SelectorBloomFilter]| -> (Bloom128, Bloom128, Bloom128, u8) {
             let Some(first) = list.first() else {
-                return (Bloom128::ZERO, Bloom128::ZERO, Bloom128::ZERO);
+                return (Bloom128::ZERO, Bloom128::ZERO, Bloom128::ZERO, 0);
             };
             let mut cum = first.fast_mask;
             let mut par = first.parent_mask;
             let mut gp = first.gp_mask;
+            let mut st = first.req_state_mask;
             for item in &list[1..] {
                 cum = cum.intersect(item.fast_mask);
                 par = par.intersect(item.parent_mask);
                 gp = gp.intersect(item.gp_mask);
-                if cum.is_empty() && par.is_empty() && gp.is_empty() {
+                st &= item.req_state_mask;
+                if cum.is_empty() && par.is_empty() && gp.is_empty() && st == 0 {
                     break;
                 }
             }
-            (cum, par, gp)
+            (cum, par, gp, st)
         };
         let mut rule_hashes: Vec<RuleAncestorHashes> = rules
             .iter()
@@ -554,12 +569,17 @@ impl DomTree {
                 let after_list = r.routing.as_ref().and_then(|rt| rt.after.as_ref());
                 let before = hashes_for(before_list);
                 let after = hashes_for(after_list);
-                let (plain_common_mask, plain_parent_mask, plain_gp_mask) = common_masks(&plain);
+                let (plain_common_mask, plain_parent_mask, plain_gp_mask, plain_common_state) =
+                    common_masks(&plain);
                 let mut plain_plan = FastListPlan::build(r.plain.as_ref(), &plain);
                 let mut pseudo_plans = if before_list.is_some() || after_list.is_some() {
-                    let (before_common_mask, before_parent_mask, before_gp_mask) =
-                        common_masks(&before);
-                    let (after_common_mask, after_parent_mask, after_gp_mask) =
+                    let (
+                        before_common_mask,
+                        before_parent_mask,
+                        before_gp_mask,
+                        before_common_state,
+                    ) = common_masks(&before);
+                    let (after_common_mask, after_parent_mask, after_gp_mask, after_common_state) =
                         common_masks(&after);
                     let before_plan = FastListPlan::build(before_list, &before);
                     let after_plan = FastListPlan::build(after_list, &after);
@@ -570,6 +590,8 @@ impl DomTree {
                         after_common_mask,
                         after_parent_mask,
                         after_gp_mask,
+                        before_common_state,
+                        after_common_state,
                         before_plan,
                         after_plan,
                     }))
@@ -606,6 +628,7 @@ impl DomTree {
                     plain_gp_mask,
                     plain_plan,
                     pseudo_plans,
+                    plain_common_state,
                     rule_req_state: 0,
                 };
                 rh.rule_req_state = rule_gate_masks(&rh).map_or(0, |(_, _, _, st)| st);
@@ -707,6 +730,10 @@ impl DomTree {
         let target_node = target_frag
             .as_deref()
             .and_then(|frag| self.get_element_by_id(frag));
+        let mut guard = ScratchGuard::take();
+        let scratch = guard.0.as_mut().expect("scratch initialized");
+        scratch.live_state.populate(self);
+        scratch.lang_cache.begin_pass();
         let inner = self.borrow_inner();
         let is_xml = DomTree::is_xml_document_inner(&inner);
         let active_state = active_tree_state_inner(&inner);
@@ -745,8 +772,6 @@ impl DomTree {
         let nodes = inner.nodes.as_slice();
         let gens = inner.generations.as_slice();
         let slot_cap = nodes.len().min(gens.len());
-        let mut guard = ScratchGuard::take();
-        let scratch = guard.0.as_mut().expect("scratch initialized");
         scratch.prepare_rule_slots(index.rules.len());
         let probe_iter = probe_ids.into_iter();
         let is_singleton = probe_iter.size_hint().1.is_some_and(|hi| hi <= 1);
@@ -763,6 +788,8 @@ impl DomTree {
             scratch.sibling_share.begin_pass(&inner, live_ptrs);
         }
         let sibling_share = &mut scratch.sibling_share;
+        let live_state = &scratch.live_state;
+        let lang_cache = &mut scratch.lang_cache;
         let caches = &mut scratch.caches;
         let used_selector_caches = &mut scratch.used_selector_caches;
         let anc_bloom = &mut scratch.anc_bloom;
@@ -1050,6 +1077,7 @@ impl DomTree {
                                  common_mask: Bloom128,
                                  common_parent: Bloom128,
                                  common_gp: Bloom128,
+                                 common_state: u8,
                                  blooms: &[SelectorBloomFilter],
                                  ri: usize,
                                  list_kind: u8|
@@ -1066,6 +1094,10 @@ impl DomTree {
                     is_root,
                     index.quirks,
                     in_shadow_from_outer_doc,
+                    elem_state,
+                    common_state,
+                    live_state,
+                    lang_cache,
                     recording,
                     &mut elem_static_candidate,
                     parent_elem,
@@ -1154,6 +1186,7 @@ impl DomTree {
                             rh.plain_common_mask,
                             rh.plain_parent_mask,
                             rh.plain_gp_mask,
+                            rh.plain_common_state,
                             &rh.plain,
                             ri,
                             0,
@@ -1179,6 +1212,7 @@ impl DomTree {
                             pp.before_common_mask,
                             pp.before_parent_mask,
                             pp.before_gp_mask,
+                            pp.before_common_state,
                             &rh.before,
                             ri,
                             1,
@@ -1203,6 +1237,7 @@ impl DomTree {
                             pp.after_common_mask,
                             pp.after_parent_mask,
                             pp.after_gp_mask,
+                            pp.after_common_state,
                             &rh.after,
                             ri,
                             2,

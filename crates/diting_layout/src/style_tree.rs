@@ -1397,10 +1397,18 @@ impl StyleTree {
         let rule_selectors = self.compact_map.match_selectors(rules);
         let eff_key = self.compact_map.match_css_key(self.effective_css_key);
         let expected_rev = self.buckets.as_ref().map(|b| b.match_rev);
+        let current_rev = match self.within_root {
+            None => tree.main_match_cache_rev(),
+            Some(root) => tree.within_match_cache_rev(root),
+        };
+        let rev_aligned = expected_rev.is_some() && expected_rev == current_rev;
         let mut any_apply_called = false;
         let compact = &self.compact_map;
         let buckets_slot = &mut self.buckets;
         let mut apply = |op: u8, a1: &[usize], a2: &[usize], triples: &[(usize, usize, u32)]| {
+            if !rev_aligned {
+                return;
+            }
             any_apply_called = true;
             if let Some(b) = buckets_slot.as_mut() {
                 if compact.is_identity {
@@ -2645,5 +2653,92 @@ mod tests {
         assert!(st3.tree_has_inline_url);
         drop(st3);
         StyleTree::clear_thread_share_cache();
+    }
+
+    #[test]
+    fn wave25_s2b_sync_buckets_patched_rev_alignment_and_complex_dom_parity() {
+        let css = r#"
+            .new-todo::placeholder { color: rgb(150, 150, 150); }
+            .heading:lang(ja), .heading:lang(ko), .heading:lang(zh) { letter-spacing: 2px; }
+            .heading { color: rgb(20, 20, 20); }
+            .todo-area :focus, .todo-area .toggle:focus + label { outline-width: 2px; }
+            .todo-list li { padding: 4px; }
+            .todo-list li.completed label { color: rgb(128, 128, 128); }
+            .todo-list li .toggle:checked + label { font-weight: 700; }
+            .inp:read-only { background-color: rgb(240, 240, 240); }
+        "#;
+        let html = r#"<!doctype html><html lang="en"><body>
+            <h2 class="heading">Title</h2>
+            <section class="todo-area">
+                <input id="new-todo" class="new-todo inp" type="text">
+                <input id="ro" class="inp" type="text" readonly>
+                <ul id="list" class="todo-list"></ul>
+            </section>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let root = tree.query_selector("html").unwrap().unwrap();
+        let list = tree.get_element_by_id("list").unwrap();
+        let new_todo = tree.get_element_by_id("new-todo").unwrap();
+        tree.detach(root);
+        tree.set_subdoc_root(root, true);
+        tree.set_focused_node(Some(new_todo));
+
+        let vp = (800.0, 600.0);
+        let (rules, kf, _) =
+            parse_stylesheet_full(css, vp, CssMediaType::Screen, &Default::default());
+        let mut st = StyleTree::new(Some(root));
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2525));
+
+        let assert_cold_eq = |st: &StyleTree, label: &str| {
+            let cold = crate::compute_styles_timed_within(&tree, &rules, &kf, None, root, &[], vp);
+            assert_eq!(st.styles().len(), cold.len(), "{label}: styled count");
+            for (nid, cs) in &cold {
+                assert_eq!(
+                    st.styles().get(nid).map(Arc::as_ref),
+                    Some(cs),
+                    "{label}: style mismatch on {nid:?}"
+                );
+            }
+        };
+        assert_cold_eq(&st, "cold");
+
+        // 1. Add 20 items incrementally.
+        let mut items = Vec::new();
+        for _ in 0..20 {
+            let li = tree.new_plain_html_element(LocalName::from("li"), false);
+            let cb = tree.new_plain_html_element(LocalName::from("input"), false);
+            tree.set_attribute_noted(cb, "class", "toggle");
+            tree.set_attribute_noted(cb, "type", "checkbox");
+            let lbl = tree.new_plain_html_element(LocalName::from("label"), false);
+            tree.append_child(li, cb);
+            tree.append_child(li, lbl);
+            tree.append_child(list, li);
+            items.push((li, cb));
+        }
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2525));
+        assert!(!st.full_rebuild_last_sync);
+        assert_cold_eq(&st, "after add 20");
+
+        // 2. Complete all 20 items incrementally (`class="completed"` + `live_checked=true`).
+        for &(li, cb) in &items {
+            tree.set_attribute_noted(li, "class", "completed");
+            tree.with_node_mut(cb, |n| n.set_live_checked(true));
+            tree.note_live_change_for(cb);
+        }
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2525));
+        assert!(!st.full_rebuild_last_sync);
+        assert_cold_eq(&st, "after complete 20");
+
+        // 3. Simulate external `within_match_cache` advance behind StyleTree's back:
+        //    mutate item 0 and call `rule_match_sets_within_incremental` directly
+        //    so `within_match_cache.rev != st.buckets.match_rev`, then mutate item 1
+        //    and sync `StyleTree`. `rev_aligned == false` must prevent applying a
+        //    partial delta onto stale `self.buckets` and recover exact styles!
+        tree.set_attribute_noted(items[0].0, "class", "");
+        let ext_sels: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
+        let _ = tree.rule_match_sets_within_incremental(&ext_sels, root, 0);
+        tree.set_attribute_noted(items[1].0, "class", "");
+        let _ = st.recalc_incremental(&tree, &rules, &kf, None, &[], vp, Some(2525));
+        assert_cold_eq(&st, "after external rev mismatch recovery");
     }
 }

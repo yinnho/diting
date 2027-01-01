@@ -16,12 +16,9 @@
 //! Because any matching `B` produces the exact same `candidates` list, only
 //! hazards present inside `A.candidates` can distinguish `B` from `A`.
 
-use std::hash::Hasher as _;
-
 use diting_html5ever::{LocalName, Namespace, QualName, local_name};
 use diting_selectors::parser::{AnPlusB, Combinator, Component, NthType, Selector, SelectorList};
 use precomputed_hash::PrecomputedHash;
-use rustc_hash::FxHasher;
 
 use super::super::super::rule_compile::CompiledRule;
 use super::super::super::{DitingSelector, PseudoClass};
@@ -56,8 +53,9 @@ const FLAG_IS_EMPTY: u8 = 1 << 2;
 const FLAG_IS_DISABLED: u8 = 1 << 3;
 const FLAG_SAMPLE_HAS_STYLE: u8 = 1 << 4;
 const FLAG_STRUCT_ONLY: u8 = 1 << 5;
+const FLAG_HAS_NEXT_SIB: u8 = 1 << 6;
 
-const PREV_NONE: u32 = u32::MAX;
+const PREV_NONE: u16 = u16::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MatchPos {
@@ -66,7 +64,8 @@ enum MatchPos {
     Ancestor,
 }
 
-const COUSIN_SCOPE_TAG: u64 = 1u64 << 63;
+const COUSIN_SCOPE_TAG: u32 = 1u32 << 31;
+const MAX_SIB_PARENT_IDX: usize = (1usize << 31) - 2;
 const TABLE_SIZE: usize = 2048;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
 const EQUIV_TABLE_SIZE: usize = 4096;
@@ -78,7 +77,7 @@ const MAX_SHAREABLE_ATTRS: usize = 16;
 struct EquivSlot {
     epoch: u32,
     node_idx: u32,
-    equiv_id: u32,
+    equiv_id: u16,
 }
 
 /// Precompute per-rule sibling-sharing hazard bits and whether ANY rule in the
@@ -300,24 +299,33 @@ fn inspect_component(
     }
 }
 
+/// Packed 32-byte sibling/cousin sharing table slot (2 slots per 64-byte L1
+/// cacheline, 64 KB total for 2048 slots — halving L1D footprint vs 64-byte slots).
 #[derive(Clone, Copy, Default)]
 struct ShareSlot {
     epoch: u32,
-    hash: u64,
-    scope_key: u64,
+    scope_key: u32,
+    hash: u32,
     sample_idx: u32,
+    own_equiv_id: u16,
+    prev_equiv_id: u16,
+    plain_start: u16,
+    plain_len: u16,
+    before_start: u16,
+    after_start: u16,
     base_flags: u8,
     flags: u8,
     check_mask: u8,
-    has_next_sib_check: bool,
-    prev_equiv_id: u32,
-    own_equiv_id: u32,
-    plain_start: u32,
-    plain_len: u16,
-    before_start: u32,
-    before_len: u16,
-    after_start: u32,
-    after_len: u16,
+    /// Low 4 bits = `before_len` (`0..=15`), high 4 bits = `after_len` (`0..=15`).
+    pseudo_lens: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ShareSlot>() == 32);
+
+#[inline(always)]
+fn interaction_bloom_bit(id: NodeId) -> u64 {
+    let h = id.raw().wrapping_mul(0x9e37_79b1);
+    (1u64 << (h & 63)) | (1u64 << ((h >> 10) & 63))
 }
 
 /// Thread-local reusable pre-matching sibling & cousin sharing table with O(1)
@@ -325,11 +333,14 @@ struct ShareSlot {
 pub(super) struct SiblingShareCache {
     table: Box<[ShareSlot; TABLE_SIZE]>,
     epoch: u32,
-    next_equiv_id: u32,
+    next_equiv_id: u16,
     /// True once any exemplar in this pass fell back to `sib_scope` while a
     /// `cousin_scope` was available (`HAZ_ANC_NON_EQUIV != 0`), allowing
     /// `lookup_slot` to skip the redundant second probe on misses otherwise.
     has_sib_fallback: bool,
+    /// 2-bit-per-node 64-bit Bloom pre-filter for `interaction_chain` rejecting
+    /// non-interaction elements in 2 cycles without scanning `interaction_chain`.
+    interaction_bloom: u64,
     /// Flat-tree ancestors of active live interaction targets (`focused`,
     /// `hovered`, `active`, `active_control`, `:target`). Any node in this set
     /// is excluded from sharing (never cached and never receives an `equiv_id`),
@@ -355,6 +366,7 @@ impl SiblingShareCache {
             epoch: 0,
             next_equiv_id: 1,
             has_sib_fallback: false,
+            interaction_bloom: 0,
             interaction_chain: Vec::with_capacity(16),
             node_equiv: Box::new([EquivSlot::default(); EQUIV_TABLE_SIZE]),
             plain_arena: Vec::with_capacity(256),
@@ -382,6 +394,7 @@ impl SiblingShareCache {
         }
         self.next_equiv_id = 1;
         self.has_sib_fallback = false;
+        self.interaction_bloom = 0;
         self.interaction_chain.clear();
         if live.any_live {
             for start in [
@@ -405,6 +418,7 @@ impl SiblingShareCache {
                         break;
                     }
                     self.interaction_chain.push(id);
+                    self.interaction_bloom |= interaction_bloom_bit(id);
                     cur = inner
                         .nodes
                         .get(id.index())
@@ -439,7 +453,7 @@ impl SiblingShareCache {
     }
 
     #[inline]
-    pub(super) fn parent_equiv_id(&self, parent_elem: Option<NodeId>) -> u32 {
+    pub(super) fn parent_equiv_id(&self, parent_elem: Option<NodeId>) -> u16 {
         let Some(pe) = parent_elem else {
             return 0;
         };
@@ -453,7 +467,7 @@ impl SiblingShareCache {
     }
 
     #[inline]
-    pub(super) fn set_node_equiv(&mut self, node_idx: usize, equiv_id: u32) {
+    pub(super) fn set_node_equiv(&mut self, node_idx: usize, equiv_id: u16) {
         if equiv_id != 0 {
             self.node_equiv[node_idx & EQUIV_TABLE_MASK] = EquivSlot {
                 epoch: self.epoch,
@@ -464,17 +478,17 @@ impl SiblingShareCache {
     }
 
     #[inline]
-    pub(super) fn alloc_equiv_id(&mut self) -> u32 {
-        let id = self.next_equiv_id;
-        self.next_equiv_id = self.next_equiv_id.wrapping_add(1);
-        if self.next_equiv_id == 0 || self.next_equiv_id == PREV_NONE {
-            self.next_equiv_id = 1;
+    pub(super) fn alloc_equiv_id(&mut self) -> u16 {
+        if self.next_equiv_id == PREV_NONE {
+            return 0;
         }
+        let id = self.next_equiv_id;
+        self.next_equiv_id += 1;
         id
     }
 
     #[inline]
-    fn prev_elem_equiv_id(&self, inner: &DomTreeInner, node: &Node) -> u32 {
+    fn prev_elem_equiv_id(&self, inner: &DomTreeInner, node: &Node) -> u16 {
         let mut cur = node.prev_sibling;
         while let Some(pid) = cur {
             let Some(Some(pn)) = inner.nodes.get(pid.index()) else {
@@ -506,10 +520,10 @@ impl SiblingShareCache {
         base_flags: u8,
         ignore_style: bool,
         elem_has_style: bool,
-        sib_scope: u64,
-        cousin_scope: Option<u64>,
+        sib_scope: u32,
+        cousin_scope: Option<u32>,
         elem_hash: u64,
-        reuse_equiv: &mut u32,
+        reuse_equiv: &mut u16,
     ) -> Option<usize> {
         if let Some(cs) = cousin_scope {
             if let Some(pos) = self.probe_scope(
@@ -557,31 +571,36 @@ impl SiblingShareCache {
         base_flags: u8,
         ignore_style: bool,
         elem_has_style: bool,
-        scope_key: u64,
+        scope_key: u32,
         full_hash: u64,
-        reuse_equiv: &mut u32,
+        reuse_equiv: &mut u16,
     ) -> Option<usize> {
         let ep = self.epoch;
         let base_idx = (full_hash as usize) & TABLE_MASK;
+        let hash_tag = (full_hash >> 32) as u32;
         let nodes = inner.nodes.as_slice();
         // Lazily computed only if a matching entry actually requires pos/empty/disabled/+ checks.
         let mut computed_mask = 0u8;
         let mut computed_bits = 0u8;
-        let mut prev_equiv_opt: Option<u32> = None;
-        for step in 0..PROBE_WINDOW {
-            let pos = (base_idx + step) & TABLE_MASK;
-            let slot = &self.table[pos];
-            if slot.epoch != ep {
-                return None;
-            }
-            if slot.hash != full_hash || slot.scope_key != scope_key {
-                continue;
-            }
-            if slot.base_flags != base_flags {
-                continue;
-            }
+        let mut prev_equiv_opt: Option<u16> = None;
+        // Slots that matched `(hash, scope_key, base_flags)` but differed only
+        // in positional/empty/disabled/`+` checks — verified ONLY if the entire
+        // probe misses, avoiding double `nodes[sample_idx]` + `attrs_equal` on
+        // every non-first sibling when `:first-child` sits at `step == 0`.
+        let mut equiv_cands = [0usize; PROBE_WINDOW];
+        let mut equiv_len = 0usize;
+
+        #[inline]
+        fn slot_matches_elem(
+            slot: &ShareSlot,
+            nodes: &[Option<Node>],
+            name: &QualName,
+            attrs: &[Attribute],
+            ignore_style: bool,
+            elem_has_style: bool,
+        ) -> bool {
             let Some(Some(sample_node)) = nodes.get(slot.sample_idx as usize) else {
-                continue;
+                return false;
             };
             let NodeData::Element {
                 name: s_name,
@@ -589,20 +608,30 @@ impl SiblingShareCache {
                 ..
             } = &sample_node.data
             else {
-                continue;
+                return false;
             };
             if s_name.local != name.local || s_name.ns != name.ns {
-                continue;
+                return false;
             }
             if !(attrs.is_empty() && s_attrs.is_empty()) {
                 let skip_style =
                     ignore_style && (elem_has_style || (slot.flags & FLAG_SAMPLE_HAS_STYLE) != 0);
                 if !attrs_equal(attrs, s_attrs, skip_style) {
-                    continue;
+                    return false;
                 }
             }
-            if *reuse_equiv == 0 && slot.own_equiv_id != 0 {
-                *reuse_equiv = slot.own_equiv_id;
+            true
+        }
+
+        for step in 0..PROBE_WINDOW {
+            let pos = (base_idx + step) & TABLE_MASK;
+            let slot = &self.table[pos];
+            if slot.epoch != ep {
+                break;
+            }
+            if slot.hash != hash_tag || slot.scope_key != scope_key || slot.base_flags != base_flags
+            {
+                continue;
             }
             let need = slot.check_mask;
             if need != 0 {
@@ -625,17 +654,36 @@ impl SiblingShareCache {
                     computed_mask |= missing;
                 }
                 if (computed_bits & need) != (slot.flags & need) {
+                    if *reuse_equiv == 0 && slot.own_equiv_id != 0 {
+                        equiv_cands[equiv_len] = pos;
+                        equiv_len += 1;
+                    }
                     continue;
                 }
             }
-            if slot.has_next_sib_check {
+            if (slot.flags & FLAG_HAS_NEXT_SIB) != 0 {
                 let peq =
                     *prev_equiv_opt.get_or_insert_with(|| self.prev_elem_equiv_id(inner, node));
                 if peq == 0 || peq != slot.prev_equiv_id {
+                    if *reuse_equiv == 0 && slot.own_equiv_id != 0 {
+                        equiv_cands[equiv_len] = pos;
+                        equiv_len += 1;
+                    }
                     continue;
                 }
             }
-            return Some(pos);
+            if slot_matches_elem(slot, nodes, name, attrs, ignore_style, elem_has_style) {
+                return Some(pos);
+            }
+        }
+        if *reuse_equiv == 0 {
+            for &pos in &equiv_cands[..equiv_len] {
+                let slot = &self.table[pos];
+                if slot_matches_elem(slot, nodes, name, attrs, ignore_style, elem_has_style) {
+                    *reuse_equiv = slot.own_equiv_id;
+                    break;
+                }
+            }
         }
         None
     }
@@ -653,14 +701,15 @@ impl SiblingShareCache {
         base_flags: u8,
         has_style: bool,
         entry_haz: u8,
-        scope_key: u64,
+        scope_key: u32,
         elem_hash: u64,
-        own_equiv_id: u32,
+        own_equiv_id: u16,
     ) {
-        if self.cur_plain.len() > u16::MAX as usize
-            || self.cur_before.len() > u16::MAX as usize
-            || self.cur_after.len() > u16::MAX as usize
-            || self.plain_arena.len() > 65_536
+        if self.cur_before.len() > 15
+            || self.cur_after.len() > 15
+            || self.plain_arena.len() + self.cur_plain.len() > u16::MAX as usize
+            || self.before_arena.len() + self.cur_before.len() > u16::MAX as usize
+            || self.after_arena.len() + self.cur_after.len() > u16::MAX as usize
         {
             return;
         }
@@ -675,7 +724,12 @@ impl SiblingShareCache {
             0
         };
         let mut check_mask = 0u8;
-        let mut flags = if has_style { FLAG_SAMPLE_HAS_STYLE } else { 0 };
+        let mut flags = (if has_style { FLAG_SAMPLE_HAS_STYLE } else { 0 })
+            | (if has_next_sib_check {
+                FLAG_HAS_NEXT_SIB
+            } else {
+                0
+            });
         if (entry_haz & HAZ_FIRST_CHILD) != 0 {
             check_mask |= FLAG_FIRST_ELEM;
             if is_first_elem_child(inner, node) {
@@ -703,6 +757,7 @@ impl SiblingShareCache {
 
         let full_hash = mix_scope_hash(scope_key, elem_hash);
         let base_idx = (full_hash as usize) & TABLE_MASK;
+        let hash_tag = (full_hash >> 32) as u32;
         let ep = self.epoch;
         let mut target_pos = (base_idx + PROBE_WINDOW - 1) & TABLE_MASK;
         for step in 0..PROBE_WINDOW {
@@ -714,50 +769,51 @@ impl SiblingShareCache {
             }
         }
 
-        let plain_start = self.plain_arena.len() as u32;
+        let plain_start = self.plain_arena.len() as u16;
         let plain_len = self.cur_plain.len() as u16;
         self.plain_arena.extend_from_slice(&self.cur_plain);
 
-        let before_start = self.before_arena.len() as u32;
-        let before_len = self.cur_before.len() as u16;
+        let before_start = self.before_arena.len() as u16;
+        let before_len = self.cur_before.len() as u8;
         self.before_arena.extend_from_slice(&self.cur_before);
 
-        let after_start = self.after_arena.len() as u32;
-        let after_len = self.cur_after.len() as u16;
+        let after_start = self.after_arena.len() as u16;
+        let after_len = self.cur_after.len() as u8;
         self.after_arena.extend_from_slice(&self.cur_after);
 
         self.table[target_pos] = ShareSlot {
             epoch: ep,
-            hash: full_hash,
             scope_key,
+            hash: hash_tag,
             sample_idx: node_idx as u32,
-            base_flags,
-            flags,
-            check_mask,
-            has_next_sib_check,
-            prev_equiv_id,
             own_equiv_id,
+            prev_equiv_id,
             plain_start,
             plain_len,
             before_start,
-            before_len,
             after_start,
-            after_len,
+            base_flags,
+            flags,
+            check_mask,
+            pseudo_lens: before_len | (after_len << 4),
         };
     }
 }
 
 #[inline(always)]
-pub(super) fn sibling_scope_key(raw_parent: Option<NodeId>) -> u64 {
+pub(super) fn sibling_scope_key(raw_parent: Option<NodeId>) -> Option<u32> {
     match raw_parent {
-        Some(p) => (p.index() as u64) + 1,
-        None => 0,
+        Some(p) => {
+            let idx = p.index();
+            (idx <= MAX_SIB_PARENT_IDX).then_some((idx as u32) + 1)
+        }
+        None => Some(0),
     }
 }
 
 #[inline(always)]
-pub(super) fn cousin_scope_key(parent_equiv_id: u32) -> Option<u64> {
-    (parent_equiv_id != 0).then_some(COUSIN_SCOPE_TAG | (parent_equiv_id as u64))
+pub(super) fn cousin_scope_key(parent_equiv_id: u16) -> Option<u32> {
+    (parent_equiv_id != 0).then_some(COUSIN_SCOPE_TAG | (parent_equiv_id as u32))
 }
 
 #[inline(always)]
@@ -779,11 +835,48 @@ pub(super) fn base_share_flags(
 }
 
 #[inline(always)]
-fn mix_scope_hash(scope_key: u64, elem_hash: u64) -> u64 {
-    let mut x = elem_hash ^ scope_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+fn mix_scope_hash(scope_key: u32, elem_hash: u64) -> u64 {
+    let mut x = elem_hash ^ (scope_key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
     x ^ (x >> 33)
+}
+
+#[inline(always)]
+fn fx_word(h: u64, w: u64) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    (h.rotate_left(5) ^ w).wrapping_mul(K)
+}
+
+#[inline(always)]
+fn fx_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    h = fx_word(h, len as u64);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = fx_word(h, w);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let w = u32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as u64;
+        h = fx_word(h, w);
+        i += 4;
+    }
+    while i < len {
+        h = fx_word(h, bytes[i] as u64);
+        i += 1;
+    }
+    h
 }
 
 /// Fast hash of an element's `(tag, ns, attrs)` ignoring `style` when
@@ -799,16 +892,24 @@ pub(super) fn hash_element_signature(
     if attrs.len() > MAX_SHAREABLE_ATTRS {
         return None;
     }
-    let mut h = FxHasher::default();
-    h.write_u64(
-        ((name.local.precomputed_hash() as u64) << 32) | (name.ns.precomputed_hash() as u64),
-    );
-    h.write_u8(base_flags);
-    if attrs.is_empty() {
-        h.write_u32(0);
-        return Some((h.finish(), false));
+    let tag_ns =
+        ((name.local.precomputed_hash() as u64) << 32) | (name.ns.precomputed_hash() as u64);
+    let mut h = fx_word(base_flags as u64, tag_ns);
+    match attrs {
+        [] => return Some((h, false)),
+        [a] => {
+            if ignore_style && a.name.local == local_name!("style") && a.name.ns.is_empty() {
+                return Some((h, true));
+            }
+            let an = ((a.name.local.precomputed_hash() as u64) << 32)
+                | (a.name.ns.precomputed_hash() as u64);
+            h = fx_word(h, an);
+            h = fx_bytes(h, a.value.as_bytes());
+            return Some((fx_word(h, 1), false));
+        }
+        _ => {}
     }
-    let mut kept = 0u32;
+    let mut kept = 0u64;
     let mut saw_style = false;
     for a in attrs {
         if ignore_style && a.name.local == local_name!("style") && a.name.ns.is_empty() {
@@ -816,15 +917,12 @@ pub(super) fn hash_element_signature(
             continue;
         }
         kept += 1;
-        h.write_u64(
-            ((a.name.local.precomputed_hash() as u64) << 32)
-                | (a.name.ns.precomputed_hash() as u64),
-        );
-        h.write_usize(a.value.len());
-        h.write(a.value.as_bytes());
+        let an = ((a.name.local.precomputed_hash() as u64) << 32)
+            | (a.name.ns.precomputed_hash() as u64);
+        h = fx_word(h, an);
+        h = fx_bytes(h, a.value.as_bytes());
     }
-    h.write_u32(kept);
-    Some((h.finish(), saw_style))
+    Some((fx_word(h, kept), saw_style))
 }
 
 #[inline(always)]
@@ -838,12 +936,15 @@ fn attrs_equal(a: &[Attribute], b: &[Attribute], skip_style: bool) -> bool {
         if a.len() != b.len() {
             return false;
         }
-        if a.is_empty() {
-            return true;
-        }
-        return a.iter().zip(b.iter()).all(|(x, y)| {
-            x.name.local == y.name.local && x.name.ns == y.name.ns && x.value == y.value
-        });
+        return match (a, b) {
+            ([], []) => true,
+            ([x], [y]) => {
+                x.name.local == y.name.local && x.name.ns == y.name.ns && x.value == y.value
+            }
+            _ => a.iter().zip(b.iter()).all(|(x, y)| {
+                x.name.local == y.name.local && x.name.ns == y.name.ns && x.value == y.value
+            }),
+        };
     }
     let mut ia = 0usize;
     let mut ib = 0usize;
@@ -924,10 +1025,14 @@ pub(super) fn elem_eligible_for_share(
     desc_id: NodeId,
     node: &Node,
     live: LivePointers,
+    interaction_bloom: u64,
     interaction_chain: &[NodeId],
 ) -> bool {
-    if !interaction_chain.is_empty() && interaction_chain.contains(&desc_id) {
-        return false;
+    if interaction_bloom != 0 {
+        let bit = interaction_bloom_bit(desc_id);
+        if (interaction_bloom & bit) == bit && interaction_chain.contains(&desc_id) {
+            return false;
+        }
     }
     if live.has_shadow_hosts && inner.shadow_roots_by_host.contains_key(&desc_id) {
         return false;
@@ -949,12 +1054,12 @@ fn _keep_ns_type_used(_: (&LocalName, &Namespace)) {}
 /// Pending exemplar metadata carried from lookup miss to post-eval insert.
 #[derive(Clone, Copy)]
 pub(super) struct PendingShare {
-    pub(super) sib_scope: u64,
-    pub(super) cousin_scope: Option<u64>,
+    pub(super) sib_scope: u32,
+    pub(super) cousin_scope: Option<u32>,
     pub(super) elem_hash: u64,
     pub(super) base_flags: u8,
     pub(super) has_style: bool,
-    pub(super) reuse_equiv: u32,
+    pub(super) reuse_equiv: u16,
 }
 
 /// Live interaction pointers snapshotted once per probe pass.
@@ -1002,7 +1107,14 @@ impl SiblingShareCache {
         pseudo_by_rule: &mut [[Vec<(usize, u32)>; 2]],
         pseudo_unsorted: &mut [[bool; 2]],
     ) -> PreMatchShareOutcome {
-        if !elem_eligible_for_share(inner, desc_id, node, live, &self.interaction_chain) {
+        if !elem_eligible_for_share(
+            inner,
+            desc_id,
+            node,
+            live,
+            self.interaction_bloom,
+            &self.interaction_chain,
+        ) {
             return PreMatchShareOutcome::Ineligible;
         }
         let (live_checked, live_indeterminate) = match &node.data {
@@ -1024,13 +1136,15 @@ impl SiblingShareCache {
         else {
             return PreMatchShareOutcome::Ineligible;
         };
-        let sib_scope = sibling_scope_key(node.parent);
+        let Some(sib_scope) = sibling_scope_key(node.parent) else {
+            return PreMatchShareOutcome::Ineligible;
+        };
         let cousin_scope = if cousin_allowed && !in_shadow_from_outer_doc {
             cousin_scope_key(self.parent_equiv_id(parent_elem))
         } else {
             None
         };
-        let mut reuse_equiv = 0u32;
+        let mut reuse_equiv = 0u16;
         if let Some(slot_pos) = self.lookup_slot(
             inner,
             desc_id,
@@ -1069,7 +1183,7 @@ impl SiblingShareCache {
                     );
                 }
             }
-            let b_len = slot.before_len as usize;
+            let b_len = (slot.pseudo_lens & 0x0F) as usize;
             if b_len != 0 {
                 let b_start = slot.before_start as usize;
                 for &(ri, spec) in &self.before_arena[b_start..b_start + b_len] {
@@ -1083,7 +1197,7 @@ impl SiblingShareCache {
                     );
                 }
             }
-            let a_len = slot.after_len as usize;
+            let a_len = (slot.pseudo_lens >> 4) as usize;
             if a_len != 0 {
                 let a_start = slot.after_start as usize;
                 for &(ri, spec) in &self.after_arena[a_start..a_start + a_len] {
@@ -1136,6 +1250,7 @@ impl SiblingShareCache {
         let scope_key = pending.cousin_scope.unwrap_or(pending.sib_scope);
         let full_hash = mix_scope_hash(scope_key, pending.elem_hash);
         let base_idx = (full_hash as usize) & TABLE_MASK;
+        let hash_tag = (full_hash >> 32) as u32;
         let ep = self.epoch;
         let mut target_pos = (base_idx + PROBE_WINDOW - 1) & TABLE_MASK;
         for step in 0..PROBE_WINDOW {
@@ -1153,21 +1268,19 @@ impl SiblingShareCache {
             };
         self.table[target_pos] = ShareSlot {
             epoch: ep,
-            hash: full_hash,
             scope_key,
+            hash: hash_tag,
             sample_idx: node_idx as u32,
-            base_flags: pending.base_flags,
-            flags,
-            check_mask: 0,
-            has_next_sib_check: false,
-            prev_equiv_id: 0,
             own_equiv_id: own_equiv,
+            prev_equiv_id: 0,
             plain_start: 0,
             plain_len: 0,
             before_start: 0,
-            before_len: 0,
             after_start: 0,
-            after_len: 0,
+            base_flags: pending.base_flags,
+            flags,
+            check_mask: 0,
+            pseudo_lens: 0,
         };
     }
 

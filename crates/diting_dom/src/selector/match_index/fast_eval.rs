@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 
 use super::super::invalidation::{AncBlooms, Bloom128, FastAncestorBloom};
 use super::{FastListPlan, FastRuleAttr, class_val_contains, matches_rule_attr};
-use crate::tree::{Attribute, DomTreeInner, NodeData, NodeId};
+use crate::tree::{Attribute, DomTree, DomTreeInner, NodeData, NodeId};
 
 pub(super) const CHILD_FIRST: u8 = 1 << 0;
 pub(super) const CHILD_LAST: u8 = 1 << 1;
@@ -26,16 +26,581 @@ pub(super) const ST_NOT_ENABLED: u8 = 1 << 5;
 pub(super) const ST_EMPTY: u8 = 1 << 6;
 pub(super) const ST_NOT_EMPTY: u8 = 1 << 7;
 
-/// Optional tree-structural, form-state, and simple-negation predicates on a
-/// [`super::FastCompoundRule::Multi`] evaluated directly against
-/// `&DomTreeInner` without `RefCell` borrows, `MatchingContext`, or Servo.
+pub(super) const INTER_FOCUS: u16 = 1 << 0;
+pub(super) const INTER_NOT_FOCUS: u16 = 1 << 1;
+pub(super) const INTER_FOCUS_VIS: u16 = 1 << 2;
+pub(super) const INTER_NOT_FOCUS_VIS: u16 = 1 << 3;
+pub(super) const INTER_FOCUS_WITHIN: u16 = 1 << 4;
+pub(super) const INTER_NOT_FOCUS_WITHIN: u16 = 1 << 5;
+pub(super) const INTER_HOVER: u16 = 1 << 6;
+pub(super) const INTER_NOT_HOVER: u16 = 1 << 7;
+pub(super) const INTER_ACTIVE: u16 = 1 << 8;
+pub(super) const INTER_NOT_ACTIVE: u16 = 1 << 9;
+pub(super) const INTER_READ_WRITE: u16 = 1 << 10;
+pub(super) const INTER_READ_ONLY: u16 = 1 << 11;
+/// Mask of 1-cycle live-state checks (evaluated BEFORE tag/id/classes/attrs).
+pub(super) const INTER_LIVE_MASK: u16 = INTER_FOCUS
+    | INTER_NOT_FOCUS
+    | INTER_FOCUS_VIS
+    | INTER_NOT_FOCUS_VIS
+    | INTER_FOCUS_WITHIN
+    | INTER_NOT_FOCUS_WITHIN
+    | INTER_HOVER
+    | INTER_NOT_HOVER
+    | INTER_ACTIVE
+    | INTER_NOT_ACTIVE;
+
+#[inline(always)]
+fn live_node_bloom_bit(id: NodeId) -> u64 {
+    let h = id.raw().wrapping_mul(0x9e37_79b1);
+    (1u64 << (h & 63)) | (1u64 << ((h >> 10) & 63))
+}
+
+fn collect_live_chain(tree: &DomTree, start: NodeId, chain: &mut Vec<NodeId>, bloom: &mut u64) {
+    let mut cur = Some(start);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        chain.push(id);
+        *bloom |= live_node_bloom_bit(id);
+        if tree.is_modal_dialog(id) || tree.is_popover_open(id) {
+            break;
+        }
+        cur = tree
+            .with_node(id, |n| n.parent)
+            .flatten()
+            .or_else(|| tree.shadow_host(id));
+    }
+}
+
+/// Pass-scoped snapshot of live interaction chains (`:focus`, `:focus-visible`,
+/// `:focus-within`, `:hover`, `:active`) populated ONCE per probe pass before
+/// `borrow_inner()`, enabling zero-`RefCell` 2-cycle evaluation inside
+/// [`FastListPlan::eval_fast`].
+#[derive(Default)]
+pub(in crate::selector::match_index) struct ProbeLiveState {
+    focused: Option<NodeId>,
+    focus_visible: Option<NodeId>,
+    focus_within_bloom: u64,
+    focus_within_chain: Vec<NodeId>,
+    hover_bloom: u64,
+    hover_chain: Vec<NodeId>,
+    active_bloom: u64,
+    active_chain: Vec<NodeId>,
+}
+
+impl ProbeLiveState {
+    pub(in crate::selector::match_index) fn clear(&mut self) {
+        self.focused = None;
+        self.focus_visible = None;
+        self.focus_within_bloom = 0;
+        self.focus_within_chain.clear();
+        self.hover_bloom = 0;
+        self.hover_chain.clear();
+        self.active_bloom = 0;
+        self.active_chain.clear();
+    }
+
+    pub(in crate::selector::match_index) fn populate(&mut self, tree: &DomTree) {
+        self.clear();
+        let (focused, hovered, active, active_control) = {
+            let inner = tree.borrow_inner();
+            (
+                inner.focused_node,
+                inner.hovered_node,
+                inner.active_node,
+                inner.active_control,
+            )
+        };
+        if focused.is_none() && hovered.is_none() && active.is_none() && active_control.is_none() {
+            return;
+        }
+        if let Some(f) = focused {
+            self.focused = Some(f);
+            if tree.is_focus_visible(f) {
+                self.focus_visible = Some(f);
+            }
+            collect_live_chain(
+                tree,
+                f,
+                &mut self.focus_within_chain,
+                &mut self.focus_within_bloom,
+            );
+        }
+        if let Some(h) = hovered {
+            collect_live_chain(tree, h, &mut self.hover_chain, &mut self.hover_bloom);
+        }
+        if active.is_some() || active_control.is_some() {
+            if tree.active_self_only() {
+                if let Some(a) = active {
+                    self.active_chain.push(a);
+                    self.active_bloom |= live_node_bloom_bit(a);
+                }
+            } else {
+                if let Some(a) = active {
+                    collect_live_chain(tree, a, &mut self.active_chain, &mut self.active_bloom);
+                }
+                if let Some(ac) = active_control
+                    && !self.active_chain.contains(&ac)
+                {
+                    self.active_chain.push(ac);
+                    self.active_bloom |= live_node_bloom_bit(ac);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn chain_has(bloom: u64, chain: &[NodeId], id: NodeId) -> bool {
+        let bit = live_node_bloom_bit(id);
+        (bloom & bit) == bit && chain.contains(&id)
+    }
+
+    #[inline(always)]
+    pub(super) fn matches_live_flags(&self, flags: u16, id: NodeId) -> bool {
+        if (flags & (INTER_FOCUS | INTER_NOT_FOCUS)) != 0 {
+            let f = self.focused == Some(id);
+            if ((flags & INTER_FOCUS) != 0 && !f) || ((flags & INTER_NOT_FOCUS) != 0 && f) {
+                return false;
+            }
+        }
+        if (flags & (INTER_FOCUS_VIS | INTER_NOT_FOCUS_VIS)) != 0 {
+            let fv = self.focus_visible == Some(id);
+            if ((flags & INTER_FOCUS_VIS) != 0 && !fv) || ((flags & INTER_NOT_FOCUS_VIS) != 0 && fv)
+            {
+                return false;
+            }
+        }
+        if (flags & (INTER_HOVER | INTER_NOT_HOVER)) != 0 {
+            let h = Self::chain_has(self.hover_bloom, &self.hover_chain, id);
+            if ((flags & INTER_HOVER) != 0 && !h) || ((flags & INTER_NOT_HOVER) != 0 && h) {
+                return false;
+            }
+        }
+        if (flags & (INTER_ACTIVE | INTER_NOT_ACTIVE)) != 0 {
+            let a = Self::chain_has(self.active_bloom, &self.active_chain, id);
+            if ((flags & INTER_ACTIVE) != 0 && !a) || ((flags & INTER_NOT_ACTIVE) != 0 && a) {
+                return false;
+            }
+        }
+        if (flags & (INTER_FOCUS_WITHIN | INTER_NOT_FOCUS_WITHIN)) != 0 {
+            let fw = Self::chain_has(self.focus_within_bloom, &self.focus_within_chain, id);
+            if ((flags & INTER_FOCUS_WITHIN) != 0 && !fw)
+                || ((flags & INTER_NOT_FOCUS_WITHIN) != 0 && fw)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+const LANG_CACHE_SIZE: usize = 64;
+const LANG_CACHE_MASK: usize = LANG_CACHE_SIZE - 1;
+const LANG_SRC_NONE: u32 = u32::MAX;
+const LANG_SRC_META: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy, Default)]
+struct LangCacheSlot {
+    epoch: u32,
+    node_slot: u32,
+    src_slot: u32,
+}
+
+/// Pass-scoped direct-mapped cache for HTML §3.2.6.2 inherited language
+/// resolution + lazy `<meta http-equiv="Content-Language">` lookup, avoiding
+/// repeated ancestor walks and `String` allocations on `:lang(...)` rules.
+pub(in crate::selector::match_index) struct ProbeLangCache {
+    epoch: u32,
+    slots: [LangCacheSlot; LANG_CACHE_SIZE],
+    meta_lang: Option<Option<Box<str>>>,
+}
+
+impl Default for ProbeLangCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProbeLangCache {
+    pub(in crate::selector::match_index) fn new() -> Self {
+        Self {
+            epoch: 0,
+            slots: [LangCacheSlot::default(); LANG_CACHE_SIZE],
+            meta_lang: None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::selector::match_index) fn begin_pass(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for s in &mut self.slots {
+                s.epoch = 0;
+            }
+            self.epoch = 1;
+        }
+        self.meta_lang = None;
+    }
+
+    #[inline]
+    pub(in crate::selector::match_index) fn clear_on_drop(&mut self) {
+        self.meta_lang = None;
+    }
+
+    fn get_or_compute_meta_lang(&mut self, inner: &DomTreeInner) -> Option<&str> {
+        if self.meta_lang.is_none() {
+            self.meta_lang = Some(compute_meta_content_language_inner(inner));
+        }
+        self.meta_lang.as_ref().and_then(|o| o.as_deref())
+    }
+
+    fn resolve_inherited_src(&mut self, inner: &DomTreeInner, start: NodeId) -> u32 {
+        let ep = self.epoch;
+        let idx = start.index() as u32;
+        let slot_i = (idx as usize) & LANG_CACHE_MASK;
+        let entry = self.slots[slot_i];
+        if entry.epoch == ep && entry.node_slot == idx {
+            return entry.src_slot;
+        }
+        let doc = inner.document;
+        let nodes = inner.nodes.as_slice();
+        let has_shadows = !inner.shadow_roots.is_empty();
+        let mut trail = [0u32; 32];
+        let mut trail_len = 0usize;
+        let mut cur = Some(start);
+        let mut hops = 0usize;
+        let mut resolved = LANG_SRC_NONE;
+        while let Some(id) = cur {
+            if hops > 4096 {
+                break;
+            }
+            hops += 1;
+            if id == doc {
+                resolved = LANG_SRC_META;
+                break;
+            }
+            let cidx = id.index() as u32;
+            let cslot = self.slots[(cidx as usize) & LANG_CACHE_MASK];
+            if cslot.epoch == ep && cslot.node_slot == cidx {
+                resolved = cslot.src_slot;
+                break;
+            }
+            let Some(n) = nodes.get(cidx as usize).and_then(Option::as_ref) else {
+                break;
+            };
+            if let NodeData::Element { name, attrs, .. } = &n.data
+                && let Some(val) = own_lang_attr_inner(name, attrs)
+            {
+                resolved = if val.is_empty() { LANG_SRC_NONE } else { cidx };
+                if trail_len < trail.len() {
+                    trail[trail_len] = cidx;
+                    trail_len += 1;
+                }
+                break;
+            }
+            if trail_len < trail.len() {
+                trail[trail_len] = cidx;
+                trail_len += 1;
+            }
+            cur = n.parent.or_else(|| {
+                has_shadows
+                    .then(|| inner.shadow_roots.get(&id).map(|sr| sr.host))
+                    .flatten()
+            });
+        }
+        for &tidx in &trail[..trail_len] {
+            self.slots[(tidx as usize) & LANG_CACHE_MASK] = LangCacheSlot {
+                epoch: ep,
+                node_slot: tidx,
+                src_slot: resolved,
+            };
+        }
+        resolved
+    }
+
+    #[inline]
+    fn matches_lang_groups(
+        &mut self,
+        inner: &DomTreeInner,
+        node_id: NodeId,
+        name: &QualName,
+        attrs: &[Attribute],
+        groups: &[Box<[Box<str>]>],
+    ) -> bool {
+        if let Some(own) = own_lang_attr_inner(name, attrs) {
+            if own.is_empty() {
+                return false;
+            }
+            return groups
+                .iter()
+                .all(|g| g.iter().any(|r| rfc4647_extended_match_fast(own, r)));
+        }
+        let parent_next = inner
+            .nodes
+            .get(node_id.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| n.parent)
+            .or_else(|| {
+                (!inner.shadow_roots.is_empty())
+                    .then(|| inner.shadow_roots.get(&node_id).map(|sr| sr.host))
+                    .flatten()
+            });
+        let Some(p) = parent_next else {
+            return false;
+        };
+        let src = self.resolve_inherited_src(inner, p);
+        if src == LANG_SRC_NONE {
+            return false;
+        }
+        if src == LANG_SRC_META {
+            let Some(ml) = self.get_or_compute_meta_lang(inner) else {
+                return false;
+            };
+            return groups
+                .iter()
+                .all(|g| g.iter().any(|r| rfc4647_extended_match_fast(ml, r)));
+        }
+        let Some(src_node) = inner.nodes.get(src as usize).and_then(Option::as_ref) else {
+            return false;
+        };
+        let NodeData::Element {
+            name: s_name,
+            attrs: s_attrs,
+            ..
+        } = &src_node.data
+        else {
+            return false;
+        };
+        let Some(lang) = own_lang_attr_inner(s_name, s_attrs) else {
+            return false;
+        };
+        if lang.is_empty() {
+            return false;
+        }
+        groups
+            .iter()
+            .all(|g| g.iter().any(|r| rfc4647_extended_match_fast(lang, r)))
+    }
+}
+
+#[inline]
+fn own_lang_attr_inner<'a>(name: &QualName, attrs: &'a [Attribute]) -> Option<&'a str> {
+    let mut html_lang: Option<&'a str> = None;
+    let is_html = name.ns == ns!(html);
+    for a in attrs {
+        if a.name.local == local_name!("lang") {
+            if a.name.ns == ns!(xml) {
+                return Some(a.value.as_str());
+            }
+            if is_html && html_lang.is_none() && a.name.ns.is_empty() {
+                html_lang = Some(a.value.as_str());
+            }
+        }
+    }
+    html_lang
+}
+
+#[cold]
+#[inline(never)]
+fn compute_meta_content_language_inner(inner: &DomTreeInner) -> Option<Box<str>> {
+    let doc = inner.document;
+    let nodes = inner.nodes.as_slice();
+    let max_steps = nodes.len().saturating_add(16);
+    let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+    let push_children = |pid: NodeId, st: &mut Vec<NodeId>| {
+        let mut c = nodes
+            .get(pid.index())
+            .and_then(Option::as_ref)
+            .and_then(|n| n.last_child);
+        let mut k = 0usize;
+        while let Some(cid) = c {
+            k += 1;
+            if k > max_steps {
+                break;
+            }
+            st.push(cid);
+            c = nodes
+                .get(cid.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.prev_sibling);
+        }
+    };
+    push_children(doc, &mut stack);
+    let mut steps = 0usize;
+    while let Some(nid) = stack.pop() {
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        let Some(n) = nodes.get(nid.index()).and_then(Option::as_ref) else {
+            continue;
+        };
+        if let NodeData::Element { name, attrs, .. } = &n.data
+            && name.ns == ns!(html)
+            && name.local == local_name!("meta")
+        {
+            let is_cl = attrs.iter().any(|a| {
+                a.name.ns.is_empty()
+                    && a.name.local == local_name!("http-equiv")
+                    && a.value.eq_ignore_ascii_case("content-language")
+            });
+            if is_cl
+                && let Some(content) = attrs
+                    .iter()
+                    .find(|a| a.name.ns.is_empty() && a.name.local == local_name!("content"))
+                    .map(|a| a.value.as_str())
+                && !content.contains(',')
+            {
+                let trimmed = content.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
+                let end = trimmed
+                    .find(['\t', '\n', '\x0C', '\r', ' '])
+                    .unwrap_or(trimmed.len());
+                if end > 0 {
+                    return Some(trimmed[..end].into());
+                }
+            }
+        }
+        if n.last_child.is_some() {
+            push_children(nid, &mut stack);
+        }
+    }
+    None
+}
+
+/// Zero-allocation RFC 4647 §3.3.2 extended language range matching, matching
+/// `selector_lang::rfc4647_extended_match` bit-for-bit.
+#[inline]
+pub(super) fn rfc4647_extended_match_fast(elem_lang: &str, range: &str) -> bool {
+    if elem_lang.is_empty() || range.is_empty() {
+        return false;
+    }
+    if !range.as_bytes().contains(&b'-') && range != "*" {
+        let first_l = match elem_lang.as_bytes().iter().position(|&b| b == b'-') {
+            Some(pos) => &elem_lang[..pos],
+            None => elem_lang,
+        };
+        if first_l.is_empty() || first_l.len() > 8 || !first_l.eq_ignore_ascii_case(range) {
+            return false;
+        }
+        return elem_lang.split('-').all(|s| !s.is_empty() && s.len() <= 8);
+    }
+    if range.split('-').any(str::is_empty)
+        || elem_lang.split('-').any(|s| s.is_empty() || s.len() > 8)
+    {
+        return false;
+    }
+    let mut r_it = range.split('-');
+    let mut l_it = elem_lang.split('-');
+    let Some(r0) = r_it.next() else {
+        return false;
+    };
+    let Some(l0) = l_it.next() else {
+        return false;
+    };
+    if r0 != "*" && !r0.eq_ignore_ascii_case(l0) {
+        return false;
+    }
+    let mut cur_l = l_it.next();
+    for r_sub in r_it {
+        if r_sub == "*" {
+            continue;
+        }
+        loop {
+            let Some(l_sub) = cur_l else {
+                return false;
+            };
+            if r_sub.eq_ignore_ascii_case(l_sub) {
+                cur_l = l_it.next();
+                break;
+            }
+            if l_sub.len() == 1 {
+                return false;
+            }
+            cur_l = l_it.next();
+        }
+    }
+    true
+}
+
+#[inline]
+fn elem_is_read_write_inner(
+    inner: &DomTreeInner,
+    node_id: NodeId,
+    name: &QualName,
+    attrs: &[Attribute],
+) -> bool {
+    let loc = name.local.as_str();
+    let editable_control = if loc.eq_ignore_ascii_case("textarea") {
+        true
+    } else if loc.eq_ignore_ascii_case("input") {
+        let t = attrs
+            .iter()
+            .find(|a| a.qualified_name_eq("type"))
+            .map_or("text", |a| a.value.as_str());
+        !(t.eq_ignore_ascii_case("button")
+            || t.eq_ignore_ascii_case("submit")
+            || t.eq_ignore_ascii_case("reset")
+            || t.eq_ignore_ascii_case("image")
+            || t.eq_ignore_ascii_case("checkbox")
+            || t.eq_ignore_ascii_case("radio")
+            || t.eq_ignore_ascii_case("file")
+            || t.eq_ignore_ascii_case("hidden")
+            || t.eq_ignore_ascii_case("range")
+            || t.eq_ignore_ascii_case("color"))
+    } else {
+        false
+    };
+    if editable_control
+        && !attrs.iter().any(|a| a.qualified_name_eq("readonly"))
+        && !is_control_disabled_inner(inner, node_id)
+    {
+        return true;
+    }
+    let nodes = inner.nodes.as_slice();
+    let mut cur = Some(node_id);
+    let max_steps = nodes.len().saturating_add(16);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        steps += 1;
+        if steps > max_steps {
+            break;
+        }
+        let Some(n) = nodes.get(id.index()).and_then(Option::as_ref) else {
+            break;
+        };
+        if let Some(v) = n.get_attribute("contenteditable") {
+            let trimmed = v.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("plaintext-only")
+            {
+                return true;
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        cur = n.parent;
+    }
+    false
+}
+
+/// Optional tree-structural, form-state, live-interaction, `:lang()`, and
+/// simple-negation predicates on a [`super::FastCompoundRule::Multi`] evaluated
+/// directly against `&DomTreeInner` without `RefCell` borrows or Servo.
 pub(in crate::selector::match_index) struct FastCompoundExtra {
     pub(super) child_flags: u8,
     pub(super) state_flags: u8,
+    pub(super) interact_flags: u16,
     /// Exact 1-based `:nth-child(b)` (`a == 0, b >= 2`), or `0` if absent.
     pub(super) nth_child_exact: u16,
     pub(super) not_classes: Box<[Box<str>]>,
     pub(super) not_attrs: Box<[FastRuleAttr]>,
+    pub(super) lang_groups: Box<[Box<[Box<str>]>]>,
 }
 
 /// Pure tag-name set (`a,abbr,acronym,...,video`) of arbitrary length (e.g.
@@ -365,7 +930,21 @@ pub(super) fn matches_extra(
     class_val: Option<&str>,
     is_html_in_html: bool,
     quirks: bool,
+    lang_cache: &mut ProbeLangCache,
 ) -> bool {
+    if (extra.interact_flags & (INTER_READ_WRITE | INTER_READ_ONLY)) != 0 {
+        let rw = elem_is_read_write_inner(inner, node_id, name, attrs);
+        if ((extra.interact_flags & INTER_READ_WRITE) != 0 && !rw)
+            || ((extra.interact_flags & INTER_READ_ONLY) != 0 && rw)
+        {
+            return false;
+        }
+    }
+    if !extra.lang_groups.is_empty()
+        && !lang_cache.matches_lang_groups(inner, node_id, name, attrs, &extra.lang_groups)
+    {
+        return false;
+    }
     let sf = extra.state_flags;
     if sf != 0 {
         if (sf & (ST_CHECKED | ST_NOT_CHECKED)) != 0 {
@@ -452,6 +1031,10 @@ impl FastListPlan {
         is_root: bool,
         quirks: bool,
         in_shadow_from_outer_doc: bool,
+        elem_state: u8,
+        common_state_mask: u8,
+        live_state: &ProbeLiveState,
+        lang_cache: &mut ProbeLangCache,
         recording: bool,
         elem_static_candidate: &mut bool,
         parent_elem: Option<NodeId>,
@@ -470,6 +1053,9 @@ impl FastListPlan {
                 if recording {
                     *elem_static_candidate = true;
                 }
+                if (common_state_mask & !elem_state) != 0 {
+                    return FastEvalOutcome::Miss;
+                }
                 if comp.matches(
                     inner,
                     desc_id,
@@ -480,6 +1066,8 @@ impl FastListPlan {
                     is_html_in_html,
                     is_root,
                     quirks,
+                    live_state,
+                    lang_cache,
                 ) {
                     FastEvalOutcome::Hit(*spec)
                 } else {
@@ -506,7 +1094,13 @@ impl FastListPlan {
                 if recording {
                     *elem_static_candidate = true;
                 }
-                for (comp, spec) in items.iter() {
+                if (common_state_mask & !elem_state) != 0 {
+                    return FastEvalOutcome::Miss;
+                }
+                for (comp, spec, req_st) in items.iter() {
+                    if (req_st & !elem_state) != 0 {
+                        continue;
+                    }
                     if comp.matches(
                         inner,
                         desc_id,
@@ -517,6 +1111,8 @@ impl FastListPlan {
                         is_html_in_html,
                         is_root,
                         quirks,
+                        live_state,
+                        lang_cache,
                     ) {
                         return FastEvalOutcome::Hit(*spec);
                     }
@@ -525,6 +1121,9 @@ impl FastListPlan {
             }
             Self::SingleChain(ch) => {
                 if in_shadow_from_outer_doc {
+                    return FastEvalOutcome::Miss;
+                }
+                if !recording && (common_state_mask & !elem_state) != 0 {
                     return FastEvalOutcome::Miss;
                 }
                 let fa = match *fast_anc_opt {
@@ -540,6 +1139,9 @@ impl FastListPlan {
                 }
                 if recording {
                     *elem_static_candidate = true;
+                    if (ch.req_state_mask & !elem_state) != 0 {
+                        return FastEvalOutcome::Miss;
+                    }
                 }
                 if ch.matches_after_bloom(
                     inner,
@@ -553,6 +1155,8 @@ impl FastListPlan {
                     is_xml,
                     is_root,
                     quirks,
+                    live_state,
+                    lang_cache,
                 ) {
                     FastEvalOutcome::Hit(ch.specificity)
                 } else {
@@ -561,6 +1165,9 @@ impl FastListPlan {
             }
             Self::MultiChain(chs) => {
                 if in_shadow_from_outer_doc {
+                    return FastEvalOutcome::Miss;
+                }
+                if !recording && (common_state_mask & !elem_state) != 0 {
                     return FastEvalOutcome::Miss;
                 }
                 let fa = match *fast_anc_opt {
@@ -582,6 +1189,9 @@ impl FastListPlan {
                     if recording {
                         *elem_static_candidate = true;
                     }
+                    if (ch.req_state_mask & !elem_state) != 0 {
+                        continue;
+                    }
                     if ch.matches_after_bloom(
                         inner,
                         anc_stack,
@@ -594,6 +1204,8 @@ impl FastListPlan {
                         is_xml,
                         is_root,
                         quirks,
+                        live_state,
+                        lang_cache,
                     ) {
                         return FastEvalOutcome::Hit(ch.specificity);
                     }

@@ -655,6 +655,12 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
     let mut has_realm_overrides = st.has_realm_overrides;
     let mut has_tmpl = st.has_tmpl;
     let mut check_within = CHECK_WITHIN && st.check_within_match_nodes;
+    let took_within_dirty = check_within;
+    let mut within_dirty = if took_within_dirty {
+        std::mem::take(&mut inner.within_match_dirty)
+    } else {
+        crate::selector::MatchDirty::default()
+    };
     let within_gens_len = within_gens.len();
     let mut min_free_word = usize::MAX;
     let mut cur_free_w = usize::MAX;
@@ -761,7 +767,7 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                         unsafe {
                             let s = std::ptr::read(contents);
                             std::ptr::write(nodes_ptr.add(idx), None);
-                            if recycle_bufs && s.capacity() >= 32 {
+                            if recycle_bufs && s.capacity() >= 8 {
                                 buf_pool.recycle_string(s);
                                 if buf_pool.str_32.len() >= super::super::alloc_pool::POOL_STR32_CAP
                                     && buf_pool.is_all_full()
@@ -917,15 +923,10 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                                 .is_some_and(|c| c.cached_nodes.contains(&cur))
                     };
                     if hit {
-                        inner.within_match_dirty.note_purge(cur);
-                        if inner.within_match_dirty.full {
+                        within_dirty.note_purge(cur);
+                        if within_dirty.full {
                             check_within = false;
                         }
-                        nodes_ptr = inner.nodes.as_mut_ptr();
-                        gens_ptr = inner.generations.as_mut_ptr();
-                        dirty_ptr = inner.dirty_bits.as_mut_ptr();
-                        attr_revs_ptr = inner.attr_revs.as_mut_ptr();
-                        free_words_ptr = inner.free_list.words_mut_ptr();
                     }
                 }
                 if has_realm_overrides
@@ -970,6 +971,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     {
                         st.has_tmpl = has_tmpl;
                         st.check_within_match_nodes = check_within;
+                        if took_within_dirty {
+                            inner.within_match_dirty = std::mem::take(&mut within_dirty);
+                        }
                         free_slot_plain_special_cold(
                             inner,
                             st,
@@ -983,6 +987,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                         );
                         has_tmpl = st.has_tmpl;
                         check_within = CHECK_WITHIN && st.check_within_match_nodes;
+                        if took_within_dirty {
+                            within_dirty = std::mem::take(&mut inner.within_match_dirty);
+                        }
                     }
                     if track_sac && super::super::shadow::sac_remove_freed_detached_node(inner, cur)
                     {
@@ -1024,6 +1031,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
         min_free_word = min_free_word.min(cur_free_w);
     }
 
+    if took_within_dirty {
+        inner.within_match_dirty = within_dirty;
+    }
     if pool_enabled {
         *inner.fast_aux.parent_root_cache.buf_pool.get_mut() = buf_pool;
     }

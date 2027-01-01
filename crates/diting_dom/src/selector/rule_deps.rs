@@ -27,6 +27,7 @@ impl RuleDepFlags {
     const WILD_INHERITED: u8 = 1 << 3;
     const ZONE_UNSAFE: u8 = 1 << 4;
     const HAS_DESC: u8 = 1 << 5;
+    const LIVE: u8 = 1 << 6;
 
     pub(super) fn from_deps(deps: &RuleDeps) -> Self {
         let mut bits = 0u8;
@@ -48,6 +49,9 @@ impl RuleDepFlags {
         if !(deps.classes_desc.is_empty() && deps.ids_desc.is_empty() && deps.attrs_desc.is_empty())
         {
             bits |= Self::HAS_DESC;
+        }
+        if deps.live {
+            bits |= Self::LIVE;
         }
         Self(bits)
     }
@@ -80,6 +84,11 @@ impl RuleDepFlags {
     #[inline]
     pub(super) fn has_desc(self) -> bool {
         self.0 & Self::HAS_DESC != 0
+    }
+
+    #[inline]
+    pub(super) fn live(self) -> bool {
+        self.0 & Self::LIVE != 0
     }
 }
 
@@ -214,7 +223,7 @@ impl RuleDepTablesBuilder {
         if f.structural() {
             self.struct_rules.push(ri_u32);
         }
-        let state_info = (f.state() || f.wild()).then(|| compute_state_rule_info(rule));
+        let state_info = (f.state() || f.live() || f.wild()).then(|| compute_state_rule_info(rule));
         if f.state() {
             self.state_rules.push(ri_u32);
             self.state_rule_infos
@@ -222,7 +231,9 @@ impl RuleDepTablesBuilder {
         }
         if f.wild() {
             self.wild_rules.push(ri_u32);
-            let info = state_info.expect("computed for wild");
+        }
+        if f.live() || f.wild() {
+            let info = state_info.expect("computed for live/wild");
             if info.depends_on_live() {
                 self.live_wild_rule_infos.push((ri_u32, info));
             }
@@ -319,10 +330,10 @@ pub(super) struct RuleDeps {
     pub(super) attrs_sib: Vec<String>,
     pub(super) state: bool,
     pub(super) structural: bool,
+    pub(super) live: bool,
     pub(super) wild: bool,
-    /// A wild pseudo that inherits from ancestors (`:dir`,
-    /// `:read-only`): its re-match zone is the written element's subtree,
-    /// not the element alone.
+    /// A wild pseudo that inherits from ancestors (`:heading`): its re-match
+    /// zone is the written element's subtree, not the element alone.
     pub(super) wild_inherited: bool,
     pub(super) zone_unsafe: bool,
 }
@@ -368,22 +379,27 @@ impl RuleDeps {
         }
     }
 
+    #[inline]
+    fn push_attr(&mut self, side: Side, name: &str) {
+        let dst = match side {
+            Side::Subject => &mut self.attrs,
+            Side::Descendant => &mut self.attrs_desc,
+            Side::Sibling => &mut self.attrs_sib,
+        };
+        dst.push(name.into());
+    }
+
+    #[inline]
+    fn push_attr_inherited(&mut self, side: Side, name: &str) {
+        self.push_attr(side, name);
+        if side != Side::Descendant {
+            self.attrs_desc.push(name.into());
+        }
+    }
+
     fn add_component(&mut self, c: &parser::Component<DitingSelector>, side: Side) {
         use super::PseudoClass;
         use parser::{Combinator, Component};
-        let (ids, classes, attrs) = match side {
-            Side::Subject => (&mut self.ids, &mut self.classes, &mut self.attrs),
-            Side::Descendant => (
-                &mut self.ids_desc,
-                &mut self.classes_desc,
-                &mut self.attrs_desc,
-            ),
-            Side::Sibling => (
-                &mut self.ids_sib,
-                &mut self.classes_sib,
-                &mut self.attrs_sib,
-            ),
-        };
         // Exhaustive on purpose: a new component kind must be classified
         // before it compiles.
         match c {
@@ -395,16 +411,30 @@ impl RuleDeps {
             | Component::Namespace(..)
             | Component::PseudoElement(_)
             | Component::RelativeSelectorAnchor => {}
-            Component::ID(id) => ids.push(id.0.to_ascii_lowercase()),
-            Component::Class(class) => classes.push(class.0.to_ascii_lowercase()),
+            Component::ID(id) => {
+                let ids = match side {
+                    Side::Subject => &mut self.ids,
+                    Side::Descendant => &mut self.ids_desc,
+                    Side::Sibling => &mut self.ids_sib,
+                };
+                ids.push(id.0.to_ascii_lowercase());
+            }
+            Component::Class(class) => {
+                let classes = match side {
+                    Side::Subject => &mut self.classes,
+                    Side::Descendant => &mut self.classes_desc,
+                    Side::Sibling => &mut self.classes_sib,
+                };
+                classes.push(class.0.to_ascii_lowercase());
+            }
             Component::AttributeInNoNamespaceExists {
                 local_name_lower, ..
-            } => attrs.push(local_name_lower.0.as_str().to_ascii_lowercase()),
+            } => self.push_attr(side, &local_name_lower.0.as_str().to_ascii_lowercase()),
             Component::AttributeInNoNamespace { local_name, .. } => {
-                attrs.push(local_name.0.as_str().to_ascii_lowercase())
+                self.push_attr(side, &local_name.0.as_str().to_ascii_lowercase())
             }
             Component::AttributeOther(a) => {
-                attrs.push(a.local_name_lower.0.as_str().to_ascii_lowercase())
+                self.push_attr(side, &a.local_name_lower.0.as_str().to_ascii_lowercase())
             }
             Component::Combinator(comb) => match comb {
                 Combinator::Child | Combinator::Descendant | Combinator::PseudoElement => {}
@@ -468,26 +498,38 @@ impl RuleDeps {
                 | PseudoClass::VolumeLocked => self.state = true,
                 PseudoClass::Muted => {
                     self.state = true;
-                    attrs.push("muted".into());
+                    self.push_attr(side, "muted");
                 }
-                PseudoClass::Checked
-                | PseudoClass::Indeterminate
-                | PseudoClass::Link
-                | PseudoClass::Visited
-                | PseudoClass::Root => self.wild = true,
+                PseudoClass::Root => self.structural = true,
+                PseudoClass::Link => self.push_attr(side, "href"),
+                PseudoClass::Visited => {}
+                PseudoClass::Checked => {
+                    self.live = true;
+                    self.push_attr(side, "checked");
+                    self.push_attr(side, "selected");
+                    self.push_attr(side, "type");
+                }
+                PseudoClass::Indeterminate => {
+                    self.live = true;
+                    self.push_attr(side, "type");
+                    self.push_attr(side, "value");
+                    self.push_attr(side, "checked");
+                    self.push_attr(side, "name");
+                }
                 PseudoClass::Open => {
-                    self.wild = true;
+                    self.live = true;
                     self.state = true;
-                    attrs.push("open".into());
+                    self.push_attr(side, "open");
+                    self.push_attr(side, "popover");
                 }
                 PseudoClass::InRange | PseudoClass::OutOfRange => {
-                    self.wild = true;
-                    attrs.push("min".into());
-                    attrs.push("max".into());
-                    attrs.push("value".into());
-                    attrs.push("readonly".into());
-                    attrs.push("disabled".into());
-                    attrs.push("type".into());
+                    self.live = true;
+                    self.push_attr(side, "min");
+                    self.push_attr(side, "max");
+                    self.push_attr(side, "value");
+                    self.push_attr(side, "readonly");
+                    self.push_attr_inherited(side, "disabled");
+                    self.push_attr(side, "type");
                 }
                 PseudoClass::Heading(_) => {
                     self.wild = true;
@@ -495,35 +537,44 @@ impl RuleDeps {
                     self.zone_unsafe = true;
                 }
                 PseudoClass::PlaceholderShown => {
-                    self.wild = true;
-                    attrs.push("placeholder".into());
-                    attrs.push("value".into());
-                    attrs.push("type".into());
+                    self.live = true;
+                    self.push_attr(side, "placeholder");
+                    self.push_attr(side, "value");
+                    self.push_attr(side, "type");
                 }
                 PseudoClass::Required | PseudoClass::Optional => {
-                    self.wild = true;
-                    attrs.push("required".into());
-                    attrs.push("type".into());
+                    self.push_attr(side, "required");
+                    self.push_attr(side, "type");
                 }
                 PseudoClass::Default => {
-                    self.wild = true;
-                    attrs.push("checked".into());
-                    attrs.push("selected".into());
-                    attrs.push("type".into());
+                    self.push_attr(side, "checked");
+                    self.push_attr(side, "selected");
+                    self.push_attr(side, "type");
+                    self.push_attr(side, "form");
                 }
-                // Read on the element but INHERITED from ancestors (`:dir`
-                // directionality, `:read-only` editability, `:enabled`/`:disabled`
-                // via ancestor `<fieldset>`/`<select>`/`<optgroup>`): an attr write
-                // on E can flip these on E's whole subtree, so they re-match
-                // there, not at the element alone.
-                PseudoClass::Dir(_)
-                | PseudoClass::Lang(_)
-                | PseudoClass::ReadOnly
-                | PseudoClass::ReadWrite
-                | PseudoClass::Enabled
-                | PseudoClass::Disabled => {
-                    self.wild = true;
-                    self.wild_inherited = true;
+                // Inherited from ancestors: record both `side` and `attrs_desc`
+                // so toggling `dir`/`lang`/`disabled`/`contenteditable` on an
+                // ancestor re-matches its subtree without firing on unrelated
+                // `class` or `data-*` writes.
+                PseudoClass::Dir(_) => {
+                    self.live = true;
+                    self.push_attr_inherited(side, "dir");
+                    self.push_attr(side, "type");
+                    self.push_attr(side, "value");
+                }
+                PseudoClass::Lang(_) => {
+                    self.push_attr_inherited(side, "lang");
+                    self.push_attr(side, "http-equiv");
+                    self.push_attr(side, "content");
+                }
+                PseudoClass::ReadOnly | PseudoClass::ReadWrite => {
+                    self.push_attr(side, "readonly");
+                    self.push_attr(side, "type");
+                    self.push_attr_inherited(side, "disabled");
+                    self.push_attr_inherited(side, "contenteditable");
+                }
+                PseudoClass::Enabled | PseudoClass::Disabled => {
+                    self.push_attr_inherited(side, "disabled");
                 }
                 PseudoClass::HostContext(list) => {
                     self.wild = true;

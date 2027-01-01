@@ -5,19 +5,18 @@
 //! the 1,500-line god-file cap.
 
 use diting_html5ever::{LocalName, QualName, local_name, ns};
-use diting_selectors::attr::{AttrSelectorOperator, ParsedCaseSensitivity};
-use diting_selectors::parser::{
-    AnPlusB, Combinator, Component, NthSelectorData, NthType, Selector, SelectorList,
-};
-use rustc_hash::FxHashSet;
+use diting_selectors::attr::ParsedCaseSensitivity;
+use diting_selectors::parser::{Component, Selector};
 
 use super::super::rule_compile::selector_crosses_shadow;
 use super::super::{DitingSelector, PseudoClass};
-use super::invalidation::{Bloom128, SelectorBloomFilter};
+use super::invalidation::Bloom128;
 use crate::tree::{Attribute, DomTree, DomTreeInner, Node, NodeData, NodeId};
 
 #[path = "buckets.rs"]
 mod buckets;
+#[path = "fast_compile.rs"]
+mod fast_compile;
 #[path = "fast_eval.rs"]
 mod fast_eval;
 
@@ -27,12 +26,10 @@ pub(super) use buckets::{
     PrecomputedBucketKey, bucket_compiled_rule_recording, insert_precomputed_rule_keys,
     rule_gate_masks,
 };
-use fast_eval::{
-    CHILD_FIRST, CHILD_LAST, CHILD_NOT_FIRST, CHILD_NOT_LAST, CHILD_NOT_ONLY, FastCompoundExtra,
-    FastTagSet, ST_CHECKED, ST_DISABLED, ST_EMPTY, ST_ENABLED, ST_NOT_CHECKED, ST_NOT_DISABLED,
-    ST_NOT_EMPTY, ST_NOT_ENABLED, matches_extra,
+use fast_eval::{FastCompoundExtra, FastTagSet, INTER_LIVE_MASK, matches_extra};
+pub(super) use fast_eval::{
+    FastEvalOutcome, ProbeLangCache, ProbeLiveState, elem_is_disabled_inner,
 };
-pub(super) use fast_eval::{FastEvalOutcome, elem_is_disabled_inner};
 
 pub(super) const STATE_HOVER: u8 = 1 << 0;
 pub(super) const STATE_ACTIVE: u8 = 1 << 1;
@@ -143,51 +140,6 @@ pub(super) enum FastCompoundRule {
     },
 }
 
-fn compound_own_bloom128(comp: &FastCompoundRule) -> Bloom128 {
-    let mut m = Bloom128::ZERO;
-    match comp {
-        FastCompoundRule::Always | FastCompoundRule::Root | FastCompoundRule::NotRoot => {}
-        FastCompoundRule::Class(c) | FastCompoundRule::ClassNotRoot(c) => m.insert_key(b'c', c),
-        FastCompoundRule::Class2(c1, c2) => {
-            m.insert_key(b'c', c1);
-            m.insert_key(b'c', c2);
-        }
-        FastCompoundRule::Tag { lower, .. } => m.insert_key(b't', lower.as_ref()),
-        FastCompoundRule::TagClass { lower, class, .. } => {
-            m.insert_key(b't', lower.as_ref());
-            m.insert_key(b'c', class);
-        }
-        FastCompoundRule::Id(i) => m.insert_key(b'#', i),
-        FastCompoundRule::Attr(FastRuleAttr::Exists { lower, .. })
-        | FastCompoundRule::Attr(FastRuleAttr::Exact { lower, .. }) => {
-            m.insert_key(b'[', lower.as_ref());
-        }
-        FastCompoundRule::Multi {
-            tag,
-            id,
-            classes,
-            attr,
-            ..
-        } => {
-            if let Some((lower, _)) = tag {
-                m.insert_key(b't', lower.as_ref());
-            }
-            if let Some(i) = id {
-                m.insert_key(b'#', i);
-            }
-            for c in classes.iter() {
-                m.insert_key(b'c', c);
-            }
-            if let Some(FastRuleAttr::Exists { lower, .. } | FastRuleAttr::Exact { lower, .. }) =
-                attr
-            {
-                m.insert_key(b'[', lower.as_ref());
-            }
-        }
-    }
-    m
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FastComb {
     Descendant,
@@ -209,6 +161,7 @@ pub(super) struct FastChainRule {
     pub(super) parent_mask: Bloom128,
     pub(super) gp_mask: Bloom128,
     pub(super) specificity: u32,
+    pub(super) req_state_mask: u8,
 }
 
 impl FastChainRule {
@@ -229,6 +182,8 @@ impl FastChainRule {
         is_xml: bool,
         is_root: bool,
         quirks: bool,
+        live_state: &ProbeLiveState,
+        lang_cache: &mut ProbeLangCache,
     ) -> bool {
         if !self.subject.matches(
             inner,
@@ -240,17 +195,29 @@ impl FastChainRule {
             is_html_in_html,
             is_root,
             quirks,
+            live_state,
+            lang_cache,
         ) {
             return false;
         }
         if self.ancestors.is_empty() {
             return true;
         }
-        match_chain_combinators(inner, node_id, anc_stack, &self.ancestors, is_xml, quirks)
+        match_chain_combinators(
+            inner,
+            node_id,
+            anc_stack,
+            &self.ancestors,
+            is_xml,
+            quirks,
+            live_state,
+            lang_cache,
+        )
     }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn node_matches_ancestor(
     comp: &FastCompoundRule,
     inner: &DomTreeInner,
@@ -258,14 +225,26 @@ fn node_matches_ancestor(
     node: &Node,
     is_xml: bool,
     quirks: bool,
+    live_state: &ProbeLiveState,
+    lang_cache: &mut ProbeLangCache,
 ) -> bool {
     let NodeData::Element { name, attrs, .. } = &node.data else {
         return false;
     };
     let is_html_in_html = !is_xml && name.ns == ns!(html);
-    comp.matches_ancestor_direct(inner, node_id, name, attrs, is_html_in_html, quirks)
+    comp.matches_ancestor_direct(
+        inner,
+        node_id,
+        name,
+        attrs,
+        is_html_in_html,
+        quirks,
+        live_state,
+        lang_cache,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_chain_combinators(
     inner: &DomTreeInner,
     cur_id: NodeId,
@@ -273,6 +252,8 @@ fn match_chain_combinators(
     rest: &[(FastCompoundRule, FastComb, Bloom128)],
     is_xml: bool,
     quirks: bool,
+    live_state: &ProbeLiveState,
+    lang_cache: &mut ProbeLangCache,
 ) -> bool {
     let Some(((comp, comb, comp_bloom), tail)) = rest.split_first() else {
         return true;
@@ -290,7 +271,9 @@ fn match_chain_combinators(
             let Some(node) = inner.nodes.get(parent_id.index()).and_then(Option::as_ref) else {
                 return false;
             };
-            if !node_matches_ancestor(comp, inner, parent_id, node, is_xml, quirks) {
+            if !node_matches_ancestor(
+                comp, inner, parent_id, node, is_xml, quirks, live_state, lang_cache,
+            ) {
                 return false;
             }
             if tail.is_empty() {
@@ -303,6 +286,8 @@ fn match_chain_combinators(
                 tail,
                 is_xml,
                 quirks,
+                live_state,
+                lang_cache,
             )
         }
         FastComb::Descendant => {
@@ -324,7 +309,9 @@ fn match_chain_combinators(
                 let Some(node) = inner.nodes.get(anc_id.index()).and_then(Option::as_ref) else {
                     continue;
                 };
-                if node_matches_ancestor(comp, inner, anc_id, node, is_xml, quirks) {
+                if node_matches_ancestor(
+                    comp, inner, anc_id, node, is_xml, quirks, live_state, lang_cache,
+                ) {
                     if tail.is_empty() {
                         return true;
                     }
@@ -335,6 +322,8 @@ fn match_chain_combinators(
                         tail,
                         is_xml,
                         quirks,
+                        live_state,
+                        lang_cache,
                     );
                     if ok || tail_all_descendant {
                         return ok;
@@ -354,13 +343,17 @@ fn match_chain_combinators(
                     return false;
                 };
                 if matches!(sn.data, NodeData::Element { .. }) {
-                    if !node_matches_ancestor(comp, inner, sid, sn, is_xml, quirks) {
+                    if !node_matches_ancestor(
+                        comp, inner, sid, sn, is_xml, quirks, live_state, lang_cache,
+                    ) {
                         return false;
                     }
                     if tail.is_empty() {
                         return true;
                     }
-                    return match_chain_combinators(inner, sid, anc_stack, tail, is_xml, quirks);
+                    return match_chain_combinators(
+                        inner, sid, anc_stack, tail, is_xml, quirks, live_state, lang_cache,
+                    );
                 }
                 sib = sn.prev_sibling;
             }
@@ -377,9 +370,13 @@ fn match_chain_combinators(
                     return false;
                 };
                 if matches!(sn.data, NodeData::Element { .. })
-                    && node_matches_ancestor(comp, inner, sid, sn, is_xml, quirks)
+                    && node_matches_ancestor(
+                        comp, inner, sid, sn, is_xml, quirks, live_state, lang_cache,
+                    )
                     && (tail.is_empty()
-                        || match_chain_combinators(inner, sid, anc_stack, tail, is_xml, quirks))
+                        || match_chain_combinators(
+                            inner, sid, anc_stack, tail, is_xml, quirks, live_state, lang_cache,
+                        ))
                 {
                     return true;
                 }
@@ -398,10 +395,10 @@ pub(super) enum FastListPlan {
     SingleSimple(FastCompoundRule, u32),
     /// Pure tag-name set of arbitrary length (e.g. 81-tag reset rules).
     TagSet(Box<FastTagSet>),
-    /// Comma-separated list of pure simple compounds sorted descending by
-    /// specificity so the first matching branch immediately yields the exact
-    /// winning specificity.
-    MultiSimple(Box<[(FastCompoundRule, u32)]>),
+    /// Comma-separated list of pure simple compounds `(comp, specificity, req_state_mask)`
+    /// sorted descending by specificity so the first matching branch immediately
+    /// yields the exact winning specificity.
+    MultiSimple(Box<[(FastCompoundRule, u32, u8)]>),
     /// Single pure ancestor/child chain (`A B`, `A > B`, up to 7 compounds)
     /// evaluated directly against `&DomTreeInner` (boxed to keep `FastListPlan`
     /// and `RuleAncestorHashes` compact).
@@ -421,16 +418,6 @@ pub(super) enum FastListPlan {
 }
 
 impl FastListPlan {
-    #[inline]
-    pub(super) fn common_state_mask(&self) -> u8 {
-        match self {
-            Self::General {
-                common_state_mask, ..
-            } => *common_state_mask,
-            _ => 0,
-        }
-    }
-
     pub(super) fn reduce_by_single_bucket_key(
         &mut self,
         key_class: Option<&str>,
@@ -438,505 +425,20 @@ impl FastListPlan {
     ) {
         match self {
             Self::SingleSimple(comp, _) => comp.reduce_by_single_bucket_key(key_class, key_id),
+            Self::MultiSimple(items) => {
+                for (comp, _, _) in items.iter_mut() {
+                    comp.reduce_by_single_bucket_key(key_class, key_id);
+                }
+            }
             Self::SingleChain(ch) => ch.subject.reduce_by_single_bucket_key(key_class, key_id),
+            Self::MultiChain(chs) => {
+                for ch in chs.iter_mut() {
+                    ch.subject.reduce_by_single_bucket_key(key_class, key_id);
+                }
+            }
             _ => {}
         }
     }
-
-    pub(super) fn build(
-        list: Option<&SelectorList<DitingSelector>>,
-        blooms: &[SelectorBloomFilter],
-    ) -> Self {
-        let Some(list) = list else {
-            return Self::Never;
-        };
-        let slice = list.slice();
-        if slice.is_empty() {
-            return Self::Never;
-        }
-        if slice.len() == 1 {
-            let sel = &slice[0];
-            if let Some(simple) = classify_single_compound(sel) {
-                return Self::SingleSimple(simple, sel.specificity());
-            }
-            if let Some(b) = blooms.first()
-                && let Some(chain) = classify_chain(sel, b)
-            {
-                return Self::SingleChain(Box::new(chain));
-            }
-        } else {
-            // Pure tag-name lists of ANY length (e.g. Eric Meyer's 81-tag reset)
-            // collapse into a single O(1) `FxHashSet<LocalName>` lookup.
-            let first_spec = slice[0].specificity();
-            let mut all_pure_tags = true;
-            let mut any_diff_case = false;
-            let mut tag_pairs: Vec<(LocalName, LocalName)> = Vec::new();
-            if slice.len() >= 4 {
-                tag_pairs.reserve(slice.len());
-                for sel in slice {
-                    if sel.specificity() != first_spec {
-                        all_pure_tags = false;
-                        break;
-                    }
-                    if let Some(FastCompoundRule::Tag { lower, exact }) =
-                        classify_single_compound(sel)
-                    {
-                        if lower != exact {
-                            any_diff_case = true;
-                        }
-                        tag_pairs.push((lower, exact));
-                    } else {
-                        all_pure_tags = false;
-                        break;
-                    }
-                }
-                if all_pure_tags {
-                    let mut lower_set =
-                        FxHashSet::with_capacity_and_hasher(tag_pairs.len(), Default::default());
-                    let mut exact_set = any_diff_case.then(|| {
-                        FxHashSet::with_capacity_and_hasher(tag_pairs.len(), Default::default())
-                    });
-                    for (lo, ex) in tag_pairs {
-                        lower_set.insert(lo);
-                        if let Some(ref mut es) = exact_set {
-                            es.insert(ex);
-                        }
-                    }
-                    return Self::TagSet(Box::new(FastTagSet {
-                        lower: lower_set,
-                        exact: exact_set,
-                        specificity: first_spec,
-                    }));
-                }
-            }
-            if slice.len() <= 32 {
-                let mut items: Vec<(FastCompoundRule, u32)> = Vec::with_capacity(slice.len());
-                let mut all_simple = true;
-                for sel in slice {
-                    if let Some(simple) = classify_single_compound(sel) {
-                        items.push((simple, sel.specificity()));
-                    } else {
-                        all_simple = false;
-                        break;
-                    }
-                }
-                if all_simple {
-                    // Sort descending by specificity so the first hit wins.
-                    items.sort_by_key(|a| std::cmp::Reverse(a.1));
-                    return Self::MultiSimple(items.into_boxed_slice());
-                }
-                if blooms.len() == slice.len() {
-                    let mut chains: Vec<FastChainRule> = Vec::with_capacity(slice.len());
-                    let mut all_chain = true;
-                    for (sel, b) in slice.iter().zip(blooms.iter()) {
-                        if let Some(ch) = classify_chain(sel, b) {
-                            chains.push(ch);
-                        } else {
-                            all_chain = false;
-                            break;
-                        }
-                    }
-                    if all_chain {
-                        chains.sort_by_key(|c| std::cmp::Reverse(c.specificity));
-                        return Self::MultiChain(chains.into_boxed_slice());
-                    }
-                }
-            }
-        }
-        let needs_servo_bloom = blooms
-            .iter()
-            .any(|b| b.ancestor.packed_hashes != [0, 0, 0] || !b.any_anc_hashes.is_empty());
-        let common_state_mask = match blooms.first() {
-            None => 0,
-            Some(first) => {
-                let mut acc = first.req_state_mask;
-                for b in &blooms[1..] {
-                    acc &= b.req_state_mask;
-                    if acc == 0 {
-                        break;
-                    }
-                }
-                acc
-            }
-        };
-        Self::General {
-            needs_servo_bloom,
-            common_state_mask,
-        }
-    }
-}
-
-#[derive(Default)]
-struct CompoundAcc {
-    tag: Option<(LocalName, LocalName)>,
-    id: Option<Box<str>>,
-    classes: Vec<Box<str>>,
-    attr: Option<FastRuleAttr>,
-    not_root: bool,
-    require_root: bool,
-    child_flags: u8,
-    state_flags: u8,
-    nth_child_exact: u16,
-    not_classes: Vec<Box<str>>,
-    not_attrs: Vec<FastRuleAttr>,
-}
-
-impl CompoundAcc {
-    fn push_nth(&mut self, nth_data: &NthSelectorData) -> bool {
-        if nth_data.ty.is_of_type() {
-            return false;
-        }
-        match (nth_data.ty, nth_data.an_plus_b) {
-            (NthType::Child, AnPlusB(0, 1)) => {
-                self.child_flags |= CHILD_FIRST;
-                true
-            }
-            (NthType::LastChild, AnPlusB(0, 1)) => {
-                self.child_flags |= CHILD_LAST;
-                true
-            }
-            (NthType::OnlyChild, _) => {
-                self.child_flags |= CHILD_FIRST | CHILD_LAST;
-                true
-            }
-            (NthType::Child, AnPlusB(0, b)) if (2..=i32::from(u16::MAX)).contains(&b) => {
-                let b_u16 = b as u16;
-                if self.nth_child_exact == 0 || self.nth_child_exact == b_u16 {
-                    self.nth_child_exact = b_u16;
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn push_negated_single(&mut self, comp: &Component<DitingSelector>, allow_root: bool) -> bool {
-        match comp {
-            Component::Root | Component::NonTSPseudoClass(PseudoClass::Root) if allow_root => {
-                self.not_root = true;
-                true
-            }
-            Component::Class(ident) => {
-                if self.not_classes.len() >= 4 {
-                    return false;
-                }
-                self.not_classes.push(ident.0.as_str().into());
-                true
-            }
-            Component::AttributeInNoNamespaceExists {
-                local_name,
-                local_name_lower,
-            } => {
-                if self.not_attrs.len() >= 2 {
-                    return false;
-                }
-                self.not_attrs.push(FastRuleAttr::Exists {
-                    lower: local_name_lower.0.clone(),
-                    exact: local_name.0.clone(),
-                });
-                true
-            }
-            Component::AttributeInNoNamespace {
-                local_name,
-                operator: AttrSelectorOperator::Equal,
-                value,
-                case_sensitivity,
-            } => {
-                if self.not_attrs.len() >= 2 {
-                    return false;
-                }
-                self.not_attrs.push(FastRuleAttr::Exact {
-                    lower: local_name.0.clone(),
-                    value: value.0.as_str().into(),
-                    case_sensitivity: *case_sensitivity,
-                });
-                true
-            }
-            Component::Nth(nth_data) if !nth_data.ty.is_of_type() => {
-                match (nth_data.ty, nth_data.an_plus_b) {
-                    (NthType::Child, AnPlusB(0, 1)) => {
-                        self.child_flags |= CHILD_NOT_FIRST;
-                        true
-                    }
-                    (NthType::LastChild, AnPlusB(0, 1)) => {
-                        self.child_flags |= CHILD_NOT_LAST;
-                        true
-                    }
-                    (NthType::OnlyChild, _) => {
-                        self.child_flags |= CHILD_NOT_ONLY;
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            Component::Empty => {
-                self.state_flags |= ST_NOT_EMPTY;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Checked) => {
-                self.state_flags |= ST_NOT_CHECKED;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Disabled) => {
-                self.state_flags |= ST_NOT_DISABLED;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Enabled) => {
-                self.state_flags |= ST_NOT_ENABLED;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn push_component(&mut self, comp: &Component<DitingSelector>, allow_root: bool) -> bool {
-        match comp {
-            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => true,
-            Component::Root | Component::NonTSPseudoClass(PseudoClass::Root) if allow_root => {
-                self.require_root = true;
-                true
-            }
-            Component::Empty => {
-                self.state_flags |= ST_EMPTY;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Checked) => {
-                self.state_flags |= ST_CHECKED;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Disabled) => {
-                self.state_flags |= ST_DISABLED;
-                true
-            }
-            Component::NonTSPseudoClass(PseudoClass::Enabled) => {
-                self.state_flags |= ST_ENABLED;
-                true
-            }
-            Component::LocalName(ln) => {
-                if self.tag.is_some() {
-                    return false;
-                }
-                self.tag = Some((ln.lower_name.0.clone(), ln.name.0.clone()));
-                true
-            }
-            Component::ID(ident) => {
-                if self.id.is_some() {
-                    return false;
-                }
-                self.id = Some(ident.0.as_str().into());
-                true
-            }
-            Component::Class(ident) => {
-                if self.classes.len() >= 4 {
-                    return false;
-                }
-                self.classes.push(ident.0.as_str().into());
-                true
-            }
-            Component::AttributeInNoNamespaceExists {
-                local_name,
-                local_name_lower,
-            } => {
-                if self.attr.is_some() {
-                    return false;
-                }
-                self.attr = Some(FastRuleAttr::Exists {
-                    lower: local_name_lower.0.clone(),
-                    exact: local_name.0.clone(),
-                });
-                true
-            }
-            Component::AttributeInNoNamespace {
-                local_name,
-                operator: AttrSelectorOperator::Equal,
-                value,
-                case_sensitivity,
-            } => {
-                if self.attr.is_some() {
-                    return false;
-                }
-                self.attr = Some(FastRuleAttr::Exact {
-                    lower: local_name.0.clone(),
-                    value: value.0.as_str().into(),
-                    case_sensitivity: *case_sensitivity,
-                });
-                true
-            }
-            Component::Nth(nth_data) => self.push_nth(nth_data),
-            Component::Negation(list) if !list.slice().is_empty() && list.slice().len() <= 4 => {
-                // `:not(S1, S2, ...)` equals `(!S1) && (!S2) && ...`. Accept when
-                // every argument is a single supported simple component.
-                for sub in list.slice() {
-                    let mut iter = sub.iter_raw_match_order();
-                    let Some(first) = iter.next() else {
-                        return false;
-                    };
-                    if iter.next().is_some() || !self.push_negated_single(first, allow_root) {
-                        return false;
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn finish(mut self) -> FastCompoundRule {
-        let extra = if self.child_flags != 0
-            || self.state_flags != 0
-            || self.nth_child_exact != 0
-            || !self.not_classes.is_empty()
-            || !self.not_attrs.is_empty()
-        {
-            Some(Box::new(FastCompoundExtra {
-                child_flags: self.child_flags,
-                state_flags: self.state_flags,
-                nth_child_exact: self.nth_child_exact,
-                not_classes: self.not_classes.into_boxed_slice(),
-                not_attrs: self.not_attrs.into_boxed_slice(),
-            }))
-        } else {
-            None
-        };
-        if extra.is_some() {
-            return FastCompoundRule::Multi {
-                tag: self.tag,
-                id: self.id,
-                classes: self.classes.into_boxed_slice(),
-                attr: self.attr,
-                not_root: self.not_root,
-                require_root: self.require_root,
-                extra,
-            };
-        }
-        match (
-            self.tag,
-            self.id,
-            self.classes.len(),
-            self.attr,
-            self.not_root,
-            self.require_root,
-        ) {
-            (None, None, 0, None, false, false) => FastCompoundRule::Always,
-            (None, None, 0, None, false, true) => FastCompoundRule::Root,
-            (None, None, 0, None, true, false) => FastCompoundRule::NotRoot,
-            (None, None, 1, None, false, false) => {
-                FastCompoundRule::Class(self.classes.pop().expect("len == 1"))
-            }
-            (None, None, 1, None, true, false) => {
-                FastCompoundRule::ClassNotRoot(self.classes.pop().expect("len == 1"))
-            }
-            (None, None, 2, None, false, false) => {
-                let c2 = self.classes.pop().expect("len == 2");
-                let c1 = self.classes.pop().expect("len == 1");
-                FastCompoundRule::Class2(c1, c2)
-            }
-            (Some((lower, exact)), None, 0, None, false, false) => {
-                FastCompoundRule::Tag { lower, exact }
-            }
-            (Some((lower, exact)), None, 1, None, false, false) => FastCompoundRule::TagClass {
-                lower,
-                exact,
-                class: self.classes.pop().expect("len == 1"),
-            },
-            (None, Some(i), 0, None, false, false) => FastCompoundRule::Id(i),
-            (None, None, 0, Some(a), false, false) => FastCompoundRule::Attr(a),
-            (tag, id, _, attr, not_root, require_root) => FastCompoundRule::Multi {
-                tag,
-                id,
-                classes: self.classes.into_boxed_slice(),
-                attr,
-                not_root,
-                require_root,
-                extra: None,
-            },
-        }
-    }
-}
-
-fn classify_single_compound(sel: &Selector<DitingSelector>) -> Option<FastCompoundRule> {
-    let mut acc = CompoundAcc::default();
-    for comp in sel.iter_raw_match_order() {
-        if !acc.push_component(comp, true) {
-            return None;
-        }
-    }
-    Some(acc.finish())
-}
-
-fn classify_chain(
-    sel: &Selector<DitingSelector>,
-    bloom: &SelectorBloomFilter,
-) -> Option<FastChainRule> {
-    if selector_crosses_shadow(sel) {
-        return None;
-    }
-    let mut subject: Option<FastCompoundRule> = None;
-    let mut ancestors: Vec<(FastCompoundRule, FastComb, Bloom128)> = Vec::new();
-    let mut pending_comb = FastComb::Descendant;
-    let mut cur = CompoundAcc::default();
-    let mut is_subject = true;
-
-    for comp in sel.iter_raw_match_order() {
-        match comp {
-            Component::Combinator(
-                c @ (Combinator::Child
-                | Combinator::Descendant
-                | Combinator::NextSibling
-                | Combinator::LaterSibling),
-            ) => {
-                let finished = std::mem::take(&mut cur).finish();
-                if is_subject {
-                    subject = Some(finished);
-                    is_subject = false;
-                } else {
-                    let b = if matches!(pending_comb, FastComb::Child | FastComb::Descendant) {
-                        compound_own_bloom128(&finished)
-                    } else {
-                        Bloom128::ZERO
-                    };
-                    ancestors.push((finished, pending_comb, b));
-                }
-                if ancestors.len() >= 7 {
-                    return None;
-                }
-                pending_comb = match c {
-                    Combinator::Child => FastComb::Child,
-                    Combinator::Descendant => FastComb::Descendant,
-                    Combinator::NextSibling => FastComb::NextSibling,
-                    Combinator::LaterSibling => FastComb::LaterSibling,
-                    _ => unreachable!(),
-                };
-            }
-            Component::Combinator(_) => return None,
-            _ => {
-                if !cur.push_component(comp, is_subject) {
-                    return None;
-                }
-            }
-        }
-    }
-    let last = cur.finish();
-    if is_subject {
-        subject = Some(last);
-    } else {
-        let b = if matches!(pending_comb, FastComb::Child | FastComb::Descendant) {
-            compound_own_bloom128(&last)
-        } else {
-            Bloom128::ZERO
-        };
-        ancestors.push((last, pending_comb, b));
-    }
-    Some(FastChainRule {
-        subject: subject?,
-        ancestors: ancestors.into_boxed_slice(),
-        cum_mask: bloom.fast_mask,
-        parent_mask: bloom.parent_mask,
-        gp_mask: bloom.gp_mask,
-        specificity: sel.specificity(),
-    })
 }
 
 #[inline]
@@ -986,26 +488,36 @@ fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
         return eq && !wb.iter().any(|&b| is_html_ascii_ws(b));
     }
     if !quirks {
-        // Zero-setup byte-slice HTML-ASCII-whitespace token scan (avoids
-        // constructing a Two-Way `StrSearcher` per selector probe). Every
-        // scanned token `[start..i)` is guaranteed whitespace-free, so a byte
-        // match implies `want` contains no HTML ASCII whitespace.
+        // Zero-setup byte-slice HTML-ASCII-whitespace token scan. Checks an
+        // immediate match at `start` before scanning the token end, and skips
+        // non-matching tokens via a 1-compare `b > b' '` inner loop.
         let mut i = 0usize;
         let w0 = wb[0];
         let wlast = wb[wlen - 1];
         while i < vlen {
-            while i < vlen && is_html_ascii_ws(vb[i]) {
+            while i < vlen && vb[i] <= b' ' && is_html_ascii_ws(vb[i]) {
                 i += 1;
             }
             let start = i;
             if start + wlen > vlen {
                 return false;
             }
-            while i < vlen && !is_html_ascii_ws(vb[i]) {
-                i += 1;
+            if vb[start] == w0
+                && vb[start + wlen - 1] == wlast
+                && (start + wlen == vlen || is_html_ascii_ws(vb[start + wlen]))
+                && &vb[start..start + wlen] == wb
+            {
+                return !wb.iter().any(|&b| is_html_ascii_ws(b));
             }
-            if i - start == wlen && vb[start] == w0 && vb[i - 1] == wlast && &vb[start..i] == wb {
-                return true;
+            i = start + 1;
+            loop {
+                while i < vlen && vb[i] > b' ' {
+                    i += 1;
+                }
+                if i >= vlen || is_html_ascii_ws(vb[i]) {
+                    break;
+                }
+                i += 1;
             }
         }
         false
@@ -1014,14 +526,20 @@ fn class_val_contains(class_val: &str, want: &str, quirks: bool) -> bool {
         let w0 = wb[0].to_ascii_lowercase();
         let wlast = wb[wlen - 1].to_ascii_lowercase();
         while i < vlen {
-            while i < vlen && is_html_ascii_ws(vb[i]) {
+            while i < vlen && vb[i] <= b' ' && is_html_ascii_ws(vb[i]) {
                 i += 1;
             }
             let start = i;
             if start + wlen > vlen {
                 return false;
             }
-            while i < vlen && !is_html_ascii_ws(vb[i]) {
+            loop {
+                while i < vlen && vb[i] > b' ' {
+                    i += 1;
+                }
+                if i >= vlen || is_html_ascii_ws(vb[i]) {
+                    break;
+                }
                 i += 1;
             }
             if i - start == wlen
@@ -1161,6 +679,8 @@ impl FastCompoundRule {
         is_html_in_html: bool,
         is_root: bool,
         quirks: bool,
+        live_state: &ProbeLiveState,
+        lang_cache: &mut ProbeLangCache,
     ) -> bool {
         match self {
             Self::Always => true,
@@ -1203,6 +723,12 @@ impl FastCompoundRule {
                 require_root,
                 extra,
             } => {
+                if let Some(ex) = extra.as_deref()
+                    && (ex.interact_flags & INTER_LIVE_MASK) != 0
+                    && !live_state.matches_live_flags(ex.interact_flags, node_id)
+                {
+                    return false;
+                }
                 if (*not_root && is_root) || (*require_root && !is_root) {
                     return false;
                 }
@@ -1249,6 +775,7 @@ impl FastCompoundRule {
                         class_val,
                         is_html_in_html,
                         quirks,
+                        lang_cache,
                     )
                 {
                     return false;
@@ -1260,8 +787,9 @@ impl FastCompoundRule {
 
     /// Lazily evaluate an ancestor compound directly against `(name, attrs)`,
     /// avoiding `class`/`id` attribute scans unless required by the compound
-    /// (and testing `tag` first for `TagClass`/`Multi`).
+    /// (and testing live interaction flags + `tag` first for `TagClass`/`Multi`).
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches_ancestor_direct(
         &self,
         inner: &DomTreeInner,
@@ -1270,6 +798,8 @@ impl FastCompoundRule {
         attrs: &[Attribute],
         is_html_in_html: bool,
         quirks: bool,
+        live_state: &ProbeLiveState,
+        lang_cache: &mut ProbeLangCache,
     ) -> bool {
         match self {
             Self::Always | Self::Root | Self::NotRoot => true,
@@ -1308,6 +838,12 @@ impl FastCompoundRule {
                 extra,
                 ..
             } => {
+                if let Some(ex) = extra.as_deref()
+                    && (ex.interact_flags & INTER_LIVE_MASK) != 0
+                    && !live_state.matches_live_flags(ex.interact_flags, node_id)
+                {
+                    return false;
+                }
                 if let Some((lower, exact)) = tag {
                     let want = if is_html_in_html { lower } else { exact };
                     if name.local != *want {
@@ -1358,6 +894,7 @@ impl FastCompoundRule {
                         class_val,
                         is_html_in_html,
                         quirks,
+                        lang_cache,
                     )
                 {
                     return false;
@@ -1680,5 +1217,217 @@ mod class_val_contains_tests {
                 .unwrap_or_default();
             assert_eq!(actual, expected, "parity mismatch on rule {ri}: {sel}");
         }
+    }
+
+    #[test]
+    fn wave25_s2b_lang_fast_plan_exact_parity_with_servo() {
+        use super::FastListPlan;
+        use crate::tree::{Attribute, NodeData, ShadowRootMode};
+        use crate::tree_sink::parse_html;
+        use diting_html5ever::{LocalName, QualName, ns};
+
+        // 1. Document with `<meta http-equiv="Content-Language">`, nested `lang`,
+        //    `lang=""` reset, `xml:lang` override, RFC 4647 wildcards/singletons,
+        //    and Shadow DOM host language inheritance.
+        let html = r#"<!DOCTYPE html><html><head>
+            <meta http-equiv="Content-Language" content="  fr-CA  ">
+        </head><body>
+            <div id="from-meta" class="lbl">M</div>
+            <section lang="en" class="en-sec">
+                <span id="en-child" class="lbl">E</span>
+                <span id="reset" lang="" class="lbl">R</span>
+                <span id="zh" lang="zh-Hant-HK" class="lbl">Z</span>
+                <span id="sing" lang="en-x-US" class="lbl">S</span>
+                <span id="bad-sub" lang="en-toolongsubtag" class="lbl">B</span>
+                <div id="host" lang="ja"></div>
+            </section>
+            <div id="xml-ov" lang="en" class="lbl">X</div>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let xml_ov = tree.get_element_by_id("xml-ov").unwrap();
+        tree.with_node_mut(xml_ov, |n| {
+            if let NodeData::Element { attrs, .. } = &mut n.data {
+                attrs.push(Attribute {
+                    name: QualName::new(Some("xml".into()), ns!(xml), LocalName::from("lang")),
+                    value: "ko-KR".to_string(),
+                });
+            }
+        });
+        let host = tree.get_element_by_id("host").unwrap();
+        let sr = tree
+            .attach_shadow_root(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let s_leaf = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("span")),
+            attrs: vec![Attribute {
+                name: QualName::new(None, ns!(), LocalName::from("class")),
+                value: "lbl".to_string(),
+            }],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(sr, s_leaf);
+
+        let rules = [
+            ".lbl:lang(ja), .lbl:lang(ko), .lbl:lang(zh)",
+            ".lbl:lang(ja, ko, zh)",
+            ".lbl:lang(en)",
+            ".lbl:lang(fr)",
+            ".lbl:lang(fr-CA)",
+            ".lbl:lang(zh-HK)",
+            ".lbl:lang(\"*-HK\")",
+            ".lbl:lang(en-US)",
+            ".lbl:lang(\"*\")",
+            ".en-sec:lang(en) .lbl:lang(zh-Hant)",
+        ];
+        let idx = tree.compile_rule_index(&rules);
+        // Rule 0 shares `.lbl` across 3 branches -> bucket_keys must dedup to 1 key!
+        assert_eq!(idx.bucket_key_spans[0].1, 1);
+        for (ri, rh) in idx.rule_hashes.iter().enumerate() {
+            assert!(
+                !matches!(rh.plain_plan, FastListPlan::General { .. }),
+                "lang rule {ri} ({}) fell back to General",
+                rules[ri]
+            );
+        }
+        let sets = tree.rule_match_sets(&rules);
+        for (ri, &sel) in rules.iter().enumerate() {
+            let mut expected: Vec<usize> = tree
+                .query_selector_all(sel)
+                .expect("valid selector")
+                .into_iter()
+                .map(|id| id.index())
+                .collect();
+            // Include shadow DOM element checked via direct `matches_selector` oracle.
+            if tree
+                .query_selector_all_from(sr, sel)
+                .expect("valid")
+                .contains(&s_leaf)
+            {
+                expected.push(s_leaf.index());
+            }
+            expected.sort_unstable();
+            let actual: Vec<usize> = sets
+                .hits
+                .get(&ri)
+                .map(|v| v.iter().map(|&(i, _)| i).collect())
+                .unwrap_or_default();
+            assert_eq!(actual, expected, "lang parity mismatch on rule {ri}: {sel}");
+        }
+
+        // Detached tree without any `lang` attr MUST NOT inherit `<meta>` from document.
+        let det = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("div")),
+            attrs: vec![Attribute {
+                name: QualName::new(None, ns!(), LocalName::from("class")),
+                value: "lbl".to_string(),
+            }],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let det_sets = tree.rule_match_sets_within(&rules, &[det]);
+        assert!(det_sets.hits.is_empty());
+    }
+
+    #[test]
+    fn wave25_s2b_interaction_and_read_write_fast_plan_parity_with_servo() {
+        use super::FastListPlan;
+        use crate::tree_sink::parse_html;
+
+        let html = r#"<!DOCTYPE html><html><body>
+            <section class="todo-area">
+                <input id="new-todo" class="new-todo" type="text">
+                <input id="ro" class="inp" type="text" readonly>
+                <input id="cb" class="toggle" type="checkbox">
+                <label id="lbl">Item</label>
+                <textarea id="ta"></textarea>
+                <textarea id="ta-dis" disabled></textarea>
+                <div id="ce" contenteditable="true">
+                    <span id="ce-child">editable</span>
+                    <span id="ce-off" contenteditable="false"><b id="ce-off-b">no</b></span>
+                </div>
+                <dialog id="dlg" open><button id="dlg-btn">OK</button></dialog>
+            </section>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let new_todo = tree.get_element_by_id("new-todo").unwrap();
+        let cb = tree.get_element_by_id("cb").unwrap();
+        let dlg = tree.get_element_by_id("dlg").unwrap();
+        let dlg_btn = tree.get_element_by_id("dlg-btn").unwrap();
+        tree.set_modal_dialog(dlg, true);
+
+        let rules = [
+            ".todo-area :focus, .todo-area .toggle:focus + label",
+            ".todo-area :focus-visible",
+            ".todo-area:focus-within",
+            ".todo-area :not(:focus)",
+            ".todo-area :hover",
+            ".todo-area:hover",
+            ".todo-area :active",
+            ".todo-area:active",
+            "input:read-only",
+            "input:read-write",
+            ":read-write",
+            ":read-only",
+            "input:not(:read-only)",
+        ];
+        let idx = tree.compile_rule_index(&rules);
+        for (ri, rh) in idx.rule_hashes.iter().enumerate() {
+            assert!(
+                !matches!(rh.plain_plan, FastListPlan::General { .. }),
+                "interaction/read-write rule {ri} ({}) fell back to General",
+                rules[ri]
+            );
+        }
+
+        let check_parity = |label: &str| {
+            let fast = tree.rule_match_sets(&rules);
+            for (ri, &sel) in rules.iter().enumerate() {
+                let expected: Vec<usize> = tree
+                    .query_selector_all(sel)
+                    .expect("valid selector")
+                    .into_iter()
+                    .map(|id| id.index())
+                    .collect();
+                let actual: Vec<usize> = fast
+                    .hits
+                    .get(&ri)
+                    .map(|v| v.iter().map(|&(i, _)| i).collect())
+                    .unwrap_or_default();
+                assert_eq!(actual, expected, "{label}: mismatch on rule {ri} ({sel})");
+            }
+        };
+
+        check_parity("idle");
+
+        tree.set_focused_node(Some(new_todo));
+        check_parity("focused new-todo");
+
+        tree.set_focused_node(Some(cb));
+        tree.set_hovered_node(Some(cb));
+        tree.set_active_node(Some(cb));
+        check_parity("focus+hover+active cb");
+
+        // Modal dialog top-layer isolation: hovering/focusing inside modal `<dialog>`
+        // must NOT bubble `:hover` / `:active` / `:focus-within` to `.todo-area`!
+        tree.set_focused_node(Some(dlg_btn));
+        tree.set_hovered_node(Some(dlg_btn));
+        tree.set_active_node(Some(dlg_btn));
+        check_parity("modal dialog isolation");
+
+        // `active_self_only` mode: only target itself matches `:active`.
+        tree.set_active_node_mode(Some(cb), true);
+        check_parity("active_self_only");
+
+        // `active_control`: matches `:active` when `!active_self_only`.
+        tree.set_active_node_mode(None, false);
+        tree.set_active_control(Some(new_todo));
+        check_parity("active_control");
     }
 }

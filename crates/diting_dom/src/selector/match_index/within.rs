@@ -17,8 +17,8 @@ mod zone;
 
 pub(in crate::selector) use zone::collect_within_probe_ids_scoped_inner;
 use zone::{
-    ZoneReach, build_zone_within, collect_descendants_inclusive_scoped_inner, is_detached_root,
-    is_live_inner, match_probe_attached_within_scoped,
+    ZoneReach, build_zone_within, collect_descendants_inclusive_scoped_inner,
+    compute_zone_anc_bloom, is_detached_root, is_live_inner, match_probe_attached_within_scoped,
 };
 pub(super) use zone::{collect_element_subtree_inclusive_inner, collect_within_probe_ids_inner};
 
@@ -29,6 +29,7 @@ use super::super::dirty::{
 use super::fast_match::{
     STATE_ACTIVE, STATE_FOCUS, STATE_HOVER, WithinWideCache, active_tree_state,
 };
+use super::invalidation::emit_wide_rule_diff;
 use super::probe::{RuleIndex, RuleMatchSets, SubBuckets, SubBucketsCache, compact_hit_maps};
 use super::{MatchCacheBox, collect_affected_rules, probe_rule_subset, selectors_fingerprint};
 use crate::tree::{DomTree, NodeId, WithinMatchCache};
@@ -92,93 +93,6 @@ fn purge_sorted_small(
             }
         }
     }
-}
-
-/// Emit minimal scoped patch ops (`opcode 1` purge + `opcode 2/3/4` add)
-/// capturing the exact slot-level diff of a single `wide` rule `r` between its
-/// pre-probe `(old_n, old_p0, old_p1)` hit slices and post-probe `(new_n,
-/// new_p0, new_p1)` slices. All slices are strictly ascending by slot index.
-#[allow(clippy::too_many_arguments)]
-fn emit_wide_rule_diff<F>(
-    r: usize,
-    old_n: &[(usize, u32)],
-    new_n: &[(usize, u32)],
-    old_p0: &[(usize, u32)],
-    new_p0: &[(usize, u32)],
-    old_p1: &[(usize, u32)],
-    new_p1: &[(usize, u32)],
-    on_patch: &mut F,
-) where
-    F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
-{
-    if old_n == new_n && old_p0 == new_p0 && old_p1 == new_p1 {
-        return;
-    }
-    let collect_diff = |old_v: &[(usize, u32)], new_v: &[(usize, u32)], out: &mut Vec<usize>| {
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < old_v.len() && j < new_v.len() {
-            let (os, osp) = old_v[i];
-            let (ns, nsp) = new_v[j];
-            if os < ns {
-                out.push(os);
-                i += 1;
-            } else if ns < os {
-                out.push(ns);
-                j += 1;
-            } else {
-                if osp != nsp {
-                    out.push(os);
-                }
-                i += 1;
-                j += 1;
-            }
-        }
-        while i < old_v.len() {
-            out.push(old_v[i].0);
-            i += 1;
-        }
-        while j < new_v.len() {
-            out.push(new_v[j].0);
-            j += 1;
-        }
-    };
-    let mut changed: Vec<usize> = Vec::new();
-    collect_diff(old_n, new_n, &mut changed);
-    collect_diff(old_p0, new_p0, &mut changed);
-    collect_diff(old_p1, new_p1, &mut changed);
-    if changed.is_empty() {
-        return;
-    }
-    changed.sort_unstable();
-    changed.dedup();
-    on_patch(1, &[r], &changed, &[]);
-
-    let emit_added = |op: u8, new_v: &[(usize, u32)], on_patch: &mut F| {
-        if new_v.is_empty() {
-            return;
-        }
-        let mut triples: Vec<(usize, usize, u32)> = Vec::new();
-        let (mut ci, mut ni) = (0usize, 0usize);
-        while ci < changed.len() && ni < new_v.len() {
-            let cs = changed[ci];
-            let (ns, spec) = new_v[ni];
-            if cs < ns {
-                ci += 1;
-            } else if ns < cs {
-                ni += 1;
-            } else {
-                triples.push((ns, r, spec));
-                ci += 1;
-                ni += 1;
-            }
-        }
-        if !triples.is_empty() {
-            on_patch(op, &[], &[], &triples);
-        }
-    };
-    emit_added(2, new_n, on_patch);
-    emit_added(3, new_p0, on_patch);
-    emit_added(4, new_p1, on_patch);
 }
 
 const MAX_WIDE_CACHES: usize = 4;
@@ -482,11 +396,56 @@ fn reprobe_rules_within<F>(
     }
     let mut sub_hits = HashMap::new();
     let mut sub_pseudo = HashMap::new();
+    let mut probe_rules_buf: Vec<usize> = Vec::new();
+    let has_any_anc_mask = rules.iter().any(|&r| {
+        let leader = cache_index.leader_of(r);
+        cache_index
+            .rule_hashes
+            .get(leader)
+            .is_some_and(|rh| !rh.rule_common_cum_mask().is_empty())
+    });
+    let probe_rules: &[usize] = if has_any_anc_mask {
+        let zone_anc = compute_zone_anc_bloom(tree, zone_ids);
+        let first_drop = rules.iter().position(|&r| {
+            let leader = cache_index.leader_of(r);
+            let req = cache_index
+                .rule_hashes
+                .get(leader)
+                .map_or(super::invalidation::Bloom128::ZERO, |rh| {
+                    rh.rule_common_cum_mask()
+                });
+            !zone_anc.contains_all(req)
+        });
+        if let Some(drop_at) = first_drop {
+            probe_rules_buf.reserve(rules.len() - 1);
+            probe_rules_buf.extend_from_slice(&rules[..drop_at]);
+            for &r in &rules[drop_at + 1..] {
+                let leader = cache_index.leader_of(r);
+                let req = cache_index
+                    .rule_hashes
+                    .get(leader)
+                    .map_or(super::invalidation::Bloom128::ZERO, |rh| {
+                        rh.rule_common_cum_mask()
+                    });
+                if zone_anc.contains_all(req) {
+                    probe_rules_buf.push(r);
+                }
+            }
+            if probe_rules_buf.is_empty() {
+                return;
+            }
+            &probe_rules_buf
+        } else {
+            rules
+        }
+    } else {
+        rules
+    };
     probe_rule_subset(
         tree,
         cache_index,
         sub_cache,
-        rules,
+        probe_rules,
         zone_ids,
         isolate_outer_shadow,
         &mut sub_hits,
@@ -518,6 +477,18 @@ fn reprobe_rules_within<F>(
 }
 
 impl DomTree {
+    /// Current revision of the persisted `within_match_cache` for `root`, if
+    /// present (O(1) read without taking the cache or consuming dirty stamps).
+    #[inline]
+    pub fn within_match_cache_rev(&self, root: NodeId) -> Option<u64> {
+        let inner = self.borrow_inner();
+        inner
+            .within_match_cache
+            .as_ref()
+            .filter(|c| c.root == root)
+            .map(|c| c.cache.rev)
+    }
+
     /// Incremental subtree-scoped rule matching for fabricated iframe
     /// subdocuments (`within_root`): caches the compiled [`RuleIndex`] and live
     /// hit sets in an isolated `within_match_cache` slot so repeated iframe
@@ -982,8 +953,28 @@ impl DomTree {
         // Pass 2 — rule-scoped: compute affected rules and their within-root
         // re-match zones before mutating `sets`, so large demotions bail cleanly
         // to `rebuild` without cloning the hit map.
-        let (affected, fired_subj, fired_desc, fired_sib) =
+        let (mut affected, fired_subj, fired_desc, fired_sib) =
             collect_affected_rules(&cached.cache.index, &dirty);
+
+        // Drop rules whose required interaction state (`:hover`/`:active`/`:focus`)
+        // is completely inactive tree-wide AND which have zero existing hits to
+        // purge — avoids routing/bucketing ~40 dead `:hover ~ ...` structural
+        // rules on every DOM insert/remove in Complex-DOM.
+        if !affected.is_empty() {
+            let active_state = active_tree_state(self);
+            let idx = &cached.cache.index;
+            let cur_sets = &cached.cache.sets;
+            affected.retain(|&r| {
+                let leader = idx.leader_of(r);
+                let req = idx
+                    .rule_hashes
+                    .get(leader)
+                    .map_or(0, |rh| rh.rule_req_state);
+                (req & !active_state) == 0
+                    || cur_sets.hits.contains_key(&r)
+                    || cur_sets.pseudo_hits.contains_key(&r)
+            });
+        }
 
         let scoped_state = !dirty.state && !dirty.state_nodes.is_empty();
         let routed = route_affected_rules(
@@ -1001,7 +992,14 @@ impl DomTree {
         let mut subtree = routed.subtree;
         let mut parent = routed.parent;
         let mut parent_sub = routed.parent_sub;
-        let state_zones = if scoped_state {
+        // Pass 1 probes every element in `attached` against ALL rules in
+        // `RuleIndex` against the post-mutation DOM; excluding them from
+        // Pass 2's scoped zones avoids re-probing newly inserted subtrees
+        // multiple times and prevents false budget demotions to `wide`.
+        let attached_skip: Option<FxHashSet<NodeId>> = (!attached.is_empty()
+            && !affected.is_empty())
+        .then(|| attached.iter().copied().collect());
+        let mut state_zones = if scoped_state {
             resolve_state_buckets(
                 self,
                 &dirty.state_nodes,
@@ -1014,6 +1012,19 @@ impl DomTree {
         } else {
             Vec::new()
         };
+        if let Some(ref skip) = attached_skip {
+            for (_, seen, ids) in &mut state_zones {
+                ids.retain(|id| {
+                    if skip.contains(id) {
+                        seen.remove(&id.index());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            state_zones.retain(|(_, _, ids)| !ids.is_empty());
+        }
 
         let elem_forced_wide = dirty.elem_zone_full;
         let parent_forced_wide = dirty.parent_zone_full;
@@ -1035,6 +1046,7 @@ impl DomTree {
                 self,
                 anchors,
                 &dirty.elem_zones,
+                attached_skip.as_ref(),
                 inv_ref,
                 root,
                 root_is_detached,
@@ -3126,5 +3138,191 @@ mod tests {
         let s1 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 888);
         assert_eq!(*s1, tree.rule_match_sets_within(&sels, &[iframe_root]));
         assert_eq!(s1.hits.get(&0).map(Vec::len), Some(100));
+    }
+
+    #[test]
+    fn wave25_s2b_complex_dom_incremental_routing_lang_focus_and_unrelated_subdoc_gc() {
+        let tree = DomTree::new();
+        // Prior iteration's detached iframe `subdoc_root` (exists before the
+        // current iteration's `within_match_cache` is built, later freed by GC).
+        let old_iframe = tree.new_node(mk_el("html", &[]));
+        tree.set_subdoc_root(old_iframe, true);
+        let old_body = tree.new_node(mk_el("body", &[]));
+        tree.append_child(old_iframe, old_body);
+
+        // Build an active detached iframe subdocument resembling Complex-DOM:
+        // outer Spectrum shell + `.todo-area` with focused `.new-todo`.
+        let iframe_root = tree.new_node(mk_el("html", &[("lang", "en"), ("dir", "ltr")]));
+        tree.set_subdoc_root(iframe_root, true);
+        let body = tree.new_node(mk_el("body", &[]));
+        tree.append_child(iframe_root, body);
+
+        let shell = tree.new_node(mk_el("div", &[("class", "notifications-group spectrum")]));
+        tree.append_child(body, shell);
+        for i in 0..80 {
+            let h = tree.new_node(mk_el(
+                "h3",
+                &[("class", "spectrum-Heading"), ("data-idx", &i.to_string())],
+            ));
+            tree.append_child(shell, h);
+        }
+
+        let todo_area = tree.new_node(mk_el("section", &[("class", "todo-area")]));
+        let new_todo = tree.new_node(mk_el(
+            "input",
+            &[
+                ("class", "new-todo spectrum-Textfield-input"),
+                ("type", "text"),
+            ],
+        ));
+        let show_prio = tree.new_node(mk_el("div", &[("class", "show-priority")]));
+        let todo_list = tree.new_node(mk_el("ul", &[("class", "todo-list")]));
+        tree.append_child(body, todo_area);
+        tree.append_child(todo_area, new_todo);
+        tree.append_child(todo_area, show_prio);
+        tree.append_child(show_prio, todo_list);
+        tree.set_focused_node(Some(new_todo));
+
+        let sels = [
+            // Dead unboxed pseudo-elements MUST NOT poison `wild_rules` or `zone_unsafe_rules`!
+            ".new-todo::placeholder",
+            "button::-moz-focus-inner",
+            "input::-webkit-search-cancel-button",
+            // Spectrum `:lang(...)` multi-branch + `:read-only` + `:disabled`
+            ".spectrum-Heading:lang(ja), .spectrum-Heading:lang(ko), .spectrum-Heading:lang(zh)",
+            ".spectrum:lang(ar), .spectrum:lang(he)",
+            ".spectrum-Textfield-input:read-only",
+            ".spectrum-Textfield-input:read-write",
+            "button:disabled",
+            // Focus / hover / active rules (all promoted into FastListPlan)
+            ".todo-area :focus, .todo-area .toggle:focus + label",
+            ".todo-area .show-priority li.completed > div > :focus, .todo-area .show-priority li.completed > div > .toggle:focus + label",
+            ".notifications-group h3:hover",
+            ".notifications-group h3:active",
+            ".notifications-group h3:last-child",
+            // Todo item rules
+            ".todo-area .todo-list li",
+            ".todo-area .todo-list li.completed label",
+            ".todo-area .show-priority li[data-priority=\"3\"]:not(.completed)",
+            ".todo-area .todo-list li .toggle:checked + label",
+            ".todo-area .todo-list li:last-child",
+        ];
+
+        // Verify 0 rules drop into FastListPlan::General and dead `::placeholder`
+        // rules leave `has_zone_unsafe_wild == false` and `wild_rules` empty.
+        let compiled = tree.compile_rule_index(&sels);
+        assert!(compiled.deps.wild_rules.is_empty());
+        assert!(!compiled.deps.has_zone_unsafe_wild);
+        for (ri, rh) in compiled.rule_hashes.iter().enumerate() {
+            assert!(
+                !matches!(
+                    rh.plain_plan,
+                    crate::selector::match_index::fast_match::FastListPlan::General { .. }
+                ),
+                "rule {ri} ({}) fell back to General",
+                sels[ri]
+            );
+        }
+
+        // Cold build.
+        let (s0, _, rev0, mode0) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(mode0, 2);
+        assert_eq!(*s0, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(tree.within_match_cache_rev(iframe_root), Some(rev0));
+
+        // Freeing an UNRELATED detached `subdoc_root` (previous Speedometer
+        // iteration's GC'd iframe) MUST NOT set `within_match_dirty.full`!
+        assert!(tree.free_detached_subtrees_bulk(&[old_iframe]));
+        let (s_gc, _, rev_gc, mode_gc) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(
+            mode_gc, 0,
+            "freeing unrelated subdoc_root must not invalidate active within_match_cache"
+        );
+        assert_eq!(rev_gc, rev0);
+        assert_eq!(*s_gc, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Adding 15 todo items incrementally (60 elems < pass1 budget on ~90-node shell):
+        // must stay mode == 1 & exact parity.
+        let mut items = Vec::new();
+        for i in 0..15 {
+            let li = tree.new_node(mk_el(
+                "li",
+                &[("data-priority", if i % 2 == 0 { "3" } else { "4" })],
+            ));
+            let div = tree.new_node(mk_el("div", &[("class", "view")]));
+            let cb = tree.new_node(mk_el("input", &[("class", "toggle"), ("type", "checkbox")]));
+            let lbl = tree.new_node(mk_el("label", &[]));
+            tree.append_child(div, cb);
+            tree.append_child(div, lbl);
+            tree.append_child(li, div);
+            tree.append_child(todo_list, li);
+            items.push((li, cb, lbl));
+        }
+        let (s_add, prev_add, rev_add, mode_add) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(mode_add, 1);
+        assert_eq!(prev_add, rev0);
+        assert_ne!(rev_add, rev0);
+        assert_eq!(*s_add, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Completing all 30 items (`class="completed"` + `live_checked=true`):
+        // must stay mode == 1, fire ONLY rules depending on `.completed` / `:checked`
+        // (NOT `:lang`, `:disabled`, `:read-only`, or dead `::placeholder`!), and match cold!
+        for &(li, cb, _) in &items {
+            tree.set_attribute_noted(li, "class", "completed");
+            tree.with_node_mut(cb, |n| n.set_live_checked(true));
+            tree.note_live_change_for(cb);
+        }
+        let (s_comp, prev_comp, _, mode_comp) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(mode_comp, 1);
+        assert_eq!(prev_comp, rev_add);
+        assert_eq!(*s_comp, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert_eq!(s_comp.hits.get(&14).map(Vec::len), Some(15));
+        assert_eq!(s_comp.hits.get(&16).map(Vec::len), Some(15));
+
+        // Flip `lang="ja"` on `iframe_root` -> `:lang(ja)` rule must flip incrementally!
+        tree.set_attribute_noted(iframe_root, "lang", "ja");
+        let (s_lang, _, _, mode_lang) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(mode_lang, 1);
+        assert_eq!(s_lang.hits.get(&3).map(Vec::len), Some(80));
+        assert_eq!(*s_lang, tree.rule_match_sets_within(&sels, &[iframe_root]));
+
+        // Deleting all 30 items incrementally: must stay mode == 1 and match cold!
+        for &(li, _, _) in &items {
+            tree.remove(li);
+        }
+        let (s_del, _, _, mode_del) = tree.rule_match_sets_within_incremental_patched(
+            &sels,
+            iframe_root,
+            2501,
+            |_, _, _, _| {},
+        );
+        assert_eq!(mode_del, 1);
+        assert_eq!(*s_del, tree.rule_match_sets_within(&sels, &[iframe_root]));
+        assert!(!s_del.hits.contains_key(&13));
     }
 }

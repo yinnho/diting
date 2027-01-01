@@ -582,44 +582,69 @@ impl DomTree {
                 // Fused single-pass collect + unlink + dirty stamp when caller
                 // already pre-scanned `(old_inline_styles, old_ss, old_has_id)`.
                 let d = &mut *inner;
+                if d.dirty_bits.len() < d.nodes.len() {
+                    d.dirty_bits.resize(d.nodes.len(), 0);
+                }
                 let arena_nodes = d.nodes.as_mut_slice();
                 let dirty_bits = d.dirty_bits.as_mut_slice();
-                let dirty_len = dirty_bits.len();
                 let fast_aux = &mut d.fast_aux;
                 let detach_dirty = super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
-                if target_root_rid != 0 {
-                    fast_aux.reserve_root_realms((target_child_count as usize).min(cap));
-                }
-                let mut added_realms = 0u32;
                 let mut cur = target_first_child;
                 let mut steps = 0usize;
-                while let Some(oid) = cur {
-                    steps += 1;
-                    if steps > cap {
-                        break;
+                if target_root_rid == 0 {
+                    while let Some(oid) = cur {
+                        steps += 1;
+                        if steps > cap {
+                            break;
+                        }
+                        let idx = oid.index();
+                        let Some(Some(on)) = arena_nodes.get_mut(idx) else {
+                            break;
+                        };
+                        let next = on.next_sibling;
+                        on.parent = None;
+                        on.prev_sibling = None;
+                        on.next_sibling = None;
+                        // SAFETY: `dirty_bits.len() >= arena_nodes.len() > idx`.
+                        unsafe {
+                            *dirty_bits.get_unchecked_mut(idx) |= detach_dirty;
+                        }
+                        if need_old_vec {
+                            old_children.push(oid);
+                        }
+                        cur = next;
                     }
-                    let idx = oid.index();
-                    let Some(Some(on)) = arena_nodes.get_mut(idx) else {
-                        break;
-                    };
-                    let next = on.next_sibling;
-                    on.parent = None;
-                    on.prev_sibling = None;
-                    on.next_sibling = None;
-                    if idx < dirty_len {
-                        dirty_bits[idx] |= detach_dirty;
+                } else {
+                    fast_aux.reserve_root_realms((target_child_count as usize).min(cap));
+                    let mut added_realms = 0u32;
+                    while let Some(oid) = cur {
+                        steps += 1;
+                        if steps > cap {
+                            break;
+                        }
+                        let idx = oid.index();
+                        let Some(Some(on)) = arena_nodes.get_mut(idx) else {
+                            break;
+                        };
+                        let next = on.next_sibling;
+                        on.parent = None;
+                        on.prev_sibling = None;
+                        on.next_sibling = None;
+                        // SAFETY: `dirty_bits.len() >= arena_nodes.len() > idx`.
+                        unsafe {
+                            *dirty_bits.get_unchecked_mut(idx) |= detach_dirty;
+                        }
+                        if fast_aux.set_root_realm_no_ref(oid, target_root_rid) {
+                            added_realms = added_realms.saturating_add(1);
+                        }
+                        if need_old_vec {
+                            old_children.push(oid);
+                        }
+                        cur = next;
                     }
-                    if target_root_rid != 0 && fast_aux.set_root_realm_no_ref(oid, target_root_rid)
-                    {
-                        added_realms = added_realms.saturating_add(1);
+                    if added_realms > 0 {
+                        fast_aux.finish_root_realm_adds(target_root_rid, added_realms);
                     }
-                    if need_old_vec {
-                        old_children.push(oid);
-                    }
-                    cur = next;
-                }
-                if added_realms > 0 {
-                    fast_aux.finish_root_realm_adds(target_root_rid, added_realms);
                 }
                 (old_inline, old_ss)
             } else {

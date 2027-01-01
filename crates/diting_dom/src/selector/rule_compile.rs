@@ -73,20 +73,11 @@ impl CompiledRule {
     /// a persisted [`super::match_index::RuleIndex`] from cached rules.
     pub(super) fn extract_deps(&self) -> RuleDeps {
         let mut deps = RuleDeps::default();
-        let mut has_any_list = false;
         self.for_each_selector_list(|list| {
-            has_any_list = true;
             for sel in list.slice() {
                 deps.add_selector(sel);
             }
         });
-        if !has_any_list {
-            // Preserve the distinction between parse-invalid empty rules
-            // (`RuleDepFlags::EMPTY`) and valid unboxed pseudo-only rules
-            // (e.g. `::placeholder`, which carry `WILD | ZONE_UNSAFE`).
-            deps.wild = self.dep_flags.wild();
-            deps.zone_unsafe = self.dep_flags.zone_unsafe();
-        }
         deps
     }
 }
@@ -368,17 +359,11 @@ pub(super) fn compile_rule(selector: &str) -> (CompiledRule, RuleDeps) {
         dep_flags: RuleDepFlags::EMPTY,
     };
     let mut deps = RuleDeps::default();
-    let mut has_any_list = false;
     rule.for_each_selector_list(|list| {
-        has_any_list = true;
         for sel in list.slice() {
             deps.add_selector(sel);
         }
     });
-    if !has_any_list {
-        deps.wild = true;
-        deps.zone_unsafe = true;
-    }
     rule.dep_flags = RuleDepFlags::from_deps(&deps);
     (rule, deps)
 }

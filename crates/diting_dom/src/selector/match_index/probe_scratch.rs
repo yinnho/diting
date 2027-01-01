@@ -18,6 +18,7 @@ use rustc_hash::FxHashMap;
 use super::super::super::bloom::AncestorBloom;
 use super::super::super::rule_compile::CompiledRule;
 use super::super::super::{DitingSelector, DomElement};
+use super::super::fast_match::{ProbeLangCache, ProbeLiveState};
 use super::super::invalidation::{AncBlooms, Bloom128, FastAncestorBloom, SelectorBloomFilter};
 use super::RuleMatchSets;
 use super::sibling_share::SiblingShareCache;
@@ -55,6 +56,8 @@ pub(super) struct ProbeScratch {
     pub(super) pseudo_unsorted: Vec<[bool; 2]>,
     pub(super) touched_pseudo: Vec<usize>,
     pub(super) sibling_share: SiblingShareCache,
+    pub(super) live_state: ProbeLiveState,
+    pub(super) lang_cache: ProbeLangCache,
 }
 
 impl ProbeScratch {
@@ -75,6 +78,8 @@ impl ProbeScratch {
             pseudo_unsorted: Vec::new(),
             touched_pseudo: Vec::with_capacity(16),
             sibling_share: SiblingShareCache::new(),
+            live_state: ProbeLiveState::default(),
+            lang_cache: ProbeLangCache::new(),
         }
     }
 
@@ -136,6 +141,8 @@ impl Drop for ScratchGuard {
             s.fast_anc_bloom.clear();
             s.anc_bloom.clear();
             s.sibling_share.shrink_on_drop();
+            s.live_state.clear();
+            s.lang_cache.clear_on_drop();
             if s.used_selector_caches {
                 s.caches = diting_selectors::context::SelectorCaches::default();
                 s.used_selector_caches = false;

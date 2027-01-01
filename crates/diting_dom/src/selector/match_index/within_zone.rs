@@ -7,8 +7,8 @@
 
 use rustc_hash::FxHashSet;
 
-use super::super::invalidation::InvalidationSet;
-use crate::tree::{DomTree, DomTreeInner, NodeId};
+use super::super::invalidation::{Bloom128, InvalidationSet, elem_bloom128};
+use crate::tree::{DomTree, DomTreeInner, Node, NodeId};
 
 #[inline]
 pub(super) fn is_live_inner(inner: &DomTreeInner, nid: NodeId) -> bool {
@@ -441,11 +441,84 @@ pub(super) enum ZoneReach {
     Subtree,
 }
 
+/// Compute the bitwise union of cumulative ancestor `Bloom128` masks across
+/// every element in `zone_ids` with zero heap allocations. Any non-shadow-
+/// crossing rule whose `rule_common_cum_mask()` is not a subset of this union
+/// is provably unable to match ANY element in `zone_ids`.
+pub(super) fn compute_zone_anc_bloom(tree: &DomTree, zone_ids: &[NodeId]) -> Bloom128 {
+    let inner = tree.borrow_inner();
+    let nodes = inner.nodes.as_slice();
+    let gens = inner.generations.as_slice();
+    let cap = nodes.len().min(gens.len());
+    let mut union = Bloom128::ZERO;
+    let mut last_parent: Option<Option<NodeId>> = None;
+    let mut visited = [NodeId::new(0); 16];
+    let mut visited_len = 0usize;
+    for &nid in zone_ids {
+        let idx = nid.index();
+        if idx >= cap {
+            continue;
+        }
+        let Some(node) = nodes[idx].as_ref() else {
+            continue;
+        };
+        let parent_elem = node.parent.filter(|&p| {
+            let pi = p.index();
+            pi < cap
+                && gens[pi] == p.generation()
+                && nodes[pi].as_ref().is_some_and(Node::is_element)
+        });
+        if last_parent == Some(parent_elem) {
+            continue;
+        }
+        last_parent = Some(parent_elem);
+        let Some(mut cur) = parent_elem else {
+            continue;
+        };
+        if visited[..visited_len].contains(&cur) {
+            continue;
+        }
+        if visited_len < visited.len() {
+            visited[visited_len] = cur;
+            visited_len += 1;
+        }
+        let mut hops = 0usize;
+        loop {
+            hops += 1;
+            if hops > cap {
+                break;
+            }
+            let Some(cn) = nodes.get(cur.index()).and_then(Option::as_ref) else {
+                break;
+            };
+            union = union.union(elem_bloom128(cn));
+            let Some(next) = cn.parent.filter(|&p| {
+                let pi = p.index();
+                pi < cap
+                    && gens[pi] == p.generation()
+                    && nodes[pi].as_ref().is_some_and(Node::is_element)
+            }) else {
+                break;
+            };
+            if visited[..visited_len].contains(&next) {
+                break;
+            }
+            if visited_len < visited.len() {
+                visited[visited_len] = next;
+                visited_len += 1;
+            }
+            cur = next;
+        }
+    }
+    union
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_zone_within(
     tree: &DomTree,
     anchors: &FxHashSet<NodeId>,
     always_include: &FxHashSet<NodeId>,
+    skip_attached: Option<&FxHashSet<NodeId>>,
     inv_filter: Option<&InvalidationSet>,
     root: NodeId,
     root_is_detached: bool,
@@ -459,6 +532,9 @@ pub(super) fn build_zone_within(
     let has_shadows = !inner.shadow_roots_by_host.is_empty();
 
     let mark = |c: NodeId, seen: &mut FxHashSet<usize>, ids: &mut Vec<NodeId>| -> bool {
+        if skip_attached.is_some_and(|s| s.contains(&c)) {
+            return true;
+        }
         if seen.insert(c.index()) {
             ids.push(c);
             if ids.len() > budget {
@@ -561,6 +637,11 @@ pub(super) fn build_zone_within(
                 }
                 continue;
             }
+            // Pass 1 already probed every element in `skip_attached` AND its
+            // entire inclusive subtree against ALL rules in `RuleIndex`.
+            if !has_shadows && skip_attached.is_some_and(|s| s.contains(&cid)) {
+                continue;
+            }
             if dedup_subtrees && !walked.insert(cid.index()) {
                 continue;
             }
@@ -595,6 +676,9 @@ pub(super) fn build_zone_within(
                     ZoneReach::Subtree => return None,
                 }
             }
+            continue;
+        }
+        if !has_shadows && skip_attached.is_some_and(|s| s.contains(&a)) {
             continue;
         }
         if !mark(a, &mut seen, &mut ids) {

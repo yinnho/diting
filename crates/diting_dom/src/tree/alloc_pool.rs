@@ -27,6 +27,7 @@ const PARENT_CACHE_SLOTS: usize = 16;
 /// Sized to span an entire V8 Minor Scavenge interval (~10 full 100-item
 /// TodoMVC renders) so burst GC frees stay pooled across subsequent renders
 /// instead of thrashing `mi_free` -> `mi_malloc`.
+pub const POOL_STR16_CAP: usize = 8_192;
 pub const POOL_STR32_CAP: usize = 16_384;
 pub const POOL_STR64_CAP: usize = 2_048;
 pub const POOL_ATTRS2_CAP: usize = 4_096;
@@ -39,6 +40,7 @@ pub const POOL_ATTRS3_CAP: usize = 1_024;
 /// `ES6-Webpack-Complex-DOM`).
 ///
 /// Capacity invariants (enforced on every push):
+/// - `str_16`: every entry has `len == 0` and `8 <= capacity < 32`
 /// - `str_32`: every entry has `len == 0` and `32 <= capacity < 64`
 /// - `str_64`: every entry has `len == 0` and `64 <= capacity <= 128`
 /// - `attrs_2`: every entry has `len == 0` and `capacity == 2`
@@ -49,6 +51,7 @@ pub(crate) struct DomNodeBufPool {
     /// uses `fast_html_parse`), keeping `bulk_free_fast` zero-overhead on trees
     /// built purely via `createElement`.
     pub(crate) enabled: bool,
+    pub(crate) str_16: Vec<String>,
     pub(crate) str_32: Vec<String>,
     pub(crate) str_64: Vec<String>,
     pub(crate) attrs_2: Vec<Vec<Attribute>>,
@@ -58,7 +61,8 @@ pub(crate) struct DomNodeBufPool {
 impl DomNodeBufPool {
     #[inline(always)]
     pub(crate) fn is_all_full(&self) -> bool {
-        self.str_32.len() >= POOL_STR32_CAP
+        self.str_16.len() >= POOL_STR16_CAP
+            && self.str_32.len() >= POOL_STR32_CAP
             && self.str_64.len() >= POOL_STR64_CAP
             && self.attrs_2.len() >= POOL_ATTRS2_CAP
             && self.attrs_3.len() >= POOL_ATTRS3_CAP
@@ -77,45 +81,43 @@ impl DomNodeBufPool {
                 s.clear();
                 self.str_64.push(s);
             }
+        } else if cap >= 8 && self.str_16.len() < POOL_STR16_CAP {
+            s.clear();
+            self.str_16.push(s);
         }
     }
 
+    /// Single-pass attribute drain & buffer recycling: moves each `Attribute`
+    /// out via `ptr::read` after setting `len = 0` so `a.name` drops inline
+    /// and `a.value` recycles into `str_16`/`str_32`/`str_64` with zero dead
+    /// `String::new()` stores and zero second `Vec::clear()` pass.
     #[inline(always)]
     pub(crate) fn recycle_attrs_mut(&mut self, attrs: &mut Vec<Attribute>) {
         let cap = attrs.capacity();
         if cap == 0 {
             return;
         }
-        let want_s32 = self.str_32.len() < POOL_STR32_CAP;
-        let want_s64 = self.str_64.len() < POOL_STR64_CAP;
-        if want_s32 || want_s64 {
-            for a in attrs.iter_mut() {
-                let sc = a.value.capacity();
-                if sc >= 32 {
-                    if sc < 64 {
-                        if self.str_32.len() < POOL_STR32_CAP {
-                            let mut s = std::mem::take(&mut a.value);
-                            s.clear();
-                            self.str_32.push(s);
-                        }
-                    } else if sc <= 128 && self.str_64.len() < POOL_STR64_CAP {
-                        let mut s = std::mem::take(&mut a.value);
-                        s.clear();
-                        self.str_64.push(s);
-                    }
+        let len = attrs.len();
+        if len != 0 {
+            let ptr = attrs.as_mut_ptr();
+            // SAFETY: `attrs[0..len]` are initialized; setting `len = 0` first
+            // guarantees no element can be double-dropped even on OOM unwind,
+            // and every element is read out and either dropped or recycled below.
+            unsafe {
+                attrs.set_len(0);
+                for i in 0..len {
+                    let a = std::ptr::read(ptr.add(i));
+                    drop(a.name);
+                    self.recycle_string(a.value);
                 }
             }
         }
         if cap == 2 {
             if self.attrs_2.len() < POOL_ATTRS2_CAP {
-                let mut v = std::mem::take(attrs);
-                v.clear();
-                self.attrs_2.push(v);
+                self.attrs_2.push(std::mem::take(attrs));
             }
         } else if (3..=8).contains(&cap) && self.attrs_3.len() < POOL_ATTRS3_CAP {
-            let mut v = std::mem::take(attrs);
-            v.clear();
-            self.attrs_3.push(v);
+            self.attrs_3.push(std::mem::take(attrs));
         }
     }
 
@@ -126,7 +128,7 @@ impl DomNodeBufPool {
                 self.recycle_attrs_mut(attrs);
             }
             NodeData::Text { contents } | NodeData::Comment { contents }
-                if contents.capacity() >= 32 =>
+                if contents.capacity() >= 8 =>
             {
                 self.recycle_string(std::mem::take(contents));
             }
@@ -196,7 +198,45 @@ impl DomNodeBufPool {
         merge_back(attrs_3, &mut self.attrs_3, POOL_ATTRS3_CAP);
     }
 
+    #[inline]
+    pub(crate) fn drain_small_into(&mut self, str_16: &mut Vec<String>) {
+        self.enabled = true;
+        if self.str_16.is_empty() {
+            return;
+        }
+        if str_16.is_empty() {
+            std::mem::swap(&mut self.str_16, str_16);
+        } else {
+            let room = POOL_STR16_CAP.saturating_sub(str_16.len());
+            if room > 0 {
+                let take = self.str_16.len().min(room);
+                let start = self.str_16.len() - take;
+                str_16.extend(self.str_16.drain(start..));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn return_small_from(&mut self, str_16: &mut Vec<String>) {
+        if str_16.is_empty() {
+            return;
+        }
+        if self.str_16.is_empty() && str_16.len() <= POOL_STR16_CAP {
+            std::mem::swap(str_16, &mut self.str_16);
+        } else {
+            let room = POOL_STR16_CAP.saturating_sub(self.str_16.len());
+            if room > 0 {
+                let take = str_16.len().min(room);
+                let start = str_16.len() - take;
+                self.str_16.extend(str_16.drain(start..));
+            }
+            str_16.clear();
+        }
+    }
+
     pub(crate) fn clear_and_shrink(&mut self) {
+        self.str_16.clear();
+        self.str_16.shrink_to_fit();
         self.str_32.clear();
         self.str_32.shrink_to_fit();
         self.str_64.clear();
@@ -218,6 +258,42 @@ impl DomTree {
             && let Ok(mut p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow_mut()
         {
             p.enabled = true;
+        }
+    }
+
+    /// Snapshot count of recycled short strings (`8 <= cap < 32`) currently
+    /// buffered in this tree's `str_16` pool bucket.
+    #[inline]
+    pub fn node_buf_pool_small_len(&self) -> usize {
+        if let Ok(inner) = self.inner.try_borrow()
+            && let Ok(p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow()
+        {
+            return p.str_16.len();
+        }
+        0
+    }
+
+    /// Move recycled short `String` buffers (`8 <= cap < 32`, `len == 0`) out
+    /// of this tree's pool into `str_16` (O(1) swap when `str_16` is empty).
+    #[inline]
+    pub fn take_node_buf_pool_small(&self, str_16: &mut Vec<String>) {
+        if let Ok(inner) = self.inner.try_borrow()
+            && let Ok(mut p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow_mut()
+        {
+            p.drain_small_into(str_16);
+        }
+    }
+
+    /// Return leftover short `String` buffers (`8 <= cap < 32`, `len == 0`)
+    /// back into this tree's bounded `str_16` pool.
+    #[inline]
+    pub fn return_node_buf_pool_small(&self, str_16: &mut Vec<String>) {
+        if let Ok(inner) = self.inner.try_borrow()
+            && let Ok(mut p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow_mut()
+        {
+            p.return_small_from(str_16);
+        } else {
+            str_16.clear();
         }
     }
 
@@ -944,5 +1020,108 @@ mod tests {
         assert!(tree.children(ul).is_empty());
         assert!(parent_of(li0).is_none());
         assert!(parent_of(li1).is_none());
+    }
+
+    #[test]
+    fn wave25_s2b_short_string_pool_str16_and_empty_attrs_recycling() {
+        use super::{Attribute, NodeData};
+        use diting_html5ever::{QualName, ns};
+
+        let tree = DomTree::new();
+        tree.enable_node_buf_pool();
+        assert_eq!(tree.node_buf_pool_small_len(), 0);
+
+        let mut roots = Vec::new();
+        for _ in 0..25 {
+            // Short attribute values with `8 <= cap < 32` (`"checkbox"`, `"completed"`)
+            // plus a `< 8`-cap string (`"view"`) that must NOT enter `str_16` or `str_32`.
+            let mut attrs = Vec::with_capacity(3);
+            let mut s_cb = String::with_capacity(12);
+            s_cb.push_str("checkbox");
+            let mut s_comp = String::with_capacity(16);
+            s_comp.push_str("completed");
+            let mut s_tiny = String::with_capacity(4);
+            s_tiny.push_str("view");
+            attrs.push(Attribute {
+                name: QualName::new(None, ns!(), local_name!("type")),
+                value: s_cb,
+            });
+            attrs.push(Attribute {
+                name: QualName::new(None, ns!(), local_name!("class")),
+                value: s_comp,
+            });
+            attrs.push(Attribute {
+                name: QualName::new(None, ns!(), local_name!("name")),
+                value: s_tiny,
+            });
+            let el = tree.new_node(NodeData::Element {
+                name: QualName::new(None, ns!(html), local_name!("input")),
+                attrs,
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            // Element with an EMPTY `Vec<Attribute>` of capacity 2: must recycle into `attrs_2`!
+            let empty_attr_el = tree.new_node(NodeData::Element {
+                name: QualName::new(None, ns!(html), local_name!("div")),
+                attrs: Vec::with_capacity(2),
+                template_contents: None,
+                mathml_annotation_xml_integration_point: false,
+                live_value: None,
+                live_checked: None,
+                live_indeterminate: false,
+            });
+            // Short text node with `cap = 16` -> `str_16`; `cap = 32` -> `str_32`.
+            let mut t16 = String::with_capacity(16);
+            t16.push_str("todo item");
+            let txt16 = tree.new_node(NodeData::Text { contents: t16 });
+            let mut t32 = String::with_capacity(32);
+            t32.push_str("longer pooled text");
+            let txt32 = tree.new_node(NodeData::Text { contents: t32 });
+
+            tree.append_child(empty_attr_el, el);
+            tree.append_child(empty_attr_el, txt16);
+            tree.append_child(empty_attr_el, txt32);
+            roots.push(empty_attr_el);
+        }
+
+        assert!(tree.free_detached_subtrees_bulk(&roots));
+        // 25 * (2 short attrs + 1 short text) = 75 short strings in `str_16`.
+        assert_eq!(tree.node_buf_pool_small_len(), 75);
+        // `str_32` MUST strictly preserve `cap >= 32` invariant (never receive `str_16`!).
+        let (mut s32, mut s64, mut a2, mut a3) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut s16 = Vec::new();
+        tree.take_node_buf_pool(&mut s32, &mut s64, &mut a2, &mut a3);
+        tree.take_node_buf_pool_small(&mut s16);
+        assert_eq!(s16.len(), 75);
+        assert!(
+            s16.iter()
+                .all(|s| s.is_empty() && (8..32).contains(&s.capacity()))
+        );
+        assert_eq!(s32.len(), 25);
+        assert!(
+            s32.iter()
+                .all(|s| s.is_empty() && (32..64).contains(&s.capacity()))
+        );
+        assert_eq!(a2.len(), 25);
+        assert!(a2.iter().all(|v| v.is_empty() && v.capacity() == 2));
+        assert_eq!(a3.len(), 25);
+        assert!(a3.iter().all(|v| v.is_empty() && v.capacity() == 3));
+
+        tree.return_node_buf_pool_small(&mut s16);
+        assert!(s16.is_empty());
+        assert_eq!(tree.node_buf_pool_small_len(), 75);
+        tree.return_node_buf_pool(&mut s32, &mut s64, &mut a2, &mut a3);
+
+        // `compact_trailing_none_slots(_, true)` clears and shrinks `str_16` too.
+        {
+            let mut inner = tree.inner.borrow_mut();
+            DomTree::compact_trailing_none_slots(&mut inner, true);
+            let p = inner.fast_aux.parent_root_cache.buf_pool.get_mut();
+            assert_eq!(p.str_16.capacity(), 0);
+            assert_eq!(p.str_32.capacity(), 0);
+        }
     }
 }

@@ -131,11 +131,17 @@ pub(super) fn elem_bloom128(node: &Node) -> Bloom128 {
                 let vlen = vb.len();
                 let mut i = 0usize;
                 while i < vlen {
-                    while i < vlen && is_html_ascii_ws(vb[i]) {
+                    while i < vlen && vb[i] <= b' ' && is_html_ascii_ws(vb[i]) {
                         i += 1;
                     }
                     let start = i;
-                    while i < vlen && !is_html_ascii_ws(vb[i]) {
+                    loop {
+                        while i < vlen && vb[i] > b' ' {
+                            i += 1;
+                        }
+                        if i >= vlen || is_html_ascii_ws(vb[i]) {
+                            break;
+                        }
                         i += 1;
                     }
                     if start < i {
@@ -589,11 +595,17 @@ impl InvalidationSet {
                 let vlen = vb.len();
                 let mut i = 0usize;
                 while i < vlen {
-                    while i < vlen && is_html_ascii_ws(vb[i]) {
+                    while i < vlen && vb[i] <= b' ' && is_html_ascii_ws(vb[i]) {
                         i += 1;
                     }
                     let start = i;
-                    while i < vlen && !is_html_ascii_ws(vb[i]) {
+                    loop {
+                        while i < vlen && vb[i] > b' ' {
+                            i += 1;
+                        }
+                        if i >= vlen || is_html_ascii_ws(vb[i]) {
+                            break;
+                        }
                         i += 1;
                     }
                     if start < i {
@@ -835,6 +847,8 @@ pub(super) struct PseudoListPlans {
     pub(super) after_common_mask: Bloom128,
     pub(super) after_parent_mask: Bloom128,
     pub(super) after_gp_mask: Bloom128,
+    pub(super) before_common_state: u8,
+    pub(super) after_common_state: u8,
     pub(super) before_plan: FastListPlan,
     pub(super) after_plan: FastListPlan,
 }
@@ -851,6 +865,7 @@ pub(in crate::selector) struct RuleAncestorHashes {
     pub(super) plain_gp_mask: Bloom128,
     pub(super) plain_plan: FastListPlan,
     pub(super) pseudo_plans: Option<Box<PseudoListPlans>>,
+    pub(super) plain_common_state: u8,
     pub(super) rule_req_state: u8,
 }
 
@@ -865,9 +880,128 @@ impl RuleAncestorHashes {
             plain_gp_mask: Bloom128::ZERO,
             plain_plan: FastListPlan::Never,
             pseudo_plans: None,
+            plain_common_state: 0,
             rule_req_state: 0,
         }
     }
+
+    /// Rule-wide required cumulative ancestor `Bloom128` mask (intersection across
+    /// every non-empty selector list of the rule). An element whose ancestor
+    /// Bloom does not contain this mask cannot match any list of the rule.
+    #[inline]
+    pub(super) fn rule_common_cum_mask(&self) -> Bloom128 {
+        let mut any = false;
+        let mut mask = Bloom128::ZERO;
+        if !matches!(self.plain_plan, FastListPlan::Never) {
+            any = true;
+            mask = self.plain_common_mask;
+        }
+        if let Some(pp) = self.pseudo_plans.as_deref() {
+            if !matches!(pp.before_plan, FastListPlan::Never) {
+                mask = if any {
+                    mask.intersect(pp.before_common_mask)
+                } else {
+                    any = true;
+                    pp.before_common_mask
+                };
+            }
+            if !matches!(pp.after_plan, FastListPlan::Never) {
+                mask = if any {
+                    mask.intersect(pp.after_common_mask)
+                } else {
+                    pp.after_common_mask
+                };
+            }
+        }
+        mask
+    }
+}
+
+/// Emit minimal scoped patch ops (`opcode 1` purge + `opcode 2/3/4` add)
+/// capturing the exact slot-level diff of a single `wide` rule `r` between its
+/// pre-probe `(old_n, old_p0, old_p1)` hit slices and post-probe `(new_n,
+/// new_p0, new_p1)` slices. All slices are strictly ascending by slot index.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_wide_rule_diff<F>(
+    r: usize,
+    old_n: &[(usize, u32)],
+    new_n: &[(usize, u32)],
+    old_p0: &[(usize, u32)],
+    new_p0: &[(usize, u32)],
+    old_p1: &[(usize, u32)],
+    new_p1: &[(usize, u32)],
+    on_patch: &mut F,
+) where
+    F: FnMut(u8, &[usize], &[usize], &[(usize, usize, u32)]),
+{
+    if old_n == new_n && old_p0 == new_p0 && old_p1 == new_p1 {
+        return;
+    }
+    let collect_diff = |old_v: &[(usize, u32)], new_v: &[(usize, u32)], out: &mut Vec<usize>| {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old_v.len() && j < new_v.len() {
+            let (os, osp) = old_v[i];
+            let (ns, nsp) = new_v[j];
+            if os < ns {
+                out.push(os);
+                i += 1;
+            } else if ns < os {
+                out.push(ns);
+                j += 1;
+            } else {
+                if osp != nsp {
+                    out.push(os);
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        while i < old_v.len() {
+            out.push(old_v[i].0);
+            i += 1;
+        }
+        while j < new_v.len() {
+            out.push(new_v[j].0);
+            j += 1;
+        }
+    };
+    let mut changed: Vec<usize> = Vec::new();
+    collect_diff(old_n, new_n, &mut changed);
+    collect_diff(old_p0, new_p0, &mut changed);
+    collect_diff(old_p1, new_p1, &mut changed);
+    if changed.is_empty() {
+        return;
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    on_patch(1, &[r], &changed, &[]);
+
+    let emit_added = |op: u8, new_v: &[(usize, u32)], on_patch: &mut F| {
+        if new_v.is_empty() {
+            return;
+        }
+        let mut triples: Vec<(usize, usize, u32)> = Vec::new();
+        let (mut ci, mut ni) = (0usize, 0usize);
+        while ci < changed.len() && ni < new_v.len() {
+            let cs = changed[ci];
+            let (ns, spec) = new_v[ni];
+            if cs < ns {
+                ci += 1;
+            } else if ns < cs {
+                ni += 1;
+            } else {
+                triples.push((ns, r, spec));
+                ci += 1;
+                ni += 1;
+            }
+        }
+        if !triples.is_empty() {
+            on_patch(op, &[], &[], &triples);
+        }
+    };
+    emit_added(2, new_n, on_patch);
+    emit_added(3, new_p0, on_patch);
+    emit_added(4, new_p1, on_patch);
 }
 
 #[cfg(test)]
