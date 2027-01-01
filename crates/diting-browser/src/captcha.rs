@@ -17,6 +17,7 @@ pub enum CaptchaType {
     RecaptchaV3,
     Hcaptcha,
     SliderCaptcha,
+    AkamaiChallenge,
     #[default]
     Unknown,
 }
@@ -47,6 +48,20 @@ pub struct CaptchaEvent {
     pub auto_solve_succeeded: bool,
 }
 
+/// Detect Akamai Bot Manager's `sec-if-cpt` interstitial challenge markup.
+///
+/// Akamai frequently serves this hidden container (`id="sec-if-cpt-container"`
+/// or `id="sec-cpt-if"`) with HTTP 200 (or after a 301/302 redirect) alongside
+/// short boilerplate ("Powered and protected by Akamai / Privacy"), so
+/// status-code and length-only heuristics miss it.
+pub fn is_akamai_sec_cpt_html(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains(r#"id="sec-if-cpt-container""#)
+        || lower.contains("id='sec-if-cpt-container'")
+        || lower.contains(r#"id="sec-cpt-if""#)
+        || lower.contains("id='sec-cpt-if'")
+}
+
 /// Detect CAPTCHA type from a URL and optional HTML body.
 pub fn detect_captcha_type(url: &str, html: Option<&str>) -> Option<CaptchaType> {
     // URL-based detection
@@ -75,6 +90,9 @@ pub fn detect_captcha_type(url: &str, html: Option<&str>) -> Option<CaptchaType>
         }
         if html.contains("challenges.cloudflare.com") || html.contains("cf-turnstile") {
             return Some(CaptchaType::CloudflareTurnstile);
+        }
+        if is_akamai_sec_cpt_html(html) {
+            return Some(CaptchaType::AkamaiChallenge);
         }
         // Google "unusual traffic" page
         if html.contains("unusual traffic") || html.contains("/sorry/") {
@@ -157,6 +175,32 @@ mod tests {
             ),
             Some(CaptchaType::SliderCaptcha)
         ));
+    }
+
+    #[test]
+    fn akamai_sec_if_cpt_interstitial_is_detected() {
+        let html = r#"<html><head></head><body>
+<div id="sec-if-cpt-container" role="main" style="display: none">
+    <div>
+        <div><p>Powered and protected by</p></div>
+        <div><img src="/logo.svg" alt="Akamai"></div>
+        <div><a href="/privacy">Privacy</a></div>
+    </div>
+</div>
+</body></html>"#;
+        assert!(is_akamai_sec_cpt_html(html));
+        assert!(matches!(
+            detect_captcha_type("https://www.businesswire.com/news/home/123", Some(html)),
+            Some(CaptchaType::AkamaiChallenge)
+        ));
+        // Single-quoted / uppercase attribute variant.
+        assert!(is_akamai_sec_cpt_html(
+            "<DIV ID='sec-cpt-if' style='display:none'></DIV>"
+        ));
+        // Prose mentioning the token without the DOM id attribute must not trip.
+        let article = "<article><p>Akamai uses sec-if-cpt-container in Bot Manager.</p></article>";
+        assert!(!is_akamai_sec_cpt_html(article));
+        assert!(detect_captcha_type("https://blog.example.com/post", Some(article)).is_none());
     }
 
     #[test]

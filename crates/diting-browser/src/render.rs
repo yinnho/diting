@@ -1085,10 +1085,11 @@ async fn http_fetch_inner(
 
     let html = resp.text();
 
-    // Bytedance WAF JS challenge stub → defer (Tier 2 rides out the PoW on the same response).
-    if is_byte_waf_challenge_html(&html) {
+    // Bytedance WAF JS challenge stub or Akamai sec-if-cpt interstitial →
+    // defer (Tier 2 rides out JS challenges and reports captcha_event).
+    if is_byte_waf_challenge_html(&html) || crate::captcha::is_akamai_sec_cpt_html(&html) {
         tracing::debug!(
-            "http_fetch: byte-WAF challenge stub for {}, deferring to Tier 2",
+            "http_fetch: WAF challenge stub for {}, deferring to Tier 2",
             parsed
         );
         return Ok(Tier1Outcome::Upgrade {
