@@ -259,105 +259,25 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     if !(d.is_undefined() || d.is_null()) {
         if let Ok(dict) = Local::<v8::Object>::try_from(d) {
             let [kb, kc, kp, kd, _] = cached_ev_init_keys(scope);
-            let want_detail = it.parent.is_some();
-            let mut fallback_step = 0u8;
-            if let Some(snap) =
-                crate::webidl::dom::uievent_scroll::scan_plain_dict_snap(scope, dict, &[])
-            {
-                let em = snap.ev_mask;
-                let mut clean = true;
-                if (em & (1 << 0)) != 0 {
-                    let Some(bv) = dict.get(scope, kb.into()) else {
-                        return;
-                    };
-                    bubbles = bv.boolean_value(scope);
-                    clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                        scope,
-                        dict,
-                        snap.own_keys,
-                        snap.klen,
-                        snap.proto_v,
-                        snap.proto_o,
-                    );
-                    if !clean {
-                        fallback_step = 1;
-                    }
-                }
-                if clean && (em & (1 << 1)) != 0 {
-                    let Some(cv) = dict.get(scope, kc.into()) else {
-                        return;
-                    };
-                    cancelable = cv.boolean_value(scope);
-                    clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                        scope,
-                        dict,
-                        snap.own_keys,
-                        snap.klen,
-                        snap.proto_v,
-                        snap.proto_o,
-                    );
-                    if !clean {
-                        fallback_step = 2;
-                    }
-                }
-                if clean && (em & (1 << 2)) != 0 {
-                    let Some(pv) = dict.get(scope, kp.into()) else {
-                        return;
-                    };
-                    composed = pv.boolean_value(scope);
-                    if want_detail {
-                        clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                            scope,
-                            dict,
-                            snap.own_keys,
-                            snap.klen,
-                            snap.proto_v,
-                            snap.proto_o,
-                        );
-                        if !clean {
-                            fallback_step = 3;
-                        }
-                    }
-                }
-                if clean {
-                    fallback_step = 4;
-                    if want_detail && (em & (1 << 4)) != 0 {
-                        let Some(dv) = dict.get(scope, kd.into()) else {
-                            return;
-                        };
-                        if !dv.is_undefined() && !dv.is_null() {
-                            detail = Some(dv);
-                        }
-                    }
-                }
-            }
-            if fallback_step < 4 {
-                if fallback_step == 0 {
-                    let Some(bv) = dict.get(scope, kb.into()) else {
-                        return;
-                    };
-                    bubbles = bv.boolean_value(scope);
-                }
-                if fallback_step <= 1 {
-                    let Some(cv) = dict.get(scope, kc.into()) else {
-                        return;
-                    };
-                    cancelable = cv.boolean_value(scope);
-                }
-                if fallback_step <= 2 {
-                    let Some(pv) = dict.get(scope, kp.into()) else {
-                        return;
-                    };
-                    composed = pv.boolean_value(scope);
-                }
-                if want_detail {
-                    // `any detail = null`: undefined reads back as null.
-                    let Some(dv) = dict.get(scope, kd.into()) else {
-                        return;
-                    };
-                    if !dv.is_undefined() && !dv.is_null() {
-                        detail = Some(dv);
-                    }
+            let Some(bv) = dict.get(scope, kb.into()) else {
+                return;
+            };
+            bubbles = bv.boolean_value(scope);
+            let Some(cv) = dict.get(scope, kc.into()) else {
+                return;
+            };
+            cancelable = cv.boolean_value(scope);
+            let Some(pv) = dict.get(scope, kp.into()) else {
+                return;
+            };
+            composed = pv.boolean_value(scope);
+            if it.parent.is_some() {
+                // `any detail = null`: undefined reads back as null.
+                let Some(dv) = dict.get(scope, kd.into()) else {
+                    return;
+                };
+                if !dv.is_undefined() && !dv.is_null() {
+                    detail = Some(dv);
                 }
             }
         } else {
@@ -471,16 +391,12 @@ fn init_event_on_obj_with_ctx<'a>(
 
 /// Direct Rust `EventInit` reader + `Event` branding on `this`, avoiding
 /// `Reflect.construct(Event, ...)` for native subclasses (`UIEvent`, `MouseEvent`,
-/// `KeyboardEvent`, etc.). Accepts an optional pre-scanned [`PlainDictSnap`] to
-/// skip absent `bubbles`/`cancelable`/`composed`/`view` `Object::Get` probes on
-/// plain object literals; clears `*snap` if a getter mutates `dict`'s keys or
-/// prototype chain so callers fall back cleanly.
+/// `KeyboardEvent`, etc.). Returns `None` if reading a dictionary getter threw.
 pub(crate) fn init_event_from_dict_on_obj<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     this: Local<'a, v8::Object>,
     ty: Local<'a, v8::String>,
     init_obj: Option<Local<'a, v8::Object>>,
-    snap: &mut Option<crate::webidl::dom::uievent_scroll::PlainDictSnap<'a>>,
 ) -> Option<EventStateHandle<'a>> {
     let mut bubbles = false;
     let mut cancelable = false;
@@ -488,91 +404,23 @@ pub(crate) fn init_event_from_dict_on_obj<'a>(
     let mut view_ctx_hint: Option<Local<'a, v8::Context>> = None;
     if let Some(dict) = init_obj {
         let [kb, kc, kp, _, _] = cached_ev_init_keys(scope);
-        let mut fallback_step = 0u8;
-        if let Some(s) = snap.as_ref() {
-            let em = s.ev_mask;
-            let mut still_clean = true;
-            if (em & (1 << 0)) != 0 {
-                let bv = dict.get(scope, kb.into())?;
-                bubbles = bv.boolean_value(scope);
-                still_clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                    scope, dict, s.own_keys, s.klen, s.proto_v, s.proto_o,
-                );
-                if !still_clean {
-                    fallback_step = 1;
-                }
-            }
-            if still_clean && (em & (1 << 1)) != 0 {
-                let cv = dict.get(scope, kc.into())?;
-                cancelable = cv.boolean_value(scope);
-                still_clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                    scope, dict, s.own_keys, s.klen, s.proto_v, s.proto_o,
-                );
-                if !still_clean {
-                    fallback_step = 2;
-                }
-            }
-            if still_clean && (em & (1 << 2)) != 0 {
-                let pv = dict.get(scope, kp.into())?;
-                composed = pv.boolean_value(scope);
-                still_clean = crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                    scope, dict, s.own_keys, s.klen, s.proto_v, s.proto_o,
-                );
-                if !still_clean {
-                    fallback_step = 3;
-                }
-            }
-            if still_clean {
-                fallback_step = 4;
-                if (em & (1 << 3)) != 0 && crate::dom_wrapper::has_child_iframes(scope) {
-                    let kv = crate::webidl::core::v8_util::istr(scope, b"view");
-                    if let Some(vv) = dict.get(scope, kv.into())
-                        && let Ok(vo) = Local::<v8::Object>::try_from(vv)
-                    {
-                        let uw =
-                            crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, vo);
-                        if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, uw) {
-                            view_ctx_hint =
-                                crate::webidl::iframe::iframe_context::existing_child_context_for_win(
-                                    scope, uw,
-                                );
-                        }
-                    }
-                    if !crate::webidl::dom::uievent_scroll::plain_dict_keys_unchanged(
-                        scope, dict, s.own_keys, s.klen, s.proto_v, s.proto_o,
-                    ) {
-                        *snap = None;
-                    }
-                }
-            } else {
-                *snap = None;
-            }
-        }
-        if fallback_step < 4 {
-            if fallback_step == 0 {
-                let bv = dict.get(scope, kb.into())?;
-                bubbles = bv.boolean_value(scope);
-            }
-            if fallback_step <= 1 {
-                let cv = dict.get(scope, kc.into())?;
-                cancelable = cv.boolean_value(scope);
-            }
-            if fallback_step <= 2 {
-                let pv = dict.get(scope, kp.into())?;
-                composed = pv.boolean_value(scope);
-            }
-            if crate::dom_wrapper::has_child_iframes(scope) {
-                let kv = crate::webidl::core::v8_util::istr(scope, b"view");
-                if let Some(vv) = dict.get(scope, kv.into())
-                    && let Ok(vo) = Local::<v8::Object>::try_from(vv)
-                {
-                    let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, vo);
-                    if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, uw) {
-                        view_ctx_hint =
-                            crate::webidl::iframe::iframe_context::existing_child_context_for_win(
-                                scope, uw,
-                            );
-                    }
+        let bv = dict.get(scope, kb.into())?;
+        bubbles = bv.boolean_value(scope);
+        let cv = dict.get(scope, kc.into())?;
+        cancelable = cv.boolean_value(scope);
+        let pv = dict.get(scope, kp.into())?;
+        composed = pv.boolean_value(scope);
+        if crate::dom_wrapper::has_child_iframes(scope) {
+            let kv = crate::webidl::core::v8_util::istr(scope, b"view");
+            if let Some(vv) = dict.get(scope, kv.into())
+                && let Ok(vo) = Local::<v8::Object>::try_from(vv)
+            {
+                let uw = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, vo);
+                if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, uw) {
+                    view_ctx_hint =
+                        crate::webidl::iframe::iframe_context::existing_child_context_for_win(
+                            scope, uw,
+                        );
                 }
             }
         }

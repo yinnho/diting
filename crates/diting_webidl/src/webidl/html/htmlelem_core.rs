@@ -321,184 +321,78 @@ webidl_cb!(pub(crate) fn cb_html_sub_ctor(scope, args, mut rv) {
     );
 });
 
-#[inline]
-fn try_html_has_instance_zero_tls(
-    iso: &v8::Isolate,
-    args: &v8::FunctionCallbackArguments<'_>,
-    rv: &mut v8::ReturnValue<'_, v8::Value>,
-) -> bool {
+webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
     let obj_v = args.get(0);
     let Ok(obj) = Local::<v8::Object>::try_from(obj_v) else {
         rv.set_bool(false);
-        return true;
+        return;
     };
-    let Ok(data_s) = Local::<v8::String>::try_from(args.data()) else {
+    if !args.data().is_string() {
         rv.set_bool(false);
-        return true;
-    };
-    // fast-path: non-packed / proxy / child-realm-iframe matches fall back to `cb_html_has_instance` slow path.
-    let Some((_nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj) else {
-        return false;
-    };
-    if (brand
-        & (crate::dom_wrapper::DOM_BRAND_TEXT
-            | crate::dom_wrapper::DOM_BRAND_COMMENT
-            | crate::dom_wrapper::DOM_BRAND_DOCUMENT
-            | crate::dom_wrapper::DOM_BRAND_FRAGMENT
-            | crate::dom_wrapper::DOM_BRAND_SHADOW_ROOT
-            | crate::dom_wrapper::DOM_BRAND_DOCTYPE
-            | crate::dom_wrapper::DOM_BRAND_SVG))
-        != 0
-    {
-        rv.set_bool(false);
-        return true;
+        return;
     }
-    if (brand & crate::dom_wrapper::DOM_BRAND_HTML) == 0 {
-        return false;
-    }
-    let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-    if tag_id == 0 {
-        return false;
-    }
-    let Some((tag_lc, _)) = crate::dom_wrapper::html_tag_pair(tag_id) else {
-        return false;
-    };
-    let mut tags_buf = [0u8; 64];
-    let Some(tags_raw) = crate::dom_wrapper::v8_str_ascii_fast(iso, data_s, &mut tags_buf) else {
-        return false;
-    };
+    let tags_raw = args.data().to_rust_string_lossy(scope);
+    let tag_lc = get_prop(scope, obj, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| {
+            get_prop(scope, obj, "tagName")
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+                .unwrap_or_default()
+        });
     let matched = !tags_raw.is_empty() && tags_raw.split('\x1f').any(|t| t == tag_lc);
     if !matched {
         rv.set_bool(false);
-        return true;
+        return;
     }
-    // Tag matched an HTML-namespace packed element (`DOM_BRAND_HTML` guarantees `XHTML_NS`).
-    // When no foreign/iframe documents exist in the realm, neither `this` nor `obj` can be
-    // from a child iframe realm, so return `true` with zero prototype walk.
-    if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso)
-        && fp.foreign_doc_state.get() == 0
-    {
-        rv.set_bool(true);
-        return true;
-    }
-    false
-}
-
-crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_html_has_instance(
-    fast(iso, args, mut rv) {
-        try_html_has_instance_zero_tls(iso, &args, &mut rv)
-    }
-    slow(scope, args, mut rv) {
-        let obj_v = args.get(0);
-        let Ok(obj) = Local::<v8::Object>::try_from(obj_v) else {
-            rv.set_bool(false);
-            return;
-        };
-        let Ok(data_s) = Local::<v8::String>::try_from(args.data()) else {
-            rv.set_bool(false);
-            return;
-        };
-        let mut tags_buf = [0u8; 64];
-        let tags_owned;
-        let tags_raw: &str = match crate::dom_wrapper::v8_str_ascii_fast(scope, data_s, &mut tags_buf)
-        {
-            Some(s) => s,
-            None => {
-                tags_owned = data_s.to_rust_string_lossy(scope);
-                &tags_owned
+    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object()) {
+        let this_is_child =
+            crate::webidl::iframe::iframe_proto::host_proto_of(scope, this_proto).is_some()
+                || get_prop(scope, args.this(), "_isChildRealmCtor")
+                    .is_some_and(|v| v.boolean_value(scope));
+        let mut found_this_proto = false;
+        let mut obj_is_child = false;
+        let mut cur = obj.get_prototype(scope);
+        for _ in 0..24 {
+            let Some(pv) = cur else { break };
+            if pv.is_null_or_undefined() {
+                break;
             }
-        };
-        // fast-path: packed HTML elements bypass `localName` and `namespaceURI` property reads;
-        // non-packed / proxy / unknown-tag elements fall back to `get_prop` below.
-        let (brand_html, tag_owned, tag_lc): (bool, String, &str) =
-            if let Some((_, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(obj)
-                && (brand & crate::dom_wrapper::DOM_BRAND_HTML) != 0
-                && let Some((lc, _)) =
-                    crate::dom_wrapper::html_tag_pair(crate::dom_wrapper::dom_brand_tag_id(brand))
+            if pv.strict_equals(this_proto) {
+                found_this_proto = true;
+                break;
+            }
+            if crate::webidl::iframe::iframe_proto::host_proto_of(scope, pv).is_some() {
+                obj_is_child = true;
+            } else if let Ok(po) = Local::<v8::Object>::try_from(pv)
+                && get_prop(scope, po, "constructor")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| get_prop(scope, c, "_isChildRealmCtor"))
+                    .is_some_and(|v| v.boolean_value(scope))
             {
-                (true, String::new(), lc)
-            } else {
-                let s = get_prop(scope, obj, "localName")
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| {
-                        get_prop(scope, obj, "tagName")
-                            .filter(|v| !v.is_null_or_undefined())
-                            .and_then(|v| v.to_string(scope))
-                            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-                            .unwrap_or_default()
-                    });
-                (false, s, "")
-            };
-        let eff_tag = if brand_html { tag_lc } else { tag_owned.as_str() };
-        let matched = !tags_raw.is_empty() && tags_raw.split('\x1f').any(|t| t == eff_tag);
-        if !matched {
+                obj_is_child = true;
+            }
+            cur = Local::<v8::Object>::try_from(pv)
+                .ok()
+                .and_then(|o| o.get_prototype(scope));
+        }
+        if !found_this_proto && (this_is_child || obj_is_child) {
             rv.set_bool(false);
             return;
         }
-        let pk = crate::webidl::core::v8_util::istr(scope, b"prototype");
-        if let Some(this_proto) = args.this().get(scope, pk.into()).filter(|v| v.is_object()) {
-            let first_proto = obj.get_prototype(scope);
-            if first_proto.is_some_and(|pv| pv.strict_equals(this_proto)) {
-                if brand_html {
-                    rv.set_bool(true);
-                    return;
-                }
-            } else {
-                let this_is_child =
-                    crate::webidl::iframe::iframe_proto::host_proto_of(scope, this_proto).is_some()
-                        || get_prop(scope, args.this(), "_isChildRealmCtor")
-                            .is_some_and(|v| v.boolean_value(scope));
-                let mut found_this_proto = false;
-                let mut obj_is_child = false;
-                let mut cur = first_proto;
-                let ck = crate::webidl::core::v8_util::istr(scope, b"constructor");
-                let child_k = crate::webidl::core::v8_util::istr(scope, b"_isChildRealmCtor");
-                for _ in 0..24 {
-                    let Some(pv) = cur else { break };
-                    if pv.is_null_or_undefined() {
-                        break;
-                    }
-                    if pv.strict_equals(this_proto) {
-                        found_this_proto = true;
-                        break;
-                    }
-                    if crate::webidl::iframe::iframe_proto::host_proto_of(scope, pv).is_some() {
-                        obj_is_child = true;
-                    } else if let Ok(po) = Local::<v8::Object>::try_from(pv)
-                        && po
-                            .get(scope, ck.into())
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            .and_then(|c| c.get(scope, child_k.into()))
-                            .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        obj_is_child = true;
-                    }
-                    cur = Local::<v8::Object>::try_from(pv)
-                        .ok()
-                        .and_then(|o| o.get_prototype(scope));
-                }
-                if !found_this_proto && (this_is_child || obj_is_child) {
-                    rv.set_bool(false);
-                    return;
-                }
-            }
-        }
-        if brand_html {
-            rv.set_bool(true);
-            return;
-        }
-        let ns_ok = match get_prop(scope, obj, "namespaceURI") {
-            None => true,
-            Some(v) if v.is_undefined() => true,
-            Some(v) if v.is_string() => v
-                .to_string(scope)
-                .is_some_and(|s| s.to_rust_string_lossy(scope) == XHTML_NS),
-            _ => false,
-        };
-        rv.set_bool(ns_ok);
     }
-));
+    let ns_ok = match get_prop(scope, obj, "namespaceURI") {
+        None => true,
+        Some(v) if v.is_undefined() => true,
+        Some(v) if v.is_string() => v
+            .to_string(scope)
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == XHTML_NS),
+        _ => false,
+    };
+    rv.set_bool(ns_ok);
+});
 
 // Attr specs encoded in `v8::String` `"mode\x1fcn[\x1fextra...]"`:
 // 0 = plain string, 1 = nullEmpty, 2 = boolean,
@@ -1094,128 +988,3 @@ webidl_cb!(pub(crate) fn cb_elem_sheet_get(scope, global, args, mut rv) {
     }
     rv_opt(&mut rv, call_global(scope, global, "_elementSheet", &[args.this().into()]));
 });
-
-#[cfg(test)]
-mod tests {
-    fn boot_html_vm() -> diting_runtime::Vm {
-        crate::init_runtime();
-        let mut vm = diting_runtime::Vm::new();
-        let dom = diting_dom::DomTree::new();
-        let html = dom
-            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("html"), false);
-        let head = dom
-            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("head"), false);
-        let body = dom
-            .new_plain_html_element(diting_dom::diting_html5ever::LocalName::from("body"), false);
-        dom.append_child(dom.document(), html);
-        dom.append_child(html, head);
-        dom.append_child(html, body);
-        crate::set_dom_tree(&mut vm, Some(dom));
-        crate::set_dom_core(&mut vm, std::rc::Rc::new(crate::DomCore::new()));
-        vm.with_scope(|scope| {
-            let g = scope.get_current_context().global(scope);
-            crate::native::event::install(scope, g);
-            crate::native::event_target::install(scope, g);
-            crate::webidl::install_core_bootstrap(scope, g);
-            crate::webidl::install_dom_core(scope, g);
-            crate::webidl::install_html_core(scope, g);
-            crate::webidl::install_streams_and_async(scope, g);
-            crate::webidl::install_cssom_and_elements(scope, g);
-            crate::webidl::install_fetch_and_forms_early(scope, g);
-            crate::webidl::install_persona_and_timers(scope, g);
-            crate::webidl::install_canvas_and_media_early(scope, g);
-            crate::webidl::install_workers_iframes_storage(scope, g);
-            crate::webidl::install_dom_html_apis(scope, g);
-            crate::webidl::install_crypto_net_perf(scope, g);
-            crate::webidl::apply_surface_stage(scope, g);
-            crate::webidl::apply_interface_sweep_stage(scope, g);
-            crate::webidl::install_cssom_svg_gaps(scope, g);
-            crate::webidl::install_tail_and_security(scope, g);
-            crate::webidl::apply_prototype_ladders_and_mixins(scope, g);
-            crate::webidl::apply_final_chrome_shape(scope, g);
-            crate::webidl::run_diting_init(scope, g, true);
-        });
-        vm
-    }
-
-    #[test]
-    fn wave25d_cb_html_has_instance_brand_fast_path_and_on_get() {
-        let mut vm = boot_html_vm();
-        let res = vm
-            .eval_string(
-                r#"
-                (() => {
-                    const div = document.createElement('div');
-                    const input = document.createElement('input');
-                    const span = document.createElement('span');
-                    const txt = document.createTextNode('hi');
-                    const cmt = document.createComment('c');
-                    const frag = document.createDocumentFragment();
-                    const svgA = document.createElementNS('http://www.w3.org/2000/svg', 'a');
-
-                    // 1. Main-realm positive & negative HTML brand fast paths (foreign_doc_state == 0)
-                    if (!(div instanceof HTMLDivElement)) throw new Error('div+');
-                    if (!(input instanceof HTMLInputElement)) throw new Error('input+');
-                    if (!(span instanceof HTMLSpanElement)) throw new Error('span+');
-                    if (div instanceof HTMLInputElement) throw new Error('div-input');
-                    if (span instanceof HTMLButtonElement) throw new Error('span-btn');
-                    if (input instanceof HTMLDivElement) throw new Error('input-div');
-
-                    // 2. Non-HTML DOM nodes & primitives fast-reject
-                    if (txt instanceof HTMLDivElement) throw new Error('txt');
-                    if (cmt instanceof HTMLInputElement) throw new Error('cmt');
-                    if (frag instanceof HTMLDivElement) throw new Error('frag');
-                    if (document instanceof HTMLDivElement) throw new Error('doc');
-                    if (svgA instanceof HTMLAnchorElement) throw new Error('svgA');
-                    if (null instanceof HTMLDivElement) throw new Error('null');
-                    if (42 instanceof HTMLInputElement) throw new Error('num');
-                    if ({} instanceof HTMLDivElement) throw new Error('plain');
-
-                    // 3. Proxy & plain mock objects fall back cleanly
-                    const proxInput = new Proxy(input, {
-                        get(t, k) {
-                            const v = t[k];
-                            return typeof v === 'function' ? v.bind(t) : v;
-                        },
-                    });
-                    if (!(proxInput instanceof HTMLInputElement)) throw new Error('proxy-input');
-                    const mockHtml = { localName: 'input', namespaceURI: 'http://www.w3.org/1999/xhtml' };
-                    const mockSvg = { localName: 'input', namespaceURI: 'http://www.w3.org/2000/svg' };
-                    if (!(mockHtml instanceof HTMLInputElement)) throw new Error('mock-html');
-                    if (mockSvg instanceof HTMLInputElement) throw new Error('mock-svg');
-
-                    // 4. `cb_on_get` zero-TLS fast path + inline attr + set/clear coherence
-                    if (div.onclick !== null) throw new Error('on-null-1');
-                    const fn1 = () => 1;
-                    div.onclick = fn1;
-                    if (div.onclick !== fn1) throw new Error('on-fn');
-                    div.onclick = null;
-                    if (div.onclick !== null) throw new Error('on-cleared');
-                    div.setAttribute('onclick', 'return 42;');
-                    if (typeof div.onclick !== 'function') throw new Error('on-inline');
-                    div.onclick = null;
-                    if (div.onclick !== null) throw new Error('on-inline-override-null');
-
-                    // 5. Cross-realm iframe elements (foreign_doc_state == 1)
-                    const ifr = document.createElement('iframe');
-                    document.body.appendChild(ifr);
-                    const idoc = ifr.contentDocument;
-                    const iwin = ifr.contentWindow;
-                    const iInput = idoc.createElement('input');
-                    const iDiv = idoc.createElement('div');
-                    const iSvgA = idoc.createElementNS('http://www.w3.org/2000/svg', 'a');
-                    if (!(iInput instanceof iwin.HTMLInputElement)) throw new Error('ifr-input-same');
-                    if (iInput instanceof HTMLInputElement) throw new Error('ifr-input-top');
-                    if (input instanceof iwin.HTMLInputElement) throw new Error('top-input-ifr');
-                    if (iDiv instanceof HTMLInputElement) throw new Error('ifr-div-top-input');
-                    if (iDiv instanceof iwin.HTMLInputElement) throw new Error('ifr-div-ifr-input');
-                    if (iSvgA instanceof iwin.HTMLAnchorElement) throw new Error('ifr-svgA');
-
-                    return 'OK';
-                })()
-                "#,
-            )
-            .unwrap();
-        assert_eq!(res, "OK");
-    }
-}

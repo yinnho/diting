@@ -144,9 +144,6 @@ pub(crate) struct DomWrapperTable {
     /// Dense O(1) index directory (`idx >> 8 -> *mut DomCppChunk`) pointing to
     /// heap-pinned chunks owned exclusively by `cpp_store`.
     pub(super) cpp_chunks: Vec<*mut cppgc_store::DomCppChunk>,
-    /// Shared liveness flag + `PendingGcQueue` link handed to every
-    /// `DomNodeCppObj` allocated under this table generation.
-    pub(super) cpp_sink: Rc<cppgc_store::DomGcSink>,
     /// Count of currently occupied detached (weak-only) `cppgc` slots.
     pub(super) detached_cpp_count: usize,
     /// Detached subtree roots that themselves have NO JS wrapper while one or
@@ -214,7 +211,6 @@ pub(crate) struct DomWrapperTable {
 
 impl Drop for DomWrapperTable {
     fn drop(&mut self) {
-        self.cpp_sink.alive.set(false);
         self.cpp_chunks.clear();
         self.cpp_store = None;
         self.fast_ptrs.invalidate();
@@ -241,11 +237,9 @@ impl DomWrapperTable {
         pending_gc: Rc<PendingGcQueue>,
         gc_defer_depth: Rc<Cell<u32>>,
     ) -> Self {
-        let cpp_sink = Rc::new(cppgc_store::DomGcSink::new(Rc::clone(&pending_gc)));
         Self {
             cpp_store: None,
             cpp_chunks: Vec::new(),
-            cpp_sink,
             detached_cpp_count: 0,
             orphan_unwrapped_roots: Vec::new(),
             live_bits: Vec::new(),
@@ -611,7 +605,6 @@ impl DomWrapperTable {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.cpp_sink.alive.set(false);
         self.cpp_chunks.clear();
         self.cpp_store = None;
         self.detached_cpp_count = 0;

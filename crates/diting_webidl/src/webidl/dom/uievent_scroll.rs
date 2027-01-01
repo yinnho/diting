@@ -12,92 +12,11 @@ use v8::Local;
 pub(super) static OBJ_PROTO_CLEAN_KEY_COUNT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
-/// Standard ECMAScript `Object.prototype` non-enumerable own string keys.
-/// None of these collide with any `EventInit` / `UIEventInit` / `MouseEventInit` /
-/// `KeyboardEventInit` / `PointerEventInit` dictionary member, so verifying `po`
-/// contains only a subset of these keys lazily initializes `OBJ_PROTO_CLEAN_KEY_COUNT`
-/// safely even when booting from a prebaked V8 snapshot (where `install_uievent_api`
-/// ran at build time in a separate process).
-#[inline]
-fn is_std_object_proto_key(k: &str) -> bool {
-    matches!(
-        k,
-        "constructor"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "hasOwnProperty"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "toString"
-            | "valueOf"
-            | "__proto__"
-            | "toLocaleString"
-    )
-}
-
-#[inline]
-fn is_clean_object_proto(scope: &mut v8::PinScope<'_, '_>, po: Local<'_, v8::Object>) -> bool {
-    if !po.get_prototype(scope).is_some_and(|p| p.is_null()) {
-        return false;
-    }
-    let Some(enum_names) = po.get_own_property_names(scope, own_enum_non_sym_args()) else {
-        return false;
-    };
-    if enum_names.length() != 0 {
-        return false;
-    }
-    let Some(all_names) = po.get_own_property_names(scope, own_non_sym_args()) else {
-        return false;
-    };
-    let all_len = all_names.length();
-    let base_cnt = OBJ_PROTO_CLEAN_KEY_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-    if base_cnt != 0 {
-        return all_len == base_cnt;
-    }
-    if all_len > 16 {
-        return false;
-    }
-    let mut kbuf = [0u8; 32];
-    for i in 0..all_len {
-        let Some(kv) = all_names.get_index(scope, i) else {
-            return false;
-        };
-        let Ok(ks) = Local::<v8::String>::try_from(kv) else {
-            return false;
-        };
-        let Some(k) = crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut kbuf) else {
-            return false;
-        };
-        if !is_std_object_proto_key(k) {
-            return false;
-        }
-    }
-    OBJ_PROTO_CLEAN_KEY_COUNT.store(all_len, std::sync::atomic::Ordering::Relaxed);
-    true
-}
-
 type PlainDictInfo<'s> = (
     Local<'s, v8::Array>,
     Local<'s, v8::Value>,
     Option<Local<'s, v8::Object>>,
 );
-
-/// Single-scan snapshot of a plain dictionary object literal (`{ bubbles: true,
-/// cancelable: true }`, `{ key: "Enter", bubbles: true }`, etc.) shared between
-/// `EventInit` (`init_event_from_dict_on_obj`) and `apply_ui_dict_chain`.
-pub(crate) struct PlainDictSnap<'s> {
-    pub(crate) own_keys: Local<'s, v8::Array>,
-    pub(crate) klen: u32,
-    pub(crate) proto_v: Local<'s, v8::Value>,
-    pub(crate) proto_o: Option<Local<'s, v8::Object>>,
-    /// Bitmask for `EventInit` + `view` + `detail`:
-    /// `1<<0 = bubbles`, `1<<1 = cancelable`, `1<<2 = composed`, `1<<3 = view`, `1<<4 = detail`.
-    pub(crate) ev_mask: u8,
-    /// Bitmask of `UIEvent` chain fields present in `own_keys`.
-    pub(crate) ui_mask: u64,
-}
 
 /// Check whether `io`'s prototype chain is guaranteed free of custom dictionary
 /// properties (`null` or an unmodified `Object.prototype`), returning the own
@@ -113,15 +32,43 @@ fn try_own_keys_for_plain_dict<'s>(
     let proto_v = io.get_prototype(scope)?;
     let proto_o = if !proto_v.is_null() {
         let po = as_obj(proto_v)?;
-        if !is_clean_object_proto(scope, po) {
+        if !po.get_prototype(scope).is_some_and(|p| p.is_null()) {
+            return None;
+        }
+        let base_cnt = OBJ_PROTO_CLEAN_KEY_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        if base_cnt == 0 {
+            return None;
+        }
+        let enum_args = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::SkipIndices,
+            key_conversion: v8::KeyConversionMode::KeepNumbers,
+        };
+        if po.get_own_property_names(scope, enum_args)?.length() != 0 {
+            return None;
+        }
+        let all_args = v8::GetPropertyNamesArgs {
+            mode: v8::KeyCollectionMode::OwnOnly,
+            property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+            index_filter: v8::IndexFilter::SkipIndices,
+            key_conversion: v8::KeyConversionMode::KeepNumbers,
+        };
+        if po.get_own_property_names(scope, all_args)?.length() != base_cnt {
             return None;
         }
         Some(po)
     } else {
         None
     };
+    let own_args = v8::GetPropertyNamesArgs {
+        mode: v8::KeyCollectionMode::OwnOnly,
+        property_filter: v8::PropertyFilter::SKIP_SYMBOLS,
+        index_filter: v8::IndexFilter::SkipIndices,
+        key_conversion: v8::KeyConversionMode::KeepNumbers,
+    };
     Some((
-        io.get_own_property_names(scope, own_non_sym_args())?,
+        io.get_own_property_names(scope, own_args)?,
         proto_v,
         proto_o,
     ))
@@ -148,7 +95,7 @@ fn own_enum_non_sym_args() -> v8::GetPropertyNamesArgs {
 }
 
 #[inline]
-pub(crate) fn plain_dict_keys_unchanged(
+fn own_keys_unchanged(
     scope: &mut v8::PinScope<'_, '_>,
     io: Local<'_, v8::Object>,
     orig_keys: Local<'_, v8::Array>,
@@ -164,10 +111,9 @@ pub(crate) fn plain_dict_keys_unchanged(
     }
     if let Some(po) = proto_o {
         let base_cnt = OBJ_PROTO_CLEAN_KEY_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-        if base_cnt == 0
-            || po
-                .get_own_property_names(scope, own_enum_non_sym_args())
-                .is_none_or(|a| a.length() != 0)
+        if po
+            .get_own_property_names(scope, own_enum_non_sym_args())
+            .is_none_or(|a| a.length() != 0)
             || po
                 .get_own_property_names(scope, own_non_sym_args())
                 .is_none_or(|a| a.length() != base_cnt)
@@ -191,228 +137,6 @@ pub(crate) fn plain_dict_keys_unchanged(
         }
     }
     true
-}
-
-/// Scan `io`'s own string keys ONCE for both `EventInit` (`bubbles`, `cancelable`,
-/// `composed`, `view`) and an optional `UIEvent` dictionary chain. Returns `None`
-/// for proxies, modified `Object.prototype`, custom prototype chains, or non-ASCII keys.
-pub(crate) fn scan_plain_dict_snap<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    io: Local<'_, v8::Object>,
-    chain: &[&UiDict],
-) -> Option<PlainDictSnap<'s>> {
-    let (own_keys, proto_v, proto_o) = try_own_keys_for_plain_dict(scope, io)?;
-    let klen = own_keys.length();
-    let mut ev_mask = 0u8;
-    let mut ui_mask = 0u64;
-    let mut key_buf = [0u8; 48];
-    for i in 0..klen {
-        let Some(kv) = own_keys.get_index(scope, i) else {
-            continue;
-        };
-        let Ok(ks) = Local::<v8::String>::try_from(kv) else {
-            continue;
-        };
-        if ks.length() > key_buf.len() {
-            continue;
-        }
-        let a = crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut key_buf)?;
-        match a {
-            "bubbles" => ev_mask |= 1 << 0,
-            "cancelable" => ev_mask |= 1 << 1,
-            "composed" => ev_mask |= 1 << 2,
-            "detail" => {
-                ev_mask |= 1 << 4;
-                if !chain.is_empty()
-                    && let Some(flat_idx) = find_chain_field_index(chain, b"detail")
-                {
-                    ui_mask |= 1u64 << flat_idx;
-                }
-            }
-            "view" => {
-                ev_mask |= 1 << 3;
-                if let Some(flat_idx) = find_chain_field_index(chain, b"view") {
-                    ui_mask |= 1u64 << flat_idx;
-                }
-            }
-            _ => {
-                if !chain.is_empty()
-                    && let Some(flat_idx) = find_chain_field_index(chain, a.as_bytes())
-                {
-                    ui_mask |= 1u64 << flat_idx;
-                }
-            }
-        }
-    }
-    Some(PlainDictSnap {
-        own_keys,
-        klen,
-        proto_v,
-        proto_o,
-        ev_mask,
-        ui_mask,
-    })
-}
-
-pub(crate) fn elem_is_disabled_in_view(
-    rv: &diting_dom::DomReadView<'_>,
-    nid: i32,
-) -> Option<(bool, bool)> {
-    let id = diting_dom::NodeId::new(nid as u32);
-    let node = rv.get(id)?;
-    let diting_dom::NodeData::Element { name, attrs, .. } = &node.data else {
-        return None;
-    };
-    let loc = name.local.as_str();
-    let is_ctrl = loc.eq_ignore_ascii_case("input")
-        || loc.eq_ignore_ascii_case("button")
-        || loc.eq_ignore_ascii_case("select")
-        || loc.eq_ignore_ascii_case("textarea");
-    if !is_ctrl {
-        return Some((false, false));
-    }
-    if attrs
-        .iter()
-        .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
-    {
-        return Some((true, false));
-    }
-    let mut child_id = id;
-    let mut cur = node.parent;
-    for _ in 0..256 {
-        let Some(pid) = cur else { break };
-        let Some(pnode) = rv.get(pid) else { break };
-        if let diting_dom::NodeData::Element {
-            name: pname,
-            attrs: pattrs,
-            ..
-        } = &pnode.data
-            && pname.local.as_str().eq_ignore_ascii_case("fieldset")
-            && pattrs
-                .iter()
-                .any(|a| a.name.ns.is_empty() && a.name.local.as_str() == "disabled")
-        {
-            let mut first_legend = None;
-            let mut fc = pnode.first_child;
-            while let Some(cid) = fc {
-                if let Some(cn) = rv.get(cid) {
-                    if let diting_dom::NodeData::Element { name: cname, .. } = &cn.data
-                        && cname.local.as_str().eq_ignore_ascii_case("legend")
-                    {
-                        first_legend = Some(cid);
-                        break;
-                    }
-                    fc = cn.next_sibling;
-                } else {
-                    break;
-                }
-            }
-            if first_legend != Some(child_id) {
-                return Some((true, false));
-            }
-        }
-        child_id = pid;
-        cur = pnode.parent;
-    }
-    let is_file = loc.eq_ignore_ascii_case("input")
-        && attrs.iter().any(|a| {
-            a.name.ns.is_empty()
-                && a.name.local.as_str() == "type"
-                && a.value.eq_ignore_ascii_case("file")
-        });
-    Some((false, is_file))
-}
-
-/// Zero-`CallbackScope`, zero-TLS early exit for `cb_el_click`: handles
-/// re-entrant `el.click()` (`in_click_nids`) and disabled form controls
-/// (`<button disabled>`, `<input disabled>`, `<fieldset disabled>` ancestor)
-/// without entering `CallbackScope` or touching TLS.
-#[inline]
-pub(crate) fn try_el_click_noop_zero_tls(
-    iso: &v8::Isolate,
-    args: &v8::FunctionCallbackArguments<'_>,
-) -> bool {
-    let this = args.this();
-    // fast-path: non-packed / proxy / active clicks return false so `cb_el_click` slow dispatches.
-    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
-        return false;
-    };
-    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
-        return false;
-    }
-    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
-        return false;
-    };
-    if fp.in_click_nids.borrow().contains(&nid) {
-        return true;
-    }
-    let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
-    if tag_id != 0 && !matches!(tag_id, 9 | 10 | 12 | 15) {
-        return false;
-    }
-    let rp = fp.realm_state.get();
-    if rp.is_null() {
-        return false;
-    }
-    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
-    let st = unsafe { &*rp };
-    let dom_g = st.dom_tree.borrow();
-    let Some(dom) = dom_g.as_ref() else {
-        return false;
-    };
-    let rv = dom.read_view();
-    matches!(elem_is_disabled_in_view(&rv, nid), Some((true, _)))
-}
-
-/// Per-isolate active `el.click()` event pointer stack so `el.click()` does not
-/// need `ev.set_private("diting:from_el_click")` (saving a `LookupInRegularHolder`
-/// + V8 Map transition on every `el.click()`).
-struct ElClickEvStack(std::rc::Rc<std::cell::RefCell<Vec<usize>>>);
-
-pub(crate) struct ActiveElClickGuard {
-    stack: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
-    ptr: usize,
-}
-
-impl Drop for ActiveElClickGuard {
-    fn drop(&mut self) {
-        let mut s = self.stack.borrow_mut();
-        if s.last() == Some(&self.ptr) {
-            let _ = s.pop();
-        } else if let Some(pos) = s.iter().rposition(|&p| p == self.ptr) {
-            s.remove(pos);
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn enter_el_click_ev_guard(
-    scope: &mut v8::PinScope<'_, '_>,
-    ev: Local<'_, v8::Object>,
-) -> Option<ActiveElClickGuard> {
-    let ptr = crate::native::event::state_of(scope, ev).map(|h| h.as_ref() as *const _ as usize)?;
-    let stack = if let Some(slot) = scope.get_slot::<ElClickEvStack>() {
-        std::rc::Rc::clone(&slot.0)
-    } else {
-        let rc = std::rc::Rc::new(std::cell::RefCell::new(Vec::with_capacity(4)));
-        scope.set_slot(ElClickEvStack(std::rc::Rc::clone(&rc)));
-        rc
-    };
-    stack.borrow_mut().push(ptr);
-    Some(ActiveElClickGuard { stack, ptr })
-}
-
-#[inline]
-pub(crate) fn is_active_el_click_ev(
-    scope: &mut v8::PinScope<'_, '_>,
-    ev: Local<'_, v8::Object>,
-) -> bool {
-    let stack = match scope.get_slot::<ElClickEvStack>() {
-        Some(slot) if !slot.0.borrow().is_empty() => std::rc::Rc::clone(&slot.0),
-        _ => return false,
-    };
-    crate::native::event::state_of(scope, ev)
-        .is_some_and(|h| stack.borrow().contains(&(h.as_ref() as *const _ as usize)))
 }
 
 #[inline]
@@ -453,7 +177,6 @@ pub(super) fn apply_ui_dict_chain<'s>(
     name: &str,
     chain: &[&'static UiDict],
     io: Local<'s, v8::Object>,
-    pre_snap: Option<PlainDictSnap<'s>>,
     mod_bits: &mut u32,
     ptr_tx: &mut Option<i32>,
     ptr_ty: &mut Option<i32>,
@@ -461,38 +184,54 @@ pub(super) fn apply_ui_dict_chain<'s>(
     ptr_az: &mut Option<f64>,
 ) -> Option<()> {
     let mut fallback_from: Option<usize> = Some(0);
-    let snap_opt = pre_snap.or_else(|| scan_plain_dict_snap(scope, io, chain));
-    if let Some(snap) = snap_opt {
-        fallback_from = None;
-        let mut mask = snap.ui_mask;
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let Some((dict, field)) = field_at_flat_index(chain, bit) else {
-                break;
+    if let Some((own_keys, proto_v, proto_o)) = try_own_keys_for_plain_dict(scope, io) {
+        let klen = own_keys.length();
+        let mut present_mask = 0u64;
+        let mut key_buf = [0u8; 48];
+        let mut all_ascii = true;
+        for i in 0..klen {
+            let Some(kv) = own_keys.get_index(scope, i) else {
+                continue;
             };
-            let fk = istr(scope, field.name);
-            let raw = io.get(scope, fk.into())?;
-            if !raw.is_undefined() {
-                let fname = std::str::from_utf8(field.name).unwrap_or("");
-                let fpre = format!(
-                    "Failed to construct '{name}': Failed to read the '{fname}' property from '{}'",
-                    dict.dict_name
-                );
-                apply_ui_dict_field(
-                    scope, ui, field.id, raw, &fpre, mod_bits, ptr_tx, ptr_ty, ptr_alt, ptr_az,
-                )?;
+            let Ok(ks) = Local::<v8::String>::try_from(kv) else {
+                continue;
+            };
+            if ks.length() > key_buf.len() {
+                continue;
             }
-            if !plain_dict_keys_unchanged(
-                scope,
-                io,
-                snap.own_keys,
-                snap.klen,
-                snap.proto_v,
-                snap.proto_o,
-            ) {
-                fallback_from = Some(bit + 1);
-                break;
+            if let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(scope, ks, &mut key_buf) {
+                if let Some(flat_idx) = find_chain_field_index(chain, a.as_bytes()) {
+                    present_mask |= 1u64 << flat_idx;
+                }
+            } else {
+                all_ascii = false;
+            }
+        }
+        if all_ascii {
+            fallback_from = None;
+            let mut mask = present_mask;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let Some((dict, field)) = field_at_flat_index(chain, bit) else {
+                    break;
+                };
+                let fk = istr(scope, field.name);
+                let raw = io.get(scope, fk.into())?;
+                if !raw.is_undefined() {
+                    let fname = std::str::from_utf8(field.name).unwrap_or("");
+                    let fpre = format!(
+                        "Failed to construct '{name}': Failed to read the '{fname}' property from '{}'",
+                        dict.dict_name
+                    );
+                    apply_ui_dict_field(
+                        scope, ui, field.id, raw, &fpre, mod_bits, ptr_tx, ptr_ty, ptr_alt, ptr_az,
+                    )?;
+                }
+                if !own_keys_unchanged(scope, io, own_keys, klen, proto_v, proto_o) {
+                    fallback_from = Some(bit + 1);
+                    break;
+                }
             }
         }
     }
@@ -996,79 +735,5 @@ mod wave25b_uievent_tests {
             )
             .unwrap();
         assert_eq!(res, "OK");
-    }
-
-    #[test]
-    fn wave25d_apply_ui_dict_chain_snapshot_zero_base_cnt_and_event_init() {
-        let mut vm = boot_full_dom_vm();
-        // Simulate prebaked V8 snapshot boot where `install_uievent_api` ran in a
-        // separate build process and `OBJ_PROTO_CLEAN_KEY_COUNT` starts at 0.
-        super::OBJ_PROTO_CLEAN_KEY_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
-        let res = vm
-            .eval_string(
-                r#"
-                (() => {
-                    // 1. Plain EventInit + UIEventInit literals lazily recover OBJ_PROTO_CLEAN_KEY_COUNT
-                    const m = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 42 });
-                    if (!m.bubbles || !m.cancelable || m.composed || m.clientX !== 42 || m.clientY !== 0) {
-                        throw new Error('mouse-plain');
-                    }
-                    const k = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, ctrlKey: true });
-                    if (!k.bubbles || k.cancelable || k.key !== 'Enter' || !k.ctrlKey || k.altKey) {
-                        throw new Error('key-plain');
-                    }
-                    const ev = new Event('ping', { cancelable: true });
-                    if (ev.bubbles || !ev.cancelable || ev.composed) {
-                        throw new Error('ev-plain');
-                    }
-                    const cev = new CustomEvent('custom', { bubbles: true, detail: { ok: 7 } });
-                    if (!cev.bubbles || cev.cancelable || cev.detail.ok !== 7) {
-                        throw new Error('cev-plain');
-                    }
-
-                    // 2. Getter on EventInit (`bubbles`) mutates later EventInit + UIEventInit keys
-                    const mutEv = {
-                        get bubbles() {
-                            this.cancelable = true;
-                            this.clientX = 88;
-                            return true;
-                        },
-                    };
-                    const mMut = new MouseEvent('click', mutEv);
-                    if (!mMut.bubbles || !mMut.cancelable || mMut.clientX !== 88) {
-                        throw new Error('ev-getter-mut:' + mMut.bubbles + ',' + mMut.cancelable + ',' + mMut.clientX);
-                    }
-
-                    // 3. Getter on CustomEvent `bubbles` adds `detail`
-                    const mutCev = {
-                        get bubbles() {
-                            this.detail = 'late';
-                            return true;
-                        },
-                    };
-                    const cMut = new CustomEvent('x', mutCev);
-                    if (!cMut.bubbles || cMut.detail !== 'late') {
-                        throw new Error('cev-getter-mut');
-                    }
-
-                    // 4. Child iframe plain dict literal (iframe Object.prototype)
-                    const ifr = document.createElement('iframe');
-                    document.body.appendChild(ifr);
-                    const iw = ifr.contentWindow;
-                    const im = new iw.MouseEvent('click', { bubbles: true, cancelable: true, button: 1 });
-                    if (!im.bubbles || !im.cancelable || im.button !== 1) {
-                        throw new Error('iframe-mouse');
-                    }
-
-                    return 'OK';
-                })()
-                "#,
-            )
-            .unwrap();
-        assert_eq!(res, "OK");
-        assert!(
-            super::OBJ_PROTO_CLEAN_KEY_COUNT.load(std::sync::atomic::Ordering::Relaxed) > 0,
-            "lazy clean Object.prototype check must populate OBJ_PROTO_CLEAN_KEY_COUNT after snapshot boot"
-        );
     }
 }

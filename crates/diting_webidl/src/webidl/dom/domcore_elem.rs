@@ -142,54 +142,9 @@ fn el_attr_get_cb(
     );
 }
 
-#[inline]
-fn try_el_attr_empty_zero_tls(
-    iso: &v8::Isolate,
-    args: &v8::FunctionCallbackArguments<'_>,
-    rv: &mut v8::ReturnValue<'_, v8::Value>,
-    attr: &str,
-) -> bool {
-    // fast-path: non-packed / proxy / non-empty-attr receivers fall back to `el_attr_get_cb`.
-    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(args.this()) else {
-        return false;
-    };
-    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
-        return false;
-    }
-    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(iso) else {
-        return false;
-    };
-    let rp = fp.realm_state.get();
-    if rp.is_null() {
-        return false;
-    }
-    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
-    let st = unsafe { &*rp };
-    let Ok(dom_g) = st.dom_tree.try_borrow() else {
-        return false;
-    };
-    let Some(dom) = dom_g.as_ref() else {
-        return false;
-    };
-    let view = dom.read_view();
-    let Some(node) = view.get(diting_dom::NodeId::new(nid as u32)) else {
-        return false;
-    };
-    if matches!(node.get_attribute(attr), None | Some("")) {
-        rv.set_empty_string();
-        return true;
-    }
-    false
-}
-
-crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_el_id_get(
-    fast(iso, args, mut rv) {
-        try_el_attr_empty_zero_tls(iso, &args, &mut rv, "id")
-    }
-    slow(scope, args, mut rv) {
-        el_attr_get_cb(scope, args.this(), "id", b"id", &mut rv);
-    }
-));
+webidl_cb!(fn cb_el_id_get(scope, args, mut rv) {
+    el_attr_get_cb(scope, args.this(), "id", b"id", &mut rv);
+});
 
 webidl_cb!(pub(crate) fn cb_el_id_set(scope, args) {
     let ak = istr(scope, b"id");
@@ -197,14 +152,9 @@ webidl_cb!(pub(crate) fn cb_el_id_set(scope, args) {
     super::domcore_elem_attr::set_element_attr_native(scope, g, args.this(), ak.into(), args.get(0));
 });
 
-crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_el_class_name_get(
-    fast(iso, args, mut rv) {
-        try_el_attr_empty_zero_tls(iso, &args, &mut rv, "class")
-    }
-    slow(scope, args, mut rv) {
-        el_attr_get_cb(scope, args.this(), "class", b"class", &mut rv);
-    }
-));
+webidl_cb!(fn cb_el_class_name_get(scope, args, mut rv) {
+    el_attr_get_cb(scope, args.this(), "class", b"class", &mut rv);
+});
 
 pub(crate) use super::domcore_elem_fast_api::FAST_EL_CLASS_NAME_SET;
 
@@ -229,7 +179,7 @@ pub(crate) fn doc_has_csp_cached(
             .is_none_or(|v| v.boolean_value(scope));
     }
     let key_opt =
-        crate::dom_wrapper::with_fast_dom_tree(scope, |h| (h.0.tree_id(), h.0.structure_epoch()));
+        crate::dom_direct::with_dom_tree_ref(scope, |h| (h.0.tree_id(), h.0.structure_epoch()));
     if let Some((tid, se)) = key_opt
         && let Some((ctid, cse, val)) =
             crate::realm_state::with_active_realm_ref(scope, |st| st.csp_flag_cache.get())

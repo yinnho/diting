@@ -164,9 +164,7 @@ webidl_cb!(fn cb_so_iframe_win_direct(scope, args, mut rv) -> Option<()> {
     // Defensive XO guard: if a cross-origin caller ever invoked a same-origin
     // method via tear-off, fall back to `cb_child_method_forward`-equivalent.
     let cur_global = scope.get_current_context().global(scope);
-    if is_global_xo_or_sb(scope, cur_global)
-        || (!raw_this.strict_equals(cur_global.into()) && is_global_xo_or_sb(scope, raw_this))
-    {
+    if is_global_xo_or_sb(scope, cur_global) || is_global_xo_or_sb(scope, raw_this) {
         if let Some(orig_fn) = idx_fn(scope, pack, 3) {
             let argc = args.length().max(0) as usize;
             let mut fwd = Vec::with_capacity(argc);
@@ -399,72 +397,6 @@ webidl_cb!(fn cb_so_iframe_win_direct(scope, args, mut rv) -> Option<()> {
     }
 });
 
-// Zero-`CallbackScope`, zero-TLS fast path for same-origin iframe
-// `clearTimeout` / `clearInterval` when invoked with no argument, `undefined`,
-// `null`, or a non-positive 32-bit integer (spec no-op; objects fall through to
-// slow path for full XO check and `ToInt32` coercion).
-crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_so_iframe_win_clear_timer(
-    fast(_iso, args) {
-        if args.length() < 1 {
-            return true;
-        }
-        let a0 = args.get(0);
-        if a0.is_undefined() || a0.is_null() {
-            return true;
-        }
-        if a0.is_int32() {
-            // SAFETY: `a0.is_int32()` verified directly above.
-            return unsafe { Local::<v8::Int32>::cast_unchecked(a0) }.value() <= 0;
-        }
-        false
-    }
-    slow(scope, args) {
-        let Some(pack) = as_arr(args.data()) else {
-            return;
-        };
-        let Some(top_global) = idx_obj(scope, pack, 0) else {
-            return;
-        };
-        let raw_this = args.this();
-        let cur_global = scope.get_current_context().global(scope);
-        if is_global_xo_or_sb(scope, cur_global)
-            || (!raw_this.strict_equals(cur_global.into()) && is_global_xo_or_sb(scope, raw_this))
-        {
-            if let Some(orig_fn) = idx_fn(scope, pack, 3) {
-                let argc = args.length().max(0) as usize;
-                let mut fwd = Vec::with_capacity(argc);
-                for i in 0..argc {
-                    let a = args.get(i as i32);
-                    if let Some(f) = as_fn(a) {
-                        crate::realm_state::record_xo_child_script_id(scope, f.script_id());
-                    }
-                    fwd.push(a);
-                }
-                let _ = super::iframe_xo_wrap::call_xo_forwarded(
-                    scope,
-                    orig_fn,
-                    raw_this.into(),
-                    &fwd,
-                    false,
-                );
-            }
-            return;
-        }
-        if args.get(0).is_undefined() {
-            return;
-        }
-        let Some(id_i32) = args.get(0).int32_value(scope) else {
-            return;
-        };
-        if id_i32 <= 0 {
-            return;
-        }
-        with_top_ctx(scope, top_global, |cscope| {
-            crate::webidl::perf::timer_belt::clear_timer_by_id(cscope, top_global, id_i32);
-        });
-    }
-));
-
 /// Install 1-hop direct same-origin `CHILD_BOUND_HOT` bindings on `child_proto`
 /// inside `cscope` (`child_ctx`). ONLY called when `!is_xo_or_sb`.
 pub(super) fn install_so_child_bound_hot(
@@ -507,12 +439,7 @@ pub(super) fn install_so_child_bound_hot(
         } else {
             pack.set_index(cscope, 3, orig_fn.into());
         }
-        let cb = if matches!(op, OP_CLEAR_TIMEOUT | OP_CLEAR_INTERVAL) {
-            cb_so_iframe_win_clear_timer
-        } else {
-            cb_so_iframe_win_direct
-        };
-        let tmpl = v8::FunctionTemplate::builder_raw(cb)
+        let tmpl = v8::FunctionTemplate::builder_raw(cb_so_iframe_win_direct)
             .data(pack.into())
             .length(len)
             .constructor_behavior(v8::ConstructorBehavior::Throw)

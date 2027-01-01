@@ -45,7 +45,7 @@ use diting_runtime::vm::cppgc_bridge::{
 };
 use v8::Local;
 
-use super::gc_epochs::{PendingGcQueue, arm_weak_finalizer};
+use super::gc_epochs::arm_weak_finalizer;
 use super::{DENSE_SLOT_CAP, DomWrapperTable, WrapperSlot};
 
 pub(in super::super) const CPP_CHUNK_SHIFT: usize = 8;
@@ -53,38 +53,21 @@ pub(in super::super) const CPP_CHUNK_SIZE: usize = 1 << CPP_CHUNK_SHIFT; // 256
 pub(in super::super) const CPP_CHUNK_MASK: usize = CPP_CHUNK_SIZE - 1; // 255
 pub(in super::super) const CPP_CHUNK_WORDS: usize = CPP_CHUNK_SIZE / 64; // 4
 
-/// Shared liveness + GC-reclamation sink held by `DomWrapperTable` and every
-/// `DomNodeCppObj` allocated under that table generation.
-///
-/// Setting `alive` to `false` BEFORE dropping `Persistent<DomWrapperStoreCppObj>`
-/// guarantees that late `DomNodeCppObj::drop()` calls during V8 isolate teardown
-/// or after `DomWrapperTable::clear()` are harmless no-ops.
-pub(in super::super) struct DomGcSink {
-    pub(super) alive: Cell<bool>,
-    pub(super) pending_gc: Rc<PendingGcQueue>,
-}
-
-impl DomGcSink {
-    #[inline]
-    pub(super) fn new(pending_gc: Rc<PendingGcQueue>) -> Self {
-        Self {
-            alive: Cell::new(true),
-            pending_gc,
-        }
-    }
-}
-
 /// Unified Oilpan (`cppgc`) peer object attached to native DOM wrappers via
 /// `v8::Object::wrap::<TAG_DOM_NODE, DomNodeCppObj>`.
+///
+/// Intentionally carries NO `Rc<DomGcSink>` and NO custom `Drop` impl:
+/// `sweep_dead_cppgc_slots` already reclaims every zeroed detached `WeakMember`
+/// synchronously after Major GC epilogues, avoiding per-wrapper `Rc` churn and
+/// duplicate `pending_gc` pushes during Oilpan lazy sweeping.
 pub(crate) struct DomNodeCppObj {
     pub(crate) nid: Cell<i32>,
     pub(crate) wrapper: TracedSlot<v8::Object>,
     pub(crate) listeners: TaggedMemberSlot<TAG_EVENT_TARGET_LISTENERS>,
-    sink: Rc<DomGcSink>,
 }
 
-// SAFETY: Every `TracedSlot` and `MemberSlot` is traced; `nid` and `sink` hold
-// no GC pointers and are never accessed by concurrent marking.
+// SAFETY: Every `TracedSlot` and `TaggedMemberSlot` is traced; `nid` holds
+// no GC pointers and is never accessed by concurrent marking.
 unsafe impl v8::cppgc::GarbageCollected for DomNodeCppObj {
     fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
         visitor.trace(&self.wrapper);
@@ -93,18 +76,6 @@ unsafe impl v8::cppgc::GarbageCollected for DomNodeCppObj {
 
     fn get_name(&self) -> &'static CStr {
         c"DitingDomNode"
-    }
-}
-
-impl Drop for DomNodeCppObj {
-    fn drop(&mut self) {
-        if !self.sink.alive.get() {
-            return;
-        }
-        let nid = self.nid.get();
-        if nid >= 0 {
-            self.sink.pending_gc.push_from_cppgc_drop(nid);
-        }
     }
 }
 
@@ -193,18 +164,25 @@ unsafe impl v8::cppgc::GarbageCollected for DomWrapperStoreCppObj {
             // `DomWrapperStoreCppObj::drop`, which only runs after tracing.
             let chunk = unsafe { &*cur };
             for w in 0..CPP_CHUNK_WORDS {
-                let base = w << 6;
-                let mut live = chunk.live_bits[w].load(Ordering::Acquire);
-                while live != 0 {
-                    let b = live.trailing_zeros() as usize;
-                    live &= live - 1;
-                    visitor.trace(&chunk.slots[base + b].weak);
+                let live = chunk.live_bits[w].load(Ordering::Acquire);
+                if live == 0 {
+                    continue;
                 }
-                let mut conn = chunk.connected_bits[w].load(Ordering::Acquire);
-                while conn != 0 {
-                    let b = conn.trailing_zeros() as usize;
-                    conn &= conn - 1;
+                let conn = chunk.connected_bits[w].load(Ordering::Acquire);
+                let base = w << 6;
+                // Connected slots trace ONLY `strong` (0 weak callbacks registered!).
+                let mut strong_mask = live & conn;
+                while strong_mask != 0 {
+                    let b = strong_mask.trailing_zeros() as usize;
+                    strong_mask &= strong_mask - 1;
                     visitor.trace(&chunk.slots[base + b].strong);
+                }
+                // Detached slots trace ONLY `weak`.
+                let mut weak_mask = live & !conn;
+                while weak_mask != 0 {
+                    let b = weak_mask.trailing_zeros() as usize;
+                    weak_mask &= weak_mask - 1;
+                    visitor.trace(&chunk.slots[base + b].weak);
                 }
             }
             cur = chunk.next;
@@ -246,23 +224,30 @@ pub(in super::super) fn demote_cpp_slot_inline(
     let local_idx = idx & CPP_CHUNK_MASK;
     let cw = local_idx >> 6;
     let cbit = 1u64 << (local_idx & 63);
-    if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) == 0 {
+    let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+    if (live_w & cbit) == 0 {
         return false;
     }
     let slot = &chunk.slots[local_idx];
     if slot.nid.get() != n {
         return false;
     }
-    // SAFETY: `slot` is traced at a pinned address by `DomWrapperStoreCppObj`.
-    if unsafe { slot.weak.is_empty() } {
-        let was_conn = (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0;
-        chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
-        if was_conn {
-            chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
+    let conn_w = chunk.connected_bits[cw].load(Ordering::Relaxed);
+    if (conn_w & cbit) != 0 {
+        // Connected -> detached: populate `weak`, run Dijkstra strong marking
+        // barrier via `strong.set` so concurrent marking never drops `node_ptr`
+        // if it raced with `connected_bits` clearing, then clear `connected_bits`
+        // (`Release`) BEFORE `slot.strong.clear`.
+        if let Some(node_ptr) = unsafe { slot.strong.get_ptr() } {
+            slot.weak.set(scope, &node_ptr);
+            slot.strong.set(scope, &node_ptr);
+            chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
             slot.strong.clear(scope);
-        } else {
-            *detached_cpp_count = detached_cpp_count.saturating_sub(1);
+            *detached_cpp_count += 1;
+            return true;
         }
+        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
+        chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
         slot.nid.set(-1);
         // SAFETY: `idx` came from a set bit in `flat_live_bits`.
         unsafe {
@@ -270,11 +255,16 @@ pub(in super::super) fn demote_cpp_slot_inline(
         }
         return false;
     }
-    if (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0 {
-        // Clear `connected_bits` BEFORE `slot.strong.clear` for concurrent marking.
-        chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
-        slot.strong.clear(scope);
-        *detached_cpp_count += 1;
+    // Already detached (`conn == 0`): check if Oilpan already zeroed `slot.weak`.
+    if unsafe { slot.weak.is_empty() } {
+        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
+        *detached_cpp_count = detached_cpp_count.saturating_sub(1);
+        slot.nid.set(-1);
+        // SAFETY: `idx` came from a set bit in `flat_live_bits`.
+        unsafe {
+            *flat_live_bits.get_unchecked_mut(idx >> 6) &= !(1u64 << (idx & 63));
+        }
+        return false;
     }
     true
 }
@@ -444,7 +434,6 @@ impl DomWrapperTable {
                 nid: Cell::new(nid),
                 wrapper: TracedSlot::empty(),
                 listeners: TaggedMemberSlot::empty(),
-                sink: Rc::clone(&self.cpp_sink),
             };
             let Some(ptr) =
                 cppgc_bridge::alloc_and_wrap::<TAG_DOM_NODE, DomNodeCppObj>(scope, obj, node)
@@ -475,7 +464,6 @@ impl DomWrapperTable {
                 nid: Cell::new(nid),
                 wrapper: TracedSlot::empty(),
                 listeners: TaggedMemberSlot::empty(),
-                sink: Rc::clone(&self.cpp_sink),
             };
             let Some(ptr) =
                 cppgc_bridge::alloc_and_wrap::<TAG_DOM_NODE, DomNodeCppObj>(scope, obj, node)
@@ -502,8 +490,10 @@ impl DomWrapperTable {
         let local_idx = idx & CPP_CHUNK_MASK;
         let cw = local_idx >> 6;
         let cbit = 1u64 << (local_idx & 63);
-        let was_live = (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) != 0;
-        let was_conn = (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0;
+        let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+        let conn_w = chunk.connected_bits[cw].load(Ordering::Relaxed);
+        let was_live = (live_w & cbit) != 0;
+        let was_conn = (conn_w & cbit) != 0;
         let slot = &chunk.slots[local_idx];
         let same_nid = was_live && slot.nid.get() == nid;
         if !same_nid {
@@ -521,19 +511,26 @@ impl DomWrapperTable {
                 .retain(|&k, _| Self::dense_index(k) != Some(idx));
         }
 
-        // Write slot pointers BEFORE publishing bitset bits (`Release`).
+        // Write slot pointer BEFORE publishing bitset bits (`Release`).
+        // Connected slots keep ONLY `slot.strong` (0 weak write barrier, 0 GC weak callback);
+        // detached slots keep ONLY `slot.weak`. Single-writer `store(Release)` avoids
+        // expensive ARM64 atomic RMWs (`ldsetal`).
         slot.nid.set(nid);
-        slot.weak.set(scope, &node_ptr);
         if strong {
             slot.strong.set(scope, &node_ptr);
-            chunk.live_bits[cw].fetch_or(cbit, Ordering::Release);
-            chunk.connected_bits[cw].fetch_or(cbit, Ordering::Release);
+            chunk.connected_bits[cw].store(conn_w | cbit, Ordering::Release);
+            chunk.live_bits[cw].store(live_w | cbit, Ordering::Release);
+            if was_live && !was_conn {
+                slot.weak.clear(scope);
+            }
         } else {
+            slot.weak.set(scope, &node_ptr);
             if was_conn {
-                chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
+                slot.strong.set(scope, &node_ptr);
+                chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
                 slot.strong.clear(scope);
             }
-            chunk.live_bits[cw].fetch_or(cbit, Ordering::Release);
+            chunk.live_bits[cw].store(live_w | cbit, Ordering::Release);
             self.detached_cpp_count += 1;
         }
         self.sync_has_detached_cpp();
@@ -557,20 +554,21 @@ impl DomWrapperTable {
                 let local_idx = idx & CPP_CHUNK_MASK;
                 let cw = local_idx >> 6;
                 let cbit = 1u64 << (local_idx & 63);
-                if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) != 0 {
+                let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+                if (live_w & cbit) != 0 {
                     let cs = &chunk.slots[local_idx];
                     if cs.nid.get() == nid {
-                        let was_conn =
-                            (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0;
-                        chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
+                        let conn_w = chunk.connected_bits[cw].load(Ordering::Relaxed);
+                        let was_conn = (conn_w & cbit) != 0;
+                        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
                         if was_conn {
-                            chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
+                            chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
                             cs.strong.clear(scope);
                         } else {
+                            cs.weak.clear(scope);
                             self.detached_cpp_count = self.detached_cpp_count.saturating_sub(1);
                             self.sync_has_detached_cpp();
                         }
-                        cs.weak.clear(scope);
                         cs.nid.set(-1);
                     }
                 }
@@ -609,8 +607,13 @@ impl DomWrapperTable {
         if slot.nid.get() != nid {
             return Ok(None);
         }
-        // SAFETY: `slot` is traced at a fixed heap address; `node_ptr` stays on stack.
-        if let Some(node_ptr) = unsafe { slot.weak.get_ptr() }
+        // Connected slots read directly from `slot.strong`; detached slots from `slot.weak`.
+        let node_ptr = if (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0 {
+            unsafe { slot.strong.get_ptr() }
+        } else {
+            unsafe { slot.weak.get_ptr() }
+        };
+        if let Some(node_ptr) = node_ptr
             && let Some(local) = unsafe { node_ptr.as_ref() }.wrapper.get(scope)
         {
             return Ok(Some(local));
@@ -668,7 +671,8 @@ impl DomWrapperTable {
         let local_idx = idx & CPP_CHUNK_MASK;
         let cw = local_idx >> 6;
         let cbit = 1u64 << (local_idx & 63);
-        if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) == 0 {
+        let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+        if (live_w & cbit) == 0 {
             return false;
         }
         let slot = &chunk.slots[local_idx];
@@ -681,7 +685,7 @@ impl DomWrapperTable {
         if !unsafe { slot.weak.is_empty() } {
             return false;
         }
-        chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
+        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
         slot.nid.set(-1);
         self.detached_cpp_count = self.detached_cpp_count.saturating_sub(1);
         self.sync_has_detached_cpp();
@@ -704,7 +708,8 @@ impl DomWrapperTable {
         let local_idx = idx & CPP_CHUNK_MASK;
         let cw = local_idx >> 6;
         let cbit = 1u64 << (local_idx & 63);
-        if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) == 0 {
+        let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+        if (live_w & cbit) == 0 {
             return None;
         }
         let slot = &chunk.slots[local_idx];
@@ -717,7 +722,7 @@ impl DomWrapperTable {
         if !unsafe { slot.weak.is_empty() } {
             return Some(true);
         }
-        chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
+        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
         slot.nid.set(-1);
         self.detached_cpp_count = self.detached_cpp_count.saturating_sub(1);
         self.sync_has_detached_cpp();
@@ -743,26 +748,30 @@ impl DomWrapperTable {
         let local_idx = idx & CPP_CHUNK_MASK;
         let cw = local_idx >> 6;
         let cbit = 1u64 << (local_idx & 63);
-        if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) == 0 {
+        let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+        if (live_w & cbit) == 0 {
             return None;
         }
         let slot = &chunk.slots[local_idx];
         if slot.nid.get() != nid {
             return None;
         }
-        if (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0 {
+        let conn_w = chunk.connected_bits[cw].load(Ordering::Relaxed);
+        if (conn_w & cbit) != 0 {
             return Some(true);
         }
         // SAFETY: `slot` is traced by `DomWrapperStoreCppObj`; `node_ptr` stays on stack.
         if let Some(node_ptr) = unsafe { slot.weak.get_ptr() } {
-            // Execute strong Dijkstra write barrier BEFORE setting `connected_bits`.
+            // Execute strong Dijkstra write barrier BEFORE setting `connected_bits`,
+            // then clear `slot.weak` so connected slots carry 0 GC weak callbacks.
             slot.strong.set(scope, &node_ptr);
-            chunk.connected_bits[cw].fetch_or(cbit, Ordering::Release);
+            chunk.connected_bits[cw].store(conn_w | cbit, Ordering::Release);
+            slot.weak.clear(scope);
             *promoted_cpp += 1;
             return Some(true);
         }
         // Already swept by Oilpan.
-        chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
+        chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
         slot.nid.set(-1);
         *promoted_cpp += 1;
         self.maybe_clear_flat_live_bit(idx);
@@ -788,32 +797,38 @@ impl DomWrapperTable {
         let local_idx = idx & CPP_CHUNK_MASK;
         let cw = local_idx >> 6;
         let cbit = 1u64 << (local_idx & 63);
-        if (chunk.live_bits[cw].load(Ordering::Relaxed) & cbit) == 0 {
+        let live_w = chunk.live_bits[cw].load(Ordering::Relaxed);
+        if (live_w & cbit) == 0 {
             return None;
         }
         let slot = &chunk.slots[local_idx];
         if slot.nid.get() != nid {
             return None;
         }
-        if unsafe { slot.weak.is_empty() } {
-            let was_conn = (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0;
-            chunk.live_bits[cw].fetch_and(!cbit, Ordering::Release);
-            if was_conn {
-                chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
+        let conn_w = chunk.connected_bits[cw].load(Ordering::Relaxed);
+        if (conn_w & cbit) != 0 {
+            if let Some(node_ptr) = unsafe { slot.strong.get_ptr() } {
+                slot.weak.set(scope, &node_ptr);
+                slot.strong.set(scope, &node_ptr);
+                chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
                 slot.strong.clear(scope);
-            } else {
-                self.detached_cpp_count = self.detached_cpp_count.saturating_sub(1);
+                self.detached_cpp_count += 1;
                 self.sync_has_detached_cpp();
+                return Some(true);
             }
+            chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
+            chunk.connected_bits[cw].store(conn_w & !cbit, Ordering::Release);
             slot.nid.set(-1);
             self.maybe_clear_flat_live_bit(idx);
             return Some(false);
         }
-        if (chunk.connected_bits[cw].load(Ordering::Relaxed) & cbit) != 0 {
-            chunk.connected_bits[cw].fetch_and(!cbit, Ordering::Release);
-            slot.strong.clear(scope);
-            self.detached_cpp_count += 1;
+        if unsafe { slot.weak.is_empty() } {
+            chunk.live_bits[cw].store(live_w & !cbit, Ordering::Release);
+            self.detached_cpp_count = self.detached_cpp_count.saturating_sub(1);
             self.sync_has_detached_cpp();
+            slot.nid.set(-1);
+            self.maybe_clear_flat_live_bit(idx);
+            return Some(false);
         }
         Some(true)
     }
@@ -858,7 +873,7 @@ impl DomWrapperTable {
                     }
                 }
                 if clear_mask != 0 {
-                    chunk.live_bits[w].fetch_and(!clear_mask, Ordering::Release);
+                    chunk.live_bits[w].store(live & !clear_mask, Ordering::Release);
                     let flat_w = (chunk.base_idx >> 6) + w;
                     if overflow_empty {
                         if let Some(word) = self.live_bits.get_mut(flat_w) {

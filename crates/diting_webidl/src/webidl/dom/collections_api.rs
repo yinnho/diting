@@ -348,7 +348,7 @@ webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
                 .get(scope, ok.into())
                 .and_then(as_obj)
                 .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
-                && let Some(nids) = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                && let Some(nids) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                     crate::webidl::html::html_select_bulk::select_option_nids_tree(d.tree(), nid)
                 }) {
                     rv.set_uint32(nids.len() as u32);
