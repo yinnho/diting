@@ -85,7 +85,9 @@ mod unix_ffi {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     pub const F_DUPFD_CLOEXEC: c_int = 1030;
 
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const F_SETFD: c_int = 2;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub const FD_CLOEXEC: c_int = 1;
 
     #[cfg(target_os = "macos")]

@@ -640,7 +640,7 @@ fn gpu_webgl_3d_depth_texture_instancing_fbo_and_pipeline_cache() {
 
 #[test]
 fn gpu_webgl_fs_only_varying_modf_dfdy_and_zero_copy_compositing() {
-    if !crate::gpu_enabled_nonblocking() {
+    if !crate::gpu_info().available {
         return;
     }
     let ctx_id = 1_000_077_778u64;
