@@ -183,6 +183,10 @@ pub(crate) struct DomWrapperTable {
         [Option<(v8::Global<v8::ObjectTemplate>, v8::Global<v8::Function>)>; 2],
     patch_slots: Vec<Option<v8::Global<v8::Value>>>,
     main_doc: Option<v8::Global<v8::Object>>,
+    /// Top-level `v8::Context` in which `html_tag_templates`, `leaf_dom_templates`,
+    /// `live_nl_template`, `live_hc_template`, and `dp_doc_templates` were built.
+    /// Cleared automatically in `clear()` / `Drop`.
+    pub(super) top_ctx: Option<v8::Global<v8::Context>>,
     doc_override_set: bool,
     pub(super) foreign_doc_state: i8,
     pub(super) main_doc_is_html: i8,
@@ -264,6 +268,7 @@ impl DomWrapperTable {
             dp_doc_templates: [const { None }; 2],
             patch_slots: Vec::new(),
             main_doc: None,
+            top_ctx: None,
             doc_override_set: false,
             foreign_doc_state: -1,
             main_doc_is_html: -1,
@@ -664,7 +669,11 @@ pub(crate) fn sync_isolate_fast_ptrs(scope: &mut v8::PinScope<'_, '_>) {
     let st_ptr = Rc::as_ptr(&st);
     let wrappers_ptr = Rc::as_ptr(&st.dom_wrappers);
     let fp = {
-        let t = st.dom_wrappers.borrow();
+        let mut t = st.dom_wrappers.borrow_mut();
+        if t.top_ctx.is_none() && !t.has_child_iframes && !t.has_membrane_objects {
+            let cur = scope.get_current_context();
+            t.top_ctx = Some(v8::Global::new(scope, cur));
+        }
         let fp = Rc::clone(&t.fast_ptrs);
         fp.foreign_doc_state.set(t.foreign_doc_state);
         fp.main_doc_is_html.set(t.main_doc_is_html);
@@ -943,9 +952,12 @@ pub(crate) fn cached_html_tag_template<'s>(
         return None;
     }
     let idx = (tag_id - 1) as usize;
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .html_tag_templates
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        if !t.is_in_top_ctx(scope) {
+            return None;
+        }
+        t.html_tag_templates
             .get(idx)
             .and_then(|o| o.as_ref())
             .map(|(g, _, _)| Local::new(scope, g))
@@ -966,6 +978,10 @@ pub(crate) fn store_html_tag_template(
     let idx = (tag_id - 1) as usize;
     let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
+        if !t.is_in_top_ctx(scope) {
+            return;
+        }
+        t.ensure_top_ctx_recorded(scope);
         if t.html_tag_templates.len() <= idx {
             t.html_tag_templates
                 .resize_with(KNOWN_HTML_TAGS.len(), || None);
@@ -984,9 +1000,12 @@ pub(crate) fn cached_leaf_dom_template<'s>(
     if slot == 4 {
         iframe_fast::mark_non_html_doc_present(scope);
     }
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .leaf_dom_templates
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        if !t.is_in_top_ctx(scope) {
+            return None;
+        }
+        t.leaf_dom_templates
             .get(slot)
             .and_then(|o| o.as_ref())
             .map(|(g, _, _)| Local::new(scope, g))
@@ -1006,6 +1025,10 @@ pub(crate) fn store_leaf_dom_template(
         if slot == 4 {
             t.has_non_html_doc = true;
         }
+        if !t.is_in_top_ctx(scope) {
+            return;
+        }
+        t.ensure_top_ctx_recorded(scope);
         if let Some(entry) = t.leaf_dom_templates.get_mut(slot) {
             let g = v8::Global::new(scope, tmpl);
             let ptr = unsafe { g.open(scope) as *const v8::ObjectTemplate };
@@ -1020,11 +1043,12 @@ macro_rules! cached_opt_tmpl {
         pub(crate) fn $get<'s>(
             scope: &mut v8::PinScope<'s, '_>,
         ) -> Option<Local<'s, v8::ObjectTemplate>> {
-            with_wrappers_ref(scope, |tbl| {
-                tbl.borrow()
-                    .$field
-                    .as_ref()
-                    .map(|(g, _)| Local::new(scope, g))
+            with_wrappers_ref_mut(scope, |scope, tbl| {
+                let t = tbl.borrow();
+                if !t.is_in_top_ctx(scope) {
+                    return None;
+                }
+                t.$field.as_ref().map(|(g, _)| Local::new(scope, g))
             })
             .flatten()
         }
@@ -1034,8 +1058,13 @@ macro_rules! cached_opt_tmpl {
             tmpl: Local<'_, v8::ObjectTemplate>,
             alloc_fn: Local<'_, v8::Function>,
         ) {
-            let _ = with_wrappers_ref(scope, |tbl| {
-                tbl.borrow_mut().$field = Some((
+            let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+                let mut t = tbl.borrow_mut();
+                if !t.is_in_top_ctx(scope) {
+                    return;
+                }
+                t.ensure_top_ctx_recorded(scope);
+                t.$field = Some((
                     v8::Global::new(scope, tmpl),
                     v8::Global::new(scope, alloc_fn),
                 ));
@@ -1132,8 +1161,15 @@ pub(crate) fn cached_main_doc_fast<'s>(
 #[inline]
 pub(crate) fn store_cached_main_doc(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
     sync_isolate_fast_ptrs(scope);
-    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
-        tbl.borrow_mut().main_doc = Some(v8::Global::new(scope, doc));
+    let top_ctx = doc
+        .get_creation_context(scope)
+        .unwrap_or_else(|| scope.get_current_context());
+    let g_doc = v8::Global::new(scope, doc);
+    let g_ctx = v8::Global::new(scope, top_ctx);
+    let _ = with_wrappers_ref_mut(scope, |_scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        t.main_doc = Some(g_doc);
+        t.top_ctx = Some(g_ctx);
     });
 }
 
@@ -1208,12 +1244,16 @@ pub(crate) fn cached_main_doc_create_fast<'s>(
     doc_nid: i32,
     tag_id: u8,
 ) -> Option<(bool, bool, Option<Local<'s, v8::ObjectTemplate>>)> {
-    with_wrappers_ref(scope, |tbl| {
+    with_wrappers_ref_mut(scope, |scope, tbl| {
         let t = tbl.borrow();
         if t.main_doc_nid != doc_nid || t.main_doc_ct_kind < 0 {
             return None;
         }
-        let tmpl = if tag_id > 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
+        let tmpl = if tag_id > 0
+            && tag_id != HTML_TAG_FORM
+            && tag_id != HTML_TAG_SELECT
+            && t.is_in_top_ctx(scope)
+        {
             t.html_tag_templates
                 .get((tag_id - 1) as usize)
                 .and_then(|o| o.as_ref())
@@ -1641,6 +1681,112 @@ mod fast_ptrs_tests {
                 fast_ptrs_from_iso(scope).is_some(),
                 "vm2 cleanly reclaims slot 0 after vm1 drop"
             );
+        });
+    }
+
+    #[test]
+    fn top_ctx_template_caches_do_not_leak_across_v8_contexts() {
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc_nid = dom.document().raw() as i32;
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom));
+
+        vm.with_scope(|scope| {
+            let main_doc = v8::Object::new(scope);
+            store_cached_main_doc(scope, main_doc);
+            set_cached_main_doc_info(scope, doc_nid, 0);
+
+            let top_proto = v8::Object::new(scope);
+            let (t_html, f_html) = super::super::build_dom_obj_template(scope, top_proto).unwrap();
+            let (t_leaf, f_leaf) = super::super::build_dom_obj_template(scope, top_proto).unwrap();
+            let (t_nl, f_nl) = super::super::build_dom_obj_template(scope, top_proto).unwrap();
+            let (t_hc, f_hc) = super::super::build_dom_obj_template(scope, top_proto).unwrap();
+            let (t_dp, f_dp) = super::super::build_dom_obj_template(scope, top_proto).unwrap();
+
+            store_html_tag_template(scope, 1, t_html, f_html);
+            store_leaf_dom_template(scope, 1, t_leaf, f_leaf);
+            store_live_nl_template(scope, t_nl, f_nl);
+            store_live_hc_template(scope, t_hc, f_hc);
+            super::super::store_dp_doc_template(scope, 0, t_dp, f_dp);
+
+            // Flip multi-context mode (simulating an iframe existing in the isolate).
+            super::super::mark_child_iframes_present(scope);
+
+            // Top context still hits every top-level template cache and mints `top_proto`.
+            let top_hit = cached_html_tag_template(scope, 1).expect("top ctx html hit");
+            let top_el = super::super::alloc_dom_node_from_template(
+                scope,
+                top_hit,
+                10,
+                super::super::DOM_BRAND_ELEMENT | super::super::DOM_BRAND_HTML,
+            )
+            .unwrap();
+            assert!(
+                top_el
+                    .get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(top_proto.into()))
+            );
+            assert!(cached_leaf_dom_template(scope, 1).is_some());
+            assert!(cached_live_nl_template(scope).is_some());
+            assert!(cached_live_hc_template(scope).is_some());
+            assert!(super::super::cached_dp_doc_template(scope, 0).is_some());
+            assert!(
+                cached_main_doc_create_fast(scope, doc_nid, 1)
+                    .and_then(|(_, _, tmpl)| tmpl)
+                    .is_some()
+            );
+
+            // Inside a child `v8::Context`, ALL top-level template caches MUST miss
+            // (never leaking top-ctx `ObjectTemplate`s whose `alloc_fn.prototype` is
+            // absent in the child context) and stores MUST NOT overwrite top caches.
+            let child_ctx = v8::Context::new(scope, Default::default());
+            {
+                let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+                assert!(cached_html_tag_template(cscope, 1).is_none());
+                assert!(cached_leaf_dom_template(cscope, 1).is_none());
+                assert!(cached_live_nl_template(cscope).is_none());
+                assert!(cached_live_hc_template(cscope).is_none());
+                assert!(super::super::cached_dp_doc_template(cscope, 0).is_none());
+                assert!(
+                    cached_main_doc_create_fast(cscope, doc_nid, 1)
+                        .and_then(|(_, _, tmpl)| tmpl)
+                        .is_none()
+                );
+
+                // Attempt to poison caches from child context — must be ignored.
+                let child_proto = v8::Object::new(cscope);
+                let (ct, cf) = super::super::build_dom_obj_template(cscope, child_proto).unwrap();
+                store_html_tag_template(cscope, 1, ct, cf);
+                store_html_tag_template(cscope, 2, ct, cf);
+                store_leaf_dom_template(cscope, 1, ct, cf);
+                store_live_nl_template(cscope, ct, cf);
+                store_live_hc_template(cscope, ct, cf);
+                super::super::store_dp_doc_template(cscope, 0, ct, cf);
+            }
+
+            // Back in top context: tag 1 still mints `top_proto`, tag 2 was NOT poisoned.
+            assert!(cached_html_tag_template(scope, 2).is_none());
+            let top_hit2 = cached_html_tag_template(scope, 1).expect("top ctx html still cached");
+            let top_el2 = super::super::alloc_dom_node_from_template(
+                scope,
+                top_hit2,
+                11,
+                super::super::DOM_BRAND_ELEMENT | super::super::DOM_BRAND_HTML,
+            )
+            .unwrap();
+            assert!(
+                top_el2
+                    .get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(top_proto.into()))
+            );
+
+            // `clear()` drops `top_ctx` cleanly without leaking the Global handle.
+            let _ = with_wrappers_ref(scope, |tbl| {
+                let mut t = tbl.borrow_mut();
+                assert!(t.top_ctx.is_some());
+                t.clear();
+                assert!(t.top_ctx.is_none());
+            });
         });
     }
 }

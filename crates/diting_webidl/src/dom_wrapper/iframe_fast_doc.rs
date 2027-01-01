@@ -865,9 +865,12 @@ pub(crate) fn cached_dp_doc_template<'s>(
     if slot == 1 {
         mark_non_html_doc_present(scope);
     }
-    with_wrappers_ref(scope, |tbl| {
-        tbl.borrow()
-            .dp_doc_templates
+    with_wrappers_ref_mut(scope, |scope, tbl| {
+        let t = tbl.borrow();
+        if !t.is_in_top_ctx(scope) {
+            return None;
+        }
+        t.dp_doc_templates
             .get(slot)
             .and_then(|o| o.as_ref())
             .map(|(g, _)| Local::new(scope, g))
@@ -882,11 +885,15 @@ pub(crate) fn store_dp_doc_template(
     tmpl: Local<'_, v8::ObjectTemplate>,
     alloc_fn: Local<'_, v8::Function>,
 ) {
-    let _ = with_wrappers_ref(scope, |tbl| {
+    let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
         let mut t = tbl.borrow_mut();
         if slot == 1 {
             t.has_non_html_doc = true;
         }
+        if !t.is_in_top_ctx(scope) {
+            return;
+        }
+        t.ensure_top_ctx_recorded(scope);
         if let Some(entry) = t.dp_doc_templates.get_mut(slot) {
             *entry = Some((
                 v8::Global::new(scope, tmpl),

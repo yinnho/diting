@@ -548,18 +548,41 @@ fn fast_owner_doc<'s>(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+    if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
         .and_then(crate::webidl::core::v8_util::as_obj)
-        .or_else(|| {
+    {
+        return Some(od);
+    }
+    let fstate = super::super::domcore_node::foreign_doc_state(scope, global);
+    if fstate == Some(super::super::domcore_node::FOREIGN_DOC_NONE) {
+        if let Some(md) = crate::dom_wrapper::cached_main_doc_fast(scope).or_else(|| {
             super::super::dom_wrap_sel::cached_main_document(scope, global)
                 .and_then(crate::webidl::core::v8_util::as_obj)
-        })
-        .or_else(|| {
-            get_prop(scope, el, "ownerDocument")
-                .filter(|v| v.is_object() && !v.is_null())
-                .or_else(|| get_prop(scope, global, "document"))
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        })
+        }) {
+            return Some(md);
+        }
+    } else if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .filter(|&(n, _)| n >= 0)
+        .map(|(n, _)| n)
+        .or_else(|| nid_i32(scope, el))
+    {
+        match crate::dom_wrapper::iframe_fast_resolve_owner_doc(scope, nid, fstate) {
+            crate::dom_wrapper::FastOwnerDocResult::ForeignDoc(doc) => return Some(doc),
+            crate::dom_wrapper::FastOwnerDocResult::MainDoc => {
+                if let Some(md) = crate::dom_wrapper::cached_main_doc_fast(scope).or_else(|| {
+                    super::super::dom_wrap_sel::cached_main_document(scope, global)
+                        .and_then(crate::webidl::core::v8_util::as_obj)
+                }) {
+                    return Some(md);
+                }
+            }
+            _ => {}
+        }
+    }
+    get_prop(scope, el, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, global, "document"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
 fn resolve_doc_scroll_root<'s>(
@@ -1170,4 +1193,207 @@ fn execute_scroll_into_view_fallback<'s>(
         grp_state.set_index(scope, 0, sc_v.into());
     }
     Some(outer_promise)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout_host::{
+        DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, DomSyncedFontFace,
+        LayoutStyleHost, RegisteredPropReply, WritePlacement,
+    };
+    use std::rc::Rc;
+
+    struct NoopScrollHost;
+    impl LayoutStyleHost for NoopScrollHost {
+        fn scroll_pos(&self, _: i32, _: bool) -> (f64, f64) {
+            (0.0, 0.0)
+        }
+        fn set_scroll_axis(&self, _: i32, _: bool, _: bool, _: f64) -> bool {
+            false
+        }
+        fn has_layout_observers(&self) -> bool {
+            false
+        }
+        fn invalidate_layout(&self, _: bool) {}
+        fn invalidate_attr_layout(&self, _: i32, _: &str, _: Option<&str>, _: Option<&str>) {}
+        fn csp_meta(&self, _: Option<&str>) -> bool {
+            false
+        }
+        fn set_viewport(&self, _: f32, _: f32) {}
+        fn set_media_env(&self, _: Vec<(String, String)>, _: bool) {}
+        fn document_base_url(&self) -> String {
+            "https://example.test/".to_string()
+        }
+        fn document_write(&self, _: Option<&str>) -> Vec<WritePlacement> {
+            Vec::new()
+        }
+        fn computed_style_prop(&self, _: i32, _: &str) -> String {
+            String::new()
+        }
+        fn computed_style_entries(&self, _: i32, _: &str) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
+            None
+        }
+        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
+            String::new()
+        }
+        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
+            Vec::new()
+        }
+        fn registered_prop_query(&self, _: Option<&str>) -> RegisteredPropReply {
+            RegisteredPropReply::Info(None)
+        }
+        fn css_zoom(&self, _: i32) -> f64 {
+            1.0
+        }
+        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
+            None
+        }
+        fn add_css_transition(&self, _: i32, _: &str, _: &str, _: &str, _: f64, _: f64, _: &str) {}
+        fn layout_rect(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
+            None
+        }
+        fn local_geom(&self, _: i32, _: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
+            None
+        }
+        fn iframe_host_geom(&self, _: i32, _: &str) -> Option<[f64; 15]> {
+            None
+        }
+        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
+            None
+        }
+        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
+            None
+        }
+        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
+            Some((1280.0, 720.0))
+        }
+        fn fallback_box_geom(&self, _: i32, _: bool) -> DomFallbackBoxGeom {
+            DomFallbackBoxGeom::default()
+        }
+        fn is_viewport_fixed(&self, _: i32) -> bool {
+            false
+        }
+        fn is_scroll_container(&self, _: i32, _: &str) -> bool {
+            false
+        }
+        fn scrollbar_hit(&self, _: i32, _: f32, _: f32, _: &str) -> Option<(u8, f64)> {
+            None
+        }
+        fn text_elem_rects(&self, _: bool, _: i32, _: u32, _: u32) -> Option<Vec<[f64; 4]>> {
+            None
+        }
+        fn paint_order(&self) -> Vec<i32> {
+            Vec::new()
+        }
+        fn event_offset(&self, _: i32, _: f32, _: f32) -> Option<[f64; 2]> {
+            None
+        }
+        fn observer_geom_stamp(&self) -> String {
+            String::new()
+        }
+        fn inner_text(&self, _: i32) -> Option<String> {
+            None
+        }
+        fn inner_text_style(&self, _: i32) -> Option<DomInnerTextStyle> {
+            None
+        }
+        fn font_validate(&self, _: u64, _: &str) -> bool {
+            false
+        }
+        fn font_sync(&self, _: u32, _: Vec<DomSyncedFontFace>) {}
+        fn font_css_rules(&self, _: u32, _: &str) -> Vec<DomFontCssRule> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn fast_owner_doc_resolves_iframe_element_without_priv_owner_doc() {
+        let (mut vm, _dom, _core) =
+            crate::webidl::iframe::iframe_cleanup_extra::tests::boot_iframe_vm_with_host(Rc::new(
+                NoopScrollHost,
+            ));
+
+        // 1. Warm top-doc `<div>` template cache, then create an iframe with a parsed
+        //    `<div>` (which does NOT stamp `PRIV_OWNER_DOC` on every child node) AND
+        //    verify child-context script access still receives the child prototype.
+        let setup = r#"
+        (() => {
+            const topDiv = document.createElement('div');
+            topDiv.id = 'topDiv';
+            document.body.appendChild(topDiv);
+
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const fd = f.contentDocument;
+            fd.body.innerHTML = '<div id="innerTarget"></div>';
+            const inner = fd.getElementById('innerTarget');
+
+            // Evaluate inside the child iframe realm to verify top-ctx `<div>`
+            // template never leaks into `child_ctx` when wrapping a fresh parsed node.
+            fd.body.insertAdjacentHTML('beforeend', '<div id="childOnly"></div>');
+            const childSivType = f.contentWindow.eval(
+                'typeof document.getElementById("childOnly").scrollIntoView'
+            );
+            const childProtoOk = f.contentWindow.eval(
+                'Object.getPrototypeOf(document.getElementById("childOnly")) === HTMLDivElement.prototype'
+            );
+
+            globalThis.__topDiv = topDiv;
+            globalThis.__iframeDoc = fd;
+            globalThis.__innerTarget = inner;
+            return childSivType + ':' + childProtoOk;
+        })()
+        "#;
+        assert_eq!(vm.eval_string(setup).unwrap(), "function:true");
+
+        // 2. Verify `fast_owner_doc` resolves `iframe.contentDocument` even when
+        //    `PRIV_OWNER_DOC` is absent on `innerTarget`, and still resolves `top.document`
+        //    for `topDiv`.
+        vm.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let main_doc = get_prop(scope, global, "document")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .expect("main document");
+            let iframe_doc = get_prop(scope, global, "__iframeDoc")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .expect("iframe document");
+            let top_div = get_prop(scope, global, "__topDiv")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .expect("topDiv");
+            let inner = get_prop(scope, global, "__innerTarget")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .expect("innerTarget");
+
+            // Explicitly ensure PRIV_OWNER_DOC is absent (reproducing parsed iframe nodes).
+            let pk = crate::webidl::core::v8_util::priv_key_bytes(
+                scope,
+                crate::webidl::core::v8_util::PRIV_OWNER_DOC,
+            );
+            let _ = inner.delete_private(scope, pk);
+            assert!(
+                crate::webidl::core::v8_util::owner_doc_get(scope, inner.into()).is_none(),
+                "precondition: innerTarget has no direct PRIV_OWNER_DOC override"
+            );
+
+            let got_inner = fast_owner_doc(scope, global, inner).expect("inner owner doc");
+            assert!(
+                got_inner.strict_equals(iframe_doc.into()),
+                "fast_owner_doc MUST return iframe.contentDocument, never main document"
+            );
+            assert!(!got_inner.strict_equals(main_doc.into()));
+
+            let got_top = fast_owner_doc(scope, global, top_div).expect("top owner doc");
+            assert!(
+                got_top.strict_equals(main_doc.into()),
+                "fast_owner_doc must still resolve main document for top-level elements"
+            );
+        });
+    }
 }

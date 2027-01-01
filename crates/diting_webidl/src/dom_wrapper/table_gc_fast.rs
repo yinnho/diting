@@ -248,6 +248,36 @@ impl DomWrapperTable {
             && self.fast_ptrs.alive.get()
     }
 
+    /// True iff `scope`'s current `v8::Context` is the realm's top-level
+    /// context, where `DomWrapperTable`'s top-level `ObjectTemplate` caches
+    /// (`html_tag_templates`, `leaf_dom_templates`, `live_nl_template`,
+    /// `live_hc_template`, `dp_doc_templates`) had their `alloc_fn.prototype`
+    /// installed.
+    ///
+    /// V8 instantiates a separate constructor `Function` per `v8::Context` from
+    /// any `FunctionTemplate`, so invoking `tmpl.new_instance(child_ctx)` on a
+    /// top-context template mints an object with a fresh anonymous prototype
+    /// instead of the DOM interface prototype.
+    #[inline(always)]
+    pub(in super::super) fn is_in_top_ctx(&self, scope: &mut v8::PinScope<'_, '_>) -> bool {
+        if self.single_v8_ctx_fast() {
+            return true;
+        }
+        self.top_ctx
+            .as_ref()
+            .is_some_and(|g| Local::new(scope, g) == scope.get_current_context())
+    }
+
+    /// Record `top_ctx` lazily on the single-context fast path so it remains
+    /// anchored once child iframes or membranes appear later in the realm.
+    #[inline(always)]
+    pub(in super::super) fn ensure_top_ctx_recorded(&mut self, scope: &mut v8::PinScope<'_, '_>) {
+        if self.top_ctx.is_none() && self.single_v8_ctx_fast() {
+            let cur = scope.get_current_context();
+            self.top_ctx = Some(v8::Global::new(scope, cur));
+        }
+    }
+
     #[inline(always)]
     fn resolve_effective_rid(&self, nid: i32, dom_rid: u32) -> u32 {
         if self.creation_realms.tracked_node_count() != 0 {
@@ -290,7 +320,7 @@ impl DomWrapperTable {
                     single_ctx,
                 )?
             }
-        } else if !in_iframe_root {
+        } else if !in_iframe_root && self.is_in_top_ctx(scope) {
             if let Some(ls) = leaf_slot {
                 self.leaf_dom_templates
                     .get(ls)

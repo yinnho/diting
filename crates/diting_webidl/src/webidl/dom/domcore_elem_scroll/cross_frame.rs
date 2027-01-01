@@ -243,7 +243,7 @@ pub(super) fn propagate_scroll_into_view_to_parent<'s>(
                     inline,
                     behavior,
                 };
-                let _ = super::fast_walk::scroll_container_to_rect_opts(
+                let (_, started) = super::fast_walk::scroll_container_to_rect_opts(
                     scope,
                     global,
                     root,
@@ -253,6 +253,9 @@ pub(super) fn propagate_scroll_into_view_to_parent<'s>(
                     skip_sp,
                     !pplan.root_non_default_scroll,
                 );
+                if started {
+                    *smooth_count += 1;
+                }
             }
             break;
         }
