@@ -453,24 +453,21 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
             }
             // SAFETY: `open_len > 0` and all entries in `0..open_len` are initialized.
             let top = unsafe { *open_stack.get_unchecked(open_len - 1).assume_init_ref() };
-            let next_pos = if (top.close_word != 0
+            let next_pos = if top.close_word != 0
                 && start + 8 <= len
                 && (read_u64_le_at(bytes, start)
                     & unsafe { *CLOSE_MASKS.get_unchecked((top.len as usize) & 7) })
-                    == top.close_word)
-                || (!top.is_upper()
-                    && start + (top.len as usize) < len
-                    && bytes[start + (top.len as usize)] == b'>'
-                    && &bytes[start..start + (top.len as usize)] == top.raw(bytes))
+                    == top.close_word
             {
                 start + (top.len as usize) + 1
             } else {
                 parse_end_tag_slow(bytes, start, top, &mut name_buf)?
             };
             open_len -= 1;
-            if cur_child_count != 0
-                && let Some(p) = scratch.nodes.get_mut(top.node_idx as usize)
-            {
+            if cur_child_count != 0 {
+                debug_assert!((top.node_idx as usize) < scratch.nodes.len());
+                // SAFETY: `top.node_idx` was produced by an earlier push into `scratch.nodes`.
+                let p = unsafe { scratch.nodes.get_unchecked_mut(top.node_idx as usize) };
                 p.first_child = cur_first_child;
                 p.last_child = cur_last_child;
                 p.child_count = cur_child_count;
@@ -618,38 +615,42 @@ fn parse_into_scratch_inner<const NO_SPECIAL: bool>(
                 if open_len >= MAX_NESTING_DEPTH {
                     return None;
                 }
-                // Short-circuit 1: immediate empty element (`<button class="destroy"></button>`).
-                if i + 10 <= len
-                    && bytes[i] == b'<'
-                    && bytes[i + 1] == b'/'
-                    && (read_u64_le_at(bytes, i + 2) & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
-                        == cw
-                {
-                    pos = i + 2 + tlen + 1;
-                    continue;
-                }
-                // Short-circuit 2: single-text-child leaf element (`<label>Something to do</label>`,
-                // `<a>All</a>`, `<p>hi</p>`), OR container followed by leading text (zero wasted scan).
+                // Single `bytes[i] == b'<'` branch for both short-circuits:
+                // 1) immediate empty element (`<button class="destroy"></button>`)
+                // 2) single-text-child leaf (`<label>Something to do</label>`) or leading text.
                 let mut lead_text: Option<(usize, usize)> = None;
-                if i < len && bytes[i] != b'<' {
-                    let hit = if NO_SPECIAL {
-                        find_stop_swar2_neon::<b'<'>(bytes, i, fast_scan)
-                    } else {
-                        slow_scanner.as_ref().unwrap().find_special_lt(bytes, i)
-                    };
-                    if NO_SPECIAL || (hit < len && bytes[hit] == b'<') {
-                        if hit + 10 <= len
-                            && bytes[hit + 1] == b'/'
-                            && (read_u64_le_at(bytes, hit + 2)
+                if i < len {
+                    if bytes[i] == b'<' {
+                        if i + 10 <= len
+                            && bytes[i + 1] == b'/'
+                            && (read_u64_le_at(bytes, i + 2)
                                 & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
                                 == cw
                         {
-                            let contents = scratch.pool.alloc_str(ascii_bounded_str(html, i, hit));
-                            push_batch_sole_text_child(&mut scratch.nodes, elem_idx, contents);
-                            pos = hit + 2 + tlen + 1;
+                            pos = i + 2 + tlen + 1;
                             continue;
                         }
-                        lead_text = Some((i, hit));
+                    } else {
+                        let hit = if NO_SPECIAL {
+                            find_stop_swar2_neon::<b'<'>(bytes, i, fast_scan)
+                        } else {
+                            slow_scanner.as_ref().unwrap().find_special_lt(bytes, i)
+                        };
+                        if NO_SPECIAL || (hit < len && bytes[hit] == b'<') {
+                            if hit + 10 <= len
+                                && bytes[hit + 1] == b'/'
+                                && (read_u64_le_at(bytes, hit + 2)
+                                    & unsafe { *CLOSE_MASKS.get_unchecked(tlen) })
+                                    == cw
+                            {
+                                let contents =
+                                    scratch.pool.alloc_str(ascii_bounded_str(html, i, hit));
+                                push_batch_sole_text_child(&mut scratch.nodes, elem_idx, contents);
+                                pos = hit + 2 + tlen + 1;
+                                continue;
+                            }
+                            lead_text = Some((i, hit));
+                        }
                     }
                 }
                 if (tag_flags & (TAG_FLAG_P | TAG_FLAG_A | TAG_FLAG_BTN | TAG_FLAG_LI)) != 0 {

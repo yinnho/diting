@@ -343,7 +343,8 @@ impl FastStopScanner {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[cold]
+#[inline(never)]
 unsafe fn find_byte_neon_tail<const STOP: u8>(
     ptr: *const u8,
     mut i: usize,
@@ -391,13 +392,13 @@ unsafe fn find_byte_neon_tail<const STOP: u8>(
     len
 }
 
-/// Apple-Silicon-tuned 2×8-byte GPR SWAR + hoisted NEON scanner for a
-/// compile-time stop byte (`b'<'` or `b'"'`). Resolves 1–16 byte runs (`"view"`,
-/// `" completed"`, `"\n            "`) in pure GPR without NEON->GPR stall,
-/// 17–32 byte runs (`"\n                    "`, `"Something to do 99"`) in ONE
-/// hoisted 16-byte NEON compare (zero per-call `vdupq_n_u8`), and 33–48 byte
-/// runs (36-byte TodoMVC UUIDs) in a second hoisted NEON compare without
-/// re-entering SWAR fallback.
+/// Apple-Silicon-tuned 3×8-byte GPR SWAR + hoisted NEON scanner for a
+/// compile-time stop byte (`b'<'` or `b'"'`). Resolves 1–24 byte runs (`"view"`,
+/// `" completed"`, `"\n            "`, `"\n                "`, `"\n                    "`,
+/// `"Something to do 99"`) in pure GPR without NEON->GPR cross-domain latency,
+/// 25–40 byte runs (36-byte TodoMVC UUIDs) in ONE hoisted 16-byte NEON compare,
+/// and delegates >40-byte tails to out-of-line `find_byte_neon_tail` to keep
+/// the hot parser loop compact in L1i cache.
 #[inline(always)]
 pub(super) fn find_stop_swar2_neon<const STOP: u8>(
     bytes: &[u8],
@@ -409,8 +410,8 @@ pub(super) fn find_stop_swar2_neon<const STOP: u8>(
     let s_stop: u64 = u64::from(STOP) * LO;
     let len = bytes.len();
     let ptr = bytes.as_ptr();
-    if start + 16 <= len {
-        // SAFETY: `start + 16 <= len` covers both 8-byte unaligned loads.
+    if start + 24 <= len {
+        // SAFETY: `start + 24 <= len` covers all three 8-byte unaligned loads.
         let w0 = unsafe { (ptr.add(start) as *const u64).read_unaligned().to_le() };
         let x0 = w0 ^ s_stop;
         let m0 = (x0.wrapping_sub(LO) & !x0) & HI;
@@ -423,6 +424,12 @@ pub(super) fn find_stop_swar2_neon<const STOP: u8>(
         if m1 != 0 {
             return start + 8 + (m1.trailing_zeros() >> 3) as usize;
         }
+        let w2 = unsafe { (ptr.add(start + 16) as *const u64).read_unaligned().to_le() };
+        let x2 = w2 ^ s_stop;
+        let m2 = (x2.wrapping_sub(LO) & !x2) & HI;
+        if m2 != 0 {
+            return start + 16 + (m2.trailing_zeros() >> 3) as usize;
+        }
         #[cfg(target_arch = "aarch64")]
         {
             use std::arch::aarch64::{
@@ -434,7 +441,7 @@ pub(super) fn find_stop_swar2_neon<const STOP: u8>(
             } else {
                 fast_scan.v_qt
             };
-            let i0 = start + 16;
+            let i0 = start + 24;
             // SAFETY: NEON is mandatory on aarch64; every load is bounds-checked.
             unsafe {
                 if i0 + 16 <= len {
@@ -445,18 +452,7 @@ pub(super) fn find_stop_swar2_neon<const STOP: u8>(
                     if mask != 0 {
                         return i0 + (mask.trailing_zeros() >> 2) as usize;
                     }
-                    let i1 = i0 + 16;
-                    if i1 + 16 <= len {
-                        let m2 = vceqq_u8(vld1q_u8(ptr.add(i1)), v_stop);
-                        let mask2 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(
-                            vreinterpretq_u16_u8(m2),
-                        )));
-                        if mask2 != 0 {
-                            return i1 + (mask2.trailing_zeros() >> 2) as usize;
-                        }
-                        return find_byte_neon_tail::<STOP>(ptr, i1 + 16, len, v_stop);
-                    }
-                    return find_byte_neon_tail::<STOP>(ptr, i1, len, v_stop);
+                    return find_byte_neon_tail::<STOP>(ptr, i0 + 16, len, v_stop);
                 }
                 return find_byte_neon_tail::<STOP>(ptr, i0, len, v_stop);
             }
@@ -464,7 +460,7 @@ pub(super) fn find_stop_swar2_neon<const STOP: u8>(
         #[cfg(not(target_arch = "aarch64"))]
         {
             let _ = fast_scan;
-            let mut i = start + 16;
+            let mut i = start + 24;
             while i + 8 <= len {
                 // SAFETY: `i + 8 <= len`.
                 let w = unsafe { (ptr.add(i) as *const u64).read_unaligned().to_le() };
@@ -767,38 +763,24 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
     const M5: u64 = 0x0000_00FF_FFFF_FFFF;
     const M6: u64 = 0x0000_FFFF_FFFF_FFFF;
     const M7: u64 = 0x00FF_FFFF_FFFF_FFFF;
-    const B_CLASS: u16 = 1 << 0;
-    const B_TYPE: u16 = 1 << 1;
-    const B_VALUE: u16 = 1 << 2;
-    const B_DATA_ID: u16 = 1 << 3;
-    const B_DATA_PRIORITY: u16 = 1 << 4;
-    const B_HREF: u16 = 1 << 5;
-    const B_ID: u16 = 1 << 6;
-    const B_STYLE: u16 = 1 << 7;
-    const B_NAME: u16 = 1 << 8;
-    const B_FOR: u16 = 1 << 9;
-    const B_CHECKED: u16 = 1 << 10;
-    const B_PLACEHOLDER: u16 = 1 << 11;
-    const B_DISABLED: u16 = 1 << 12;
-    const B_ROLE: u16 = 1 << 13;
-    const B_SLOT: u16 = 1 << 14;
 
-    macro_rules! hot_dq_plain {
-        ($bit:expr, $vstart:expr, $local:expr) => {{
-            if (seen_mask & $bit) != 0 {
-                return None;
-            }
-            seen_mask |= $bit;
-            let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
-                html, bytes, $vstart, fast_scan, slow_scan, pool,
-            )?;
-            i = ni;
-            Some(Attribute {
-                name: QualName::new(None, ns!(), $local),
-                value: v,
-            })
-        }};
-    }
+    const K_CLASS: u8 = 0;
+    const K_TYPE: u8 = 1;
+    const K_VALUE: u8 = 2;
+    const K_DATA_ID: u8 = 3;
+    const K_DATA_PRIORITY: u8 = 4;
+    const K_HREF: u8 = 5;
+    const K_ID: u8 = 6;
+    const K_STYLE: u8 = 7;
+    const K_NAME: u8 = 8;
+    const K_FOR: u8 = 9;
+    const K_CHECKED: u8 = 10;
+    const K_PLACEHOLDER: u8 = 11;
+    const K_DISABLED: u8 = 12;
+    const K_ROLE: u8 = 13;
+    const K_SLOT: u8 = 14;
+    const STATS_BITS: u16 = (1 << K_TYPE) | (1 << K_ID) | (1 << K_STYLE) | (1 << K_NAME);
+    const BOOL_BITS: u16 = (1 << K_CHECKED) | (1 << K_DISABLED);
 
     loop {
         if i < len && bytes[i] <= b' ' {
@@ -820,60 +802,30 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             return None;
         }
 
-        let hot_attr: Option<Attribute> = if !IN_SVG && i + 8 <= len {
+        // Pure-Copy `(kind, vstart)` matcher feeding ONE shared
+        // `parse_dquote_val_fast` call site (eliminating 13× L1i bloat and
+        // duplicated unwind/drop glue inside `parse_into_scratch_fast`).
+        let hot_head: Option<(u8, usize)> = if !IN_SVG && i + 8 <= len {
             let w = read_u64_le_at(bytes, i);
             match b0 {
-                b'c' if (w & M7) == pack_le(b"class=\"") => {
-                    hot_dq_plain!(B_CLASS, i + 7, local_name!("class"))
-                }
+                b'c' if (w & M7) == pack_le(b"class=\"") => Some((K_CLASS, i + 7)),
                 b'c' if w == pack_le(b"checked>")
                     || (w == pack_le(b"checked ")
                         && i + 8 < len
                         && (bytes[i + 8] == b'>' || bytes[i + 8].is_ascii_alphabetic())) =>
                 {
-                    if (seen_mask & B_CHECKED) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_CHECKED;
-                    i += 7;
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("checked")),
-                        value: String::new(),
-                    })
+                    Some((K_CHECKED, i + 7))
                 }
-                b't' if (w & M6) == pack_le(b"type=\"") => {
-                    if (seen_mask & B_TYPE) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_TYPE;
-                    let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
-                        html,
-                        bytes,
-                        i + 6,
-                        fast_scan,
-                        slow_scan,
-                        pool,
-                    )?;
-                    i = ni;
-                    if is_input_tag && v.eq_ignore_ascii_case("radio") {
-                        stats.html_flags |= HTML_HAS_RADIO_INPUT;
-                    }
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("type")),
-                        value: v,
-                    })
-                }
-                b'v' if (w & M7) == pack_le(b"value=\"") => {
-                    hot_dq_plain!(B_VALUE, i + 7, local_name!("value"))
-                }
+                b't' if (w & M6) == pack_le(b"type=\"") => Some((K_TYPE, i + 6)),
+                b'v' if (w & M7) == pack_le(b"value=\"") => Some((K_VALUE, i + 7)),
                 b'd' if w == pack_le(b"data-id=") && i + 8 < len && bytes[i + 8] == b'"' => {
-                    hot_dq_plain!(B_DATA_ID, i + 9, atom_data_id.clone())
+                    Some((K_DATA_ID, i + 9))
                 }
                 b'd' if w == pack_le(b"data-pri")
                     && i + 15 <= len
                     && read_u64_le_at(bytes, i + 7) == pack_le(b"iority=\"") =>
                 {
-                    hot_dq_plain!(B_DATA_PRIORITY, i + 15, atom_data_priority.clone())
+                    Some((K_DATA_PRIORITY, i + 15))
                 }
                 b'd' if w == pack_le(b"disabled")
                     && i + 8 < len
@@ -882,107 +834,87 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                             && i + 9 < len
                             && (bytes[i + 9] == b'>' || bytes[i + 9].is_ascii_alphabetic()))) =>
                 {
-                    if (seen_mask & B_DISABLED) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_DISABLED;
-                    i += 8;
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("disabled")),
-                        value: String::new(),
-                    })
+                    Some((K_DISABLED, i + 8))
                 }
-                b'h' if (w & M6) == pack_le(b"href=\"") => {
-                    hot_dq_plain!(B_HREF, i + 6, local_name!("href"))
-                }
-                b'i' if (w & M4) == pack_le(b"id=\"") => {
-                    if (seen_mask & B_ID) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_ID;
-                    let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
-                        html,
-                        bytes,
-                        i + 4,
-                        fast_scan,
-                        slow_scan,
-                        pool,
-                    )?;
-                    i = ni;
-                    stats.has_named_attr = true;
-                    if !v.is_empty() {
-                        stats.has_id_attr = true;
-                    }
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("id")),
-                        value: v,
-                    })
-                }
-                b's' if (w & M7) == pack_le(b"style=\"") => {
-                    if (seen_mask & B_STYLE) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_STYLE;
-                    let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
-                        html,
-                        bytes,
-                        i + 7,
-                        fast_scan,
-                        slow_scan,
-                        pool,
-                    )?;
-                    i = ni;
-                    stats.has_style_attr = true;
-                    stats.inline_style_count += 1;
-                    stats.html_flags |= HTML_HAS_STYLE_ATTR;
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("style")),
-                        value: v,
-                    })
-                }
-                b's' if (w & M6) == pack_le(b"slot=\"") => {
-                    hot_dq_plain!(B_SLOT, i + 6, local_name!("slot"))
-                }
-                b'n' if (w & M6) == pack_le(b"name=\"") => {
-                    if (seen_mask & B_NAME) != 0 {
-                        return None;
-                    }
-                    seen_mask |= B_NAME;
-                    let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
-                        html,
-                        bytes,
-                        i + 6,
-                        fast_scan,
-                        slow_scan,
-                        pool,
-                    )?;
-                    i = ni;
-                    stats.has_named_attr = true;
-                    Some(Attribute {
-                        name: QualName::new(None, ns!(), local_name!("name")),
-                        value: v,
-                    })
-                }
-                b'f' if (w & M5) == pack_le(b"for=\"") => {
-                    hot_dq_plain!(B_FOR, i + 5, local_name!("for"))
-                }
+                b'h' if (w & M6) == pack_le(b"href=\"") => Some((K_HREF, i + 6)),
+                b'i' if (w & M4) == pack_le(b"id=\"") => Some((K_ID, i + 4)),
+                b's' if (w & M7) == pack_le(b"style=\"") => Some((K_STYLE, i + 7)),
+                b's' if (w & M6) == pack_le(b"slot=\"") => Some((K_SLOT, i + 6)),
+                b'n' if (w & M6) == pack_le(b"name=\"") => Some((K_NAME, i + 6)),
+                b'f' if (w & M5) == pack_le(b"for=\"") => Some((K_FOR, i + 5)),
                 b'p' if w == pack_le(b"placehol")
                     && i + 13 <= len
                     && read_u64_le_at(bytes, i + 5) == pack_le(b"holder=\"") =>
                 {
-                    hot_dq_plain!(B_PLACEHOLDER, i + 13, local_name!("placeholder"))
+                    Some((K_PLACEHOLDER, i + 13))
                 }
-                b'r' if (w & M6) == pack_le(b"role=\"") => {
-                    hot_dq_plain!(B_ROLE, i + 6, local_name!("role"))
-                }
+                b'r' if (w & M6) == pack_le(b"role=\"") => Some((K_ROLE, i + 6)),
                 _ => None,
             }
         } else {
             None
         };
 
-        let attr = if let Some(a) = hot_attr {
-            a
+        let attr = if let Some((kind, vstart)) = hot_head {
+            let bit = 1u16 << kind;
+            if (seen_mask & bit) != 0 {
+                return None;
+            }
+            seen_mask |= bit;
+            let value = if (bit & BOOL_BITS) != 0 {
+                i = vstart;
+                String::new()
+            } else {
+                let (v, ni) = parse_dquote_val_fast::<NO_SPECIAL>(
+                    html, bytes, vstart, fast_scan, slow_scan, pool,
+                )?;
+                i = ni;
+                if (bit & STATS_BITS) != 0 {
+                    match kind {
+                        K_TYPE => {
+                            if is_input_tag && v.eq_ignore_ascii_case("radio") {
+                                stats.html_flags |= HTML_HAS_RADIO_INPUT;
+                            }
+                        }
+                        K_ID => {
+                            stats.has_named_attr = true;
+                            if !v.is_empty() {
+                                stats.has_id_attr = true;
+                            }
+                        }
+                        K_STYLE => {
+                            stats.has_style_attr = true;
+                            stats.inline_style_count += 1;
+                            stats.html_flags |= HTML_HAS_STYLE_ATTR;
+                        }
+                        _ => {
+                            stats.has_named_attr = true;
+                        }
+                    }
+                }
+                v
+            };
+            let local = match kind {
+                K_CLASS => local_name!("class"),
+                K_TYPE => local_name!("type"),
+                K_VALUE => local_name!("value"),
+                K_DATA_ID => atom_data_id.clone(),
+                K_DATA_PRIORITY => atom_data_priority.clone(),
+                K_HREF => local_name!("href"),
+                K_ID => local_name!("id"),
+                K_STYLE => local_name!("style"),
+                K_NAME => local_name!("name"),
+                K_FOR => local_name!("for"),
+                K_CHECKED => local_name!("checked"),
+                K_PLACEHOLDER => local_name!("placeholder"),
+                K_DISABLED => local_name!("disabled"),
+                K_ROLE => local_name!("role"),
+                _ => local_name!("slot"),
+            };
+            Attribute {
+                name: QualName::new(None, ns!(), local),
+                value,
+            }
         } else {
             seen_mask |= HAS_COLD_ATTR;
             match parse_one_attr::<NO_SPECIAL>(

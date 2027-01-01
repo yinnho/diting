@@ -2,6 +2,8 @@
 //! realm-scoped hot caches (HTML tag strings, C++ `ObjectTemplate` allocators,
 //! `Private` keys, patch slots, and main `document`).
 
+#[path = "cppgc_store.rs"]
+pub(super) mod cppgc_store;
 #[path = "table_gc_epochs.rs"]
 pub(super) mod gc_epochs;
 #[path = "iframe_fast.rs"]
@@ -15,6 +17,7 @@ use v8::Local;
 
 use super::table_gc::{FxIntMap, FxIntSet};
 use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
+pub(crate) use cppgc_store::DomNodeCppObj;
 pub(crate) use gc_epochs::PooledV8Str;
 pub(super) use gc_epochs::{PendingGcQueue, UnarmedRootWatch};
 
@@ -134,9 +137,29 @@ pub(super) type CachedDomTmpl = (
 );
 
 pub(crate) struct DomWrapperTable {
-    pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
+    /// Unified Oilpan (`cppgc`) root holding heap-pinned 256-slot wrapper chunks
+    /// (`DomCppChunk`). Lazily allocated on first API-wrapper DOM insert and
+    /// dropped while the isolate is alive in `clear()` / `Drop`.
+    pub(super) cpp_store: Option<v8::cppgc::Persistent<cppgc_store::DomWrapperStoreCppObj>>,
+    /// Dense O(1) index directory (`idx >> 8 -> *mut DomCppChunk`) pointing to
+    /// heap-pinned chunks owned exclusively by `cpp_store`.
+    pub(super) cpp_chunks: Vec<*mut cppgc_store::DomCppChunk>,
+    /// Shared liveness flag + `PendingGcQueue` link handed to every
+    /// `DomNodeCppObj` allocated under this table generation.
+    pub(super) cpp_sink: Rc<cppgc_store::DomGcSink>,
+    /// Count of currently occupied detached (weak-only) `cppgc` slots.
+    pub(super) detached_cpp_count: usize,
+    /// Detached subtree roots that themselves have NO JS wrapper while one or
+    /// more descendants have `cppgc` wrappers (guards against leaks if those
+    /// descendants are later reparented back into a connected document).
+    pub(super) orphan_unwrapped_roots: Vec<i32>,
+    /// Flat L1-hot occupancy bitset mirroring `cpp_chunks` (plus any `overflow`
+    /// entry whose `dense_index(nid)` is `Some(idx)`).
     pub(super) live_bits: Vec<u64>,
     pub(super) listener_bits: Vec<u64>,
+    /// Fallback `GlobalHandles` table for non-API-wrapper objects (e.g.
+    /// `<form>`/`<select>` `v8::Proxy`, plain `v8::Object::new()` in tests)
+    /// and out-of-range (`nid < 0` or `idx >= DENSE_SLOT_CAP`) node IDs.
     pub(super) overflow: HashMap<i32, WrapperSlot>,
     pub(super) pending_gc: Rc<PendingGcQueue>,
     pub(super) deferred_mo_gc: RefCell<Vec<i32>>,
@@ -191,6 +214,9 @@ pub(crate) struct DomWrapperTable {
 
 impl Drop for DomWrapperTable {
     fn drop(&mut self) {
+        self.cpp_sink.alive.set(false);
+        self.cpp_chunks.clear();
+        self.cpp_store = None;
         self.fast_ptrs.invalidate();
     }
 }
@@ -215,8 +241,13 @@ impl DomWrapperTable {
         pending_gc: Rc<PendingGcQueue>,
         gc_defer_depth: Rc<Cell<u32>>,
     ) -> Self {
+        let cpp_sink = Rc::new(cppgc_store::DomGcSink::new(Rc::clone(&pending_gc)));
         Self {
-            dense: Vec::new(),
+            cpp_store: None,
+            cpp_chunks: Vec::new(),
+            cpp_sink,
+            detached_cpp_count: 0,
+            orphan_unwrapped_roots: Vec::new(),
             live_bits: Vec::new(),
             listener_bits: Vec::new(),
             overflow: HashMap::new(),
@@ -327,19 +358,10 @@ impl DomWrapperTable {
             if !self.has_live_bit(idx) {
                 return Ok(None);
             }
-            let Some(Some((stored_nid, slot))) = self.dense.get(idx) else {
-                return Ok(None);
-            };
-            if *stored_nid != nid {
-                return Ok(None);
-            }
-            return match slot {
-                WrapperSlot::Strong(g) => Ok(Some(Local::new(scope, g))),
-                WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) => match w.to_local(scope) {
-                    Some(local) => Ok(Some(local)),
-                    None => Err(()),
-                },
-            };
+            return self.get_ref_dense_live(scope, idx, nid);
+        }
+        if self.overflow.is_empty() {
+            return Ok(None);
         }
         match self.overflow.get(&nid) {
             None => Ok(None),
@@ -362,10 +384,12 @@ impl DomWrapperTable {
             return hit;
         }
         if let Some(idx) = Self::dense_index(nid) {
-            if let Some(slot_opt) = self.dense.get_mut(idx) {
-                *slot_opt = None;
+            if self.clear_dead_cpp_slot(idx, nid) {
+                self.pending_gc.push_from_cppgc_drop(nid);
+                return None;
             }
-            self.clear_live_bit(idx);
+            self.overflow.remove(&nid);
+            self.maybe_clear_flat_live_bit(idx);
         } else {
             self.overflow.remove(&nid);
         }
@@ -376,11 +400,15 @@ impl DomWrapperTable {
     #[inline(always)]
     pub(super) fn is_strong_ref(&self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
-            return self.has_live_bit(idx)
-                && matches!(
-                    self.dense.get(idx),
-                    Some(Some((sn, WrapperSlot::Strong(_)))) if *sn == nid
-                );
+            if !self.has_live_bit(idx) {
+                return false;
+            }
+            if self.is_cpp_strong_ref(idx, nid) {
+                return true;
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
         }
         matches!(self.overflow.get(&nid), Some(WrapperSlot::Strong(_)))
     }
@@ -391,13 +419,12 @@ impl DomWrapperTable {
             if !self.has_live_bit(idx) {
                 return false;
             }
-            return match self.dense.get(idx) {
-                Some(Some((stored_nid, WrapperSlot::Strong(_)))) => *stored_nid == nid,
-                Some(Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)))) => {
-                    *stored_nid == nid && !w.is_empty()
-                }
-                _ => false,
-            };
+            if self.is_cpp_live_ref(idx, nid) {
+                return true;
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
         }
         match self.overflow.get(&nid) {
             Some(WrapperSlot::Strong(_)) => true,
@@ -412,25 +439,14 @@ impl DomWrapperTable {
     #[inline]
     pub(crate) fn is_live(&mut self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
-            let Some(slot_opt) = self.dense.get_mut(idx) else {
-                return false;
-            };
-            let Some((stored_nid, slot)) = slot_opt.as_ref() else {
-                return false;
-            };
-            if *stored_nid != nid {
+            if !self.has_live_bit(idx) {
                 return false;
             }
-            match slot {
-                WrapperSlot::Strong(_) => return true,
-                WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) => {
-                    if !w.is_empty() {
-                        return true;
-                    }
-                    *slot_opt = None;
-                    self.clear_live_bit(idx);
-                    return false;
-                }
+            if let Some(live) = self.check_cpp_slot_live(idx, nid) {
+                return live;
+            }
+            if self.overflow.is_empty() {
+                return false;
             }
         }
         match self.overflow.get(&nid) {
@@ -440,6 +456,9 @@ impl DomWrapperTable {
                     true
                 } else {
                     self.overflow.remove(&nid);
+                    if let Some(idx) = Self::dense_index(nid) {
+                        self.maybe_clear_flat_live_bit(idx);
+                    }
                     false
                 }
             }
@@ -452,11 +471,15 @@ impl DomWrapperTable {
     #[inline]
     pub(crate) fn is_weak(&self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
-            return matches!(
-                self.dense.get(idx),
-                Some(Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))))
-                    if *stored_nid == nid && !w.is_empty()
-            );
+            if !self.has_live_bit(idx) {
+                return false;
+            }
+            if self.is_cpp_live_ref(idx, nid) && !self.is_cpp_strong_ref(idx, nid) {
+                return true;
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
         }
         matches!(
             self.overflow.get(&nid),
@@ -470,8 +493,13 @@ impl DomWrapperTable {
         nid: i32,
         obj: Local<'_, v8::Object>,
     ) {
+        if let Some(idx) = Self::dense_index(nid)
+            && self.insert_cppgc_dense(scope, nid, idx, obj, true, false)
+        {
+            return;
+        }
         let g = v8::Global::new(scope, obj);
-        self.store_slot(nid, WrapperSlot::Strong(g));
+        self.store_overflow_slot(scope, nid, WrapperSlot::Strong(g));
     }
 
     pub(crate) fn insert_weak(
@@ -490,8 +518,17 @@ impl DomWrapperTable {
         obj: Local<'_, v8::Object>,
         bump_detached_child_gen: bool,
     ) {
+        if let Some(idx) = Self::dense_index(nid)
+            && self.insert_cppgc_dense(scope, nid, idx, obj, false, false)
+        {
+            if bump_detached_child_gen {
+                self.detached_child_wrap_gen = self.detached_child_wrap_gen.wrapping_add(1);
+            }
+            self.ensure_gc_sentinel(scope);
+            return;
+        }
         let weak = v8::Weak::new(scope, obj);
-        self.store_slot(nid, WrapperSlot::Weak(weak));
+        self.store_overflow_slot(scope, nid, WrapperSlot::Weak(weak));
         if bump_detached_child_gen {
             self.detached_child_wrap_gen = self.detached_child_wrap_gen.wrapping_add(1);
         }
@@ -502,118 +539,6 @@ impl DomWrapperTable {
             self.pending_gc.note_unarmed_pushed(1);
         }
         self.ensure_gc_sentinel(scope);
-    }
-
-    #[inline(always)]
-    fn store_slot(&mut self, nid: i32, slot: WrapperSlot) {
-        if let Some(idx) = Self::dense_index(nid) {
-            if idx >= self.dense.len() {
-                self.grow_dense_cold(idx);
-            }
-            // SAFETY: `idx < self.dense.len()` and `(idx >> 6) < self.live_bits.len()`.
-            unsafe {
-                let same_nid = matches!(self.dense.get_unchecked(idx), Some((sn, _)) if *sn == nid);
-                if !same_nid {
-                    self.clear_listener_bit_if_set(idx);
-                }
-                *self.dense.get_unchecked_mut(idx) = Some((nid, slot));
-                *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
-            }
-        } else {
-            self.store_overflow_cold(nid, slot);
-        }
-    }
-
-    pub(crate) fn promote_nids(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        nids: &[i32],
-        hint: Option<(i32, Local<'_, v8::Object>)>,
-    ) {
-        for &nid in nids {
-            let hint_obj = hint.and_then(|(hnid, hobj)| (hnid == nid).then_some(hobj));
-            if let Some(idx) = Self::dense_index(nid) {
-                if !self.has_live_bit(idx) {
-                    continue;
-                }
-                let Some(slot_opt) = self.dense.get_mut(idx) else {
-                    continue;
-                };
-                let local_opt = match slot_opt.as_ref() {
-                    Some((sn, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))) if *sn == nid => {
-                        hint_obj.or_else(|| w.to_local(scope))
-                    }
-                    _ => continue,
-                };
-                if let Some(local) = local_opt {
-                    *slot_opt = Some((nid, WrapperSlot::Strong(v8::Global::new(scope, local))));
-                } else {
-                    *slot_opt = None;
-                    self.clear_live_bit(idx);
-                }
-            } else {
-                let local_opt = match self.overflow.get(&nid) {
-                    Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) => {
-                        hint_obj.or_else(|| w.to_local(scope))
-                    }
-                    _ => continue,
-                };
-                if let Some(local) = local_opt {
-                    self.overflow
-                        .insert(nid, WrapperSlot::Strong(v8::Global::new(scope, local)));
-                } else {
-                    self.overflow.remove(&nid);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn demote_nids(&mut self, scope: &mut v8::PinScope<'_, '_>, nids: &[i32]) {
-        if nids.is_empty() || (self.dense.is_empty() && self.overflow.is_empty()) {
-            return;
-        }
-        let mut demoted_count = 0usize;
-        let mut u_guard = self.pending_gc.unarmed_roots.try_borrow_mut().ok();
-        for &nid in nids {
-            if let Some(idx) = Self::dense_index(nid) {
-                if !self.has_live_bit(idx) {
-                    continue;
-                }
-                let slot_opt = &mut self.dense[idx];
-                let weak_opt = match slot_opt.as_ref() {
-                    Some((stored_nid, WrapperSlot::Strong(g))) if *stored_nid == nid => {
-                        Some(v8::Weak::new(scope, g))
-                    }
-                    _ => None,
-                };
-                if let Some(weak) = weak_opt {
-                    *slot_opt = Some((nid, WrapperSlot::Weak(weak)));
-                    demoted_count += 1;
-                    if let Some(ref mut u) = u_guard {
-                        u.push(nid);
-                    }
-                }
-            } else {
-                let weak_opt = match self.overflow.get(&nid) {
-                    Some(WrapperSlot::Strong(g)) => Some(v8::Weak::new(scope, g)),
-                    _ => None,
-                };
-                if let Some(weak) = weak_opt {
-                    self.overflow.insert(nid, WrapperSlot::Weak(weak));
-                    demoted_count += 1;
-                    if nid >= 0
-                        && let Some(ref mut u) = u_guard
-                    {
-                        u.push(nid);
-                    }
-                }
-            }
-        }
-        if demoted_count > 0 {
-            drop(u_guard);
-            self.pending_gc.note_unarmed_pushed(demoted_count);
-            self.ensure_gc_sentinel(scope);
-        }
     }
 
     #[inline(always)]
@@ -686,6 +611,11 @@ impl DomWrapperTable {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.cpp_sink.alive.set(false);
+        self.cpp_chunks.clear();
+        self.cpp_store = None;
+        self.detached_cpp_count = 0;
+        self.orphan_unwrapped_roots.clear();
         self.fast_ptrs.invalidate();
         self.iframe_fast.clear();
         self.creation_realms.clear();
@@ -947,11 +877,10 @@ pub(crate) fn lookup_path_wrappers_and_listeners<'s>(
             let (obj_opt, has_l) = if let Some(idx) = DomWrapperTable::dense_index(nid) {
                 let obj = if i == 0 {
                     None
+                } else if t.has_live_bit(idx) {
+                    t.get_ref_dense_live(scope, idx, nid).ok().flatten()
                 } else {
-                    match t.dense.get(idx) {
-                        Some(Some((sn, slot))) if *sn == nid => slot.to_local(scope),
-                        _ => None,
-                    }
+                    None
                 };
                 // Unwrapped nodes (no JS wrapper for `i > 0`) cannot carry JS
                 // listeners; for wrapped nodes (or `i == 0`), consult `listener_bits`.
@@ -1557,20 +1486,9 @@ mod fast_ptrs_tests {
         pub(crate) fn diag_summary(
             &self,
         ) -> (usize, usize, usize, usize, usize, usize, usize, usize, u64) {
-            let mut strong = 0usize;
-            let mut weak_live = 0usize;
-            let mut weak_dead = 0usize;
+            let (dense_cap, mut strong, mut weak_live, mut weak_dead) = self.diag_cpp_counts();
             let mut armed_live = 0usize;
             let mut armed_dead = 0usize;
-            for (_, slot) in self.dense.iter().flatten() {
-                match slot {
-                    WrapperSlot::Strong(_) => strong += 1,
-                    WrapperSlot::Weak(w) if w.is_empty() => weak_dead += 1,
-                    WrapperSlot::Weak(_) => weak_live += 1,
-                    WrapperSlot::WeakArmed(w) if w.is_empty() => armed_dead += 1,
-                    WrapperSlot::WeakArmed(_) => armed_live += 1,
-                }
-            }
             for slot in self.overflow.values() {
                 match slot {
                     WrapperSlot::Strong(_) => strong += 1,
@@ -1597,7 +1515,7 @@ mod fast_ptrs_tests {
                     .try_borrow()
                     .map_or(0, |v| v.len());
             (
-                self.dense.len(),
+                dense_cap,
                 strong,
                 weak_live,
                 weak_dead,
@@ -1612,23 +1530,23 @@ mod fast_ptrs_tests {
         pub(crate) fn diag_live_slots(&self, dom: &diting_dom::DomTree) -> Vec<String> {
             let rv = dom.read_view();
             let mut info = Vec::new();
-            for (idx, slot_opt) in self.dense.iter().enumerate() {
-                if let Some((nid, slot)) = slot_opt {
-                    let tag = rv
-                        .get(diting_dom::NodeId::new(*nid as u32))
-                        .map(|n| format!("{:?}(p={:?})", n.data, n.parent))
-                        .unwrap_or_else(|| "FREED".to_string());
-                    let kind = match slot {
-                        WrapperSlot::Strong(_) => "S",
-                        WrapperSlot::Weak(w) if w.is_empty() => "Wd",
-                        WrapperSlot::Weak(_) => "Wl",
-                        WrapperSlot::WeakArmed(w) if w.is_empty() => "Ad",
-                        WrapperSlot::WeakArmed(_) => "Al",
-                    };
-                    if info.len() < 16 {
-                        info.push(format!("{idx}:{nid}:{kind}:{tag}"));
-                    }
+            self.diag_cpp_live_slots(&rv, &mut info);
+            for (&nid, slot) in &self.overflow {
+                if info.len() >= 16 {
+                    break;
                 }
+                let tag = rv
+                    .get(diting_dom::NodeId::new(nid as u32))
+                    .map(|n| format!("{:?}(p={:?})", n.data, n.parent))
+                    .unwrap_or_else(|| "FREED".to_string());
+                let kind = match slot {
+                    WrapperSlot::Strong(_) => "S",
+                    WrapperSlot::Weak(w) if w.is_empty() => "Wd",
+                    WrapperSlot::Weak(_) => "Wl",
+                    WrapperSlot::WeakArmed(w) if w.is_empty() => "Ad",
+                    WrapperSlot::WeakArmed(_) => "Al",
+                };
+                info.push(format!("ov:{nid}:{kind}:{tag}"));
             }
             info
         }

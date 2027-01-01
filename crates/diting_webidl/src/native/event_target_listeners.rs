@@ -36,7 +36,9 @@ use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use diting_runtime::vm::cppgc_bridge::{self, MemberSlot, TAG_EVENT_TARGET_LISTENERS, TracedSlot};
+use diting_runtime::vm::cppgc_bridge::{
+    self, MemberSlot, TAG_DOM_NODE, TAG_EVENT_TARGET_LISTENERS, TracedSlot,
+};
 use v8::Local;
 
 use super::ev_priv_fast;
@@ -853,6 +855,25 @@ fn unwrap_direct<'a>(
     scope: &mut v8::PinScope<'a, '_>,
     obj: Local<'a, v8::Object>,
 ) -> Option<ListenerStoreHandle<'a>> {
+    // Unified Oilpan DOM nodes wrap `DomNodeCppObj` (`TAG_DOM_NODE`) and store
+    // their `ListenerStoreCppObj` inside `dom_node.listeners` (`MemberSlot`).
+    // SAFETY: `TAG_DOM_NODE` is exclusively bound to `DomNodeCppObj`.
+    if let Some(dom_ptr) = unsafe {
+        cppgc_bridge::unwrap::<TAG_DOM_NODE, crate::dom_wrapper::DomNodeCppObj>(scope, obj)
+    } {
+        // SAFETY: `obj` pins `dom_ptr` in HandleScope `'a` and
+        // `TAG_EVENT_TARGET_LISTENERS` is exclusively bound to `ListenerStoreCppObj`.
+        let ls_ptr = unsafe {
+            dom_ptr
+                .as_ref()
+                .listeners
+                .get_ptr::<ListenerStoreCppObj>()?
+        };
+        return Some(ListenerStoreHandle::from_ptr(obj, ls_ptr));
+    }
+    // Standalone packed DOM nodes (not yet registered in `DomWrapperTable`,
+    // e.g. pre-insert `addEventListener` or isolated unit tests) wrap
+    // `ListenerStoreCppObj` directly under `TAG_EVENT_TARGET_LISTENERS`.
     // SAFETY: `TAG_EVENT_TARGET_LISTENERS` is exclusively bound to `ListenerStoreCppObj`.
     let ptr = unsafe {
         cppgc_bridge::unwrap::<TAG_EVENT_TARGET_LISTENERS, ListenerStoreCppObj>(scope, obj)?
@@ -869,7 +890,11 @@ fn unwrap_private_holder<'a>(
     let holder = target
         .get_private(scope, key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    unwrap_direct(scope, holder)
+    // SAFETY: `TAG_EVENT_TARGET_LISTENERS` is exclusively bound to `ListenerStoreCppObj`.
+    let ptr = unsafe {
+        cppgc_bridge::unwrap::<TAG_EVENT_TARGET_LISTENERS, ListenerStoreCppObj>(scope, holder)?
+    };
+    Some(ListenerStoreHandle::from_ptr(holder, ptr))
 }
 
 /// Fast read-only store lookup for `dispatchEvent` (`invoke_for_type`), using
@@ -932,8 +957,30 @@ pub(in crate::native) fn get_or_create_store<'a>(
 ) -> Option<ListenerStoreHandle<'a>> {
     let norm = normalize_store_target(scope, target);
     if can_direct_wrap(norm) {
-        if let Some(h) = unwrap_direct(scope, norm) {
-            return Some(h);
+        // 1. Unified Oilpan DOM wrapper (`TAG_DOM_NODE`): allocate
+        //    `ListenerStoreCppObj` via `cppgc_bridge::alloc` (NOT `alloc_and_wrap`)
+        //    and link it into `dom_node.listeners`.
+        // SAFETY: `TAG_DOM_NODE` is exclusively bound to `DomNodeCppObj`.
+        if let Some(dom_ptr) = unsafe {
+            cppgc_bridge::unwrap::<TAG_DOM_NODE, crate::dom_wrapper::DomNodeCppObj>(scope, norm)
+        } {
+            let dom_node = unsafe { dom_ptr.as_ref() };
+            if let Some(ls_ptr) = unsafe { dom_node.listeners.get_ptr::<ListenerStoreCppObj>() } {
+                return Some(ListenerStoreHandle::from_ptr(norm, ls_ptr));
+            }
+            let ls_ptr = cppgc_bridge::alloc(scope, ListenerStoreCppObj::new())?;
+            // SAFETY: `TAG_EVENT_TARGET_LISTENERS` is exclusively bound to `ListenerStoreCppObj`.
+            unsafe {
+                dom_node.listeners.set(scope, &ls_ptr);
+            }
+            return Some(ListenerStoreHandle::from_ptr(norm, ls_ptr));
+        }
+        // 2. Fallback for packed DOM nodes not yet registered in `DomWrapperTable`
+        //    (migrated automatically into `DomNodeCppObj::listeners` if inserted later).
+        if let Some(ptr) = unsafe {
+            cppgc_bridge::unwrap::<TAG_EVENT_TARGET_LISTENERS, ListenerStoreCppObj>(scope, norm)
+        } {
+            return Some(ListenerStoreHandle::from_ptr(norm, ptr));
         }
         let ptr = cppgc_bridge::alloc_and_wrap::<TAG_EVENT_TARGET_LISTENERS, ListenerStoreCppObj>(
             scope,

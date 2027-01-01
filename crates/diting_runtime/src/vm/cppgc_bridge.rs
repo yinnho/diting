@@ -29,6 +29,12 @@ pub const TAG_EVENT: u16 = 1;
 /// Native `EventTarget` Oilpan listener store (`ListenerStoreCppObj`) tag.
 pub const TAG_EVENT_TARGET_LISTENERS: u16 = 2;
 
+/// Native live `HTMLCollection` metadata (`HcMetaCppObj`) tag.
+pub const TAG_HC_META: u16 = 3;
+
+/// Unified Oilpan DOM node wrapper (`DomNodeCppObj`) tag.
+pub const TAG_DOM_NODE: u16 = 4;
+
 /// Interior-mutable `v8::TracedReference<T>` slot for `cppgc::GarbageCollected`
 /// structs.
 ///
@@ -155,6 +161,172 @@ impl<T: v8::cppgc::GarbageCollected> v8::cppgc::Traced for MemberSlot<T> {
     fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
         // SAFETY: Invoked by Oilpan's GC visitor; C++ `cppgc::Member` supports
         // concurrent marking with write barriers.
+        unsafe {
+            visitor.trace(&*self.inner.get());
+        }
+    }
+}
+
+/// Interior-mutable `v8::cppgc::WeakMember<T>` slot for `cppgc::GarbageCollected`
+/// structs (e.g. `DomWrapperStoreCppObj` -> `DomNodeCppObj`).
+///
+/// # Pinning Invariant
+/// Oilpan records the memory address of every traced `WeakMember` so it can
+/// automatically zero dead entries during the atomic GC pause. A `WeakMemberSlot`
+/// MUST reside at a fixed heap address (inside a `GarbageCollected` object or a
+/// heap-pinned chunk owned by one) and MUST NEVER move in memory once traced.
+pub struct WeakMemberSlot<T: v8::cppgc::GarbageCollected> {
+    inner: UnsafeCell<v8::cppgc::WeakMember<T>>,
+}
+
+impl<T: v8::cppgc::GarbageCollected> WeakMemberSlot<T> {
+    /// Create an empty `WeakMemberSlot` (`null`).
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            inner: UnsafeCell::new(v8::cppgc::WeakMember::empty()),
+        }
+    }
+
+    /// Assign a newly allocated or stack-pinned cppgc object with Oilpan's
+    /// write barrier.
+    #[inline]
+    pub fn set(&self, _isolate: &v8::Isolate, other: &impl v8::cppgc::GetRustObj<T>) {
+        // SAFETY: Caller holds `&v8::Isolate` on the isolate thread; C++
+        // `cppgc::WeakMember::operator=` executes Oilpan's write barrier.
+        unsafe {
+            (*self.inner.get()).set(other);
+        }
+    }
+
+    /// Clear the stored `WeakMember<T>` back to `null` with Oilpan's write barrier.
+    #[inline]
+    pub fn clear(&self, _isolate: &v8::Isolate) {
+        let null_member = v8::cppgc::WeakMember::<T>::empty();
+        // SAFETY: Caller holds `&v8::Isolate` on the isolate thread; C++
+        // `cppgc::WeakMember::operator=(nullptr)` executes Oilpan's write barrier.
+        unsafe {
+            (*self.inner.get()).set(&null_member);
+        }
+    }
+
+    /// Read the stored `WeakMember<T>` as a stack-pinned `UnsafePtr<T>`,
+    /// returning `None` if empty or already cleared by Oilpan GC.
+    ///
+    /// # Safety
+    /// The caller must keep the returned `UnsafePtr<T>` strictly on the stack
+    /// (never store it in heap containers) and ensure `self` is traced by its
+    /// owning `GarbageCollected::trace` at a pinned address.
+    #[inline]
+    pub unsafe fn get_ptr(&self) -> Option<v8::cppgc::UnsafePtr<T>> {
+        // SAFETY: `cppgc::WeakMember::Get` reads the stored pointer; Oilpan
+        // zeroes dead weak pointers during atomic pause before mutator resumes.
+        unsafe { v8::cppgc::UnsafePtr::new(&*self.inner.get()) }
+    }
+
+    /// True when the stored `WeakMember<T>` is `null` (empty or cleared by GC).
+    ///
+    /// # Safety
+    /// Same tracing and isolate-thread contract as [`Self::get_ptr`].
+    #[inline]
+    pub unsafe fn is_empty(&self) -> bool {
+        // SAFETY: `GetRustObj::get_rust_obj` calls `cppgc__WeakMember__Get`.
+        unsafe { v8::cppgc::GetRustObj::get_rust_obj(&*self.inner.get()).is_null() }
+    }
+}
+
+impl<T: v8::cppgc::GarbageCollected> v8::cppgc::Traced for WeakMemberSlot<T> {
+    #[inline]
+    fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+        // SAFETY: Invoked by Oilpan's GC visitor; C++ `cppgc::WeakMember`
+        // registers this fixed address for weak clearing during atomic pause.
+        unsafe {
+            visitor.trace(&*self.inner.get());
+        }
+    }
+}
+
+/// Uninstantiated marker type for [`TaggedMemberSlot`].
+///
+/// V8's `cppgc::Member<RustObj>` has identical layout and tracing semantics for
+/// every Rust `GarbageCollected` type because Oilpan dispatches `trace` and
+/// `drop` dynamically through `RustObjConcrete::dynamic`.
+#[doc(hidden)]
+pub struct OpaqueGcObj(());
+
+// SAFETY: Marker type is never allocated; tracing dispatches via dynamic pointer.
+unsafe impl v8::cppgc::GarbageCollected for OpaqueGcObj {
+    fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
+
+    fn get_name(&self) -> &'static std::ffi::CStr {
+        c"DitingOpaqueGcObj"
+    }
+}
+
+/// Tag-branded interior-mutable `v8::cppgc::Member` slot allowing a parent
+/// `GarbageCollected` object (e.g. `DomNodeCppObj`) to trace and store a
+/// `TAG`-branded Oilpan sub-object (e.g. `ListenerStoreCppObj`) across module
+/// boundaries without widening private module visibility.
+pub struct TaggedMemberSlot<const TAG: u16> {
+    inner: UnsafeCell<v8::cppgc::Member<OpaqueGcObj>>,
+}
+
+impl<const TAG: u16> TaggedMemberSlot<TAG> {
+    /// Create an empty `TaggedMemberSlot` (`null`).
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            inner: UnsafeCell::new(v8::cppgc::Member::empty()),
+        }
+    }
+
+    /// Assign a `TAG`-matching cppgc object with Oilpan's write barrier.
+    ///
+    /// # Safety
+    /// `TAG` MUST uniquely correspond to concrete type `T` across all callers.
+    #[inline]
+    pub unsafe fn set<T: v8::cppgc::GarbageCollected>(
+        &self,
+        _isolate: &v8::Isolate,
+        other: &impl v8::cppgc::GetRustObj<T>,
+    ) {
+        let raw = other.get_rust_obj();
+        // SAFETY: Caller holds `&v8::Isolate`; `Member::set` executes Oilpan's
+        // write barrier and stores the underlying `*mut RustObj`.
+        unsafe {
+            (*self.inner.get()).set(&raw);
+        }
+    }
+
+    /// Clear the stored `Member` back to `null` with Oilpan's write barrier.
+    #[inline]
+    pub fn clear(&self, _isolate: &v8::Isolate) {
+        let null_member = v8::cppgc::Member::<OpaqueGcObj>::empty();
+        // SAFETY: Caller holds `&v8::Isolate`; `Member::set` runs write barrier.
+        unsafe {
+            (*self.inner.get()).set(&null_member);
+        }
+    }
+
+    /// Read the stored `Member` as a stack-pinned `UnsafePtr<T>`.
+    ///
+    /// # Safety
+    /// `TAG` MUST match the exact concrete type `T` stored via [`Self::set`],
+    /// and the returned `UnsafePtr<T>` must stay strictly on the stack.
+    #[inline]
+    pub unsafe fn get_ptr<T: v8::cppgc::GarbageCollected>(
+        &self,
+    ) -> Option<v8::cppgc::UnsafePtr<T>> {
+        // SAFETY: Reads the stored `*mut RustObj` pointer from `cppgc::Member`.
+        let raw = unsafe { v8::cppgc::GetRustObj::get_rust_obj(&*self.inner.get()) };
+        unsafe { v8::cppgc::UnsafePtr::new(&raw) }
+    }
+}
+
+impl<const TAG: u16> v8::cppgc::Traced for TaggedMemberSlot<TAG> {
+    #[inline]
+    fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+        // SAFETY: Oilpan traces the underlying `*mut RustObj` via dynamic vtable.
         unsafe {
             visitor.trace(&*self.inner.get());
         }
@@ -1113,5 +1285,186 @@ mod tests {
             drop(vm);
             drop(shared);
         }
+    }
+
+    #[test]
+    fn cppgc_weak_member_slot_persistent_pinned_chunk_and_demote_promote() {
+        use std::sync::atomic::{AtomicPtr, AtomicU64};
+
+        struct DomLeaf {
+            nid: Cell<i32>,
+            wrapper: TracedSlot<v8::Object>,
+            drops: Arc<AtomicUsize>,
+        }
+        unsafe impl v8::cppgc::GarbageCollected for DomLeaf {
+            fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+                visitor.trace(&self.wrapper);
+            }
+            fn get_name(&self) -> &'static CStr {
+                c"TestDomLeaf"
+            }
+        }
+        impl Drop for DomLeaf {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct Slot {
+            weak: WeakMemberSlot<DomLeaf>,
+            strong: MemberSlot<DomLeaf>,
+        }
+        struct Chunk {
+            live: AtomicU64,
+            conn: AtomicU64,
+            slots: [Slot; 4],
+            next: *mut Chunk,
+        }
+        struct Store {
+            head: AtomicPtr<Chunk>,
+        }
+        unsafe impl v8::cppgc::GarbageCollected for Store {
+            fn trace(&self, visitor: &mut v8::cppgc::Visitor) {
+                let mut cur = self.head.load(Ordering::Acquire);
+                while !cur.is_null() {
+                    let c = unsafe { &*cur };
+                    let mut l = c.live.load(Ordering::Acquire);
+                    while l != 0 {
+                        let b = l.trailing_zeros() as usize;
+                        l &= l - 1;
+                        visitor.trace(&c.slots[b].weak);
+                    }
+                    let mut k = c.conn.load(Ordering::Acquire);
+                    while k != 0 {
+                        let b = k.trailing_zeros() as usize;
+                        k &= k - 1;
+                        visitor.trace(&c.slots[b].strong);
+                    }
+                    cur = c.next;
+                }
+            }
+            fn get_name(&self) -> &'static CStr {
+                c"TestWeakStore"
+            }
+        }
+        impl Drop for Store {
+            fn drop(&mut self) {
+                let mut cur = *self.head.get_mut();
+                while !cur.is_null() {
+                    let b = unsafe { Box::from_raw(cur) };
+                    cur = b.next;
+                    drop(b);
+                }
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut vm = Vm::new();
+        let (store_p, chunk_ptr) = vm.with_scope(|scope| {
+            let store_u = alloc(
+                scope,
+                Store {
+                    head: AtomicPtr::new(std::ptr::null_mut()),
+                },
+            )
+            .expect("CppHeap present");
+            let store_p = v8::cppgc::Persistent::new(&store_u);
+            let chunk_ptr = Box::into_raw(Box::new(Chunk {
+                live: AtomicU64::new(0),
+                conn: AtomicU64::new(0),
+                slots: std::array::from_fn(|_| Slot {
+                    weak: WeakMemberSlot::empty(),
+                    strong: MemberSlot::empty(),
+                }),
+                next: std::ptr::null_mut(),
+            }));
+            store_p
+                .get()
+                .unwrap()
+                .head
+                .store(chunk_ptr, Ordering::Release);
+
+            let ot = v8::ObjectTemplate::new(scope);
+            ot.set_internal_field_count(3);
+            let global = scope.get_current_context().global(scope);
+            let chunk = unsafe { &*chunk_ptr };
+
+            // Slot 0: strongly rooted via Store::strong (stays alive without JS root).
+            // Slot 1: demoted to weak, held in JS `globalThis.held` (survives GC!).
+            // Slot 2: demoted to weak, unrooted in JS (auto-zeroed + dropped on GC!).
+            for i in 0..3usize {
+                let obj = ot.new_instance(scope).unwrap();
+                let leaf = alloc_and_wrap::<TAG_DOM_NODE, DomLeaf>(
+                    scope,
+                    obj,
+                    DomLeaf {
+                        nid: Cell::new(i as i32),
+                        wrapper: TracedSlot::empty(),
+                        drops: Arc::clone(&drops),
+                    },
+                )
+                .unwrap();
+                unsafe { leaf.as_ref() }.wrapper.set(scope, Some(obj));
+                chunk.slots[i].weak.set(scope, &leaf);
+                chunk.slots[i].strong.set(scope, &leaf);
+                chunk.live.fetch_or(1u64 << i, Ordering::Release);
+                chunk.conn.fetch_or(1u64 << i, Ordering::Release);
+                if i == 1 {
+                    let k = v8::String::new(scope, "held").unwrap();
+                    global.set(scope, k.into(), obj.into());
+                }
+            }
+            // Demote slots 1 and 2 (clear conn + strong).
+            for i in [1usize, 2usize] {
+                chunk.conn.fetch_and(!(1u64 << i), Ordering::Release);
+                chunk.slots[i].strong.clear(scope);
+            }
+            (store_p, chunk_ptr)
+        });
+
+        for _ in 0..4 {
+            vm.shrink_heap();
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "only slot 2 must drop");
+
+        vm.with_scope(|scope| {
+            let chunk = unsafe { &*chunk_ptr };
+            assert!(!unsafe { chunk.slots[0].weak.is_empty() });
+            assert!(!unsafe { chunk.slots[1].weak.is_empty() });
+            assert!(
+                unsafe { chunk.slots[2].weak.is_empty() },
+                "Oilpan must auto-zero dead WeakMember in pinned chunk"
+            );
+            // Re-promote slot 1 back to strong, clear JS root, and verify survival.
+            let p1 = unsafe { chunk.slots[1].weak.get_ptr() }.expect("slot 1 alive");
+            assert_eq!(unsafe { p1.as_ref() }.nid.get(), 1);
+            chunk.slots[1].strong.set(scope, &p1);
+            chunk.conn.fetch_or(1u64 << 1, Ordering::Release);
+            let global = scope.get_current_context().global(scope);
+            let k = v8::String::new(scope, "held").unwrap();
+            let nul: v8::Local<v8::Value> = v8::null(scope).into();
+            global.set(scope, k.into(), nul);
+        });
+
+        for _ in 0..4 {
+            vm.shrink_heap();
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "re-promoted slot 1 must stay alive after JS root cleared"
+        );
+
+        // Drop Persistent while isolate is still alive, then shrink heap to collect store & leaves.
+        drop(store_p);
+        for _ in 0..4 {
+            vm.shrink_heap();
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "all 3 leaves must drop cleanly"
+        );
+        drop(vm);
     }
 }

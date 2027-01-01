@@ -447,6 +447,7 @@ pub(in super::super) struct PendingGcQueue {
     pub(in super::super) has_watches: Cell<bool>,
     pub(in super::super) has_unarmed: Cell<bool>,
     pub(in super::super) has_old_gen: Cell<bool>,
+    pub(in super::super) has_detached_cpp: Cell<bool>,
     pub(in super::super) unarmed_count: Cell<usize>,
     pub(in super::super) epochs: OnceCell<Rc<IsolateGcEpochs>>,
     pub(super) last_scavenge_gen: Cell<u64>,
@@ -479,6 +480,7 @@ impl PendingGcQueue {
             has_watches: Cell::new(false),
             has_unarmed: Cell::new(false),
             has_old_gen: Cell::new(false),
+            has_detached_cpp: Cell::new(false),
             unarmed_count: Cell::new(0),
             epochs: OnceCell::new(),
             last_scavenge_gen: Cell::new(0),
@@ -531,7 +533,7 @@ impl PendingGcQueue {
             return false;
         };
         if ep.major_gen.get() != self.last_major_gen.get()
-            && (self.has_unarmed.get() || self.has_old_gen.get())
+            && (self.has_unarmed.get() || self.has_old_gen.get() || self.has_detached_cpp.get())
         {
             return true;
         }
@@ -552,13 +554,26 @@ impl PendingGcQueue {
             return false;
         };
         if ep.major_gen.get() != self.last_major_gen.get()
-            && (self.has_unarmed.get() || self.has_old_gen.get())
+            && (self.has_unarmed.get() || self.has_old_gen.get() || self.has_detached_cpp.get())
         {
             return true;
         }
         ep.scavenge_gen.get() != self.last_scavenge_gen.get()
             && self.has_unarmed.get()
             && self.unarmed_count.get().saturating_add(incoming) >= PENDING_GC_AUTO_BATCH
+    }
+
+    /// Push a swept `DomNodeCppObj` node ID directly from Oilpan's `Drop::drop`
+    /// without touching `DomWrapperTable`'s `RefCell` or `needs_arm`.
+    #[inline(always)]
+    pub(in super::super) fn push_from_cppgc_drop(&self, nid: i32) {
+        if let Ok(mut q) = self.queue.try_borrow_mut() {
+            q.push(nid);
+            self.flag.set(true);
+            if q.len() >= PENDING_GC_AUTO_BATCH {
+                self.auto_drain_ready.set(true);
+            }
+        }
     }
 
     #[inline(always)]
@@ -857,6 +872,7 @@ impl PendingGcQueue {
         self.has_watches.set(false);
         self.has_unarmed.set(false);
         self.has_old_gen.set(false);
+        self.has_detached_cpp.set(false);
         self.unarmed_count.set(0);
         self.flag.set(false);
         self.auto_drain_ready.set(false);
@@ -1071,28 +1087,6 @@ impl super::DomWrapperTable {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(super) fn grow_dense_cold(&mut self, idx: usize) {
-        let min_len = idx + 1;
-        let new_len = if min_len < 4096 {
-            min_len.next_power_of_two().max(256)
-        } else {
-            ((min_len + 1023) & !1023).min(super::DENSE_SLOT_CAP)
-        };
-        self.dense.resize_with(new_len, || None);
-        let need_words = (new_len + 63) >> 6;
-        if self.live_bits.len() < need_words {
-            self.live_bits.resize(need_words, 0);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn store_overflow_cold(&mut self, nid: i32, slot: super::WrapperSlot) {
-        self.overflow.insert(nid, slot);
-    }
-
     #[inline(always)]
     pub(crate) fn node_creation_realm_override(&self, nid: i32) -> u32 {
         self.creation_realms.node_realm(nid)
@@ -1104,7 +1098,8 @@ impl super::DomWrapperTable {
     }
 
     /// Fast-path immutable dense lookup when the caller already verified
-    /// `self.has_live_bit(idx)` (which guarantees `idx < self.dense.len()`).
+    /// `self.has_live_bit(idx)`. Checks the unified Oilpan `cppgc` chunk slot
+    /// first and falls back to `self.overflow` only when non-empty.
     #[inline(always)]
     pub(crate) fn get_ref_dense_live<'s>(
         &self,
@@ -1112,23 +1107,24 @@ impl super::DomWrapperTable {
         idx: usize,
         nid: i32,
     ) -> Result<Option<v8::Local<'s, v8::Object>>, ()> {
-        debug_assert!(idx < self.dense.len());
-        // SAFETY: `live_bits` bits are only ever set for `idx < self.dense.len()`.
-        let Some((stored_nid, slot)) = (unsafe { self.dense.get_unchecked(idx) }).as_ref() else {
-            return Ok(None);
-        };
-        if *stored_nid != nid {
-            return Ok(None);
+        match self.get_cpp_ref(scope, idx, nid) {
+            Ok(Some(local)) => return Ok(Some(local)),
+            Err(()) => return Err(()),
+            Ok(None) => {}
         }
-        match slot {
-            super::WrapperSlot::Strong(g) => Ok(Some(v8::Local::new(scope, g))),
-            super::WrapperSlot::Weak(w) | super::WrapperSlot::WeakArmed(w) => {
-                match w.to_local(scope) {
-                    Some(local) => Ok(Some(local)),
-                    None => Err(()),
+        if !self.overflow.is_empty() {
+            return match self.overflow.get(&nid) {
+                None => Ok(None),
+                Some(super::WrapperSlot::Strong(g)) => Ok(Some(v8::Local::new(scope, g))),
+                Some(super::WrapperSlot::Weak(w) | super::WrapperSlot::WeakArmed(w)) => {
+                    match w.to_local(scope) {
+                        Some(local) => Ok(Some(local)),
+                        None => Err(()),
+                    }
                 }
-            }
+            };
         }
+        Ok(None)
     }
 
     #[inline(always)]
@@ -1139,21 +1135,16 @@ impl super::DomWrapperTable {
         idx: usize,
         obj: v8::Local<'_, v8::Object>,
     ) {
+        if self.insert_cppgc_dense(scope, nid, idx, obj, true, false) {
+            return;
+        }
         let g = v8::Global::new(scope, obj);
-        if idx >= self.dense.len() {
-            self.grow_dense_cold(idx);
-        }
-        self.clear_listener_bit_if_set(idx);
-        // SAFETY: `idx < self.dense.len()` and `(idx >> 6) < self.live_bits.len()`.
-        unsafe {
-            *self.dense.get_unchecked_mut(idx) = Some((nid, super::WrapperSlot::Strong(g)));
-            *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
-        }
+        self.store_overflow_slot(scope, nid, super::WrapperSlot::Strong(g));
     }
 
     /// Faster variant of [`Self::insert_strong_absent_dense`] when caller proved
-    /// `!self.has_live_bit(idx)` (so `self.dense[idx]` is guaranteed `None`),
-    /// writing the slot directly without emitting `drop_in_place` on `WrapperSlot`.
+    /// `!self.has_live_bit(idx)` and `obj` is a freshly minted wrapper from
+    /// `alloc_dom_node_from_template_ptr` (zero prior `CppHeap` wrap check).
     #[inline(always)]
     pub(crate) fn insert_strong_unoccupied_dense(
         &mut self,
@@ -1163,18 +1154,10 @@ impl super::DomWrapperTable {
         obj: v8::Local<'_, v8::Object>,
     ) {
         debug_assert!(!self.has_live_bit(idx));
+        if self.insert_cppgc_dense(scope, nid, idx, obj, true, true) {
+            return;
+        }
         let g = v8::Global::new(scope, obj);
-        if idx >= self.dense.len() {
-            self.grow_dense_cold(idx);
-        }
-        self.clear_listener_bit_if_set(idx);
-        // SAFETY: `idx < self.dense.len()`, `(idx >> 6) < self.live_bits.len()`, and
-        // `!self.has_live_bit(idx)` guarantees `self.dense[idx]` is `None`.
-        unsafe {
-            let slot = self.dense.get_unchecked_mut(idx);
-            debug_assert!(slot.is_none());
-            std::ptr::write(slot, Some((nid, super::WrapperSlot::Strong(g))));
-            *self.live_bits.get_unchecked_mut(idx >> 6) |= 1u64 << (idx & 63);
-        }
+        self.store_overflow_slot(scope, nid, super::WrapperSlot::Strong(g));
     }
 }

@@ -18,10 +18,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use v8::Local;
 
-use super::table::gc_epochs::{PooledNodeIds, arm_weak_finalizer};
+use super::table::gc_epochs::PooledNodeIds;
 use super::table::iframe_fast::with_fast_realm_mut;
 use super::table::{
-    DENSE_SLOT_CAP, DomWrapperTable, PENDING_GC_AUTO_BATCH, PendingGcQueue, WrapperSlot,
+    DomWrapperTable, PENDING_GC_AUTO_BATCH, PendingGcQueue, WrapperSlot,
     ensure_isolate_fast_ptrs_synced, with_fast_dom_tree, with_fast_realm, with_wrappers_ref,
     with_wrappers_ref_mut, wrapper_demote_nids, wrapper_promote_nids,
 };
@@ -98,79 +98,6 @@ impl DomWrapperTable {
         }
     }
 
-    /// Remove a dead weak slot for an already-freed DOM node without ever arming.
-    #[inline]
-    pub(super) fn clear_dead_weak(&mut self, nid: i32) {
-        if let Some(idx) = Self::dense_index(nid) {
-            if self.has_live_bit(idx)
-                && let Some((stored_nid, WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w))) =
-                    self.dense[idx].as_ref()
-                && *stored_nid == nid
-                && w.is_empty()
-            {
-                self.dense[idx] = None;
-                self.clear_live_bit(idx);
-            }
-            return;
-        }
-        if matches!(
-            self.overflow.get(&nid),
-            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) if w.is_empty()
-        ) {
-            self.overflow.remove(&nid);
-        }
-    }
-
-    #[inline(never)]
-    fn is_live_or_arm_overflow(&mut self, nid: i32, arm_survivors: bool) -> bool {
-        let upgrade_armed = match self.overflow.get(&nid) {
-            Some(WrapperSlot::Strong(_)) => return true,
-            Some(WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w)) if w.is_empty() => {
-                self.overflow.remove(&nid);
-                return false;
-            }
-            Some(WrapperSlot::WeakArmed(_)) => return true,
-            Some(WrapperSlot::Weak(w)) => {
-                if !arm_survivors {
-                    return true;
-                }
-                Some(arm_weak_finalizer(&self.pending_gc, nid, w))
-            }
-            None => return false,
-        };
-        if let Some(armed) = upgrade_armed {
-            self.overflow.insert(nid, WrapperSlot::WeakArmed(armed));
-            return true;
-        }
-        false
-    }
-
-    #[inline(always)]
-    fn check_dense_slot(&mut self, idx: usize, nid: i32, arm_survivors: bool) -> bool {
-        let Some((stored_nid, slot)) = self.dense[idx].as_ref() else {
-            return false;
-        };
-        if *stored_nid != nid {
-            return false;
-        }
-        match slot {
-            WrapperSlot::Strong(_) => true,
-            WrapperSlot::Weak(w) | WrapperSlot::WeakArmed(w) if w.is_empty() => {
-                self.dense[idx] = None;
-                self.clear_live_bit(idx);
-                false
-            }
-            WrapperSlot::WeakArmed(_) => true,
-            WrapperSlot::Weak(w) => {
-                if arm_survivors {
-                    let armed = arm_weak_finalizer(&self.pending_gc, nid, w);
-                    self.dense[idx] = Some((nid, WrapperSlot::WeakArmed(armed)));
-                }
-                true
-            }
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn resolve_hc_elem_template_ptr(
         &self,
@@ -181,80 +108,6 @@ impl DomWrapperTable {
         dom_rid: u32,
     ) -> Option<(*const v8::ObjectTemplate, bool)> {
         self.resolve_wrap_template_ptr_inner(scope, nid, tag_id, None, false, root_nid, dom_rid)
-    }
-
-    /// True if `nid` currently maps to a live wrapper. Cleans up dead weak
-    /// slots in place; upgrades surviving unarmed `Weak` to `WeakArmed` ONLY
-    /// when `arm_survivors` is true (a GC cycle actually fired since last drain).
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    pub(super) fn is_live_or_arm(&mut self, nid: i32, arm_survivors: bool) -> bool {
-        if let Some(idx) = Self::dense_index(nid) {
-            return self.has_live_bit(idx) && self.check_dense_slot(idx, nid, arm_survivors);
-        }
-        self.is_live_or_arm_overflow(nid, arm_survivors)
-    }
-
-    #[inline(always)]
-    fn demote_slot_action(
-        scope: &mut v8::PinScope<'_, '_>,
-        slot: &WrapperSlot,
-    ) -> (u8, Option<v8::Weak<v8::Object>>) {
-        match slot {
-            WrapperSlot::Strong(g) => (1, Some(v8::Weak::new(scope, g))),
-            WrapperSlot::Weak(w) => (if w.is_empty() { 0 } else { 2 }, None),
-            WrapperSlot::WeakArmed(w) => (if w.is_empty() { 0 } else { 3 }, None),
-        }
-    }
-
-    /// Demote `Strong` -> `Weak` for a single node `n` in place. Returns
-    /// `(is_live, needs_unarmed_sentinel)`.
-    #[inline(always)]
-    fn demote_one_slot(
-        &mut self,
-        scope: &mut v8::PinScope<'_, '_>,
-        idx: usize,
-        n: i32,
-        has_overflow: bool,
-    ) -> (bool, bool) {
-        if self.has_live_bit(idx) {
-            let Some((sn, slot)) = self.dense[idx].as_ref() else {
-                return (false, false);
-            };
-            if *sn != n {
-                return (false, false);
-            }
-            return match Self::demote_slot_action(scope, slot) {
-                (1, Some(w)) => {
-                    self.dense[idx] = Some((n, WrapperSlot::Weak(w)));
-                    (true, true)
-                }
-                (2, _) => (true, true),
-                (3, _) => (true, false),
-                _ => {
-                    self.dense[idx] = None;
-                    self.clear_live_bit(idx);
-                    (false, false)
-                }
-            };
-        }
-        if has_overflow && idx >= DENSE_SLOT_CAP {
-            let Some(slot) = self.overflow.get(&n) else {
-                return (false, false);
-            };
-            return match Self::demote_slot_action(scope, slot) {
-                (1, Some(w)) => {
-                    self.overflow.insert(n, WrapperSlot::Weak(w));
-                    (true, true)
-                }
-                (2, _) => (true, true),
-                (3, _) => (true, false),
-                _ => {
-                    self.overflow.remove(&n);
-                    (false, false)
-                }
-            };
-        }
-        (false, false)
     }
 
     /// Stack-buffered preorder live-wrapper scan over an already-borrowed
@@ -762,7 +615,11 @@ fn drain_pending_gc_into_roots(
         tbl.pending_gc.sync_epochs_for_drain()
     };
     let (mut pending, watches, watch_nids) = state.dom_wrappers.borrow().take_pending_gc_all();
-    if pending.is_empty() && watches.is_empty() {
+    let has_cpp_sweep = plan.major_delta > 0 && {
+        let tbl = state.dom_wrappers.borrow();
+        tbl.detached_cpp_count > 0 || !tbl.orphan_unwrapped_roots.is_empty()
+    };
+    if pending.is_empty() && watches.is_empty() && !has_cpp_sweep {
         return false;
     }
     let mo_pinned = {
@@ -813,6 +670,9 @@ fn drain_pending_gc_into_roots(
             pending.len().saturating_add(watches.len()) >= 2,
         );
         let mut tbl = state.dom_wrappers.borrow_mut();
+        if has_cpp_sweep {
+            tbl.sweep_dead_cppgc_slots(&mut pending);
+        }
         let has_cr = tbl.creation_realms.has_any_tracked_nodes_or_attrs();
         let cur_wrap_epoch = tbl.detached_child_wrap_gen;
         let cur_attach_epoch = view.detached_orphan_attach_gen();
@@ -875,8 +735,9 @@ fn drain_pending_gc_into_roots(
             } else {
                 plan.arm_old_survivors && p_idx < plan.queue_arm_end
             };
-            if tbl.is_live_or_arm(nid, arm_p) {
-                if !arm_p {
+            let (is_live, needs_requeue) = tbl.check_pending_live_or_arm(nid, arm_p);
+            if is_live {
+                if needs_requeue {
                     if plan.major_delta > 0 {
                         requeue_major1.push(nid);
                     } else {
@@ -957,11 +818,18 @@ fn drain_pending_gc_into_roots(
             {
                 *first_non_leaf_idx = Some(before);
             }
-            if !handled && !arm_p {
-                if plan.major_delta > 0 {
-                    requeue_major1.push(root);
-                } else {
-                    requeue_unarmed.push(root);
+            if !handled {
+                if tbl.overflow.is_empty() {
+                    if !tbl.is_live_ref(root) && tbl.detached_cpp_count > 0 {
+                        tbl.orphan_unwrapped_roots.push(root);
+                        tbl.sync_has_detached_cpp();
+                    }
+                } else if !arm_p {
+                    if plan.major_delta > 0 {
+                        requeue_major1.push(root);
+                    } else {
+                        requeue_unarmed.push(root);
+                    }
                 }
             }
         }
@@ -997,19 +865,7 @@ pub(crate) fn demote_disconnected_strong_wrappers(scope: &mut v8::PinScope<'_, '
     let (strong_nids, iframe_roots) = match with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         let mut nids = Vec::new();
-        let dense = t.dense.as_slice();
-        for (wi, &word_raw) in t.live_bits.iter().enumerate() {
-            let mut word = word_raw;
-            let base = wi << 6;
-            while word != 0 {
-                let tz = word.trailing_zeros() as usize;
-                let idx = base + tz;
-                if let Some(Some((nid, WrapperSlot::Strong(_)))) = dense.get(idx) {
-                    nids.push(*nid);
-                }
-                word &= word - 1;
-            }
-        }
+        t.collect_strong_cpp_nids(&mut nids);
         for (&nid, slot) in &t.overflow {
             if matches!(slot, WrapperSlot::Strong(_)) {
                 nids.push(nid);
@@ -1111,7 +967,7 @@ fn wrapper_demote_subtrees_inner(
             let mut t = st.dom_wrappers.borrow_mut();
             let pg = Rc::clone(&t.pending_gc);
             let can_reclaim = reclaim_now && !mo_busy && t.gc_defer_depth.get() == 0;
-            if t.dense.is_empty() && t.overflow.is_empty() && !can_reclaim {
+            if t.cpp_chunks.is_empty() && t.overflow.is_empty() && !can_reclaim {
                 push_pending_roots(&pg, roots, None);
                 drop(t);
                 if !roots_to_free.is_empty() || !deferred_mo.is_empty() {
@@ -1130,7 +986,7 @@ fn wrapper_demote_subtrees_inner(
             let has_shadow = view.has_shadow_roots();
             let has_tmpl = view.has_template_hosts();
             let has_overflow = !t.overflow.is_empty();
-            let has_wrappers = !t.dense.is_empty() || has_overflow;
+            let has_wrappers = !t.cpp_chunks.is_empty() || has_overflow;
             let has_cr = can_reclaim && t.creation_realms.has_any_tracked_nodes_or_attrs();
             let cap = view.node_slot_count().min(200_000);
             let wrap_epoch = t.detached_child_wrap_gen;
@@ -1489,8 +1345,7 @@ pub fn strong_wrapper_count(scope: &v8::PinScope<'_, '_>) -> usize {
     with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         let is_s = |s: &WrapperSlot| matches!(s, WrapperSlot::Strong(_));
-        t.dense.iter().flatten().filter(|(_, s)| is_s(s)).count()
-            + t.overflow.values().filter(|s| is_s(s)).count()
+        t.strong_cpp_count() + t.overflow.values().filter(|s| is_s(s)).count()
     })
     .unwrap_or(0)
 }
