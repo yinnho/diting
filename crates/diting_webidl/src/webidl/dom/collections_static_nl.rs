@@ -857,6 +857,7 @@ mod tests {
         crate::set_layout_host(&mut vm, Rc::new(NoopLayoutHost));
         vm.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
+            crate::native::install(scope, g);
             crate::webidl::install_core_bootstrap(scope, g);
             crate::webidl::install_dom_core(scope, g);
             crate::webidl::install_html_core(scope, g);
