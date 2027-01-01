@@ -934,9 +934,12 @@ pub(crate) fn try_set_element_text_or_noop(
         return (false, false);
     }
     let id = diting_dom::NodeId::new(nid_i as u32);
-    if !c.has_mo.get() {
+    {
         let rv = dom.read_view();
-        if let Some(p) = rv.get(id) {
+        if (!c.has_mo.get()
+            || !c.mo_may_watch_node(&rv, id, crate::dom_core::mo::MoKindMask::ChildList))
+            && let Some(p) = rv.get(id)
+        {
             match (p.first_child, p.last_child) {
                 (None, _) if text.is_empty() => return (true, false),
                 (Some(fc), Some(lc))
@@ -1007,10 +1010,14 @@ fn finish_element_text_slow_parsed(
         .and_then(|i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(i)))
         .unwrap_or_default();
     let old_count = old_nids.len();
-    let mo_k = istr(scope, b"__moCount");
-    let has_mo = global
-        .get(scope, mo_k.into())
-        .is_some_and(|v| v.boolean_value(scope));
+    let has_mo = match nid_i {
+        Some(id) => {
+            super::domcore_scan::frag_fast::mo_may_watch_child_list_v8(scope, global, &[id])
+        }
+        None => global
+            .get(scope, istr(scope, b"__moCount").into())
+            .is_some_and(|v| v.boolean_value(scope)),
+    };
     let old_children = has_mo.then(|| {
         let arr = v8::Array::new(scope, old_count as i32);
         for (idx, &cid) in old_nids.iter().enumerate() {

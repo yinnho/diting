@@ -7,7 +7,7 @@
 //! global function lookups.
 
 #[path = "domcore_frag_fast.rs"]
-pub(super) mod frag_fast;
+pub(crate) mod frag_fast;
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, istr, priv_call, priv_get_bool, prop_bool, prop_obj,

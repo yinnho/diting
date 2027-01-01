@@ -913,7 +913,7 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
         // DOM §4.2.5 replace step 7 + step 10: replacing a child with itself
         // removes `old_c` and then re-inserts it, queuing two `childList`
         // mutation records (first removal, then addition).
-        if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+        if super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(scope, global, &[this]) {
             let onid = nid_val(scope, old_c);
             let empty = v8::Array::new(scope, 0);
             let one = v8::Array::new(scope, 1);
@@ -972,8 +972,11 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
         let ref_after = get_prop(scope, old_c, "nextSibling")
             .filter(|v| v.is_object() && !v.is_null())
             .unwrap_or_else(|| v8::null(scope).into());
-        let saved_mo = get_prop(scope, global, "__moCount");
-        let has_mo_frag = saved_mo.is_some_and(|v| v.boolean_value(scope));
+        let has_mo_frag = super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(
+            scope,
+            global,
+            &[this, new_c],
+        );
         let nl: Local<v8::Value> = v8::null(scope).into();
         let prev_nid = if has_mo_frag {
             get_prop(scope, old_c, "previousSibling")
@@ -1067,7 +1070,19 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     }
     let nnid = nid_val(scope, new_c);
     let onid = nid_val(scope, old_c);
-    let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
+    let has_mo = super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(
+        scope,
+        global,
+        &[this],
+    ) || {
+        // Also check `new_c`'s old parent if `new_c` is reparented from an observed tree.
+        nnid.int32_value(scope)
+            .and_then(|cid| with_dom_tree_fast(scope, |h| h.parent_node(cid)))
+            .filter(|&op| op >= 0)
+            .is_some_and(|op| {
+                super::domcore_scan::frag_fast::mo_may_watch_child_list_v8(scope, global, &[op])
+            })
+    };
     // Capture `new_c`'s old parent & siblings BEFORE moving it so DOM §4.2.3
     // emits the removal record from its old parent prior to the replacement record.
     let new_old_mo = if has_mo {

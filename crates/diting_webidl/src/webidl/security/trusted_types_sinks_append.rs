@@ -435,7 +435,20 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
             let rp = view.root_of_fast(pid);
             let rc = view.root_of_fast(cid);
             let doc_id = view.document();
-            let has_mo = core_g.has_mo.get();
+            let has_mo = core_g.has_mo.get()
+                && (crate::dom_core::mo::mo_may_watch_node(
+                    &core_g,
+                    &view,
+                    pid,
+                    crate::dom_core::mo::MoKindMask::ChildList,
+                ) || view.get(cid).and_then(|n| n.parent).is_some_and(|op| {
+                    crate::dom_core::mo::mo_may_watch_node(
+                        &core_g,
+                        &view,
+                        op,
+                        crate::dom_core::mo::MoKindMask::ChildList,
+                    )
+                }));
             let c_is_doc_root = tbl.is_doc_root_nid(cnid);
             let has_templates = view.has_template_hosts();
 
@@ -697,4 +710,368 @@ pub(in super::super) fn try_fast_tt_node_append_child<'s>(
     }
     node_append_child_packed(scope, args, this, pnid, pbrand, child_obj, cnid, cbrand, rv);
     true
+}
+
+/// Zero-`CallbackScope` fast path for `Node.prototype.textContent = val` shared
+/// by both V8 Fast API (`FAST_TT_NODE_TEXT_CONTENT_SET`) and the megamorphic
+/// zero-TLS callback (`cb_tt_node_text_content_set`).
+///
+/// Returns `Some(needs_live_demote)` when mutation succeeded (`detached_out`
+/// holds any detached Text node IDs), or `None` to fall back to the slow path.
+#[inline]
+pub(crate) fn try_fast_tt_node_text_content_set_iso(
+    isolate: &v8::Isolate,
+    recv: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+    check_tc_install: bool,
+    detached_out: &mut Vec<i32>,
+) -> Option<bool> {
+    // fast-path: non-element / script / style / textarea / non-ASCII falls back to caller's slow path.
+    let (nid, brand) = dom_node_nid_and_brand_fast(recv)?;
+    if (brand & DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return None;
+    }
+    let tid = dom_brand_tag_id(brand);
+    if tid == HTML_TAG_SCRIPT
+        || tid == HTML_TAG_STYLE
+        || tid == crate::dom_wrapper::HTML_TAG_TEXTAREA
+    {
+        return None;
+    }
+    let mut small = [0u8; 256];
+    let mut med = [0u8; 2048];
+    let mut ibuf = [0u8; 16];
+    let text_str: &str = if val.is_null_or_undefined() {
+        ""
+    } else if let Ok(s) = Local::<v8::String>::try_from(val) {
+        let len = s.length();
+        if len == 0 {
+            ""
+        } else if !s.is_onebyte() {
+            return None;
+        } else if len <= small.len() {
+            crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut small)?
+        } else if len <= med.len() {
+            crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut med)?
+        } else {
+            return None;
+        }
+    } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
+        crate::dom_core::mutate::fmt_i32_ascii(iv.value(), &mut ibuf)
+    } else {
+        return None;
+    };
+
+    let run = |c: &crate::dom_core::DomCore,
+               dom: &diting_dom::DomTree,
+               h: Option<&dyn crate::layout_host::LayoutStyleHost>,
+               is_live: &dyn Fn(i32) -> bool,
+               detached_out: &mut Vec<i32>|
+     -> bool {
+        if tid == 0
+            && dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                matches!(
+                    &n.data,
+                    diting_dom::NodeData::Element { name, .. }
+                        if !name.local.as_str().eq_ignore_ascii_case("script")
+                            && !name.local.as_str().eq_ignore_ascii_case("style")
+                            && !name.local.as_str().eq_ignore_ascii_case("textarea")
+                )
+            }) != Some(true)
+        {
+            return false;
+        }
+        crate::webidl::dom::domcore_node::try_set_element_text_or_noop(
+            c,
+            dom,
+            h,
+            nid,
+            tid,
+            text_str,
+            is_live,
+            true,
+            detached_out,
+        )
+        .0
+    };
+
+    if let Some(fp) = fast_ptrs_from_iso(isolate)
+        && !fp.realm_state.get().is_null()
+    {
+        // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+        let st = unsafe { &*fp.realm_state.get() };
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let core_g = st.dom_core.borrow();
+        let wrappers_g = st.dom_wrappers.borrow();
+        if check_tc_install && wrappers_g.has_iframe_roots() {
+            let rid = {
+                let ov = wrappers_g.node_creation_realm_override(nid);
+                if ov != 0 {
+                    ov
+                } else {
+                    dom.read_view()
+                        .effective_node_realm(diting_dom::NodeId::new(nid as u32))
+                }
+            };
+            if rid != 0 && (rid >= 64 || (core_g.tc_fast_installed_mask.get() & (1u64 << rid)) == 0)
+            {
+                return None;
+            }
+        }
+        let host_g = st.layout_host.borrow();
+        let ok = run(
+            core_g.as_ref(),
+            dom,
+            host_g.as_deref(),
+            &|cid| wrappers_g.is_live_ref(cid),
+            detached_out,
+        );
+        if !ok {
+            return None;
+        }
+        let any_live =
+            !detached_out.is_empty() && detached_out.iter().any(|&cid| wrappers_g.is_live_ref(cid));
+        return Some(any_live);
+    }
+    if check_tc_install {
+        return None;
+    }
+    let addr = diting_runtime::isolate_identity(isolate);
+    let ok = crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+        run(
+            c,
+            dom,
+            h,
+            &|cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid),
+            detached_out,
+        )
+    })?;
+    if !ok {
+        return None;
+    }
+    let any_live = !detached_out.is_empty()
+        && detached_out
+            .iter()
+            .any(|&cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid));
+    Some(any_live)
+}
+
+/// Zero-`CallbackScope` fast path for detached main-doc (`foreign_doc_state == 0`)
+/// plain HTML/SVG `appendChild` / `insertBefore(child, null)` / `append(child)`.
+#[inline]
+pub(crate) fn try_fast_tt_detached_append_zero_tls(
+    isolate: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+    set_rv: bool,
+) -> bool {
+    let fp = match fast_ptrs_from_iso(isolate) {
+        Some(fp) if fp.foreign_doc_state.get() == 0 && !fp.realm_state.get().is_null() => fp,
+        _ => return false,
+    };
+    let this = args.this();
+    let arg0 = args.get(0);
+    let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) else {
+        return false;
+    };
+    // fast-path: non-packed / proxy / special tags return false so caller runs CallbackScope path.
+    let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
+        dom_node_nid_and_brand_fast(this),
+        dom_node_nid_and_brand_fast(child_obj),
+    ) else {
+        return false;
+    };
+    if pnid < 0
+        || cnid < 0
+        || pnid == cnid
+        || (cbrand & (DOM_BRAND_SHADOW_ROOT | DOM_BRAND_FRAGMENT)) != 0
+        || !is_plain_parent_for_fast_insert(pbrand)
+    {
+        return false;
+    }
+    let Some(p_zero) = classify_tt_clean_parent(pnid, pbrand) else {
+        return false;
+    };
+    let c_is_svg = (cbrand & DOM_BRAND_SVG) != 0;
+    let c_is_elem = (cbrand & DOM_BRAND_ELEMENT) != 0;
+    let c_ok = if c_is_svg {
+        true
+    } else if c_is_elem {
+        is_plain_html_detached_child_tag(dom_brand_tag_id(cbrand))
+    } else {
+        (cbrand & (DOM_BRAND_TEXT | DOM_BRAND_COMMENT)) != 0
+    };
+    if !c_ok {
+        return false;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+    let st = unsafe { &*fp.realm_state.get() };
+    let tbl = st.dom_wrappers.borrow();
+    if tbl.has_pending_gc_auto() || tbl.is_doc_root_nid(cnid) {
+        return false;
+    }
+    drop(tbl);
+    let dom_g = st.dom_tree.borrow();
+    let Some(dom) = dom_g.as_ref() else {
+        return false;
+    };
+    let core_g = st.dom_core.borrow();
+    let pid = diting_dom::NodeId::new(pnid as u32);
+    let cid = diting_dom::NodeId::new(cnid as u32);
+    {
+        let view = dom.read_view();
+        if let Some(pn) = p_zero {
+            let (tt_ok, plain) = zero_tid_parent_clean_and_not_style(&view, pn);
+            if !tt_ok || !plain {
+                return false;
+            }
+        }
+        if c_is_svg {
+            let clean = zero_tid_child_clean(&view, cnid)
+                && !view.get(cid).is_some_and(|n| {
+                    matches!(
+                        &n.data,
+                        diting_dom::NodeData::Element { name, .. }
+                            if name.local.as_str().eq_ignore_ascii_case("style")
+                    )
+                });
+            if !clean {
+                return false;
+            }
+        }
+        let doc_id = view.document();
+        if view.root_of_fast(pid) == doc_id || view.root_of_fast(cid) == doc_id {
+            return false;
+        }
+        if core_g.has_mo.get()
+            && crate::dom_core::mo::mo_may_watch_node(
+                &core_g,
+                &view,
+                pid,
+                crate::dom_core::mo::MoKindMask::ChildList,
+            )
+        {
+            return false;
+        }
+    }
+    let host_g = st.layout_host.borrow();
+    if core_g.append_child_detached_fast(dom, host_g.as_deref(), pnid, cnid, false) {
+        if set_rv {
+            rv.set(arg0);
+        }
+        return true;
+    }
+    false
+}
+
+/// Zero-`CallbackScope` fast entry for `cb_tt_head_insert_wrap` (`appendChild`,
+/// `insertBefore`, `append`, `prepend`): handles 0-arg `append()`/`prepend()`,
+/// empty `DocumentFragment` `insertBefore`, and detached `foreign_doc_state == 0`
+/// appends without entering `v8::callback_scope!`.
+#[inline]
+pub(crate) fn try_fast_tt_head_insert_zero_tls(
+    isolate: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Ok(tag_i) = Local::<v8::Int32>::try_from(args.data()) else {
+        return false;
+    };
+    let tag = tag_i.value() >> 20;
+    let nargs = args.length();
+    match tag {
+        1 if nargs == 1 => try_fast_tt_detached_append_zero_tls(isolate, args, rv, true),
+        2 if nargs == 2 => {
+            let ref_arg = args.get(1);
+            if ref_arg.is_null_or_undefined()
+                && try_fast_tt_detached_append_zero_tls(isolate, args, rv, true)
+            {
+                return true;
+            }
+            // Empty `DocumentFragment` insertBefore fast no-op (zero CallbackScope!).
+            let this = args.this();
+            let arg0 = args.get(0);
+            let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) else {
+                return false;
+            };
+            // fast-path: non-packed/proxy falls back to slow path.
+            let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
+                dom_node_nid_and_brand_fast(this),
+                dom_node_nid_and_brand_fast(child_obj),
+            ) else {
+                return false;
+            };
+            if pnid < 0
+                || cnid < 0
+                || pnid == cnid
+                || (cbrand & DOM_BRAND_FRAGMENT) == 0
+                || (cbrand & DOM_BRAND_SHADOW_ROOT) != 0
+            {
+                return false;
+            }
+            let Some(p_zero) = classify_tt_clean_parent(pnid, pbrand) else {
+                return false;
+            };
+            let ref_nid_opt = if ref_arg.is_null_or_undefined() {
+                None
+            } else if let Ok(ro) = Local::<v8::Object>::try_from(ref_arg)
+                && let Some((rnid, _)) = dom_node_nid_and_brand_fast(ro)
+                && rnid >= 0
+                && rnid != cnid
+            {
+                Some(rnid)
+            } else {
+                return false;
+            };
+            let Some(fp) = fast_ptrs_from_iso(isolate) else {
+                return false;
+            };
+            let ptr = fp.realm_state.get();
+            if ptr.is_null() {
+                return false;
+            }
+            // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+            let st = unsafe { &*ptr };
+            let dom_g = st.dom_tree.borrow();
+            let Some(dom) = dom_g.as_ref() else {
+                return false;
+            };
+            let view = dom.read_view();
+            if let Some(pn) = p_zero
+                && !zero_tid_parent_clean_and_not_style(&view, pn).0
+            {
+                return false;
+            }
+            let fid = diting_dom::NodeId::new(cnid as u32);
+            let pid = diting_dom::NodeId::new(pnid as u32);
+            let Some(fnod) = view.get(fid) else {
+                return false;
+            };
+            if !matches!(fnod.data, diting_dom::NodeData::DocumentFragment)
+                || fnod.first_child.is_some()
+            {
+                return false;
+            }
+            if let Some(rnid) = ref_nid_opt
+                && view
+                    .get(diting_dom::NodeId::new(rnid as u32))
+                    .and_then(|n| n.parent)
+                    != Some(pid)
+            {
+                return false;
+            }
+            rv.set(arg0);
+            true
+        }
+        3 | 4 if nargs == 0 => {
+            // fast-path: non-packed / <script> / <head> falls back to slow path.
+            let Some((pnid, pbrand)) = dom_node_nid_and_brand_fast(args.this()) else {
+                return false;
+            };
+            matches!(classify_tt_clean_parent(pnid, pbrand), Some(None))
+        }
+        3 if nargs == 1 => try_fast_tt_detached_append_zero_tls(isolate, args, rv, false),
+        _ => false,
+    }
 }

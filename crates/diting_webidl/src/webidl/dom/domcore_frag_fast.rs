@@ -28,6 +28,338 @@ use super::{
     note_cross_doc_move_fast,
 };
 
+/// Per-TreeScope `MutationObserver` `childList` check for V8-scope mutators
+/// taking native DOM node IDs (falls back to `global.__moCount` only when the
+/// fast realm is unavailable or any node lacks a native `DomTree` ID).
+#[inline]
+pub(crate) fn mo_may_watch_child_list_v8(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nids: &[i32],
+) -> bool {
+    if nids.is_empty() {
+        return false;
+    }
+    let mut ids = [diting_dom::NodeId::new(0); 4];
+    if nids.len() <= ids.len() && nids.iter().all(|&n| n >= 0) {
+        for (slot, &n) in ids.iter_mut().zip(nids.iter()) {
+            *slot = diting_dom::NodeId::new(n as u32);
+        }
+        if let Some(res) = with_fast_realm(scope, |st| {
+            let core_g = st.dom_core.borrow();
+            if !core_g.has_mo.get() {
+                return Some(false);
+            }
+            let dom_g = st.dom_tree.borrow();
+            let dom = dom_g.as_ref()?;
+            Some(crate::dom_core::mo::mo_may_watch_nodes_in_dom(
+                &core_g,
+                dom,
+                &ids[..nids.len()],
+                crate::dom_core::mo::MoKindMask::ChildList,
+            ))
+        })
+        .flatten()
+        {
+            return res;
+        }
+    }
+    prop_bool(scope, global, "__moCount")
+}
+
+/// Convenience variant of [`mo_may_watch_child_list_v8`] accepting JS `Node`
+/// objects (uses `dom_node_nid_and_brand_fast` with `dom_node_nid` fallback).
+#[inline]
+pub(crate) fn mo_may_watch_child_list_objs(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    objs: &[Local<'_, v8::Object>],
+) -> bool {
+    if objs.is_empty() {
+        return false;
+    }
+    if with_fast_realm(scope, |st| !st.dom_core.borrow().has_mo.get()) == Some(true) {
+        return false;
+    }
+    let mut nids = [0i32; 4];
+    if objs.len() <= nids.len() {
+        let mut all_ok = true;
+        for (slot, &obj) in nids.iter_mut().zip(objs.iter()) {
+            match dom_node_nid_and_brand_fast(obj)
+                .map(|(n, _)| n)
+                .or_else(|| crate::dom_wrapper::dom_node_nid(scope, obj))
+            {
+                Some(n) if n >= 0 => *slot = n,
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            return mo_may_watch_child_list_v8(scope, global, &nids[..objs.len()]);
+        }
+    }
+    prop_bool(scope, global, "__moCount")
+}
+
+#[inline]
+pub(crate) fn mo_may_watch_child_list_pair(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    a: Local<'_, v8::Object>,
+    b: Option<Local<'_, v8::Object>>,
+) -> bool {
+    match b {
+        Some(other) => mo_may_watch_child_list_objs(scope, global, &[a, other]),
+        None => mo_may_watch_child_list_objs(scope, global, &[a]),
+    }
+}
+
+/// Fast single-borrow same-iframe cross-doc check for `DocumentFragment`
+/// insertion (`doc_flags == 1`), skipping `resolve_owning_doc_fast` and
+/// `priv_get` on `parent` when `parent` is connected to the iframe root and
+/// `frag` + any live wrapped children share that iframe's `ownerDocument`.
+#[inline]
+fn same_iframe_frag_doc_no_cross_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    p_nid: i32,
+    frag: Local<'_, v8::Object>,
+    f_nid: i32,
+) -> Option<bool> {
+    if p_nid < 0 || f_nid < 0 || this.is_proxy() || frag.is_proxy() {
+        return None;
+    }
+    let (p_rid, f_rid, p_iframe_rid, has_templates, live_kids) = with_fast_realm(scope, |st| {
+        let tbl = st.dom_wrappers.borrow();
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let view = dom.read_view();
+        let pid = diting_dom::NodeId::new(p_nid as u32);
+        let fid = diting_dom::NodeId::new(f_nid as u32);
+        let rp = view.root_of_fast(pid);
+        let p_ov = tbl.node_creation_realm_override(p_nid);
+        let p_rid = if p_ov != 0 {
+            p_ov
+        } else {
+            view.effective_node_realm_with_root(pid, rp)
+        };
+        let f_ov = tbl.node_creation_realm_override(f_nid);
+        let f_rid = if f_ov != 0 {
+            f_ov
+        } else {
+            view.effective_node_realm_with_root(fid, fid)
+        };
+        if p_rid == 0 || p_rid != f_rid {
+            return Some((0, 0, None, true, Vec::new()));
+        }
+        let p_if = tbl.iframe_root_realm_cached(rp.raw() as i32);
+        let mut live_kids = Vec::new();
+        let mut cur = view.get(fid).and_then(|n| n.first_child);
+        let cap = view.node_slot_count().min(65_536);
+        let mut steps = 0usize;
+        while let Some(cid) = cur {
+            steps += 1;
+            if steps > cap {
+                return None;
+            }
+            let raw = cid.raw() as i32;
+            if tbl.is_live_ref(raw) {
+                live_kids.push(raw);
+            }
+            cur = view.get(cid).and_then(|n| n.next_sibling);
+        }
+        Some((p_rid, f_rid, p_if, view.has_template_hosts(), live_kids))
+    })
+    .flatten()?;
+    if p_rid == 0 || p_rid != f_rid || p_iframe_rid != Some(p_rid) {
+        return Some(false);
+    }
+    let dest_doc = iframe_fast_doc_for_rid(scope, p_rid)?;
+    let pk = crate::webidl::core::v8_util::priv_key_bytes(
+        scope,
+        crate::webidl::core::v8_util::PRIV_OWNER_DOC,
+    );
+    let frag_ok = match frag.get_private(scope, pk).filter(|v| !v.is_undefined()) {
+        None => !has_templates,
+        Some(v) => dest_doc.strict_equals(v),
+    };
+    if !frag_ok {
+        return Some(false);
+    }
+    for k_nid in live_kids {
+        if let Some(w) = wrapper_get_fast(scope, k_nid)
+            && !w.is_proxy()
+            && let Some(od) = w.get_private(scope, pk).filter(|v| !v.is_undefined())
+            && !dest_doc.strict_equals(od)
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Blink `ContainerNode::InsertBefore(DocumentFragment)` single-borrow bulk
+/// fast path called directly from `try_fast_tt_node_insert_before` and
+/// `try_insert_fragment_native_fast`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_insert_fragment_bulk_before_packed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    this: Local<'_, v8::Object>,
+    p_nid: i32,
+    p_brand: i32,
+    frag: Local<'_, v8::Object>,
+    f_nid: i32,
+    f_brand: i32,
+    ref_nid: Option<i32>,
+) -> bool {
+    if p_nid < 0
+        || f_nid < 0
+        || p_nid == f_nid
+        || (p_brand & (DOM_BRAND_ELEMENT | DOM_BRAND_FRAGMENT)) == 0
+        || (f_brand & DOM_BRAND_FRAGMENT) == 0
+        || (f_brand & DOM_BRAND_SHADOW_ROOT) != 0
+    {
+        return false;
+    }
+    if ref_nid.is_some_and(|r| r < 0 || r == f_nid) {
+        return false;
+    }
+    let Some((doc_flags @ (0 | 1), _)) = crate::dom_wrapper::cached_realm_doc_flags(scope) else {
+        return false;
+    };
+    if super::has_live_range_entries(scope, sr_arr) {
+        return false;
+    }
+    if doc_flags == 1
+        && same_iframe_frag_doc_no_cross_doc(scope, this, p_nid, frag, f_nid) != Some(true)
+    {
+        return false;
+    }
+
+    let check_ce = doc_flags != 0 && ce_ever_fast(scope, global);
+    let check_is = check_ce && super::super::custom_elements_core::ce_extends_ever(scope, global);
+    let bulk_res = with_fast_realm(scope, |st| {
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let core_g = st.dom_core.borrow();
+        let host_g = st.layout_host.borrow();
+        let tbl = st.dom_wrappers.borrow();
+        let p_in_iframe = doc_flags == 1 && tbl.has_iframe_roots() && {
+            let rv = dom.read_view();
+            let rp = rv.root_of_fast(diting_dom::NodeId::new(p_nid as u32));
+            tbl.is_iframe_root(rp.raw() as i32)
+        };
+        let has_gc = tbl.has_pending_gc_auto();
+        drop(tbl);
+        let outcome = core_g.bulk_insert_fragment_before(
+            dom,
+            host_g.as_deref(),
+            p_nid,
+            f_nid,
+            ref_nid,
+            crate::dom_core::mutate_bulk::BulkFragInsertConfig {
+                check_ce,
+                check_is,
+                need_promote_nids: p_in_iframe,
+                emit_mo: true,
+            },
+        )?;
+        Some((outcome, p_in_iframe, has_gc))
+    })
+    .flatten();
+
+    let Some((outcome, p_in_iframe, has_gc)) = bulk_res else {
+        return false;
+    };
+    if !outcome.moved_any {
+        return true;
+    }
+    if !outcome.promote_nids.is_empty() {
+        crate::dom_wrapper::wrapper_promote_nids(scope, &outcome.promote_nids, None);
+    }
+    if outcome.mo_armed {
+        let _ = crate::webidl::fetch::blob_form::call_global(scope, global, "__moArm", &[]);
+    }
+    if !outcome.nd.is_empty() {
+        let arr = v8::Array::new(scope, outcome.nd.len() as i32);
+        for (i, name) in outcome.nd.iter().enumerate() {
+            let s = crate::webidl::fetch::blob_form::v8_str(scope, name);
+            arr.set_index(scope, i as u32, s.into());
+        }
+        let _ = crate::webidl::fetch::blob_form::call_global(
+            scope,
+            global,
+            "_namedDelta",
+            &[arr.into()],
+        );
+    }
+    if outcome.all_conn {
+        let anim_st = sr_arr
+            .and_then(|a| a.get_index(scope, 4))
+            .and_then(crate::webidl::core::v8_util::as_arr);
+        crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
+            scope,
+            global,
+            anim_st,
+            this.into(),
+            (p_brand & DOM_BRAND_ELEMENT) != 0,
+        );
+    } else if !outcome.ce_kid_nids.is_empty()
+        && let Some(doc) = foreign_connected_doc_fast(scope, global, this)
+    {
+        if let Some(cer_obj) = get_prop(scope, doc, "_customElementRegistry").and_then(as_obj) {
+            for &knid in &outcome.ce_kid_nids {
+                if let Some(k_obj) = wrap_nid_obj_fast(scope, global, knid) {
+                    super::super::custom_elements::upgrade_or_connect_foreign_ce_subtree(
+                        scope, global, k_obj, cer_obj,
+                    );
+                }
+            }
+        } else {
+            for &knid in &outcome.ce_kid_nids {
+                if let Some(k_obj) = wrap_nid_obj_fast(scope, global, knid) {
+                    crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(
+                        scope, global, k_obj,
+                    );
+                }
+            }
+        }
+    }
+    if priv_get_bool(scope, global, b"diting#g:faceEver") {
+        for &(k_nid, _) in &outcome.kids_meta {
+            if let Some(k_obj) = wrap_nid_obj_fast(scope, global, k_nid) {
+                crate::webidl::window::face::sync_face_after_dom_mutation(
+                    scope,
+                    global,
+                    k_obj.into(),
+                );
+            }
+        }
+    }
+    for &r_nid in &outcome.radio_input_nids {
+        if let Some(k_obj) = wrap_nid_obj_fast(scope, global, r_nid) {
+            crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, k_obj);
+        }
+    }
+    if outcome.has_doc_named {
+        let mut kid_objs: Vec<Local<v8::Object>> = Vec::with_capacity(outcome.kids_meta.len());
+        for &(k_nid, _) in &outcome.kids_meta {
+            if let Some(o) = wrap_nid_obj_fast(scope, global, k_nid) {
+                kid_objs.push(o);
+            }
+        }
+        super::super::named_access::sync_node_non_main_doc_for_children(scope, this, &kid_objs);
+    }
+    if has_gc || p_in_iframe {
+        crate::dom_wrapper::drain_pending_gc(scope);
+    }
+    true
+}
+
 /// Pure-Rust single-borrow lookup of the owning `Document` for a live foreign
 /// (iframe) connected node, walking both `parent` and `shadow_host` links so
 /// elements inside iframe ShadowRoots resolve directly to `_IframeDocument`
@@ -470,6 +802,20 @@ pub(crate) fn try_insert_fragment_native_fast(
     if ref_opt.is_some_and(|(_, r_nid)| r_nid < 0) {
         return false;
     }
+    if try_insert_fragment_bulk_before_packed(
+        scope,
+        global,
+        sr_arr,
+        this,
+        p_nid,
+        p_brand,
+        frag,
+        f_nid,
+        f_brand,
+        ref_opt.map(|(_, r)| r),
+    ) {
+        return true;
+    }
     let Some(kids_meta) = with_fast_dom_tree(scope, |h| {
         let p_id = diting_dom::NodeId::new(p_nid as u32);
         let f_id = diting_dom::NodeId::new(f_nid as u32);
@@ -576,8 +922,7 @@ pub(crate) fn try_insert_fragment_native_fast(
         payloads.push((k_nid, k_is_elem, payload));
     }
 
-    let has_mo = with_fast_realm(scope, |st| st.dom_core.borrow().has_mo.get())
-        .unwrap_or_else(|| prop_bool(scope, global, "__moCount"));
+    let has_mo = mo_may_watch_child_list_v8(scope, global, &[p_nid, f_nid]);
     if has_mo {
         let mut kid_objs: Vec<Local<v8::Object>> = Vec::with_capacity(kids_meta.len());
         for &(k_nid, _) in &kids_meta {

@@ -10,7 +10,7 @@ pub(crate) mod fast_html_parse;
 mod fast_html_tables;
 pub(crate) mod mo;
 pub(crate) mod mutate;
-mod mutate_bulk;
+pub(crate) mod mutate_bulk;
 mod mutate_html;
 pub(crate) mod named_reg;
 pub(crate) mod scan;
@@ -451,6 +451,22 @@ pub struct DomCore {
     /// epochs remain unchanged.
     no_ss_inner_html: Cell<[(u64, NodeId, u64, u64); 4]>,
     no_ss_cursor: Cell<u8>,
+    /// Text-entry `<input>` nodes whose caret was placed at end-of-value by a
+    /// zero-`SetPrivate` `value` setter fast path (lazily materialized if JS
+    /// reads `selectionStart`/`selectionEnd` or switches `type`).
+    pub(crate) input_sel_at_end: RefCell<HashSet<NodeId>>,
+    pub(crate) has_input_sel_at_end: Cell<bool>,
+    /// Controls that received an explicit `PRIV_SEL_START`/`PRIV_SEL_END` write.
+    pub(crate) explicit_sel_nodes: RefCell<HashSet<NodeId>>,
+    pub(crate) has_explicit_sel_nodes: Cell<bool>,
+    /// Controls marked via `diting#user_edited`.
+    pub(crate) user_edited_nodes: RefCell<HashSet<NodeId>>,
+    pub(crate) has_user_edited_input: Cell<bool>,
+    /// True once any control in this realm was marked `checked-clean-after-reset`.
+    pub(crate) has_checked_clean_after_reset: Cell<bool>,
+    /// Bitmask of iframe creation realm IDs (1..64) whose `Node.prototype.textContent`
+    /// Fast API setter has already been checked/installed.
+    pub(crate) tc_fast_installed_mask: Cell<u64>,
 }
 
 impl Default for DomCore {
@@ -478,6 +494,73 @@ impl DomCore {
             fast_parse_scratch: RefCell::new(fast_html_parse::FastParseScratch::new()),
             no_ss_inner_html: Cell::new([(0, NodeId::new(0), 0, 0); 4]),
             no_ss_cursor: Cell::new(0),
+            input_sel_at_end: RefCell::new(HashSet::new()),
+            has_input_sel_at_end: Cell::new(false),
+            explicit_sel_nodes: RefCell::new(HashSet::new()),
+            has_explicit_sel_nodes: Cell::new(false),
+            user_edited_nodes: RefCell::new(HashSet::new()),
+            has_user_edited_input: Cell::new(false),
+            has_checked_clean_after_reset: Cell::new(false),
+            tc_fast_installed_mask: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_input_sel_at_end(&self, id: NodeId) {
+        self.input_sel_at_end.borrow_mut().insert(id);
+        self.has_input_sel_at_end.set(true);
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_input_sel_at_end(&self, id: NodeId) -> bool {
+        if !self.has_input_sel_at_end.get() {
+            return false;
+        }
+        let mut s = self.input_sel_at_end.borrow_mut();
+        let had = s.remove(&id);
+        if s.is_empty() {
+            self.has_input_sel_at_end.set(false);
+        }
+        had
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_input_sel_at_end(&self, id: NodeId) -> bool {
+        self.has_input_sel_at_end.get() && self.input_sel_at_end.borrow().contains(&id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_explicit_sel_node(&self, id: NodeId) {
+        self.clear_input_sel_at_end(id);
+        self.explicit_sel_nodes.borrow_mut().insert(id);
+        self.has_explicit_sel_nodes.set(true);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_explicit_sel_node(&self, id: NodeId) -> bool {
+        self.has_explicit_sel_nodes.get() && self.explicit_sel_nodes.borrow().contains(&id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_user_edited_node(&self, id: NodeId) {
+        self.user_edited_nodes.borrow_mut().insert(id);
+        self.has_user_edited_input.set(true);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_user_edited_node(&self, id: NodeId) -> bool {
+        self.has_user_edited_input.get() && self.user_edited_nodes.borrow().contains(&id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_user_edited_node(&self, id: NodeId) {
+        if !self.has_user_edited_input.get() {
+            return;
+        }
+        let mut s = self.user_edited_nodes.borrow_mut();
+        s.remove(&id);
+        if s.is_empty() {
+            self.has_user_edited_input.set(false);
         }
     }
 
@@ -710,6 +793,25 @@ impl DomCore {
 
     pub fn mo_has_observer_on_chain(&self, dom: &DomTree, target: NodeId) -> bool {
         mo::mo_has_observer_on_chain(self, dom, target)
+    }
+
+    #[inline]
+    pub fn mo_may_watch_tree_root(
+        &self,
+        rv: &diting_dom::DomReadView<'_>,
+        root_id: NodeId,
+    ) -> bool {
+        mo::mo_may_watch_tree_root(self, rv, root_id)
+    }
+
+    #[inline]
+    pub(crate) fn mo_may_watch_node(
+        &self,
+        rv: &diting_dom::DomReadView<'_>,
+        target: NodeId,
+        kind: mo::MoKindMask,
+    ) -> bool {
+        mo::mo_may_watch_node(self, rv, target, kind)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1017,6 +1119,19 @@ impl DomCore {
             mutate::append_fragment_bulk(self, dom, host, parent, frag)
         }))
         .unwrap_or(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bulk_insert_fragment_before(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn LayoutStyleHost>,
+        parent: i32,
+        frag: i32,
+        ref_nid: Option<i32>,
+        cfg: mutate_bulk::BulkFragInsertConfig,
+    ) -> Option<mutate_bulk::BulkFragInsertOutcome> {
+        mutate_bulk::bulk_insert_fragment_before(self, dom, host, parent, frag, ref_nid, cfg)
     }
 
     pub fn append_child_detached_fast(

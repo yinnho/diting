@@ -152,6 +152,146 @@ fn format_ivp_stack(buf: &mut StackFmtBuf, ivp: Option<(f32, f32, bool)>) -> boo
     true
 }
 
+/// Zero-`CallbackScope`, zero-`OWNER`-TLS fast path for `cb_el_geom_get`
+/// (modes `0..=8` on packed DOM elements, skipping `CallbackScope` & TLS on
+/// cached `offsetWidth`/`offsetHeight`/`offsetTop`/`offsetLeft`/`clientWidth`/
+/// `clientHeight`/`scrollWidth`/`scrollHeight` and null `offsetParent`).
+#[inline]
+pub(super) fn try_fast_geom_get_zero_tls(
+    isolate: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Ok(mode_v) = Local::<v8::Int32>::try_from(args.data()) else {
+        return false;
+    };
+    let mode = mode_v.value();
+    let this = args.this();
+    // fast-path: non-packed/proxy/wrong-brand receivers return false so slow throws/resolves.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
+        return false;
+    };
+    let want = if mode <= 4 {
+        crate::dom_wrapper::DOM_BRAND_HTML
+    } else {
+        crate::dom_wrapper::DOM_BRAND_ELEMENT
+    };
+    if (brand & want) == 0 || nid < 0 {
+        return false;
+    }
+    let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate) else {
+        return false;
+    };
+    let ptr = fp.realm_state.get();
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `fp.alive && fp.active` guarantees `WebidlRealmState` is live.
+    let st = unsafe { &*ptr };
+    let host_g = st.layout_host.borrow();
+    let Some(h) = host_g.as_deref() else {
+        return false;
+    };
+    let need_trans_snap = |nid_i: i32| -> bool {
+        if st.has_trans_snap_bit(nid_i) {
+            return false;
+        }
+        let connected = st
+            .dom_tree
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.is_connected(diting_dom::NodeId::new(nid_i as u32)));
+        connected && crate::webidl::anim::anim_trans_snap::sheet_may_have_transition_realm(st)
+    };
+    match mode {
+        0 | 1 | 5 | 6 => {
+            let Some(v) = h.fast_elem_box_size(nid, mode as u8) else {
+                return false;
+            };
+            if mode <= 1 && need_trans_snap(nid) {
+                return false;
+            }
+            rv.set_double(v);
+            true
+        }
+        2 | 3 => {
+            let Some(ivp_res) = h.cached_iframe_viewport(nid) else {
+                return false;
+            };
+            let ivp = match ivp_res {
+                crate::layout_host::IframeVpLookup::MainDoc => None,
+                crate::layout_host::IframeVpLookup::CachedIframe {
+                    w, h, no_scroll, ..
+                } => Some((w, h, no_scroll)),
+                crate::layout_host::IframeVpLookup::UncachedSubtree { .. } => return false,
+            };
+            let Some(op_res) = h.offset_parent_nid(nid, ivp) else {
+                return false;
+            };
+            let mut buf = StackFmtBuf::new();
+            if !format_op_ivp_stack(&mut buf, op_res, ivp) {
+                return false;
+            }
+            let Some(g) = h.client_offset_geom(nid, buf.as_str()) else {
+                return false;
+            };
+            if need_trans_snap(nid) {
+                return false;
+            }
+            rv.set_double(if mode == 2 { g[4] } else { g[5] });
+            true
+        }
+        4 => {
+            let Some(ivp_res) = h.cached_iframe_viewport(nid) else {
+                return false;
+            };
+            let ivp = match ivp_res {
+                crate::layout_host::IframeVpLookup::MainDoc => None,
+                crate::layout_host::IframeVpLookup::CachedIframe {
+                    w, h, no_scroll, ..
+                } => Some((w, h, no_scroll)),
+                crate::layout_host::IframeVpLookup::UncachedSubtree { .. } => return false,
+            };
+            if matches!(h.offset_parent_nid(nid, ivp), Some(None)) {
+                rv.set_null();
+                return true;
+            }
+            false
+        }
+        7 | 8 => {
+            let tag_id = crate::dom_wrapper::dom_brand_tag_id(brand);
+            if tag_id == 0 || tag_id == 22 || tag_id == 23 {
+                return false;
+            }
+            let Some(ivp_res) = h.cached_iframe_viewport(nid) else {
+                return false;
+            };
+            let ivp = match ivp_res {
+                crate::layout_host::IframeVpLookup::MainDoc => None,
+                crate::layout_host::IframeVpLookup::CachedIframe {
+                    w, h, no_scroll, ..
+                } => Some((w, h, no_scroll)),
+                crate::layout_host::IframeVpLookup::UncachedSubtree { .. } => return false,
+            };
+            let mut buf = StackFmtBuf::new();
+            if !format_ivp_stack(&mut buf, ivp) {
+                return false;
+            }
+            let Some(pair) = h.scroll_extent(nid, buf.as_str()) else {
+                return false;
+            };
+            let z = h.css_zoom_in(nid, ivp);
+            if (z - 1.0).abs() > 1e-6 {
+                return false;
+            }
+            let chosen = if mode == 7 { pair[0] } else { pair[1] };
+            rv.set_double(chosen.round().max(0.0));
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Zero-`global` pure-Rust fast paths for `cb_el_geom_get` modes `0..=8` on
 /// packed DOM elements. Returns `true` if `rv` was populated.
 #[inline]

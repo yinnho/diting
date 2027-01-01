@@ -277,7 +277,11 @@ pub(crate) fn notify_frag_insert(
     frag_opt: Option<Local<'_, v8::Object>>,
     kids: &[Local<'_, v8::Object>],
 ) {
-    if kids.is_empty() || !prop_bool(scope, global, "__moCount") {
+    if kids.is_empty()
+        || !super::domcore_scan::frag_fast::mo_may_watch_child_list_pair(
+            scope, global, parent, frag_opt,
+        )
+    {
         return;
     }
     let added = v8::Array::new(scope, kids.len() as i32);
@@ -780,7 +784,9 @@ pub(crate) fn perform_atomic_move_before<'s>(
     {
         let _ = call_global(scope, global, "_namedDelta", &[nd]);
     }
-    if prop_bool(scope, global, "__moCount") {
+    if super::domcore_scan::frag_fast::mo_may_watch_child_list_pair(
+        scope, global, parent, old_parent,
+    ) {
         let cl = v8_str(scope, "childList");
         let empty = v8::Array::new(scope, 0);
         let one = v8::Array::new(scope, 1);

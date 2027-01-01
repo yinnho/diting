@@ -522,6 +522,7 @@ fn post_special_attr_common(
     if let Some(old_t) = snap.old_input_type
         && let Some(new_t) = normalized_input_type(scope, this)
     {
+        crate::webidl::html::html_controls::flush_input_sel_at_end_to_priv(scope, this);
         crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
             scope, global, this, &old_t, &new_t,
         );

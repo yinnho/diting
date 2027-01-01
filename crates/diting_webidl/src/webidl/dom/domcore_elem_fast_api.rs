@@ -622,7 +622,14 @@ pub(super) fn try_fast_text_node_set(
         if parent_is_script {
             return None;
         }
-        if !c.has_mo.get() {
+        if !c.has_mo.get()
+            || !crate::dom_core::mo::mo_may_watch_node_in_dom(
+                c,
+                dom,
+                node_id,
+                crate::dom_core::mo::MoKindMask::CharacterData,
+            )
+        {
             let same = dom
                 .with_node(node_id, |n| match &n.data {
                     diting_dom::NodeData::Text { contents }

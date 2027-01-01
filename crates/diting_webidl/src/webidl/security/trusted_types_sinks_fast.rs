@@ -5,8 +5,11 @@
 mod append;
 
 pub(crate) use append::same_iframe_realm_no_cross_doc;
-pub(super) use append::try_fast_tt_node_append_child;
 use append::{cached_sr_and_ranges, try_append_child_detached_svg_packed};
+pub(super) use append::{
+    try_fast_tt_detached_append_zero_tls, try_fast_tt_head_insert_zero_tls,
+    try_fast_tt_node_append_child, try_fast_tt_node_text_content_set_iso,
+};
 
 use crate::dom_wrapper::{
     DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG,
@@ -418,6 +421,38 @@ pub(super) fn try_fast_tt_node_insert_before<'s>(
     };
 
     let ref_arg = args.get(1);
+    if (cbrand & DOM_BRAND_FRAGMENT) != 0
+        && (cbrand & DOM_BRAND_SHADOW_ROOT) == 0
+        && pnid != cnid
+        && matches!(cached_realm_doc_flags(scope), Some((0 | 1, _)))
+    {
+        let ref_nid_opt = if ref_arg.is_null_or_undefined() {
+            Some(None)
+        } else if let Ok(ref_obj) = Local::<v8::Object>::try_from(ref_arg)
+            && let Some((rnid, _)) = dom_node_nid_and_brand_fast(ref_obj)
+                .or_else(|| dom_node_nid_and_brand(scope, ref_obj))
+            && rnid >= 0
+            && rnid != cnid
+        {
+            Some(Some(rnid))
+        } else {
+            None
+        };
+        if let Some(ref_nid) = ref_nid_opt {
+            if p_zero_nid.is_some() && !tt_zero_tid_pair_clean(scope, p_zero_nid, None) {
+                return false;
+            }
+            let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+            let (sr_arr, _) = cached_sr_and_ranges(scope, global);
+            if crate::webidl::dom::domcore_scan::frag_fast::try_insert_fragment_bulk_before_packed(
+                scope, global, sr_arr, this, pnid, pbrand, child_obj, cnid, cbrand, ref_nid,
+            ) {
+                rv.set(arg0);
+                return true;
+            }
+        }
+    }
+
     if nargs == 2 && ref_arg.is_null_or_undefined() {
         if (p_zero_nid.is_some() || c_zero_nid.is_some())
             && !tt_zero_tid_pair_clean(scope, p_zero_nid, c_zero_nid)
@@ -606,7 +641,15 @@ fn try_insert_prim_text_direct(
     {
         let detached_ok = with_dom_core_tree_host_fast(scope, |c, dom, h| {
             let dh = crate::dom_direct::DirectDom(dom);
-            if c.has_mo.get() || dh.is_connected(pnid) {
+            if dh.is_connected(pnid)
+                || (c.has_mo.get()
+                    && crate::dom_core::mo::mo_may_watch_node_in_dom(
+                        c,
+                        dom,
+                        diting_dom::NodeId::new(pnid as u32),
+                        crate::dom_core::mo::MoKindMask::ChildList,
+                    ))
+            {
                 return false;
             }
             let cnid = dh.create_text_node(&s_cow);
@@ -882,7 +925,18 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                 return (0u8, false, -1i32, false); // TT slow fallback
             }
         }
-        if !check_direct || !parent_plain || c.has_mo.get() {
+        let has_mo_any = c.has_mo.get();
+        let p_node_id = diting_dom::NodeId::new(pnid as u32);
+        if !check_direct
+            || !parent_plain
+            || (has_mo_any
+                && crate::dom_core::mo::mo_may_watch_node(
+                    c,
+                    &view,
+                    p_node_id,
+                    crate::dom_core::mo::MoKindMask::ChildList,
+                ))
+        {
             return (1u8, false, -1i32, false); // clean for TT, use orig.call
         }
         let dh = crate::dom_direct::DirectDom(dom);
@@ -890,7 +944,6 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
         let in_live_tree = parent_conn || parent_live_iframe;
         let fc = if is_prepend { dh.first_child(pnid) } else { -1 };
         let use_ib = is_prepend && fc >= 0;
-        let p_node_id = diting_dom::NodeId::new(pnid as u32);
         // For connected multi-arg insertion, stay 100% WPT-exact on multi-script
         // pending link/iframe flags by requiring leaf or SVG elements when connected.
         let mut seen_stack = [0i32; 64];
@@ -913,8 +966,19 @@ pub(super) fn try_fast_tt_el_append_prepend<'s>(
                         seen_heap.push(cnid);
                     }
                 }
-                if dh.parent_node(cnid) >= 0 {
+                let old_p = dh.parent_node(cnid);
+                if old_p >= 0 {
                     any_reparent = true;
+                    if has_mo_any
+                        && crate::dom_core::mo::mo_may_watch_node(
+                            c,
+                            &view,
+                            diting_dom::NodeId::new(old_p as u32),
+                            crate::dom_core::mo::MoKindMask::ChildList,
+                        )
+                    {
+                        return (1u8, parent_conn, fc, any_reparent);
+                    }
                 }
                 let c_id = diting_dom::NodeId::new(cnid as u32);
                 if (cbrand & DOM_BRAND_ELEMENT) != 0 {

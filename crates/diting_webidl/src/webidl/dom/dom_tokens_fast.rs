@@ -840,9 +840,15 @@ unsafe extern "C" fn fast_dtl_add(
                         });
                     if existed
                         && unchanged
-                        && !c.has_mo.get()
                         && !c.has_ce.get()
                         && !h.has_layout_observers()
+                        && (!c.has_mo.get()
+                            || !crate::dom_core::mo::mo_may_watch_node_in_dom(
+                                c,
+                                dom,
+                                diting_dom::NodeId::new(nid as u32),
+                                crate::dom_core::mo::MoKindMask::Attributes,
+                            ))
                     {
                         return None;
                     }
@@ -907,7 +913,16 @@ unsafe extern "C" fn fast_dtl_remove(
                         Some((unchanged, buf.on_heap, buf.len))
                     });
                     let (unchanged, on_heap, slen) = prep?;
-                    if unchanged && !c.has_mo.get() && !c.has_ce.get() && !h.has_layout_observers()
+                    if unchanged
+                        && !c.has_ce.get()
+                        && !h.has_layout_observers()
+                        && (!c.has_mo.get()
+                            || !crate::dom_core::mo::mo_may_watch_node_in_dom(
+                                c,
+                                dom,
+                                diting_dom::NodeId::new(nid as u32),
+                                crate::dom_core::mo::MoKindMask::Attributes,
+                            ))
                     {
                         return None;
                     }
@@ -1485,5 +1500,153 @@ mod fast_api_wave13b_tests {
         assert!(rm_hits > 0, "FAST_DTL_REMOVE never hit TurboFan!");
         assert!(len_hits > 0, "FAST_DTL_LENGTH_GET never hit TurboFan!");
         assert!(contains_hits > 0, "FAST_DTL_CONTAINS never hit TurboFan!");
+    }
+
+    #[test]
+    fn wave25cd_zero_tls_per_root_mo_bulk_frag_import_tw_and_input_parity() {
+        let mut vm = boot_vm();
+        let res = vm.eval_string(
+            r#"
+            (() => {
+                'use strict';
+                // 1. Active MO on outer document with subtree:true must isolate ShadowRoot
+                //    mutations while still observing outer document and reparented targets.
+                const outerRecords = [];
+                const outerMo = new MutationObserver(recs => outerRecords.push(...recs));
+                outerMo.observe(document, {
+                    childList: true,
+                    attributes: true,
+                    characterData: true,
+                    subtree: true,
+                });
+
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const sr = host.attachShadow({ mode: 'open' });
+                // Drain outer records from host append.
+                const initialOuter = outerMo.takeRecords();
+                if (initialOuter.length !== 1) {
+                    throw new Error('expected 1 initial outer MO record, got ' + initialOuter.length);
+                }
+
+                // 2. importNode(template.content, true) + bulk insertBefore(frag, marker)
+                //    + TreeWalker.nextNode() + textContent live-detach inside ShadowRoot.
+                const tpl = document.createElement('template');
+                tpl.innerHTML = '<li class="a"><span class="lbl">hello</span><input type="text"></li>';
+                const marker = document.createComment('end');
+                sr.appendChild(marker);
+                const frag = document.importNode(tpl.content, true);
+                sr.insertBefore(frag, marker);
+
+                const tw = document.createTreeWalker(sr, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT);
+                const walked = [];
+                let cur;
+                while ((cur = tw.nextNode())) walked.push(cur.nodeName);
+                if (walked.join(',') !== 'LI,SPAN,INPUT,#comment') {
+                    throw new Error('TreeWalker sequence mismatch: ' + walked.join(','));
+                }
+
+                const span = sr.querySelector('span');
+                const oldText = span.firstChild;
+                span.textContent = 'world';
+                if (span.textContent !== 'world') throw new Error('textContent mismatch');
+                if (oldText.parentNode !== null) throw new Error('old text should detach or update cleanly');
+                span.setAttribute('data-k', 'v');
+                span.classList.add('done');
+
+                // Outer document MO must have received ZERO records from ShadowRoot mutations!
+                if (outerMo.takeRecords().length !== 0) {
+                    throw new Error('outer document MO leaked ShadowRoot mutations!');
+                }
+
+                // Outer document mutation still fires accurately!
+                host.setAttribute('data-outer', '1');
+                if (outerMo.takeRecords().length !== 1) {
+                    throw new Error('outer document MO missed outer attribute mutation!');
+                }
+
+                // 3. Reparented observed detached node into ShadowRoot STILL fires its own MO.
+                const detached = document.createElement('section');
+                const reparentMo = new MutationObserver(() => {});
+                reparentMo.observe(detached, { childList: true, attributes: true, subtree: true });
+                sr.appendChild(detached);
+                detached.setAttribute('data-x', '42');
+                const repRecs = reparentMo.takeRecords();
+                if (repRecs.length !== 1 || repRecs[0].attributeName !== 'data-x') {
+                    throw new Error('reparented observed node missed mutation!');
+                }
+
+                // 4. Zero-TLS / zero-SetPrivate input.value + selection + type-change + checked + reset.
+                const form = document.createElement('form');
+                const inp = document.createElement('input');
+                inp.setAttribute('value', 'init');
+                const chk = document.createElement('input');
+                chk.type = 'checkbox';
+                chk.setAttribute('checked', '');
+                form.appendChild(inp);
+                form.appendChild(chk);
+                document.body.appendChild(form);
+
+                inp.value = 'abc';
+                if (inp.value !== 'abc' || inp.selectionStart !== 3 || inp.selectionEnd !== 3) {
+                    throw new Error('zero-SetPrivate value/selection mismatch: ' + inp.selectionStart + '/' + inp.selectionEnd);
+                }
+                inp.setSelectionRange(1, 2);
+                if (inp.selectionStart !== 1 || inp.selectionEnd !== 2) {
+                    throw new Error('explicit setSelectionRange mismatch');
+                }
+                inp.value = 'hello';
+                if (inp.selectionStart !== 5 || inp.selectionEnd !== 5) {
+                    throw new Error('value after explicit sel mismatch');
+                }
+                inp.value = '';
+                if (inp.selectionStart !== 0 || inp.selectionEnd !== 0) {
+                    throw new Error('empty value after explicit sel mismatch');
+                }
+                inp.value = 'xy';
+                if (inp.selectionStart !== 2 || inp.selectionEnd !== 2) {
+                    throw new Error('re-populated value sel mismatch');
+                }
+                if (chk.checked !== true) throw new Error('initial checked mismatch');
+                chk.checked = false;
+                if (chk.checked !== false) throw new Error('unchecked mismatch');
+                form.reset();
+                if (chk.checked !== true) throw new Error('reset checked mismatch');
+                if (inp.value !== 'init') throw new Error('reset value mismatch');
+
+                // Type change after zero-SetPrivate value write flushes selection cleanly.
+                inp.value = 'a@b.c';
+                inp.type = 'email';
+                if (inp.value !== 'a@b.c') throw new Error('type change value mismatch');
+
+                // Radio group exclusivity on bulk fragment insertBefore.
+                const rForm = document.createElement('form');
+                const r1 = document.createElement('input');
+                r1.type = 'radio';
+                r1.name = 'grp';
+                r1.checked = true;
+                rForm.appendChild(r1);
+                document.body.appendChild(rForm);
+                const rFrag = document.createDocumentFragment();
+                const r2 = document.createElement('input');
+                r2.type = 'radio';
+                r2.name = 'grp';
+                r2.checked = true;
+                rFrag.appendChild(r2);
+                rForm.insertBefore(rFrag, null);
+                if (r1.checked !== false || r2.checked !== true) {
+                    throw new Error('radio group exclusivity on bulk frag insert failed');
+                }
+
+                // 5. Zero-TLS geometry getters on detached & connected nodes.
+                if (typeof host.offsetWidth !== 'number' || typeof host.clientHeight !== 'number') {
+                    throw new Error('geom getter failed');
+                }
+
+                return 'OK';
+            })()
+            "#,
+        );
+        assert_eq!(res.unwrap(), "OK");
     }
 }

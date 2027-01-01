@@ -100,31 +100,9 @@ fn tw_slot_obj<'s>(
     tw_get_val(scope, obj, slot).and_then(as_obj)
 }
 
-#[inline(always)]
-fn tw_node_data_matches_wts(
-    data: &diting_dom::NodeData,
-    dom: crate::dom_direct::DirectDom<'_>,
-    id: diting_dom::NodeId,
-    wts: u32,
-    check_cdata: bool,
-) -> bool {
-    let nt: u32 = match data {
-        diting_dom::NodeData::Element { .. } => 1,
-        diting_dom::NodeData::Text { .. } => {
-            if check_cdata && dom.0.is_cdata(id) {
-                4
-            } else {
-                3
-            }
-        }
-        diting_dom::NodeData::ProcessingInstruction { .. } => 7,
-        diting_dom::NodeData::Comment { .. } => 8,
-        diting_dom::NodeData::Document => 9,
-        diting_dom::NodeData::Doctype { .. } => 10,
-        diting_dom::NodeData::DocumentFragment => 11,
-    };
-    ((wts >> (nt - 1)) & 1) != 0
-}
+use super::domcore_sub::{
+    TwFastHit, tw_make_hit, tw_node_data_matches_wts, tw_walk_next_in_dom, tw_wrap_hit_node,
+};
 
 #[inline(always)]
 fn tw_fast_params(
@@ -165,7 +143,6 @@ fn tw_next_fast_params(
 }
 
 use super::custom_elements_core::{adjust_iter_pair, node_is_inclusive_ancestor};
-use super::domcore_sub::{TwFastHit, tw_make_hit, tw_wrap_hit_node};
 
 #[inline]
 fn tw_commit_hit(
@@ -1006,97 +983,83 @@ webidl_cb!(fn cb_tw_prev_node(scope, args, mut rv) {
     rv.set_null();
 });
 
-webidl_cb!(fn cb_tw_next_node(scope, args, mut rv) {
-    let this = args.this();
-    let Some(meta) = tw_read_meta(this) else {
-        illegal_invocation(scope);
-        return;
-    };
-    // Pure-Rust bitmask fast path when `filter == null` (e.g. Lit's hot
-    // `createTreeWalker(document, 129)` on both main `Document` and `_IframeDocument`):
-    // reads packed internal fields directly, walks DomReadView in a single borrow,
-    // and wraps ONLY the accepted node.
-    if let Some((root_nid, cur_nid, wts, include_start)) = tw_next_fast_params(scope, this, meta) {
+crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_tw_next_node(
+    fast(info, iso, args, mut rv) {
+        let this = args.this();
+        let Some((f0, rn, cn, wts)) = tw_read_meta(this) else {
+            return false;
+        };
+        if (f0 & (TW_FLAG_HAS_FILTER | TW_FLAG_ACTIVE)) != 0 || rn < 0 || cn < 0 {
+            return false;
+        }
         if wts == 0 {
             rv.set_null();
-            return;
+            return true;
         }
-        let check_cdata = ((wts >> 2) & 1) != ((wts >> 3) & 1);
-        let hit = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
-            let view = d.0.read_view();
-            let cap = view.node_slot_count();
-            let root_id = diting_dom::NodeId::new(root_nid as u32);
-            let mut cur_id = diting_dom::NodeId::new(cur_nid as u32);
-            let mut cur_node = view.get(cur_id)?;
-            if include_start && tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata)
-            {
-                return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, cur_id));
-            }
-            for _ in 0..262_144usize {
-                let next_id = if let Some(child) = cur_node.first_child {
-                    child
-                } else {
-                    let mut n_id = cur_id;
-                    let mut n_ref = cur_node;
-                    let mut found = None;
-                    for _ in 0..=cap {
-                        if n_id == root_id {
-                            break;
-                        }
-                        if let Some(sib) = n_ref.next_sibling {
-                            found = Some(sib);
-                            break;
-                        }
-                        let p = n_ref.parent?;
-                        n_id = p;
-                        n_ref = view.get(p)?;
-                    }
-                    found?
-                };
-                cur_id = next_id;
-                cur_node = view.get(cur_id)?;
-                if tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata) {
-                    return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, cur_id));
-                }
-            }
-            None
-        })
-        .flatten();
-        if tw_commit_hit(scope, this, hit, &mut rv) {
-            return;
-        }
+        let Some(hit_opt) = crate::dom_wrapper::with_fast_dom_tree_iso(iso, |d| {
+            tw_walk_next_in_dom(d, rn, cn, wts, false)
+        }) else {
+            return false;
+        };
+        let Some(h) = hit_opt else {
+            rv.set_null();
+            return true;
+        };
+        v8::callback_scope!(unsafe cb_scope, info);
+        tw_commit_hit(&mut *cb_scope, this, Some(h), &mut rv)
     }
-    let (Some(root), Some(cur)) = (
-        tw_slot_obj(scope, this, TW_FLD_ROOT),
-        tw_slot_obj(scope, this, TW_FLD_CURRENT),
-    ) else {
+    slow(scope, args, mut rv) {
+        let this = args.this();
+        let Some(meta) = tw_read_meta(this) else {
+            illegal_invocation(scope);
+            return;
+        };
+        if let Some((root_nid, cur_nid, wts, include_start)) = tw_next_fast_params(scope, this, meta)
+        {
+            if wts == 0 {
+                rv.set_null();
+                return;
+            }
+            let hit = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                tw_walk_next_in_dom(d, root_nid, cur_nid, wts, include_start)
+            })
+            .flatten();
+            if tw_commit_hit(scope, this, hit, &mut rv) {
+                return;
+            }
+        }
+        let (Some(root), Some(cur)) = (
+            tw_slot_obj(scope, this, TW_FLD_ROOT),
+            tw_slot_obj(scope, this, TW_FLD_CURRENT),
+        ) else {
+            rv.set_null();
+            return;
+        };
+        let global = scope.get_current_context().global(scope);
+        let mut node_opt = call_dom_walk(scope, global, "next_in_subtree", root, cur);
+        let mut steps = 0usize;
+        while let Some(node) = node_opt {
+            if tw_stop(scope, &mut steps) {
+                break;
+            }
+            let Some(v) = tw_node_verdict(scope, this, node) else {
+                return;
+            };
+            if v == 1 {
+                tw_set_current_obj(scope, this, node);
+                rv.set(node.into());
+                return;
+            }
+            let op = if v == 2 {
+                "next_after_subtree"
+            } else {
+                "next_in_subtree"
+            };
+            node_opt = call_dom_walk(scope, global, op, root, node);
+        }
         rv.set_null();
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let mut node_opt = call_dom_walk(scope, global, "next_in_subtree", root, cur);
-    let mut steps = 0usize;
-    while let Some(node) = node_opt {
-        if tw_stop(scope, &mut steps) {
-            break;
-        }
-        let Some(v) = tw_node_verdict(scope, this, node) else {
-            return;
-        };
-        if v == 1 {
-            tw_set_current_obj(scope, this, node);
-            rv.set(node.into());
-            return;
-        }
-        let op = if v == 2 {
-            "next_after_subtree"
-        } else {
-            "next_in_subtree"
-        };
-        node_opt = call_dom_walk(scope, global, op, root, node);
     }
-    rv.set_null();
-});
+));
 
 // ---------------------------------------------------------------------------
 // NodeIterator

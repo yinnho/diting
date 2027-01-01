@@ -478,108 +478,114 @@ pub(crate) fn is_native_scroll_container(
 
 // mode: 0=offsetWidth, 1=offsetHeight, 2=offsetTop, 3=offsetLeft, 4=offsetParent,
 // 5=clientWidth, 6=clientHeight, 7=scrollWidth, 8=scrollHeight
-webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
-    if scope.is_execution_terminating() {
-        return;
+crate::webidl::core::v8_util::webidl_fast_cb!(fn cb_el_geom_get(
+    fast(iso, args, mut rv) {
+        gbcr_fast::try_fast_geom_get_zero_tls(iso, &args, &mut rv)
     }
-    let this = args.this();
-    let mode = args.data().int32_value(scope).unwrap_or(0);
-    let Some((nid_opt, tag_id)) = gbcr_fast::check_elem_brand_nid_fast(scope, this, mode <= 4)
-    else {
-        return;
-    };
-    if let Some(nid) = nid_opt
-        && gbcr_fast::try_fast_geom_get(scope, nid, tag_id, mode, &mut rv)
-    {
-        if mode <= 3 {
-            gbcr_fast::maybe_snapshot_offset_transition(scope, this, nid);
+    slow(scope, args, mut rv) {
+        if scope.is_execution_terminating() {
+            return;
         }
-        return;
-    }
-    let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
-    match mode {
-        0 | 1 => {
-            rv.set_double(fast::cb_geom_offset_extent(
-                scope,
-                global,
-                this,
-                nid_opt,
-                mode == 0,
-            ));
+        let this = args.this();
+        let mode = args.data().int32_value(scope).unwrap_or(0);
+        let Some((nid_opt, tag_id)) = gbcr_fast::check_elem_brand_nid_fast(scope, this, mode <= 4)
+        else {
+            return;
+        };
+        if let Some(nid) = nid_opt
+            && gbcr_fast::try_fast_geom_get(scope, nid, tag_id, mode, &mut rv)
+        {
+            if mode <= 3 {
+                gbcr_fast::maybe_snapshot_offset_transition(scope, this, nid);
+            }
+            return;
         }
-        2 | 3 => {
-            let is_top = mode == 2;
-            let n = if let Some(g) = query_client_offset_geom(scope, global, this, true) {
-                if is_top {
-                    g[4]
-                } else {
-                    g[5]
-                }
-            } else {
-                let k = if is_top { "y" } else { "x" };
-                let local_v = call_global(scope, global, "_ditingLocalBox", &[this.into()])
-                    .filter(|v| v.boolean_value(scope))
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|b| get_prop(scope, b, k))
-                    .and_then(|v| v.number_value(scope))
-                    .map(|v| v.round());
-                if let Some(v) = local_v {
-                    v
-                } else if is_top
-                    && get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
-                    && !display_none_rust(scope, global, this)
-                {
-                    query_mock_offset_top(scope, this).unwrap_or(0.0)
-                } else if !is_top
-                    && !display_none_rust(scope, global, this)
-                    && is_mock_block_container_tag_checked(scope, global, this, false)
-                {
-                    match query_mock_box_info(scope, this).float_align {
-                        MockFloatAlign::Left(off) if off > 0.0 => off.round(),
-                        MockFloatAlign::Right(off) => {
-                            let vw = win_dim(scope, global, true);
-                            let w = el_extent(scope, global, this, true, 100.0);
-                            (vw - w - off - 20.0).max(0.0).round()
-                        }
-                        _ => 0.0,
+        let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
+        match mode {
+            0 | 1 => {
+                rv.set_double(fast::cb_geom_offset_extent(
+                    scope,
+                    global,
+                    this,
+                    nid_opt,
+                    mode == 0,
+                ));
+            }
+            2 | 3 => {
+                let is_top = mode == 2;
+                let n = if let Some(g) = query_client_offset_geom(scope, global, this, true) {
+                    if is_top {
+                        g[4]
+                    } else {
+                        g[5]
                     }
                 } else {
-                    0.0
-                }
-            };
-            rv.set_double(n);
-        }
-        4 => {
-            let v: Local<v8::Value> = offset_parent_native(scope, global, this)
-                .map(Into::into)
-                .unwrap_or_else(|| v8::null(scope).into());
-            rv.set(v);
-        }
-        5 | 6 => {
-            rv.set_double(fast::cb_geom_client_extent(
-                scope,
-                global,
-                this,
-                nid_opt,
-                mode == 5,
-            ));
-        }
-        7 | 8 => {
-            rv.set_double(fast::cb_geom_scroll_extent(
-                scope,
-                global,
-                this,
-                nid_opt,
-                mode == 7,
-            ));
-        }
-        _ => {
-            rv.set_double(fast::cb_geom_scroll_extent(
-                scope, global, this, nid_opt, false,
-            ));
+                    let k = if is_top { "y" } else { "x" };
+                    let local_v = call_global(scope, global, "_ditingLocalBox", &[this.into()])
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|b| get_prop(scope, b, k))
+                        .and_then(|v| v.number_value(scope))
+                        .map(|v| v.round());
+                    if let Some(v) = local_v {
+                        v
+                    } else if is_top
+                        && get_prop(scope, this, "isConnected")
+                            .is_some_and(|v| v.boolean_value(scope))
+                        && !display_none_rust(scope, global, this)
+                    {
+                        query_mock_offset_top(scope, this).unwrap_or(0.0)
+                    } else if !is_top
+                        && !display_none_rust(scope, global, this)
+                        && is_mock_block_container_tag_checked(scope, global, this, false)
+                    {
+                        match query_mock_box_info(scope, this).float_align {
+                            MockFloatAlign::Left(off) if off > 0.0 => off.round(),
+                            MockFloatAlign::Right(off) => {
+                                let vw = win_dim(scope, global, true);
+                                let w = el_extent(scope, global, this, true, 100.0);
+                                (vw - w - off - 20.0).max(0.0).round()
+                            }
+                            _ => 0.0,
+                        }
+                    } else {
+                        0.0
+                    }
+                };
+                rv.set_double(n);
+            }
+            4 => {
+                let v: Local<v8::Value> = offset_parent_native(scope, global, this)
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::null(scope).into());
+                rv.set(v);
+            }
+            5 | 6 => {
+                rv.set_double(fast::cb_geom_client_extent(
+                    scope,
+                    global,
+                    this,
+                    nid_opt,
+                    mode == 5,
+                ));
+            }
+            7 | 8 => {
+                rv.set_double(fast::cb_geom_scroll_extent(
+                    scope,
+                    global,
+                    this,
+                    nid_opt,
+                    mode == 7,
+                ));
+            }
+            _ => {
+                rv.set_double(fast::cb_geom_scroll_extent(
+                    scope, global, this, nid_opt, false,
+                ));
+            }
         }
     }
-});
+));
 
 #[inline]
 fn new_dom_rect<'s>(

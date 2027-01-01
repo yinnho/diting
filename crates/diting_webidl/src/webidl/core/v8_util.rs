@@ -14,17 +14,6 @@ use crate::webidl::finalize::finalize_window::{
 /// Declare a V8 native function callback (`unsafe extern "C" fn`) without repeating
 /// the `FunctionCallbackInfo` / `FunctionCallbackArguments` / `callback_scope!` /
 /// `ReturnValue` / `global` preamble.
-///
-/// Supported parameter shapes (zero unused bindings in any arm):
-/// - `()` — no-op callback (`_info`)
-/// - `(scope)` — `v8::callback_scope!` only
-/// - `(scope, mut rv)` — `scope` + `ReturnValue`
-/// - `(scope, args)` — `scope` + `FunctionCallbackArguments`
-/// - `(scope, args, mut rv)` — `scope` + `args` + `ReturnValue`
-/// - `(scope, global, _)` — `scope` + `global` (no `args`)
-/// - `(scope, global, _, mut rv)` — `scope` + `global` + `ReturnValue` (no `args`)
-/// - `(scope, global, args)` — `scope` + `global` + `args`
-/// - `(scope, global, args, mut rv)` — `scope` + `global` + `args` + `ReturnValue`
 macro_rules! webidl_cb {
     (@entry $(#[$meta:meta])* $vis:vis fn $name:ident($info:ident) { $($body:tt)* }) => {
         $(#[$meta])*
@@ -155,6 +144,82 @@ macro_rules! webidl_cb {
     };
 }
 pub(crate) use webidl_cb;
+
+/// Zero-`CallbackScope`, zero-`OWNER`-TLS V8 native callback entry:
+/// runs `$fast` inside `guard_v8_boundary` with `&v8::Isolate` (no `HandleScope`
+/// allocation or TLS touch) and only falls back via `guard_ffi_fn` to a `#[cold]`
+/// `v8::callback_scope!` `$slow` path when `$fast` returns `false`.
+macro_rules! webidl_fast_cb {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident(
+        fast($iso:ident, $fargs:ident, mut $frv:ident) { $($fast:tt)* }
+        slow($scope:ident, $sargs:ident, mut $srv:ident) { $($slow:tt)* }
+    )) => {
+        $crate::webidl::core::v8_util::webidl_fast_cb!(
+            $(#[$meta])* $vis fn $name(
+                fast(_info, $iso, $fargs, mut $frv) { $($fast)* }
+                slow($scope, $sargs, mut $srv) { $($slow)* }
+            )
+        );
+    };
+    ($(#[$meta:meta])* $vis:vis fn $name:ident(
+        fast($iso:ident, $fargs:ident) { $($fast:tt)* }
+        slow($scope:ident, $sargs:ident) { $($slow:tt)* }
+    )) => {
+        $(#[$meta])*
+        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
+            #[cold]
+            #[inline(never)]
+            fn __slow(info: *const ::v8::FunctionCallbackInfo) {
+                let info = unsafe { &*info };
+                let parts = info.get_parts();
+                let $sargs = ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+                ::v8::callback_scope!(unsafe __cb_scope, info);
+                #[allow(unused_variables)]
+                let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
+                $($slow)*
+            }
+            let handled = ::diting_runtime::op_reg::guard_v8_boundary(true, || {
+                let info_ref = unsafe { &*info };
+                let parts = info_ref.get_parts();
+                let $fargs = ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
+                let $iso = unsafe { ::v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+                $($fast)*
+            });
+            if !handled { ::diting_runtime::op_reg::guard_ffi_fn(info, __slow); }
+        }
+    };
+    ($(#[$meta:meta])* $vis:vis fn $name:ident(
+        fast($finfo:ident, $iso:ident, $fargs:ident, mut $frv:ident) { $($fast:tt)* }
+        slow($scope:ident, $sargs:ident, mut $srv:ident) { $($slow:tt)* }
+    )) => {
+        $(#[$meta])*
+        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
+            #[cold]
+            #[inline(never)]
+            fn __slow(info: *const ::v8::FunctionCallbackInfo) {
+                let info = unsafe { &*info };
+                let parts = info.get_parts();
+                let $sargs = ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+                #[allow(unused_mut)]
+                let mut $srv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
+                ::v8::callback_scope!(unsafe __cb_scope, info);
+                #[allow(unused_variables)]
+                let $scope: &mut ::v8::PinScope<'_, '_> = &mut *__cb_scope;
+                $($slow)*
+            }
+            let handled = ::diting_runtime::op_reg::guard_v8_boundary(true, || {
+                let $finfo = unsafe { &*info };
+                let parts = $finfo.get_parts();
+                let $fargs = ::v8::FunctionCallbackArguments::from_function_callback_info_parts($finfo, &parts);
+                let mut $frv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info($finfo);
+                let $iso = unsafe { ::v8::Isolate::ref_from_raw_isolate_ptr_unchecked(&parts.isolate) };
+                $($fast)*
+            });
+            if !handled { ::diting_runtime::op_reg::guard_ffi_fn(info, __slow); }
+        }
+    };
+}
+pub(crate) use webidl_fast_cb;
 
 /// Create an internalized one-byte ASCII V8 string, hitting the per-Isolate
 /// `PrivKeyMap::hot_istr` slot cache for the 96 hottest property names (zero
@@ -402,54 +467,32 @@ fn set_prop_cached(
     let _ = obj.set(scope, k.into(), val);
 }
 
-/// Read property `name` on `obj` as a `v8::Object`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_obj<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Object>> {
-    get_prop_cached(scope, obj, name).and_then(as_obj)
+macro_rules! def_prop_cast {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty, $cast:ident;)+) => {
+        $(
+            $(#[$m])*
+            #[cfg_attr(not(debug_assertions), inline(always))]
+            pub(crate) fn $name<'s>(
+                scope: &mut v8::PinScope<'s, '_>,
+                obj: Local<'_, v8::Object>,
+                name: &str,
+            ) -> Option<Local<'s, $ty>> {
+                get_prop_cached(scope, obj, name).and_then($cast)
+            }
+        )+
+    };
 }
-
-/// Read property `name` on `obj` as a `v8::Function`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Function>> {
-    get_prop_cached(scope, obj, name).and_then(as_fn)
-}
-
-/// Read property `name` on `obj` as a `v8::Array`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Array>> {
-    get_prop_cached(scope, obj, name).and_then(as_arr)
-}
-
-/// Read property `name` on `obj` as a `v8::Map`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Map>> {
-    get_prop_cached(scope, obj, name).and_then(as_map)
-}
-
-/// Read property `name` on `obj` as a `v8::Set`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_set<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Set>> {
-    get_prop_cached(scope, obj, name).and_then(as_set)
+def_prop_cast! {
+    /// Read property `name` on `obj` as a `v8::Object`.
+    prop_obj -> v8::Object, as_obj;
+    /// Read property `name` on `obj` as a `v8::Function`.
+    prop_fn -> v8::Function, as_fn;
+    /// Read property `name` on `obj` as a `v8::Array`.
+    prop_arr -> v8::Array, as_arr;
+    /// Read property `name` on `obj` as a `v8::Map`.
+    prop_map -> v8::Map, as_map;
+    /// Read property `name` on `obj` as a `v8::Set`.
+    prop_set -> v8::Set, as_set;
 }
 
 /// Read property `name` on `obj` as a Rust `String`, returning `None` if not a JS string.
@@ -486,34 +529,28 @@ pub(crate) fn prop_to_str(
         .map(|s| s.to_rust_string_lossy(scope))
 }
 
-/// Read property `name` on `obj` as `f64` via `number_value`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_f64(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<f64> {
-    get_prop_cached(scope, obj, name).and_then(|v| v.number_value(scope))
+macro_rules! def_prop_num {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty, $meth:ident;)+) => {
+        $(
+            $(#[$m])*
+            #[cfg_attr(not(debug_assertions), inline(always))]
+            pub(crate) fn $name(
+                scope: &mut v8::PinScope<'_, '_>,
+                obj: Local<'_, v8::Object>,
+                name: &str,
+            ) -> Option<$ty> {
+                get_prop_cached(scope, obj, name).and_then(|v| v.$meth(scope))
+            }
+        )+
+    };
 }
-
-/// Read property `name` on `obj` as `i32` via `int32_value`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_i32(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<i32> {
-    get_prop_cached(scope, obj, name).and_then(|v| v.int32_value(scope))
-}
-
-/// Read property `name` on `obj` as `u32` via `uint32_value`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn prop_u32(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<u32> {
-    get_prop_cached(scope, obj, name).and_then(|v| v.uint32_value(scope))
+def_prop_num! {
+    /// Read property `name` on `obj` as `f64` via `number_value`.
+    prop_f64 -> f64, number_value;
+    /// Read property `name` on `obj` as `i32` via `int32_value`.
+    prop_i32 -> i32, int32_value;
+    /// Read property `name` on `obj` as `u32` via `uint32_value`.
+    prop_u32 -> u32, uint32_value;
 }
 
 /// Read property `name` on `obj` as a JS boolean (`false` if missing/thrown).
@@ -551,54 +588,32 @@ pub(crate) fn as_obj_or_parse_json<'s>(
 mod priv_slot;
 pub(crate) use priv_slot::*;
 
-/// Read element `idx` from an array/object as a `v8::Object`.
-#[inline]
-pub(crate) fn idx_obj<'s, 'a>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<Local<'s, v8::Object>> {
-    arr.into().get_index(scope, idx).and_then(as_obj)
+macro_rules! def_idx_cast {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty, $cast:ident;)+) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub(crate) fn $name<'s, 'a>(
+                scope: &mut v8::PinScope<'s, '_>,
+                arr: impl Into<Local<'a, v8::Object>>,
+                idx: u32,
+            ) -> Option<Local<'s, $ty>> {
+                arr.into().get_index(scope, idx).and_then($cast)
+            }
+        )+
+    };
 }
-
-/// Read element `idx` from an array/object as a `v8::Function`.
-#[inline]
-pub(crate) fn idx_fn<'s, 'a>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<Local<'s, v8::Function>> {
-    arr.into().get_index(scope, idx).and_then(as_fn)
-}
-
-/// Read element `idx` from an array/object as a `v8::Array`.
-#[inline]
-pub(crate) fn idx_arr<'s, 'a>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<Local<'s, v8::Array>> {
-    arr.into().get_index(scope, idx).and_then(as_arr)
-}
-
-/// Read element `idx` from an array/object as a `v8::Map`.
-#[inline]
-pub(crate) fn idx_map<'s, 'a>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<Local<'s, v8::Map>> {
-    arr.into().get_index(scope, idx).and_then(as_map)
-}
-
-/// Read element `idx` from an array/object as a `v8::Set`.
-#[inline]
-pub(crate) fn idx_set<'s, 'a>(
-    scope: &mut v8::PinScope<'s, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<Local<'s, v8::Set>> {
-    arr.into().get_index(scope, idx).and_then(as_set)
+def_idx_cast! {
+    /// Read element `idx` from an array/object as a `v8::Object`.
+    idx_obj -> v8::Object, as_obj;
+    /// Read element `idx` from an array/object as a `v8::Function`.
+    idx_fn -> v8::Function, as_fn;
+    /// Read element `idx` from an array/object as a `v8::Array`.
+    idx_arr -> v8::Array, as_arr;
+    /// Read element `idx` from an array/object as a `v8::Map`.
+    idx_map -> v8::Map, as_map;
+    /// Read element `idx` from an array/object as a `v8::Set`.
+    idx_set -> v8::Set, as_set;
 }
 
 /// Read element `idx` from an array/object as a Rust `String` (only if JS string).
@@ -626,40 +641,28 @@ pub(crate) fn idx_str_lossy<'a>(
         .map(|v| v.to_rust_string_lossy(scope))
 }
 
-/// Read element `idx` from an array/object as `i32`.
-#[inline]
-pub(crate) fn idx_i32<'a>(
-    scope: &mut v8::PinScope<'_, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<i32> {
-    arr.into()
-        .get_index(scope, idx)
-        .and_then(|v| v.int32_value(scope))
+macro_rules! def_idx_num {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty, $meth:ident;)+) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            pub(crate) fn $name<'a>(
+                scope: &mut v8::PinScope<'_, '_>,
+                arr: impl Into<Local<'a, v8::Object>>,
+                idx: u32,
+            ) -> Option<$ty> {
+                arr.into().get_index(scope, idx).and_then(|v| v.$meth(scope))
+            }
+        )+
+    };
 }
-
-/// Read element `idx` from an array/object as `u32`.
-#[inline]
-pub(crate) fn idx_u32<'a>(
-    scope: &mut v8::PinScope<'_, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<u32> {
-    arr.into()
-        .get_index(scope, idx)
-        .and_then(|v| v.uint32_value(scope))
-}
-
-/// Read element `idx` from an array/object as `f64`.
-#[inline]
-pub(crate) fn idx_f64<'a>(
-    scope: &mut v8::PinScope<'_, '_>,
-    arr: impl Into<Local<'a, v8::Object>>,
-    idx: u32,
-) -> Option<f64> {
-    arr.into()
-        .get_index(scope, idx)
-        .and_then(|v| v.number_value(scope))
+def_idx_num! {
+    /// Read element `idx` from an array/object as `i32`.
+    idx_i32 -> i32, int32_value;
+    /// Read element `idx` from an array/object as `u32`.
+    idx_u32 -> u32, uint32_value;
+    /// Read element `idx` from an array/object as `f64`.
+    idx_f64 -> f64, number_value;
 }
 
 /// Read element `idx` from an array/object as a JS boolean (`false` if missing/thrown).
@@ -674,52 +677,32 @@ pub(crate) fn idx_bool<'a>(
         .is_some_and(|v| v.boolean_value(scope))
 }
 
-/// Set string property `name` on `obj`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn set_prop_str(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    val: &str,
-) {
-    let sv = v8_str(scope, val);
-    set_prop_cached(scope, obj, name, sv.into());
+macro_rules! def_set_prop_prim {
+    ($($(#[$m:meta])* $name:ident ($val:ident : $ty:ty) => $make:expr;)+) => {
+        $(
+            $(#[$m])*
+            #[cfg_attr(not(debug_assertions), inline(always))]
+            pub(crate) fn $name(
+                scope: &mut v8::PinScope<'_, '_>,
+                obj: Local<'_, v8::Object>,
+                name: &str,
+                $val: $ty,
+            ) {
+                let v: Local<v8::Value> = ($make)(scope, $val).into();
+                set_prop_cached(scope, obj, name, v);
+            }
+        )+
+    };
 }
-
-/// Set boolean property `name` on `obj`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn set_prop_bool(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    val: bool,
-) {
-    let bv = v8::Boolean::new(scope, val);
-    set_prop_cached(scope, obj, name, bv.into());
-}
-
-/// Set `i32` property `name` on `obj`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn set_prop_i32(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    val: i32,
-) {
-    let iv = v8::Integer::new(scope, val);
-    set_prop_cached(scope, obj, name, iv.into());
-}
-
-/// Set `f64` property `name` on `obj`.
-#[cfg_attr(not(debug_assertions), inline(always))]
-pub(crate) fn set_prop_f64(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    name: &str,
-    val: f64,
-) {
-    let nv = v8::Number::new(scope, val);
-    set_prop_cached(scope, obj, name, nv.into());
+def_set_prop_prim! {
+    /// Set string property `name` on `obj`.
+    set_prop_str(val: &str) => v8_str;
+    /// Set boolean property `name` on `obj`.
+    set_prop_bool(val: bool) => v8::Boolean::new;
+    /// Set `i32` property `name` on `obj`.
+    set_prop_i32(val: i32) => v8::Integer::new;
+    /// Set `f64` property `name` on `obj`.
+    set_prop_f64(val: f64) => v8::Number::new;
 }
 
 /// Read an object stored at index `idx` in a V8 callback context `Array`.
@@ -1388,29 +1371,31 @@ ext_refs!(=>
     cb_priv_handler_get, cb_priv_handler_set,
 );
 
-webidl_cb!(
-    pub(crate) fn cb_noop() {}
-);
+macro_rules! trivial_ret_cb {
+    ($name:ident, |$args:ident, $rv:ident| $body:expr) => {
+        pub(crate) unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
+            ::diting_runtime::op_reg::guard_v8_boundary((), || {
+                let info_ref = unsafe { &*info };
+                let parts = info_ref.get_parts();
+                #[allow(unused_variables)]
+                let $args = ::v8::FunctionCallbackArguments::from_function_callback_info_parts(
+                    info_ref, &parts,
+                );
+                let mut $rv =
+                    ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info_ref);
+                $body
+            });
+        }
+    };
+}
 
-webidl_cb!(pub(crate) fn cb_ret_null(_scope, mut rv) {
-    rv.set_null();
-});
-
-webidl_cb!(pub(crate) fn cb_ret_false(_scope, mut rv) {
-    rv.set_bool(false);
-});
-
-webidl_cb!(pub(crate) fn cb_ret_true(_scope, mut rv) {
-    rv.set_bool(true);
-});
-
-webidl_cb!(pub(crate) fn cb_ret_zero(_scope, mut rv) {
-    rv.set_int32(0);
-});
-
-webidl_cb!(pub(crate) fn cb_ret_neg_one(_scope, mut rv) {
-    rv.set_int32(-1);
-});
+pub(crate) unsafe extern "C" fn cb_noop(_info: *const ::v8::FunctionCallbackInfo) {}
+trivial_ret_cb!(cb_ret_null, |_args, rv| rv.set_null());
+trivial_ret_cb!(cb_ret_false, |_args, rv| rv.set_bool(false));
+trivial_ret_cb!(cb_ret_true, |_args, rv| rv.set_bool(true));
+trivial_ret_cb!(cb_ret_zero, |_args, rv| rv.set_int32(0));
+trivial_ret_cb!(cb_ret_neg_one, |_args, rv| rv.set_int32(-1));
+trivial_ret_cb!(cb_ret_data, |args, rv| rv.set(args.data()));
 
 webidl_cb!(pub(crate) fn cb_ret_empty_str(scope, mut rv) {
     rv.set(istr(scope, b"").into());
@@ -1418,10 +1403,6 @@ webidl_cb!(pub(crate) fn cb_ret_empty_str(scope, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_ret_empty_arr(scope, mut rv) {
     rv.set(v8::Array::new(scope, 0).into());
-});
-
-webidl_cb!(pub(crate) fn cb_ret_data(_scope, args, mut rv) {
-    rv.set(args.data());
 });
 
 webidl_cb!(pub(crate) fn cb_illegal_ctor_named(scope, args) {

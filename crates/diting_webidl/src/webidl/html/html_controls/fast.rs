@@ -124,6 +124,178 @@ pub(super) fn is_checked_clean_after_reset_fast(
 }
 
 #[inline]
+pub(crate) fn sel_start_get_eff(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    val_len: u32,
+) -> Option<u32> {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+        && crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.dom_core
+                .borrow()
+                .is_input_sel_at_end(diting_dom::NodeId::new(nid as u32))
+        }) == Some(true)
+    {
+        return Some(val_len);
+    }
+    crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, el)
+}
+
+#[inline]
+pub(crate) fn sel_end_get_eff(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    val_len: u32,
+) -> Option<u32> {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+        && crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.dom_core
+                .borrow()
+                .is_input_sel_at_end(diting_dom::NodeId::new(nid as u32))
+        }) == Some(true)
+    {
+        return Some(val_len);
+    }
+    crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, el)
+}
+
+#[inline]
+pub(crate) fn note_explicit_sel_write(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+    {
+        let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.dom_core
+                .borrow()
+                .mark_explicit_sel_node(diting_dom::NodeId::new(nid as u32));
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn flush_input_sel_at_end_to_priv(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0)
+    else {
+        return;
+    };
+    let id = diting_dom::NodeId::new(nid as u32);
+    let flushed_len = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let c = st.dom_core.borrow();
+        if !c.clear_input_sel_at_end(id) {
+            return None;
+        }
+        c.mark_explicit_sel_node(id);
+        let dom_g = st.dom_tree.borrow();
+        let dom = dom_g.as_ref()?;
+        let len = dom
+            .with_node(id, |n| {
+                let raw = n
+                    .live_value()
+                    .or_else(|| n.get_attribute("value"))
+                    .unwrap_or("");
+                raw.encode_utf16().count() as u32
+            })
+            .unwrap_or(0);
+        Some(len)
+    })
+    .flatten();
+    if let Some(len) = flushed_len {
+        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, len);
+        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, len);
+    }
+}
+
+#[inline]
+pub(crate) fn note_user_edited_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+        let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+            st.dom_core
+                .borrow()
+                .mark_user_edited_node(diting_dom::NodeId::new(nid as u32));
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn node_is_radio_input_match(
+    n: &diting_dom::tree::Node,
+    require_form_attr: bool,
+) -> bool {
+    let diting_dom::NodeData::Element { name, attrs, .. } = &n.data else {
+        return false;
+    };
+    if !name.local.as_str().eq_ignore_ascii_case("input") {
+        return false;
+    }
+    let (mut is_radio, mut has_form) = (false, !require_form_attr);
+    for a in attrs.iter().filter(|a| a.name.ns.is_empty()) {
+        if a.name.local.as_str().eq_ignore_ascii_case("type") {
+            is_radio = a.value.trim().eq_ignore_ascii_case("radio");
+        } else if require_form_attr && a.name.local.as_str().eq_ignore_ascii_case("form") {
+            has_form = true;
+        }
+    }
+    is_radio && has_form
+}
+
+#[inline]
+pub(crate) fn is_dom_radio_input(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0);
+    let Some(nid) = nid_opt else {
+        return true;
+    };
+    crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
+        let rv = h.0.read_view();
+        rv.get(diting_dom::NodeId::new(nid as u32))
+            .is_some_and(|n| node_is_radio_input_match(n, false))
+    })
+    .unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn note_input_reset_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    mark_checked_clean: bool,
+) {
+    let nid_opt = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+        .map(|(n, _)| n)
+        .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+        .filter(|&n| n >= 0);
+    let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+        let c = st.dom_core.borrow();
+        if mark_checked_clean {
+            c.has_checked_clean_after_reset.set(true);
+        }
+        if let Some(nid) = nid_opt {
+            let id = diting_dom::NodeId::new(nid as u32);
+            c.clear_input_sel_at_end(id);
+            c.clear_user_edited_node(id);
+        }
+    });
+}
+
+#[inline]
 pub(super) fn clear_user_edit_if_present(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -132,6 +304,17 @@ pub(super) fn clear_user_edit_if_present(
     let pk = priv_key_bytes(scope, b"diting#user_edited");
     if el.has_private(scope, pk) == Some(true) {
         clear_user_edit(scope, global, el);
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+            .filter(|&n| n >= 0)
+        {
+            let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+                st.dom_core
+                    .borrow()
+                    .clear_user_edited_node(diting_dom::NodeId::new(nid as u32));
+            });
+        }
     }
 }
 
@@ -141,6 +324,207 @@ fn clear_user_edit_if_present_lazy(scope: &mut v8::PinScope<'_, '_>, el: Local<'
     if el.has_private(scope, pk) == Some(true) {
         let global = crate::webidl::iframe::iframe_fast_apis::top_global_of(scope);
         clear_user_edit(scope, global, el);
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(el)
+            .map(|(n, _)| n)
+            .or_else(|| crate::dom_wrapper::dom_node_nid(scope, el))
+            .filter(|&n| n >= 0)
+        {
+            let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+                st.dom_core
+                    .borrow()
+                    .clear_user_edited_node(diting_dom::NodeId::new(nid as u32));
+            });
+        }
+    }
+}
+
+/// Zero-`CallbackScope`, zero-`OWNER`-TLS, zero-`SetPrivate` fast entry for
+/// `cb_input_acc` (`op == 3` `set value`, `op == 10` `get checked`, `op == 11`
+/// `set checked`) on packed `<input>` elements.
+#[inline]
+pub(super) fn try_cb_input_acc_zero_tls(
+    isolate: &v8::Isolate,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> bool {
+    let Ok(op_i) = Local::<v8::Int32>::try_from(args.data()) else {
+        return false;
+    };
+    let op = op_i.value();
+    if !matches!(op, 3 | 10 | 11) {
+        return false;
+    }
+    let this = args.this();
+    // fast-path: non-packed / proxy / non-element receivers fall back to `cb_input_acc` slow path.
+    let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) else {
+        return false;
+    };
+    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) == 0 || nid < 0 {
+        return false;
+    }
+    let id = diting_dom::NodeId::new(nid as u32);
+    match op {
+        3 => {
+            if any_raw_live_surr() {
+                return false;
+            }
+            let v = args.get(0);
+            let mut small = [0u8; 256];
+            let mut med = [0u8; 2048];
+            let mut ibuf = [0u8; 16];
+            let val_str: &str = if v.is_null() {
+                ""
+            } else if let Ok(s) = Local::<v8::String>::try_from(v) {
+                let len = s.length();
+                if len == 0 {
+                    ""
+                } else if !s.is_onebyte() {
+                    return false;
+                } else if len <= small.len() {
+                    let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut small)
+                    else {
+                        return false;
+                    };
+                    a
+                } else if len <= med.len() {
+                    let Some(a) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut med)
+                    else {
+                        return false;
+                    };
+                    a
+                } else {
+                    return false;
+                }
+            } else if let Ok(iv) = Local::<v8::Int32>::try_from(v) {
+                crate::dom_core::mutate::fmt_i32_ascii(iv.value(), &mut ibuf)
+            } else {
+                return false;
+            };
+            if val_str.bytes().any(|b| b == b'\r' || b == b'\n') {
+                return false;
+            }
+            crate::dom_wrapper::with_fast_dom_core_tree(isolate, |c, dom, h| {
+                if c.is_user_edited_node(id) || c.is_explicit_sel_node(id) {
+                    return false;
+                }
+                let Some((changed, same_live)) = dom
+                    .with_node(id, |n| {
+                        let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                            return None;
+                        };
+                        if name.local.as_str() != "input"
+                            || name.ns != diting_dom::diting_html5ever::ns!(html)
+                        {
+                            return None;
+                        }
+                        let raw_ty = n.get_attribute_ns("", "type").unwrap_or("");
+                        if !matches!(
+                            normalize_valid_input_type_static(raw_ty),
+                            "text" | "search" | "tel" | "password"
+                        ) {
+                            return None;
+                        }
+                        let live = n.live_value();
+                        let prev = live.or_else(|| n.get_attribute("value")).unwrap_or("");
+                        let ch = prev.bytes().any(|b| b == b'\r' || b == b'\n') || prev != val_str;
+                        Some((ch, live == Some(val_str)))
+                    })
+                    .flatten()
+                else {
+                    return false;
+                };
+                let len = val_str.len();
+                let conn = dom.is_connected(id);
+                if !same_live {
+                    dom.with_node_mut(id, |n| n.set_live_value(val_str.to_string()));
+                }
+                dom.note_live_change_for(id);
+                if changed {
+                    crate::dom_direct::DirectDom(dom).set_selection(nid, len, len);
+                    if len > 0 {
+                        c.mark_input_sel_at_end(id);
+                    } else {
+                        c.clear_input_sel_at_end(id);
+                    }
+                }
+                c.bump_mutation_epoch();
+                if h.has_layout_observers() {
+                    h.invalidate_layout(conn || changed);
+                }
+                true
+            }) == Some(true)
+        }
+        10 => {
+            let res = crate::dom_wrapper::with_fast_dom_core_tree(isolate, |c, dom, _| {
+                let (live_chk, attr_chk) = dom
+                    .with_node(id, |n| {
+                        let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                            return None;
+                        };
+                        if name.local.as_str() != "input"
+                            || name.ns != diting_dom::diting_html5ever::ns!(html)
+                        {
+                            return None;
+                        }
+                        Some((n.live_checked(), n.get_attribute("checked").is_some()))
+                    })
+                    .flatten()?;
+                if live_chk.is_some() && c.has_checked_clean_after_reset.get() {
+                    return None;
+                }
+                Some(live_chk.unwrap_or(attr_chk))
+            })
+            .flatten();
+            if let Some(b) = res {
+                rv.set_bool(b);
+                true
+            } else {
+                false
+            }
+        }
+        11 => {
+            let arg0 = args.get(0);
+            let checked = if arg0.is_true() {
+                true
+            } else if arg0.is_false() || arg0.is_null_or_undefined() {
+                false
+            } else {
+                return false;
+            };
+            crate::dom_wrapper::with_fast_dom_core_tree(isolate, |c, dom, h| {
+                let Some((was_some, is_radio)) = dom
+                    .with_node(id, |n| {
+                        let diting_dom::NodeData::Element { name, .. } = &n.data else {
+                            return None;
+                        };
+                        if name.local.as_str() != "input"
+                            || name.ns != diting_dom::diting_html5ever::ns!(html)
+                        {
+                            return None;
+                        }
+                        let rad = checked
+                            && n.get_attribute("type")
+                                .is_some_and(|t| t.eq_ignore_ascii_case("radio"));
+                        Some((n.live_checked().is_some(), rad))
+                    })
+                    .flatten()
+                else {
+                    return false;
+                };
+                if is_radio || (was_some && c.has_checked_clean_after_reset.get()) {
+                    return false;
+                }
+                let conn = dom.is_connected(id);
+                dom.with_node_mut(id, |n| n.set_live_checked(checked));
+                dom.note_live_change_for(id);
+                c.bump_mutation_epoch();
+                if h.has_layout_observers() {
+                    h.invalidate_layout(conn);
+                }
+                true
+            }) == Some(true)
+        }
+        _ => false,
     }
 }
 
@@ -223,10 +607,20 @@ pub(super) fn try_set_input_value_ascii_fast(
         if h.has_layout_observers() {
             h.invalidate_layout(conn || changed);
         }
-        Some((changed, len as u32))
+        let had_explicit = c.is_explicit_sel_node(id);
+        if changed && !had_explicit {
+            if len > 0 {
+                c.mark_input_sel_at_end(id);
+            } else {
+                c.clear_input_sel_at_end(id);
+            }
+        } else if changed {
+            c.clear_input_sel_at_end(id);
+        }
+        Some((changed, len as u32, had_explicit))
     })
     .flatten();
-    let Some((changed, len)) = res else {
+    let Some((changed, len, had_explicit)) = res else {
         return false;
     };
     clear_user_edit_if_present_lazy(scope, this);
@@ -237,14 +631,12 @@ pub(super) fn try_set_input_value_ascii_fast(
             let _ = this.set_private(scope, pk, undef);
         }
     }
-    if changed {
+    if changed && had_explicit {
         let len_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, len).into();
         let pk_s = priv_key_bytes(scope, PRIV_SEL_START);
         let pk_e = priv_key_bytes(scope, PRIV_SEL_END);
         let _ = this.set_private(scope, pk_s, len_v);
         let _ = this.set_private(scope, pk_e, len_v);
-        // All `PRIV_SEL_DIR` readers treat absent as `"none"`; skip SetPrivate
-        // and string lookup unless a non-default direction was previously set.
         let pk_d = priv_key_bytes(scope, PRIV_SEL_DIR);
         if this.has_private(scope, pk_d) == Some(true) {
             let none_v: Local<v8::Value> = istr(scope, b"none").into();
@@ -443,16 +835,20 @@ unsafe extern "C" fn fast_input_checked_get(
         {
             // SAFETY: `opts` belongs to the currently entered isolate on this thread.
             let isolate = unsafe { opts.isolate_unchecked() };
-            if let Some((live_chk, attr_chk)) =
-                crate::dom_wrapper::with_fast_dom_core_tree(isolate, |_, dom, _| {
-                    dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                        (n.live_checked(), n.get_attribute("checked").is_some())
-                    })
-                    .unwrap_or((None, false))
+            if let Some((live_chk, attr_chk, any_reset)) =
+                crate::dom_wrapper::with_fast_dom_core_tree(isolate, |core, dom, _| {
+                    let any_reset = core.has_checked_clean_after_reset.get();
+                    let pair = dom
+                        .with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                            (n.live_checked(), n.get_attribute("checked").is_some())
+                        })
+                        .unwrap_or((None, false));
+                    (pair.0, pair.1, any_reset)
                 })
             {
                 return match live_chk {
                     None => attr_chk,
+                    Some(c) if !any_reset => c,
                     Some(c) => {
                         v8::callback_scope!(unsafe scope, opts);
                         if is_checked_clean_after_reset_fast(scope, recv) {

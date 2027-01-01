@@ -16,7 +16,7 @@ use v8::{FunctionCallbackArguments, Local, Name, PropertyDescriptor};
 
 use super::domcore_node::nid_val;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_i32, prop_obj, prop_u32, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::set_str;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -848,7 +848,17 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
         ) {
             return None;
         }
-    if !prop_bool(scope, global, "__moCount") {
+    let rc_has_mo = match single_or_frag {
+        Some(cand) => super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(
+            scope,
+            global,
+            &[this, cand],
+        ),
+        None => {
+            super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(scope, global, &[this])
+        }
+    };
+    if !rc_has_mo {
         let mut prev: Option<Local<v8::Value>> = None;
         let mut steps = 0usize;
         while let Some(c) = get_prop(scope, this, "firstChild").filter(|v| v.boolean_value(scope)) {
@@ -1009,7 +1019,7 @@ webidl_cb!(pub(crate) fn cb_el_before_after_replace(scope, args) -> Option<()> {
                 return None;
             }
         }
-        if prop_bool(scope, global, "__moCount") {
+        if super::domcore_scan::frag_fast::mo_may_watch_child_list_objs(scope, global, &[parent]) {
             let nl: Local<v8::Value> = v8::null(scope).into();
             let prev_nid = prop_obj(scope, this, "previousSibling")
                 .map(|o| nid_val(scope, o))

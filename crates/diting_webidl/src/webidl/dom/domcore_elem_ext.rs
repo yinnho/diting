@@ -688,6 +688,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
             .unwrap_or(0);
         super::dom_wrap_sel::sel_start_set(scope, this, vlen);
         super::dom_wrap_sel::sel_end_set(scope, this, vlen);
+        crate::webidl::html::html_controls::note_explicit_sel_write(scope, this);
         let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
     }
     let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());

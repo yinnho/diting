@@ -17,12 +17,15 @@ use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, make_native_fn_fast};
 mod fast;
 pub(crate) use fast::{
-    FAST_INPUT_CHECKED_GET, any_raw_live_surr, normalize_valid_input_type_static,
+    FAST_INPUT_CHECKED_GET, any_raw_live_surr, flush_input_sel_at_end_to_priv, is_dom_radio_input,
+    node_is_radio_input_match, normalize_valid_input_type_static, note_explicit_sel_write,
+    note_input_reset_state, sel_end_get_eff, sel_start_get_eff,
 };
 use fast::{
     clear_checked_clean_after_reset_fast, clear_user_edit_if_present,
-    is_checked_clean_after_reset_fast, note_raw_live_surr, try_get_input_value_fast,
-    try_set_input_checked_fast, try_set_input_value_ascii_fast,
+    is_checked_clean_after_reset_fast, note_raw_live_surr, note_user_edited_el,
+    try_cb_input_acc_zero_tls, try_get_input_value_fast, try_set_input_checked_fast,
+    try_set_input_value_ascii_fast,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -390,6 +393,7 @@ pub(crate) fn set_input_value_impl(
         let raw_len = raw_s.encode_utf16().count() as u32;
         crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, raw_len);
         crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, raw_len);
+        note_explicit_sel_write(scope, this);
         let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         return None;
     }
@@ -457,6 +461,7 @@ pub(crate) fn set_input_value_impl(
         crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
         crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
         crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
+        note_explicit_sel_write(scope, this);
         if let Some(nid_i) = nid_opt {
             super::html_selectedcontent::mirror_selection_direct_nid(scope, nid_i, len, len);
         } else {
@@ -510,12 +515,17 @@ webidl_cb!(fn cb_ctrl_form(scope, global, args, mut rv) {
     rv.set(resolve_control_form_owner(scope, global, args.this()));
 });
 
-// HTMLInputElement accessors:
-// 0=get type, 1=set type, 2=get value, 3=set value, 4=get files, 5=set files,
-// 6=get valueAsNumber, 7=set valueAsNumber, 8=get valueAsDate, 9=set valueAsDate,
-// 10=get checked, 11=set checked, 12=get indeterminate, 13=set indeterminate,
-// 14=get size, 15=set size, 16=get textarea.value, 17=set textarea.value
-webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
+// HTMLInputElement accessors (0..=17)
+crate::webidl::core::v8_util::webidl_fast_cb!(pub(crate) fn cb_input_acc(
+    fast(iso, args, mut rv) { try_cb_input_acc_zero_tls(iso, &args, &mut rv) }
+    slow(scope, args, mut rv) { let _ = cb_input_acc_slow(scope, args, rv); }
+));
+
+fn cb_input_acc_slow<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'_, v8::Value>,
+) -> Option<()> {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
@@ -644,13 +654,12 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             if let Some(live_s) = live_opt {
-                if matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
-                    && let Some(raw_v) = crate::webidl::core::v8_util::priv_get(
-                        scope,
-                        this,
-                        b"diting#rawLiveVal",
-                    )
-                    .filter(|v| v.is_string())
+                if matches!(
+                    itype.as_str(),
+                    "text" | "search" | "tel" | "password" | "url"
+                ) && let Some(raw_v) =
+                    crate::webidl::core::v8_util::priv_get(scope, this, b"diting#rawLiveVal")
+                        .filter(|v| v.is_string())
                 {
                     rv.set(raw_v);
                     return None;
@@ -761,7 +770,10 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
                 rv.set_double(n);
                 return None;
             }
-            rv_opt(&mut rv, call_global(scope, global, "_inputParseNumber", &[ts.into(), val_v]));
+            rv_opt(
+                &mut rv,
+                call_global(scope, global, "_inputParseNumber", &[ts.into(), val_v]),
+            );
         }
         7 => {
             // set valueAsNumber
@@ -906,12 +918,14 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
                 .or_else(|| crate::dom_wrapper::dom_node_nid(scope, this))
                 .filter(|&n| n >= 0);
             if let Some(nid_i) = nid_opt
-                && let Some((live_chk, attr_chk)) = crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
-                    let rv = d.0.read_view();
-                    rv.get(diting_dom::NodeId::new(nid_i as u32)).map_or((None, false), |n| {
-                        (n.live_checked(), n.get_attribute("checked").is_some())
+                && let Some((live_chk, attr_chk)) =
+                    crate::dom_wrapper::with_fast_dom_tree(scope, |d| {
+                        let rv = d.0.read_view();
+                        rv.get(diting_dom::NodeId::new(nid_i as u32))
+                            .map_or((None, false), |n| {
+                                (n.live_checked(), n.get_attribute("checked").is_some())
+                            })
                     })
-                })
             {
                 let has = match live_chk {
                     Some(c)
@@ -947,9 +961,7 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
         12 => {
             let ind = crate::dom_wrapper::dom_node_nid(scope, this)
                 .and_then(|nid_i| {
-                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
-                        d.get_live_indeterminate(nid_i)
-                    })
+                    crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_indeterminate(nid_i))
                 })
                 .unwrap_or(false);
             rv.set_bool(ind);
@@ -1066,12 +1078,14 @@ webidl_cb!(pub(crate) fn cb_input_acc(scope, args, mut rv) -> Option<()> {
                 crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, len);
                 crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
                 crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
+                note_explicit_sel_write(scope, this);
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             }
         }
         _ => {}
     }
-});
+    Some(())
+}
 
 webidl_cb!(fn cb_mark_user_edit(scope, args) -> Option<()> {
     let el = as_obj(args.get(0))?;
@@ -1081,6 +1095,7 @@ webidl_cb!(fn cb_mark_user_edit(scope, args) -> Option<()> {
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let global = scope.get_current_context().global(scope);
+    note_user_edited_el(scope, el);
     mark_user_edit(scope, global, el, &raw);
 });
 

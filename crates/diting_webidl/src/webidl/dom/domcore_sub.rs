@@ -27,91 +27,48 @@ use crate::webidl::svg::svg_values::{
 };
 
 const PRIV_SR_SEL: &[u8] = b"diting#sr_sel";
-const PRIV_IFRAME_FRAG_ALLOC: &[u8] = b"diting#iframeFragAlloc";
 
 /// Fast wrapper allocation for freshly cloned detached `DocumentFragment` (`nt == 11`),
 /// `Comment` (`nt == 8`), or plain `Text` (`nt == 3`) nodes across both main-doc and
-/// iframe realms, avoiding `wrap_meta` / `shadow_host_of` / `reproto_host_obj_to_realm`.
+/// iframe realms using per-realm cached `ObjectTemplate`s (zero `priv_get`, zero
+/// `wrap_impl`, zero `Function::new_instance` on warm hits).
 pub(crate) fn wrap_cloned_frag_or_leaf<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    owner_doc: Option<Local<'_, v8::Object>>,
+    _owner_doc: Option<Local<'_, v8::Object>>,
     target_rid: u32,
     cn_nid: i32,
     nt: i32,
 ) -> Local<'s, v8::Value> {
-    if nt == 11 {
-        if target_rid == 0 {
-            if let Some(tmpl) = crate::dom_wrapper::cached_leaf_dom_template(scope, 2)
-                && let Some(obj) = crate::dom_wrapper::alloc_dom_node_from_template(
-                    scope,
-                    tmpl,
-                    cn_nid,
-                    crate::dom_wrapper::DOM_BRAND_FRAGMENT,
-                )
-            {
-                crate::dom_wrapper::wrapper_insert_weak(scope, cn_nid, obj);
-                return obj.into();
-            }
-        } else if let Some(doc) = owner_doc
-            && let Some(alloc_fn) = priv_get(scope, doc, PRIV_IFRAME_FRAG_ALLOC)
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            && let Some(obj) = alloc_fn.new_instance(scope, &[])
+    let (leaf_slot, brand) = match nt {
+        11 => (2usize, crate::dom_wrapper::DOM_BRAND_FRAGMENT),
+        8 => (0usize, crate::dom_wrapper::DOM_BRAND_COMMENT),
+        _ => (1usize, crate::dom_wrapper::DOM_BRAND_TEXT),
+    };
+    let cdata_ok = nt != 3 || !crate::dom_wrapper::has_cdata_present(scope);
+    if cdata_ok {
+        let tmpl_opt = if target_rid == 0 {
+            crate::dom_wrapper::cached_leaf_dom_template(scope, leaf_slot)
+        } else {
+            crate::dom_wrapper::cached_realm_leaf_template(scope, target_rid, leaf_slot)
+        };
+        if let Some(tmpl) = tmpl_opt
+            && let Some(obj) =
+                crate::dom_wrapper::alloc_dom_node_from_template(scope, tmpl, cn_nid, brand)
         {
-            crate::dom_wrapper::write_dom_fields_unchecked(
-                scope,
-                obj,
-                cn_nid,
-                crate::dom_wrapper::DOM_BRAND_FRAGMENT,
-            );
-            crate::dom_wrapper::wrapper_insert_weak(scope, cn_nid, obj);
+            crate::dom_wrapper::wrapper_insert_weak_with_known_root(scope, cn_nid, obj, cn_nid);
             return obj.into();
         }
-        let wrapped = wrap_nid_fast(scope, global, cn_nid);
-        if target_rid != 0
-            && let Some(doc) = owner_doc
-            && let Ok(obj) = Local::<v8::Object>::try_from(wrapped)
-            && let Some(proto) = obj
-                .get_prototype(scope)
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            && crate::webidl::core::v8_util::priv_has(
-                scope,
-                proto,
-                crate::webidl::iframe::iframe_proto::PRIV_HOST_PROTO,
-            )
-            && let Some((_, alloc_fn)) = crate::dom_wrapper::build_dom_obj_template(scope, proto)
-        {
-            priv_set(scope, doc, PRIV_IFRAME_FRAG_ALLOC, alloc_fn.into());
-        }
-        return wrapped;
     }
-    let (leaf_slot, brand) = if nt == 8 {
-        (0usize, crate::dom_wrapper::DOM_BRAND_COMMENT)
+    let top_g = if target_rid != 0 {
+        crate::webidl::iframe::iframe_fast_apis::top_global_of(scope)
     } else {
-        (1usize, crate::dom_wrapper::DOM_BRAND_TEXT)
+        global
     };
-    if (nt == 8 || priv_get(scope, global, b"diting#g:cdataNids").is_none())
-        && let Some((tmpl, is_strong)) = crate::dom_wrapper::resolve_fast_wrap_template(
-            scope,
-            cn_nid,
-            0,
-            Some(leaf_slot),
-            false,
-            cn_nid,
-        )
-        && let Some(obj) =
-            crate::dom_wrapper::alloc_dom_node_from_template(scope, tmpl, cn_nid, brand)
-    {
-        if is_strong {
-            crate::dom_wrapper::wrapper_insert_strong(scope, cn_nid, obj);
-        } else {
-            crate::dom_wrapper::wrapper_insert_weak(scope, cn_nid, obj);
-        }
-        return obj.into();
-    }
-    let wrapped = wrap_nid_fast(scope, global, cn_nid);
-    if nt == 8
-        && target_rid != 0
+    let wrapped = wrap_nid_fast(scope, top_g, cn_nid);
+    if target_rid != 0
+        && cdata_ok
+        && crate::dom_wrapper::cached_realm_leaf_template(scope, target_rid, leaf_slot).is_none()
         && let Ok(obj) = Local::<v8::Object>::try_from(wrapped)
         && let Some(proto) = obj
             .get_prototype(scope)
@@ -123,7 +80,7 @@ pub(crate) fn wrap_cloned_frag_or_leaf<'s>(
         )
         && let Some((tmpl, alloc_fn)) = crate::dom_wrapper::build_dom_obj_template(scope, proto)
     {
-        crate::dom_wrapper::store_realm_leaf_template(scope, target_rid, 0, tmpl, alloc_fn);
+        crate::dom_wrapper::store_realm_leaf_template(scope, target_rid, leaf_slot, tmpl, alloc_fn);
     }
     wrapped
 }
@@ -169,6 +126,10 @@ pub(crate) fn tw_make_hit(
         view.has_shadow_roots(),
         view.has_template_hosts(),
     );
+    if !has_tmpl {
+        let top = view.root_of_fast(root_id);
+        return (node.raw() as i32, hint, top == doc_id, top.raw() as i32);
+    }
     let mut cur = root_id;
     for _ in 0..100_000 {
         if cur == doc_id {
@@ -185,6 +146,79 @@ pub(crate) fn tw_make_hit(
         }
     }
     (node.raw() as i32, hint, cur == doc_id, cur.raw() as i32)
+}
+
+#[inline(always)]
+pub(crate) fn tw_node_data_matches_wts(
+    data: &diting_dom::NodeData,
+    dom: crate::dom_direct::DirectDom<'_>,
+    id: diting_dom::NodeId,
+    wts: u32,
+    check_cdata: bool,
+) -> bool {
+    let nt: u32 = match data {
+        diting_dom::NodeData::Element { .. } => 1,
+        diting_dom::NodeData::Text { .. } => {
+            if check_cdata && dom.0.is_cdata(id) {
+                4
+            } else {
+                3
+            }
+        }
+        diting_dom::NodeData::ProcessingInstruction { .. } => 7,
+        diting_dom::NodeData::Comment { .. } => 8,
+        diting_dom::NodeData::Document => 9,
+        diting_dom::NodeData::Doctype { .. } => 10,
+        diting_dom::NodeData::DocumentFragment => 11,
+    };
+    ((wts >> (nt - 1)) & 1) != 0
+}
+
+#[inline]
+pub(crate) fn tw_walk_next_in_dom(
+    d: crate::dom_direct::DirectDom<'_>,
+    root_nid: i32,
+    cur_nid: i32,
+    wts: u32,
+    include_start: bool,
+) -> Option<TwFastHit> {
+    let check_cdata = ((wts >> 2) & 1) != ((wts >> 3) & 1);
+    let view = d.0.read_view();
+    let cap = view.node_slot_count();
+    let root_id = diting_dom::NodeId::new(root_nid as u32);
+    let mut cur_id = diting_dom::NodeId::new(cur_nid as u32);
+    let mut cur_node = view.get(cur_id)?;
+    if include_start && tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata) {
+        return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, root_id));
+    }
+    for _ in 0..262_144usize {
+        let next_id = if let Some(child) = cur_node.first_child {
+            child
+        } else {
+            let mut n_id = cur_id;
+            let mut n_ref = cur_node;
+            let mut found = None;
+            for _ in 0..=cap {
+                if n_id == root_id {
+                    break;
+                }
+                if let Some(sib) = n_ref.next_sibling {
+                    found = Some(sib);
+                    break;
+                }
+                let p = n_ref.parent?;
+                n_id = p;
+                n_ref = view.get(p)?;
+            }
+            found?
+        };
+        cur_id = next_id;
+        cur_node = view.get(cur_id)?;
+        if tw_node_data_matches_wts(&cur_node.data, d, cur_id, wts, check_cdata) {
+            return Some(tw_make_hit(&view, d, cur_id, &cur_node.data, root_id));
+        }
+    }
+    None
 }
 
 #[inline]

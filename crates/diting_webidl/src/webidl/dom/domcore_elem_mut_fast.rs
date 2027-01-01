@@ -444,10 +444,19 @@ pub(super) fn try_el_append_prepend_direct<'s>(
         return false;
     }
     let Some(fc) = with_fast_dom_core_tree(scope, |c, dom, _| {
-        if c.has_mo.get() {
+        let has_mo_any = c.has_mo.get();
+        let view = dom.read_view();
+        let p_id = diting_dom::NodeId::new(pnid as u32);
+        if has_mo_any
+            && crate::dom_core::mo::mo_may_watch_node(
+                c,
+                &view,
+                p_id,
+                crate::dom_core::mo::MoKindMask::ChildList,
+            )
+        {
             return None;
         }
-        let view = dom.read_view();
         if let Some(pn) = p_zero
             && (!zero_tid_elem_clean(&view, Some(pn), None)
                 || matches!(
@@ -459,24 +468,31 @@ pub(super) fn try_el_append_prepend_direct<'s>(
         {
             return None;
         }
-        let p_id = diting_dom::NodeId::new(pnid as u32);
         let fc = if is_prepend {
             crate::dom_direct::DirectDom(dom).first_child(pnid)
         } else {
             -1
         };
         for item in &items {
-            if let DirectMutItem::Node(_, cnid, cbrand, is_zero) = *item
-                && (cnid == pnid
+            if let DirectMutItem::Node(_, cnid, cbrand, is_zero) = *item {
+                let c_id = diting_dom::NodeId::new(cnid as u32);
+                if cnid == pnid
                     || (is_prepend && fc >= 0 && cnid == fc)
                     || (is_zero && !zero_tid_elem_clean(&view, None, Some(cnid)))
+                    || (has_mo_any
+                        && view.get(c_id).and_then(|n| n.parent).is_some_and(|op| {
+                            crate::dom_core::mo::mo_may_watch_node(
+                                c,
+                                &view,
+                                op,
+                                crate::dom_core::mo::MoKindMask::ChildList,
+                            )
+                        }))
                     || ((cbrand & DOM_BRAND_ELEMENT) != 0
-                        && dom.is_host_including_inclusive_ancestor(
-                            p_id,
-                            diting_dom::NodeId::new(cnid as u32),
-                        )))
-            {
-                return None;
+                        && dom.is_host_including_inclusive_ancestor(p_id, c_id))
+                {
+                    return None;
+                }
             }
         }
         Some(fc)
@@ -691,6 +707,13 @@ pub(crate) fn maybe_install_child_node_tc_fast(
     };
     let child_np = crate::webidl::iframe::iframe_proto::win_child_proto(scope, cur_g, win, host_np);
     if priv_get_bool(scope, child_np, PRIV_IFRAME_TC_FAST) {
+        if rid < 64 {
+            let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+                let c = st.dom_core.borrow();
+                c.tc_fast_installed_mask
+                    .set(c.tc_fast_installed_mask.get() | (1u64 << rid));
+            });
+        }
         return;
     }
     priv_set(
@@ -699,6 +722,13 @@ pub(crate) fn maybe_install_child_node_tc_fast(
         PRIV_IFRAME_TC_FAST,
         v8::Boolean::new(scope, true).into(),
     );
+    if rid < 64 {
+        let _ = crate::dom_wrapper::with_fast_realm(scope, |st| {
+            let c = st.dom_core.borrow();
+            c.tc_fast_installed_mask
+                .set(c.tc_fast_installed_mask.get() | (1u64 << rid));
+        });
+    }
     let data_i = data_v.int32_value(scope).unwrap_or(0);
     let cscope = &mut v8::ContextScope::new(scope, child_ctx);
     let kn: Local<v8::Name> = istr(cscope, b"textContent").into();

@@ -246,23 +246,7 @@ fn is_form_control_disabled_impl(
     fieldset_disabled(scope, el)
 }
 
-fn node_is_radio_input_match(n: &diting_dom::tree::Node, require_form_attr: bool) -> bool {
-    let diting_dom::NodeData::Element { name, attrs, .. } = &n.data else {
-        return false;
-    };
-    if !name.local.as_str().eq_ignore_ascii_case("input") {
-        return false;
-    }
-    let (mut is_radio, mut has_form) = (false, !require_form_attr);
-    for a in attrs.iter().filter(|a| a.name.ns.is_empty()) {
-        if a.name.local.as_str().eq_ignore_ascii_case("type") {
-            is_radio = a.value.trim().eq_ignore_ascii_case("radio");
-        } else if require_form_attr && a.name.local.as_str().eq_ignore_ascii_case("form") {
-            has_form = true;
-        }
-    }
-    is_radio && has_form
-}
+use super::html_controls::{is_dom_radio_input, node_is_radio_input_match};
 
 fn subtree_has_radio_input(
     scope: &mut v8::PinScope<'_, '_>,
@@ -312,13 +296,7 @@ pub(crate) fn enforce_radio_group_exclusivity(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
-        && crate::dom_wrapper::with_fast_dom_tree(scope, |h| {
-            let rv = h.0.read_view();
-            rv.get(diting_dom::NodeId::new(nid as u32))
-                .is_some_and(|n| node_is_radio_input_match(n, false))
-        }) == Some(false)
-    {
+    if !is_dom_radio_input(scope, el) {
         return;
     }
     if !elem_tag(scope, el).eq_ignore_ascii_case("INPUT") {
@@ -397,6 +375,9 @@ pub(crate) fn enforce_radio_group_exclusivity_on_insert(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) {
+    if !is_dom_radio_input(scope, el) {
+        return;
+    }
     let has_form = get_prop(scope, el, "form").is_some_and(|v| v.is_object() && !v.is_null());
     if !has_form && !prop_bool(scope, el, "isConnected") {
         return;
@@ -1396,7 +1377,9 @@ webidl_cb!(
                     super::html_input_sanitize::clear_cached_file_list(scope, global, f);
                 }
                 clear_live(scope, f);
-                if matches!(ftype.as_str(), "checkbox" | "radio") {
+                let is_chk = matches!(ftype.as_str(), "checkbox" | "radio");
+                super::html_controls::note_input_reset_state(scope, f, is_chk);
+                if is_chk {
                     let ck = v8_str(scope, "checked");
                     let def_checked = call_method(scope, f, "hasAttribute", &[ck.into()])
                         .is_some_and(|v| v.boolean_value(scope));

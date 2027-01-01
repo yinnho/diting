@@ -286,9 +286,177 @@ pub(crate) fn mo_has_observer_on_chain(core: &DomCore, dom: &DomTree, target: No
     false
 }
 
+/// Kind filter for Blink-style per-TreeScope `MutationObserver` interest checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoKindMask {
+    Attributes,
+    ChildList,
+    CharacterData,
+}
+
+/// TreeScope root of `id` walking `parent` pointers ONLY (stops at `Document`,
+/// `IframeDocRoot`, `ShadowRoot`, or detached tree root; NEVER crosses
+/// `ShadowRoot -> shadow_host`, matching WHATWG DOM §4.3.2).
+///
+/// When `!rv.has_shadow_roots()`, delegates directly to O(1)-cached `root_of_fast`.
+#[inline(always)]
+pub(crate) fn tree_scope_root(rv: &diting_dom::DomReadView<'_>, id: NodeId) -> NodeId {
+    if !rv.has_shadow_roots() {
+        return rv.root_of_fast(id);
+    }
+    if rv.get(id).is_none() {
+        return id;
+    }
+    let nodes = rv.raw_nodes_slice();
+    let mut cur = id;
+    let cap = nodes.len().min(65_536);
+    for _ in 0..cap {
+        let Some(Some(n)) = nodes.get(cur.index()) else {
+            break;
+        };
+        match n.parent {
+            Some(p) if p != cur => cur = p,
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+/// Per-TreeScope `MutationObserver` interest check: returns `true` iff ANY
+/// active observer (including transient targets!) has a registered target whose
+/// live `tree_scope_root` equals `root_id`. Computed live from `DomReadView`
+/// (bounded to 32 targets) so target reparenting (`appendChild`/`adoptNode`)
+/// NEVER produces stale cache misses.
+#[inline]
+pub(crate) fn mo_may_watch_tree_root(
+    core: &DomCore,
+    rv: &diting_dom::DomReadView<'_>,
+    root_id: NodeId,
+) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let reg = core.mo_registry.borrow();
+    if reg.observers.is_empty() || (!reg.has_attr_mo && !reg.has_child_mo && !reg.has_chardata_mo) {
+        return false;
+    }
+    let mut checked = 0usize;
+    for (_, obs) in &reg.observers {
+        if obs.signal_only && obs.dirty {
+            continue;
+        }
+        for t in &obs.targets {
+            checked += 1;
+            if checked > 32 {
+                return true;
+            }
+            if tree_scope_root(rv, t.nid) == root_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Spec-exact per-node + per-TreeScope `MutationObserver` interest check:
+/// - O(1) `false` when `!core.has_mo.get()` or no observer watches `kind`.
+/// - Direct target matches (`t.nid == target`) require ZERO tree walks.
+/// - Subtree targets (`t.options.subtree`) compare `tree_scope_root(rv, t.nid)`
+///   against `tree_scope_root(rv, target)` live (immune to reparenting; never
+///   leaks across `Document` / `IframeDocRoot` / `ShadowRoot` boundaries;
+///   includes transient registered observers in `obs.targets`).
+#[inline]
+pub(crate) fn mo_may_watch_node(
+    core: &DomCore,
+    rv: &diting_dom::DomReadView<'_>,
+    target: NodeId,
+    kind: MoKindMask,
+) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let reg = core.mo_registry.borrow();
+    let kind_active = match kind {
+        MoKindMask::Attributes => reg.has_attr_mo,
+        MoKindMask::ChildList => reg.has_child_mo,
+        MoKindMask::CharacterData => reg.has_chardata_mo,
+    };
+    if !kind_active {
+        return false;
+    }
+    let mut target_root: Option<NodeId> = None;
+    let mut checked = 0usize;
+    for (_, obs) in &reg.observers {
+        if obs.signal_only && obs.dirty {
+            continue;
+        }
+        for t in &obs.targets {
+            let wants = match kind {
+                MoKindMask::Attributes => t.options.attributes,
+                MoKindMask::ChildList => {
+                    t.options.child_list || (!obs.signal_only && t.options.subtree)
+                }
+                MoKindMask::CharacterData => t.options.character_data,
+            };
+            if !wants {
+                continue;
+            }
+            if t.nid == target {
+                return true;
+            }
+            if t.options.subtree {
+                checked += 1;
+                if checked > 32 {
+                    return true;
+                }
+                let tr = *target_root.get_or_insert_with(|| tree_scope_root(rv, target));
+                if tree_scope_root(rv, t.nid) == tr {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Convenience wrapper over [`mo_may_watch_node`] that skips `dom.read_view()`
+/// completely when `!core.has_mo.get()`.
+#[inline(always)]
+pub(crate) fn mo_may_watch_node_in_dom(
+    core: &DomCore,
+    dom: &DomTree,
+    target: NodeId,
+    kind: MoKindMask,
+) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let rv = dom.read_view();
+    mo_may_watch_node(core, &rv, target, kind)
+}
+
+/// Convenience wrapper checking multiple candidate targets (e.g. `(parent, frag)`
+/// or `(parent, old_parent)`) under a single `DomReadView` borrow.
+#[inline(always)]
+pub(crate) fn mo_may_watch_nodes_in_dom(
+    core: &DomCore,
+    dom: &DomTree,
+    targets: &[NodeId],
+    kind: MoKindMask,
+) -> bool {
+    if !core.has_mo.get() || targets.is_empty() {
+        return false;
+    }
+    let rv = dom.read_view();
+    targets
+        .iter()
+        .any(|&t| mo_may_watch_node(core, &rv, t, kind))
+}
+
 /// O(1) check whether any active `MutationObserver` in `core` watches
 /// `"attributes"` mutations (allowing same-value `setAttribute` no-ops even
 /// when a `childList`-only observer is registered).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn mo_has_attribute_observer(core: &DomCore) -> bool {
     core.has_mo.get() && core.mo_registry.borrow().has_attr_mo
@@ -922,5 +1090,226 @@ mod tests {
         assert!(!mo_has_pending_records(&core));
         mo_disconnect(&core, 10);
         assert!(!core.mo_registry.borrow().has_child_mo);
+    }
+
+    #[test]
+    fn wave25c_per_tree_scope_mo_isolates_iframes_shadow_roots_and_tracks_reparenting() {
+        use diting_dom::diting_html5ever::local_name;
+
+        let core = DomCore::new();
+        let dom = diting_dom::parse_html("<html><body><div id='host'></div></body></html>");
+        let doc = dom.document();
+        let host = dom.query_selector("#host").unwrap().unwrap();
+
+        // Build an iframe-like detached document root + child, and a ShadowRoot on `host`.
+        let iframe_root = dom.new_plain_html_element(local_name!("html"), false);
+        let iframe_div = dom.new_plain_html_element(local_name!("div"), false);
+        dom.append_child(iframe_root, iframe_div);
+
+        let sr = dom
+            .attach_shadow_root(host, diting_dom::ShadowRootMode::Open)
+            .unwrap();
+        let sr_span = dom.new_plain_html_element(local_name!("span"), false);
+        dom.append_child(sr, sr_span);
+
+        // 1. MO observing outer `document` with `subtree: true`:
+        //    - MUST match outer `document` and `host`.
+        //    - MUST NOT match `iframe_root` / `iframe_div`.
+        //    - MUST NOT match `sr` / `sr_span` (ShadowRoot boundary).
+        mo_observe(
+            &core,
+            1,
+            doc.raw(),
+            DomMoObserve {
+                child_list: true,
+                attributes: true,
+                character_data: false,
+                subtree: true,
+                attribute_old_value: false,
+                character_data_old_value: false,
+                attribute_filter: None,
+                signal_only: false,
+            },
+        );
+        {
+            let rv = dom.read_view();
+            assert_eq!(tree_scope_root(&rv, doc), doc);
+            assert_eq!(tree_scope_root(&rv, host), doc);
+            assert_eq!(tree_scope_root(&rv, iframe_div), iframe_root);
+            assert_eq!(tree_scope_root(&rv, sr), sr);
+            assert_eq!(tree_scope_root(&rv, sr_span), sr);
+
+            assert!(mo_may_watch_tree_root(&core, &rv, doc));
+            assert!(!mo_may_watch_tree_root(&core, &rv, iframe_root));
+            assert!(!mo_may_watch_tree_root(&core, &rv, sr));
+
+            assert!(mo_may_watch_node(&core, &rv, host, MoKindMask::ChildList));
+            assert!(mo_may_watch_node(&core, &rv, host, MoKindMask::Attributes));
+            assert!(!mo_may_watch_node(
+                &core,
+                &rv,
+                host,
+                MoKindMask::CharacterData
+            ));
+            assert!(!mo_may_watch_node(
+                &core,
+                &rv,
+                iframe_div,
+                MoKindMask::ChildList
+            ));
+            assert!(!mo_may_watch_node(
+                &core,
+                &rv,
+                iframe_div,
+                MoKindMask::Attributes
+            ));
+            assert!(!mo_may_watch_node(
+                &core,
+                &rv,
+                sr_span,
+                MoKindMask::ChildList
+            ));
+            assert!(!mo_may_watch_node(
+                &core,
+                &rv,
+                sr_span,
+                MoKindMask::Attributes
+            ));
+        }
+
+        // 2. MO observing light-DOM `host` directly still does NOT leak into `sr`.
+        mo_observe(
+            &core,
+            2,
+            host.raw(),
+            DomMoObserve {
+                child_list: true,
+                attributes: true,
+                character_data: true,
+                subtree: true,
+                attribute_old_value: false,
+                character_data_old_value: false,
+                attribute_filter: None,
+                signal_only: false,
+            },
+        );
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            sr_span,
+            MoKindMask::ChildList
+        ));
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            sr_span,
+            MoKindMask::Attributes
+        ));
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            sr_span,
+            MoKindMask::CharacterData
+        ));
+
+        // 3. Reparenting an observed detached node into `sr` or `iframe_root`
+        //    IMMEDIATELY enables matching inside the destination TreeScope!
+        let detached = dom.new_plain_html_element(local_name!("section"), false);
+        let detached_child = dom.new_plain_html_element(local_name!("p"), false);
+        dom.append_child(detached, detached_child);
+        mo_observe(
+            &core,
+            3,
+            detached.raw(),
+            DomMoObserve {
+                child_list: true,
+                attributes: false,
+                character_data: false,
+                subtree: true,
+                attribute_old_value: false,
+                character_data_old_value: false,
+                attribute_filter: None,
+                signal_only: false,
+            },
+        );
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            sr_span,
+            MoKindMask::ChildList
+        ));
+        // Append `detached` into `sr`: now `detached` & `detached_child` live in `sr`!
+        dom.append_child(sr, detached);
+        assert!(mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            detached,
+            MoKindMask::ChildList
+        ));
+        assert!(mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            detached_child,
+            MoKindMask::ChildList
+        ));
+        assert!(mo_emit(
+            &core,
+            &dom,
+            "childList",
+            detached_child,
+            &[detached_child],
+            &[],
+            None,
+            None,
+            None,
+            None
+        ));
+        assert_eq!(mo_take_records(&core, 3).len(), 1);
+
+        // Move `detached` to `iframe_root`: `sr` is clean again and `iframe_root` matches!
+        dom.append_child(iframe_root, detached);
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            sr_span,
+            MoKindMask::ChildList
+        ));
+        assert!(mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            detached_child,
+            MoKindMask::ChildList
+        ));
+
+        // 4. Transient observer: removing `detached_child` from `detached` registers
+        //    a transient target on `detached_child`, which stays watched even when
+        //    detached or moved back into `sr` until `mo_flush_drain` clears transients.
+        dom.remove_child(detached_child);
+        assert!(mo_emit(
+            &core,
+            &dom,
+            "childList",
+            detached,
+            &[],
+            &[detached_child],
+            None,
+            None,
+            None,
+            None
+        ));
+        dom.append_child(sr, detached_child);
+        assert!(mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            detached_child,
+            MoKindMask::ChildList
+        ));
+        let _ = mo_flush_drain(&core);
+        assert!(!mo_may_watch_node_in_dom(
+            &core,
+            &dom,
+            detached_child,
+            MoKindMask::ChildList
+        ));
     }
 }

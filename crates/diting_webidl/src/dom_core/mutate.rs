@@ -6,7 +6,9 @@ use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::{DomAttrWrite, DomCeAttrRecord, DomScanPayload, LayoutStyleHost};
 
-use super::mo::{mo_emit, mo_emit_with_ns};
+use super::mo::{
+    MoKindMask, mo_emit, mo_emit_with_ns, mo_may_watch_node, mo_may_watch_node_in_dom,
+};
 use super::named_reg::NamedDelta;
 use super::scan::{scan_families, scan_removal, shadow_conn};
 use super::{CeNodeState, DomCore};
@@ -207,7 +209,8 @@ fn set_attribute_impl(
         h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
     }
     let mut out = DomAttrWrite::default();
-    let has_mo = core.has_mo.get();
+    let has_mo =
+        core.has_mo.get() && mo_may_watch_node_in_dom(core, dom, node_id, MoKindMask::Attributes);
     let has_ce = core.has_ce.get();
     let is_id = is_null_ns && name == "id";
     let is_class_or_style = is_null_ns
@@ -436,7 +439,8 @@ pub(crate) fn set_text_content(
             }
         }
     }
-    let watching = core.has_mo.get();
+    let watching = core.has_mo.get()
+        && mo_may_watch_node_in_dom(core, dom, node_id, MoKindMask::CharacterData);
     let old_text = if watching {
         dom.get_node(node_id).and_then(|n| match &n.data {
             NodeData::Text { contents } => Some(contents.clone()),
@@ -490,7 +494,10 @@ pub(crate) fn set_element_text_fast_checked(
     can_detach_live: bool,
     detached_out: &mut Vec<i32>,
 ) -> bool {
-    if nid < 0 || core.has_mo.get() {
+    if nid < 0
+        || (core.has_mo.get()
+            && mo_may_watch_node_in_dom(core, dom, NodeId::new(nid as u32), MoKindMask::ChildList))
+    {
         return false;
     }
     let id = NodeId::new(nid as u32);
@@ -798,7 +805,11 @@ fn scan_insert_impl(
     {
         h.invalidate_layout(parent_conn || moved_conn);
     }
-    let watching = core.has_mo.get();
+    let watching = core.has_mo.get() && {
+        let rv = dom.read_view();
+        mo_may_watch_node(core, &rv, parent_id, MoKindMask::ChildList)
+            || mv.is_some_and(|(op, _, _)| mo_may_watch_node(core, &rv, op, MoKindMask::ChildList))
+    };
     let deep_scan = parent_conn || moved_conn || watching || custom_elements_active(core);
     let need_unreg = mv.is_some() && old_in_doc && child_may_bear_name;
     let need_reg = parent_in_doc && child_may_bear_name;
@@ -931,7 +942,9 @@ pub(crate) fn scan_remove(
     {
         h.invalidate_layout(child_conn);
     }
-    let watching = core.has_mo.get();
+    let watching = core.has_mo.get()
+        && parent_before
+            .is_some_and(|p| mo_may_watch_node_in_dom(core, dom, p, MoKindMask::ChildList));
     let need_unreg = child_in_doc && child_may_bear_name;
     if need_unreg {
         core.named_reg.borrow_mut().ensure_primed(dom);
@@ -1013,11 +1026,23 @@ pub(crate) fn append_child_detached_fast(
     child: i32,
     allow_reparent: bool,
 ) -> bool {
-    if parent < 0 || child < 0 || parent == child || core.has_mo.get() {
+    if parent < 0 || child < 0 || parent == child {
         return false;
     }
     let parent_id = NodeId::new(parent as u32);
     let child_id = NodeId::new(child as u32);
+    if core.has_mo.get() {
+        let rv = dom.read_view();
+        if mo_may_watch_node(core, &rv, parent_id, MoKindMask::ChildList)
+            || (allow_reparent
+                && rv
+                    .get(child_id)
+                    .and_then(|n| n.parent)
+                    .is_some_and(|op| mo_may_watch_node(core, &rv, op, MoKindMask::ChildList)))
+        {
+            return false;
+        }
+    }
     if !dom.append_child_detached_fast(parent_id, child_id, allow_reparent) {
         return false;
     }

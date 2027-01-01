@@ -9,9 +9,10 @@ mod fast;
 
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
 use fast::{
-    is_non_script_zero_tid_elem, scan_iframe_head_meta_csp, try_fast_tt_el_append_prepend,
-    try_fast_tt_node_append_child, try_fast_tt_node_insert_before, tt_slow_item_may_be_subresource,
-    tt_slow_parent_may_be_head,
+    is_non_script_zero_tid_elem, scan_iframe_head_meta_csp, try_fast_tt_detached_append_zero_tls,
+    try_fast_tt_el_append_prepend, try_fast_tt_head_insert_zero_tls, try_fast_tt_node_append_child,
+    try_fast_tt_node_insert_before, try_fast_tt_node_text_content_set_iso,
+    tt_slow_item_may_be_subresource, tt_slow_parent_may_be_head,
 };
 pub(super) use fast::{
     is_tt_el_inner_html_unrestricted, scan_head_meta_csp, tt_zero_tid_pair_clean,
@@ -313,6 +314,24 @@ pub(crate) static TT_TC_FAST_FALLBACKS: std::sync::atomic::AtomicU64 =
 pub(crate) static TT_TC_SLOW_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cold]
+#[inline(never)]
+fn finish_detached_text_demote_fast_api(
+    opts: &v8::fast_api::FastApiCallbackOptions,
+    detached: &[i32],
+) {
+    v8::callback_scope!(unsafe scope, opts);
+    crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, detached);
+}
+
+#[cold]
+#[inline(never)]
+fn finish_detached_text_demote_cb(info: &v8::FunctionCallbackInfo, detached: &[i32]) {
+    v8::callback_scope!(unsafe cb_scope, info);
+    let scope: &mut v8::PinScope<'_, '_> = &mut *cb_scope;
+    crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, detached);
+}
+
 // SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
 // non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_tt_node_text_content_set(
@@ -325,108 +344,23 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
         let opts = unsafe { &*options };
-        // fast-path: non-element / script / style / non-ASCII falls back to fast_tt_node_text_content_set_slow.
-        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
-            && (brand & DOM_BRAND_ELEMENT) != 0
-            && nid >= 0
+        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+        let isolate = unsafe { opts.isolate_unchecked() };
+        let mut detached_text = Vec::new();
+        if let Some(any_live) =
+            try_fast_tt_node_text_content_set_iso(isolate, recv, val, false, &mut detached_text)
         {
-            let tid = dom_brand_tag_id(brand);
-            if tid != HTML_TAG_SCRIPT
-                && tid != crate::dom_wrapper::HTML_TAG_STYLE
-                && tid != crate::dom_wrapper::HTML_TAG_TEXTAREA
-            {
-                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                let isolate = unsafe { opts.isolate_unchecked() };
-                let mut buf = [0u8; 256];
-                let mut ibuf = [0u8; 16];
-                let text_opt: Option<&str> = if val.is_null_or_undefined() {
-                    Some("")
-                } else if let Ok(s) = Local::<v8::String>::try_from(val) {
-                    crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
-                } else if let Ok(iv) = Local::<v8::Int32>::try_from(val) {
-                    Some(crate::dom_core::mutate::fmt_i32_ascii(
-                        iv.value(),
-                        &mut ibuf,
-                    ))
+            if !detached_text.is_empty() {
+                if any_live {
+                    finish_detached_text_demote_fast_api(opts, &detached_text);
                 } else {
-                    None
-                };
-                if let Some(text_str) = text_opt {
-                    let mut detached_text = Vec::new();
-                    let run_fast_text = |c: &crate::dom_core::DomCore,
-                                         dom: &diting_dom::DomTree,
-                                         h: Option<&dyn crate::layout_host::LayoutStyleHost>,
-                                         is_live: &dyn Fn(i32) -> bool,
-                                         detached_text: &mut Vec<i32>|
-                     -> bool {
-                        if tid == 0
-                            && dom.with_node(diting_dom::NodeId::new(nid as u32), |n| {
-                                matches!(
-                                    &n.data,
-                                    diting_dom::NodeData::Element { name, .. }
-                                        if !name.local.as_str().eq_ignore_ascii_case("script")
-                                            && !name.local.as_str().eq_ignore_ascii_case("style")
-                                            && !name.local.as_str().eq_ignore_ascii_case("textarea")
-                                )
-                            }) != Some(true)
-                        {
-                            return false;
-                        }
-                        crate::webidl::dom::domcore_node::try_set_element_text_or_noop(
-                            c,
-                            dom,
-                            h,
-                            nid,
-                            tid,
-                            text_str,
-                            is_live,
-                            false,
-                            detached_text,
-                        )
-                        .0
-                    };
-                    let ok = if let Some(fp) = crate::dom_wrapper::fast_ptrs_from_iso(isolate)
-                        && !fp.realm_state.get().is_null()
-                    {
-                        let st = unsafe { &*fp.realm_state.get() };
-                        let dom_g = st.dom_tree.borrow();
-                        if let Some(dom) = dom_g.as_ref() {
-                            let core_g = st.dom_core.borrow();
-                            let host_g = st.layout_host.borrow();
-                            let wrappers_g = st.dom_wrappers.borrow();
-                            Some(run_fast_text(
-                                core_g.as_ref(),
-                                dom,
-                                host_g.as_deref(),
-                                &|cid| wrappers_g.is_live_ref(cid),
-                                &mut detached_text,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        let addr = diting_runtime::isolate_identity(isolate);
-                        crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
-                            run_fast_text(
-                                c,
-                                dom,
-                                h,
-                                &|cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid),
-                                &mut detached_text,
-                            )
-                        })
-                    };
-                    if ok == Some(true) {
-                        if !detached_text.is_empty() {
-                            crate::dom_wrapper::queue_pending_gc_by_addr(
-                                diting_runtime::isolate_identity(isolate),
-                                &detached_text,
-                            );
-                        }
-                        return;
-                    }
+                    crate::dom_wrapper::queue_pending_gc_by_addr(
+                        diting_runtime::isolate_identity(isolate),
+                        &detached_text,
+                    );
                 }
             }
+            return;
         }
         #[cfg(test)]
         TT_TC_FAST_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -450,44 +384,67 @@ pub(crate) static FAST_TT_NODE_TEXT_CONTENT_SET: SyncCFunction = SyncCFunction::
     &FAST_TT_NODE_TEXT_CONTENT_SET_INFO,
 );
 
-webidl_cb!(
-    /// Dedicated fast setter for `Node.prototype.textContent`: unpacks
-    /// `(nid, brand)` ONCE via 2-FFI `dom_node_nid_and_brand_fast` and writes
-    /// directly via `node_text_content_set_elem_packed` (zero `args.data()`,
-    /// zero double wrapper unpack).
-    pub(crate) fn cb_tt_node_text_content_set(scope, args) {
-        #[cfg(test)]
-        TT_TC_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let this = args.this();
-        if crate::dom_wrapper::has_child_iframes(scope) && !args.data().is_function() {
-            crate::webidl::dom::domcore_elem_mut::maybe_install_child_node_tc_fast(
-                scope,
-                this,
-                args.data(),
-                cb_tt_node_text_content_set,
-                &FAST_TT_NODE_TEXT_CONTENT_SET,
-            );
+crate::webidl::core::v8_util::webidl_fast_cb!(
+    /// Zero-`CallbackScope` fast setter for `Node.prototype.textContent`.
+    pub(crate) fn cb_tt_node_text_content_set(
+        fast(info, iso, args, mut _rv) {
+            #[cfg(test)]
+            TT_TC_SLOW_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut detached_text = Vec::new();
+            let check_install = !args.data().is_function();
+            if let Some(any_live) = try_fast_tt_node_text_content_set_iso(
+                iso,
+                args.this(),
+                args.get(0),
+                check_install,
+                &mut detached_text,
+            ) {
+                if !detached_text.is_empty() {
+                    if any_live {
+                        finish_detached_text_demote_cb(info, &detached_text);
+                    } else {
+                        crate::dom_wrapper::queue_pending_gc_by_addr(
+                            diting_runtime::isolate_identity(iso),
+                            &detached_text,
+                        );
+                    }
+                }
+                return true;
+            }
+            false
         }
-        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-            .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
-            && (brand & DOM_BRAND_ELEMENT) != 0
-        {
-            let tid = dom_brand_tag_id(brand);
-            if (tid != 0 && tid != HTML_TAG_SCRIPT)
-                || (tid == 0 && is_non_script_zero_tid_elem(scope, nid))
-            {
-                crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
+        slow(scope, args, mut _rv) {
+            let this = args.this();
+            if crate::dom_wrapper::has_child_iframes(scope) && !args.data().is_function() {
+                crate::webidl::dom::domcore_elem_mut::maybe_install_child_node_tc_fast(
                     scope,
                     this,
-                    nid,
-                    tid,
-                    args.get(0),
+                    args.data(),
+                    cb_tt_node_text_content_set,
+                    &FAST_TT_NODE_TEXT_CONTENT_SET,
                 );
-                return;
             }
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+                .or_else(|| crate::dom_wrapper::dom_node_nid_and_brand(scope, this))
+                && (brand & DOM_BRAND_ELEMENT) != 0
+            {
+                let tid = dom_brand_tag_id(brand);
+                if (tid != 0 && tid != HTML_TAG_SCRIPT)
+                    || (tid == 0 && is_non_script_zero_tid_elem(scope, nid))
+                {
+                    crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
+                        scope,
+                        this,
+                        nid,
+                        tid,
+                        args.get(0),
+                    );
+                    return;
+                }
+            }
+            tt_drop_script_trust_slow(scope, this, args.data(), args.get(0));
         }
-        tt_drop_script_trust_slow(scope, this, args.data(), args.get(0));
-    }
+    )
 );
 
 webidl_cb!(
@@ -1022,45 +979,53 @@ fn tt_head_insert_slow(
     }
 }
 
-webidl_cb!(
-    /// Dedicated flattened fast path for `Node.prototype.appendChild`: unpacks
-    /// `(pnid, pbrand)` and `(cnid, cbrand)` ONCE via 2-FFI aligned pointers,
-    /// completing detached `frag.appendChild(div)` inline with zero re-unpack.
-    pub(crate) fn cb_tt_node_append_child(scope, args, mut rv) {
-        if try_fast_tt_node_append_child(scope, &args, &mut rv) {
-            return;
+crate::webidl::core::v8_util::webidl_fast_cb!(
+    /// Dedicated zero-`CallbackScope` fast path for `Node.prototype.appendChild`.
+    pub(crate) fn cb_tt_node_append_child(
+        fast(iso, args, mut rv) {
+            args.length() == 1 && try_fast_tt_detached_append_zero_tls(iso, &args, &mut rv, true)
         }
-        tt_head_insert_slow(scope, &args, &mut rv);
-    }
+        slow(scope, args, mut rv) {
+            if try_fast_tt_node_append_child(scope, &args, &mut rv) {
+                return;
+            }
+            tt_head_insert_slow(scope, &args, &mut rv);
+        }
+    )
 );
 
-webidl_cb!(
-    /// Fast-path `<head>` insertion hook for dynamic `<meta http-equiv="Content-Security-Policy">`
-    /// and `<script>` trustworthiness invalidation on child mutations.
-    pub(crate) fn cb_tt_head_insert_wrap(scope, args, mut rv) {
-        let this = args.this();
-        let data_v = args.data();
-        if let Some(host_fn) = as_fn(data_v) {
-            let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-            if let Some(v) = host_fn.call(scope, this.into(), &fwd) {
-                rv.set(v);
+crate::webidl::core::v8_util::webidl_fast_cb!(
+    /// Zero-`CallbackScope` fast-path `<head>` insertion hook for dynamic
+    /// `<meta http-equiv="Content-Security-Policy">` and `<script>` trustworthiness.
+    pub(crate) fn cb_tt_head_insert_wrap(
+        fast(iso, args, mut rv) {
+            try_fast_tt_head_insert_zero_tls(iso, &args, &mut rv)
+        }
+        slow(scope, args, mut rv) {
+            let this = args.this();
+            let data_v = args.data();
+            if let Some(host_fn) = as_fn(data_v) {
+                let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+                if let Some(v) = host_fn.call(scope, this.into(), &fwd) {
+                    rv.set(v);
+                }
+                return;
             }
-            return;
+            let tag = data_v.int32_value(scope).unwrap_or(0) >> 20;
+            if tag == 1 && try_fast_tt_node_append_child(scope, &args, &mut rv) {
+                return;
+            }
+            if tag == 2 && try_fast_tt_node_insert_before(scope, &args, &mut rv) {
+                return;
+            }
+            if (tag == 3 || tag == 4)
+                && try_fast_tt_el_append_prepend(scope, &args, &mut rv, tag == 4)
+            {
+                return;
+            }
+            tt_head_insert_slow(scope, &args, &mut rv);
         }
-        let tag = data_v.int32_value(scope).unwrap_or(0) >> 20;
-        if tag == 1 && try_fast_tt_node_append_child(scope, &args, &mut rv) {
-            return;
-        }
-        if tag == 2 && try_fast_tt_node_insert_before(scope, &args, &mut rv) {
-            return;
-        }
-        if (tag == 3 || tag == 4)
-            && try_fast_tt_el_append_prepend(scope, &args, &mut rv, tag == 4)
-        {
-            return;
-        }
-        tt_head_insert_slow(scope, &args, &mut rv);
-    }
+    )
 );
 
 webidl_cb!(

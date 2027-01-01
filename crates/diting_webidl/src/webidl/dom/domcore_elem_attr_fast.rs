@@ -88,14 +88,20 @@ pub(crate) fn try_fast_plain_attr_write_iso(
         let has_mo = c.has_mo.get();
         let has_ce = c.has_ce.get();
         let is_ce_node = has_ce && c.ce_query(nid).0;
+        let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
         let can_noop = !is_ce_node
             && n_s != "rel"
-            && (!has_mo || !crate::dom_core::mo::mo_has_attribute_observer(c));
+            && (!has_mo
+                || !crate::dom_core::mo::mo_may_watch_node_in_dom(
+                    c,
+                    dom,
+                    node_id,
+                    crate::dom_core::mo::MoKindMask::Attributes,
+                ));
         let is_core_special = matches!(n_s, "id" | "name" | "slot" | "href" | "rel" | "style")
             || n_s.eq_ignore_ascii_case("style");
         if can_noop && !is_core_special {
             let has_obs = h.has_layout_observers();
-            let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
             let (changed, existed, mutated, conn, root_info, dom_realms) =
                 dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, has_cr, !has_obs);
             if !changed {
@@ -403,16 +409,22 @@ pub(super) fn write_plain_attr_str_with_realm(
         let has_mo = c.has_mo.get();
         let has_ce = c.has_ce.get();
         let is_ce_node = has_ce && c.ce_query(nid).0;
+        let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
         let can_noop = allow_same_val_noop
             && !is_ce_node
             && n_s != "rel"
-            && (!has_mo || !crate::dom_core::mo::mo_has_attribute_observer(c));
+            && (!has_mo
+                || !crate::dom_core::mo::mo_may_watch_node_in_dom(
+                    c,
+                    dom,
+                    node_id,
+                    crate::dom_core::mo::MoKindMask::Attributes,
+                ));
         let is_core_special = matches!(n_s, "id" | "name" | "slot" | "href" | "rel" | "style")
             || n_s.eq_ignore_ascii_case("style");
         if can_noop && !is_core_special {
             let is_class = n_s == "class" || n_s.eq_ignore_ascii_case("class");
             let has_obs = h.is_some_and(|host| host.has_layout_observers());
-            let node_id = diting_dom::NodeId::new(nid.max(0) as u32);
             let (changed, existed, mutated, conn, root_info, dom_realms) =
                 dom.set_plain_attr_fast(node_id, n_s, val_str, is_class, check_realm, !has_obs);
             if !changed {

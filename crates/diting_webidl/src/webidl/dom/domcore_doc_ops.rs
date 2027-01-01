@@ -709,6 +709,7 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
         super::dom_wrap_sel::sel_start_set(scope, el, s_off as u32);
         super::dom_wrap_sel::sel_end_set(scope, el, s_off as u32);
         super::dom_wrap_sel::sel_dir_set(scope, el, "none");
+        crate::webidl::html::html_controls::note_explicit_sel_write(scope, el);
         let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
         crate::webidl::html::html_controls_sel::queue_text_control_selectionchange(
             scope, global, el,
