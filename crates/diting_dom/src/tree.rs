@@ -636,6 +636,7 @@ mod shadow;
 mod style_epoch;
 mod text;
 mod walk;
+pub use alloc_pool::{POOL_ATTRS2_CAP, POOL_ATTRS3_CAP, POOL_STR32_CAP, POOL_STR64_CAP};
 pub use bulk_free::AdoptedSheetIds;
 pub use dirty_bits::{
     DIRTY_ALL_MASK, DIRTY_LAYOUT_DESCENDANT, DIRTY_LAYOUT_MASK, DIRTY_LAYOUT_SELF,

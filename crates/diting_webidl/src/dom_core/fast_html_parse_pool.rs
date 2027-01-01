@@ -9,7 +9,10 @@ use std::mem::MaybeUninit;
 
 use diting_dom::DomTree;
 use diting_dom::diting_html5ever::{LocalName, QualName, local_name, ns};
-use diting_dom::tree::{Attribute, BatchNode, BatchNodeData};
+use diting_dom::tree::{
+    Attribute, BatchNode, BatchNodeData, POOL_ATTRS2_CAP, POOL_ATTRS3_CAP, POOL_STR32_CAP,
+    POOL_STR64_CAP,
+};
 
 use super::super::fast_html_tables::{
     copy_str_fast, decode_html_text_known_special, find_byte_fast, find_stop_or_nul,
@@ -19,10 +22,25 @@ use super::simd::{HoistedByteScanner, find_special_lemire};
 use super::{FastParseStats, ascii_bounded_str, is_ascii_ws};
 use crate::dom_wrapper::{HTML_HAS_RADIO_INPUT, HTML_HAS_STYLE_ATTR};
 
-const POOL_STR32_CAP: usize = 2048;
-const POOL_STR64_CAP: usize = 512;
-const POOL_ATTRS2_CAP: usize = 512;
-const POOL_ATTRS3_CAP: usize = 256;
+#[cfg(test)]
+thread_local! {
+    static TEST_COLD_STR_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_COLD_ATTRS_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_cold_alloc_counts() {
+    TEST_COLD_STR_ALLOCS.with(|c| c.set(0));
+    TEST_COLD_ATTRS_ALLOCS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn cold_alloc_counts() -> (usize, usize) {
+    (
+        TEST_COLD_STR_ALLOCS.with(|c| c.get()),
+        TEST_COLD_ATTRS_ALLOCS.with(|c| c.get()),
+    )
+}
 
 /// Short inline memcpy for `1 <= len <= 32` avoiding external `_platform_memmove`
 /// dylib calls.
@@ -73,6 +91,8 @@ unsafe fn copy_short_33_to_64(src: *const u8, dst: *mut u8, len: usize) {
 #[cold]
 #[inline(never)]
 fn alloc_str_cap_cold(s: &str, cap: usize) -> String {
+    #[cfg(test)]
+    TEST_COLD_STR_ALLOCS.with(|c| c.set(c.get() + 1));
     let len = s.len();
     debug_assert!(len > 0 && len <= cap);
     // SAFETY: `cap >= len > 0` and `cap <= isize::MAX`; bytes come from valid UTF-8 `&str`.
@@ -96,6 +116,8 @@ fn alloc_str_cap_cold(s: &str, cap: usize) -> String {
 #[cold]
 #[inline(never)]
 fn alloc_attrs_vec_cold(cap: usize) -> Vec<Attribute> {
+    #[cfg(test)]
+    TEST_COLD_ATTRS_ALLOCS.with(|c| c.set(c.get() + 1));
     Vec::with_capacity(cap)
 }
 
@@ -147,6 +169,15 @@ impl ParseBufPool {
                 }
                 return buf;
             }
+            if let Some(mut buf) = self.str_64.pop() {
+                debug_assert!(buf.capacity() >= 64 && buf.is_empty());
+                // SAFETY: `buf.capacity() >= 64 >= 32 >= len`; `s` is valid UTF-8.
+                unsafe {
+                    copy_short_le32(s.as_ptr(), buf.as_mut_ptr(), len);
+                    buf.as_mut_vec().set_len(len);
+                }
+                return buf;
+            }
             return alloc_str_cap_cold(s, 32);
         }
         if len <= 64 {
@@ -168,6 +199,9 @@ impl ParseBufPool {
     fn take_attrs_vec2(&mut self) -> Vec<Attribute> {
         if let Some(v) = self.attrs_2.pop() {
             debug_assert!(v.capacity() >= 2 && v.is_empty());
+            v
+        } else if let Some(v) = self.attrs_3.pop() {
+            debug_assert!(v.capacity() >= 3 && v.is_empty());
             v
         } else {
             alloc_attrs_vec_cold(2)

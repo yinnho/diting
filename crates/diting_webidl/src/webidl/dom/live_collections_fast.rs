@@ -1,11 +1,13 @@
-//! Single-field 16-slot direct-mapped Rust fast cache (`HcFastEntry`) for simple
-//! live `HTMLCollection`s (`.children` and `getElementsByTagName("*")`) inside
-//! iframes and detached subtrees.
+//! Single-field 64-slot direct-mapped Rust fast cache (`HcFastEntry`) for simple
+//! live `HTMLCollection`s (`.children`, `getElementsByTagName("*")`, and
+//! lowercase known HTML `getElementsByTagName(tag)`) inside iframes and
+//! detached subtrees.
 //!
-//! Eliminates 4 of 5 C++ `SlowGet*` internal-field reads per indexed access,
-//! eliminates per-collection `v8::ArrayBuffer` allocation on cache populate,
-//! and caches pre-inspected `tag_ids` alongside `nids` so wrapper-table misses
-//! skip `DomTree::read_view()` + `rv.get(id)` + `inspect_hc_tag_id()` completely.
+//! Keyed on `DomTree`'s element-topology generation (`elem_tree_gen`) +
+//! `realm_gen` (immune to attribute/style/text/GC-sweep mutations and avoiding
+//! `st.dom_core.borrow()` on every indexed read and `.length`), eliminating
+//! per-collection `v8::ArrayBuffer` allocation and caching pre-inspected
+//! `tag_ids` alongside `nids` so wrapper-table misses skip `DomTree::read_view()`.
 
 use v8::Local;
 
@@ -81,12 +83,43 @@ fn push_hc_item(items: &mut Vec<(i32, u8)>, item: (i32, u8)) {
     }
 }
 
+const HC_FAST_CACHE_SLOTS: usize = 64;
+
+#[inline]
+fn local_name_for_known_tag(tag_id: u8) -> Option<diting_dom::diting_html5ever::LocalName> {
+    use diting_dom::diting_html5ever::{LocalName, local_name};
+    Some(match tag_id {
+        1 => local_name!("div"),
+        2 => local_name!("span"),
+        3 => local_name!("p"),
+        4 => local_name!("a"),
+        5 => local_name!("li"),
+        6 => local_name!("ul"),
+        8 => local_name!("img"),
+        9 => local_name!("input"),
+        10 => local_name!("button"),
+        16 => local_name!("label"),
+        39 => local_name!("tr"),
+        40 => local_name!("td"),
+        48 => local_name!("section"),
+        49 => local_name!("header"),
+        50 => local_name!("footer"),
+        53 => local_name!("article"),
+        55 => local_name!("h1"),
+        56 => local_name!("h2"),
+        57 => local_name!("h3"),
+        63 => local_name!("strong"),
+        _ => LocalName::from(crate::dom_wrapper::html_tag_pair(tag_id)?.0),
+    })
+}
+
 /// Direct-mapped Rust cache entry stored in `DomWrapperTable::hc_fast_cache`.
 pub(crate) struct HcFastEntry {
     /// Packed `((kind_tag as u64) << 32) | (owner_nid as u32 as u64)` (`u64::MAX` = empty).
+    /// `kind_tag`: `0` = `.children`, `1` = `getElementsByTagName("*")`,
+    /// `2..=112` = lowercase known HTML `getElementsByTagName(tag)` (`tag_id = kind_tag - 1`).
     owner_key: u64,
-    dom_ep: u64,
-    js_ep: u64,
+    elem_gen: u64,
     realm_gen: u64,
     root_nid: i32,
     root_rid: u32,
@@ -100,8 +133,7 @@ impl HcFastEntry {
     const fn empty() -> Self {
         Self {
             owner_key: u64::MAX,
-            dom_ep: 0,
-            js_ep: 0,
+            elem_gen: 0,
             realm_gen: 0,
             root_nid: -1,
             root_rid: 0,
@@ -115,17 +147,16 @@ impl HcFastEntry {
     }
 
     #[inline(always)]
-    fn matches(&self, owner_key: u64, dom_ep: u64, js_ep: u64, realm_gen: u64) -> bool {
-        self.owner_key == owner_key
-            && self.dom_ep == dom_ep
-            && self.js_ep == js_ep
-            && self.realm_gen == realm_gen
+    fn matches(&self, owner_key: u64, elem_gen: u64, realm_gen: u64) -> bool {
+        self.owner_key == owner_key && self.elem_gen == elem_gen && self.realm_gen == realm_gen
     }
 }
 
 #[inline(always)]
 pub(super) fn hc_fast_cache_slot(owner_nid: i32, kind_tag: u8) -> usize {
-    ((((owner_nid as u32).wrapping_mul(0x9e37_79b1) >> 28) as usize) ^ (kind_tag as usize)) & 15
+    ((((owner_nid as u32).wrapping_mul(0x9e37_79b1) >> 26) as usize)
+        ^ (kind_tag as usize).wrapping_mul(0x51))
+        & (HC_FAST_CACHE_SLOTS - 1)
 }
 
 fn populate_hc_fast_entry(
@@ -133,8 +164,7 @@ fn populate_hc_fast_entry(
     entry: &mut HcFastEntry,
     owner_nid: i32,
     kind_tag: u8,
-    dom_ep: u64,
-    js_ep: u64,
+    elem_gen: u64,
     realm_gen: u64,
 ) -> Option<()> {
     let doc_nid = rv.document().raw() as i32;
@@ -153,8 +183,7 @@ fn populate_hc_fast_entry(
     let nodes = rv.raw_nodes_slice();
     let root_rid = rv.root_default_realm(diting_dom::NodeId::new(root_nid as u32));
     entry.owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
-    entry.dom_ep = dom_ep;
-    entry.js_ep = js_ep;
+    entry.elem_gen = elem_gen;
     entry.realm_gen = realm_gen;
     entry.root_nid = root_nid;
     entry.root_rid = root_rid;
@@ -166,7 +195,7 @@ fn populate_hc_fast_entry(
     };
     let nodes_ptr = nodes.as_ptr();
     let nodes_len = nodes.len();
-    if kind_tag != 0 {
+    if kind_tag == 1 {
         let est = (owner_node.child_count as usize)
             .saturating_mul(8)
             .min(4096);
@@ -196,6 +225,85 @@ fn populate_hc_fast_entry(
                     {
                         // Invariant: `sib_overflow` is always popped before `sib_inline`,
                         // so `sib_len < 64` guarantees `sib_overflow` is empty.
+                        if sib_len < sib_inline.len() {
+                            // SAFETY: `sib_len < sib_inline.len()`.
+                            unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
+                            sib_len += 1;
+                        } else {
+                            push_sib_overflow_cold(&mut sib_overflow, sib);
+                        }
+                    }
+                    cur = child;
+                    continue;
+                }
+            }
+            if let Some(next) = node.next_sibling
+                && next != cur
+            {
+                cur = next;
+                continue;
+            }
+            if sib_len == sib_inline.len() && !sib_overflow.is_empty() {
+                cur = sib_overflow.pop().unwrap();
+            } else if sib_len > 0 {
+                sib_len -= 1;
+                // SAFETY: `sib_len` only increments after `sib_inline[sib_len].write(sib)`.
+                cur = unsafe { sib_inline.get_unchecked(sib_len).assume_init() };
+            } else {
+                break;
+            }
+        }
+    } else if kind_tag >= 2 {
+        let want_tid = kind_tag - 1;
+        let Some(want_local) = local_name_for_known_tag(want_tid) else {
+            entry.owner_key = u64::MAX;
+            entry.items = items;
+            return None;
+        };
+        let html_fast_tid = if matches!(
+            want_tid,
+            crate::dom_wrapper::HTML_TAG_FORM
+                | crate::dom_wrapper::HTML_TAG_SELECT
+                | crate::dom_wrapper::HTML_TAG_SCRIPT
+        ) {
+            0
+        } else {
+            want_tid
+        };
+        let est = (owner_node.child_count as usize)
+            .saturating_mul(2)
+            .min(1024);
+        if items.capacity() < est {
+            items.reserve(est);
+        }
+        let mut cur = first_child;
+        let mut sib_inline = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 64];
+        let mut sib_len = 0usize;
+        let mut sib_overflow: Vec<diting_dom::NodeId> = Vec::new();
+        loop {
+            let idx = cur.index();
+            if idx >= nodes_len {
+                break;
+            }
+            // SAFETY: `idx < nodes_len == nodes.len()`.
+            let Some(node) = (unsafe { &*nodes_ptr.add(idx) }).as_ref() else {
+                break;
+            };
+            if let diting_dom::NodeData::Element { name, .. } = &node.data {
+                if name.local == want_local && name.prefix.as_deref().is_none_or(str::is_empty) {
+                    let tid = if name.ns == diting_dom::diting_html5ever::ns!(html) {
+                        html_fast_tid
+                    } else {
+                        0
+                    };
+                    push_hc_item(&mut items, (cur.raw() as i32, tid));
+                }
+                if let Some(child) = node.first_child
+                    && child != cur
+                {
+                    if let Some(sib) = node.next_sibling
+                        && sib != cur
+                    {
                         if sib_len < sib_inline.len() {
                             // SAFETY: `sib_len < sib_inline.len()`.
                             unsafe { sib_inline.get_unchecked_mut(sib_len) }.write(sib);
@@ -263,8 +371,7 @@ fn hc_idx_simple_miss<'s>(
     owner_nid: i32,
     kind_tag: u8,
     index: u32,
-    dom_ep: u64,
-    js_ep: u64,
+    elem_gen: u64,
     realm_gen: u64,
     has_overrides: bool,
 ) -> Option<Option<Local<'s, v8::Value>>> {
@@ -275,9 +382,9 @@ fn hc_idx_simple_miss<'s>(
         let rv = dom.read_view();
         let cache = t
             .hc_fast_cache
-            .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
+            .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; HC_FAST_CACHE_SLOTS]));
         let entry = &mut cache[slot_idx];
-        populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
+        populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, elem_gen, realm_gen)?;
         let Some(&(nid, tag_id)) = entry.items.get(index as usize) else {
             return Some(None);
         };
@@ -431,8 +538,7 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
     let owner_nid = owner_key as u32 as i32;
     let kind_tag = (owner_key >> 32) as u8;
 
-    let js_ep = st.dom_core.borrow().mutation_epoch();
-    let (dom_ep, realm_gen, has_overrides) = {
+    let (elem_gen, realm_gen, has_overrides) = {
         let dom_g = st.dom_tree.borrow();
         dom_g.as_ref()?.hc_fast_stamp()
     };
@@ -449,14 +555,13 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
                 owner_nid,
                 kind_tag,
                 index,
-                dom_ep,
-                js_ep,
+                elem_gen,
                 realm_gen,
                 has_overrides,
             );
         };
         let entry = &cache[slot_idx];
-        if !entry.matches(owner_key, dom_ep, js_ep, realm_gen) {
+        if !entry.matches(owner_key, elem_gen, realm_gen) {
             drop(t);
             return hc_idx_simple_miss(
                 scope,
@@ -466,8 +571,7 @@ pub(super) fn hc_idx_simple_fast_keyed<'s>(
                 owner_nid,
                 kind_tag,
                 index,
-                dom_ep,
-                js_ep,
+                elem_gen,
                 realm_gen,
                 has_overrides,
             );
@@ -564,8 +668,7 @@ pub(super) fn hc_simple_len_fast_keyed(
     let owner_nid = owner_key as u32 as i32;
     let kind_tag = (owner_key >> 32) as u8;
 
-    let js_ep = st.dom_core.borrow().mutation_epoch();
-    let (dom_ep, realm_gen, _) = {
+    let (elem_gen, realm_gen, _) = {
         let dom_g = st.dom_tree.borrow();
         dom_g.as_ref()?.hc_fast_stamp()
     };
@@ -573,7 +676,7 @@ pub(super) fn hc_simple_len_fast_keyed(
         let t = tbl.borrow();
         t.hc_fast_cache
             .as_deref()
-            .filter(|c| c[slot_idx].matches(owner_key, dom_ep, js_ep, realm_gen))
+            .filter(|c| c[slot_idx].matches(owner_key, elem_gen, realm_gen))
             .map(|c| c[slot_idx].items.len() as u32)
     };
     if hit.is_some() {
@@ -584,9 +687,9 @@ pub(super) fn hc_simple_len_fast_keyed(
     let mut t = tbl.borrow_mut();
     let cache = t
         .hc_fast_cache
-        .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; 16]));
+        .get_or_insert_with(|| Box::new([const { HcFastEntry::empty() }; HC_FAST_CACHE_SLOTS]));
     let entry = &mut cache[slot_idx];
-    populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, dom_ep, js_ep, realm_gen)?;
+    populate_hc_fast_entry(&rv, entry, owner_nid, kind_tag, elem_gen, realm_gen)?;
     Some(entry.items.len() as u32)
 }
 
@@ -647,10 +750,10 @@ mod tests {
             }
 
             let ul_nid = ul.raw() as i32;
-            let star_packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(ul_nid), true, true);
-            let kids_packed = pack_hc_aligned(HC_KIND_CHILDREN, Some(ul_nid), true, false);
+            let star_packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(ul_nid), true, true, 1);
+            let kids_packed = pack_hc_aligned(HC_KIND_CHILDREN, Some(ul_nid), true, false, 0);
             let main_packed =
-                pack_hc_aligned(HC_KIND_TAG_NAME, Some(main_div.raw() as i32), true, true);
+                pack_hc_aligned(HC_KIND_TAG_NAME, Some(main_div.raw() as i32), true, true, 1);
 
             // Main-doc node returns None.
             assert_eq!(hc_simple_len_fast(scope, main_packed), None);
@@ -761,7 +864,8 @@ mod tests {
                     crate::dom_wrapper::build_dom_obj_template(scope, proto).unwrap();
                 crate::dom_wrapper::store_html_tag_template(scope, tag_id, tmpl, alloc_fn);
             }
-            let star_packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(ul.raw() as i32), true, true);
+            let star_packed =
+                pack_hc_aligned(HC_KIND_TAG_NAME, Some(ul.raw() as i32), true, true, 1);
             assert_eq!(hc_simple_len_fast(scope, star_packed), Some(600));
             let t0 = std::time::Instant::now();
             for _ in 0..200 {
@@ -789,8 +893,8 @@ mod tests {
             let ot = v8::ObjectTemplate::new(scope);
             ot.set_internal_field_count(8);
             let obj = ot.new_instance(scope).unwrap();
-            let packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(42), true, true);
-            assert!(wrap_hc_meta(scope, obj, packed));
+            let packed = pack_hc_aligned(HC_KIND_TAG_NAME, Some(42), true, true, 1);
+            assert!(wrap_hc_meta(scope, obj, packed, 1));
             obj.set_aligned_pointer_in_internal_field(
                 1,
                 packed as *const std::ffi::c_void,
@@ -990,6 +1094,278 @@ mod tests {
                 hits >= 2,
                 "Proxy fallback must invoke ownerDocument trap (hits={hits})"
             );
+        });
+    }
+
+    #[test]
+    fn wave25e1_hc_fast_cache_specific_tags_attr_invariance_and_64_slots() {
+        use super::super::cache::classify_tag_name_arg;
+        use crate::webidl::fetch::blob_form::v8_str;
+        use diting_dom::diting_html5ever::{QualName, ns};
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let ihtml = mk_el(&dom, "html");
+        let ibody = mk_el(&dom, "body");
+        let ul = mk_el(&dom, "ul");
+        dom.append_child(ihtml, ibody);
+        dom.append_child(ibody, ul);
+
+        let li1 = mk_el(&dom, "li");
+        let inp1 = mk_el(&dom, "input");
+        let a_html = mk_el(&dom, "a");
+        let a_svg = dom.new_node(diting_dom::NodeData::Element {
+            name: QualName::new(None, ns!(svg), LocalName::from("a")),
+            attrs: Vec::new(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let form = mk_el(&dom, "form");
+        dom.append_child(ul, li1);
+        dom.append_child(li1, inp1);
+        dom.append_child(li1, a_html);
+        dom.append_child(li1, a_svg);
+        dom.append_child(li1, form);
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            for tag_id in [4u8, 5, 9] {
+                let proto = v8::Object::new(scope);
+                let (tmpl, alloc_fn) =
+                    crate::dom_wrapper::build_dom_obj_template(scope, proto).unwrap();
+                crate::dom_wrapper::store_html_tag_template(scope, tag_id, tmpl, alloc_fn);
+            }
+
+            // Classify tag arguments: "*", lowercase known HTML tags, uppercase/unknown fallback.
+            let s_arg_star = v8_str(scope, "*");
+            assert_eq!(
+                classify_tag_name_arg(scope, Some(s_arg_star.into())),
+                (true, 1)
+            );
+            let s_arg_li = v8_str(scope, "li");
+            let (s_li, k_li) = classify_tag_name_arg(scope, Some(s_arg_li.into()));
+            assert!(!s_li && k_li == 6); // li tag_id=5 -> kind_tag=6
+            let s_arg_inp = v8_str(scope, "input");
+            let (s_inp, k_inp) = classify_tag_name_arg(scope, Some(s_arg_inp.into()));
+            assert!(!s_inp && k_inp == 10); // input tag_id=9 -> kind_tag=10
+            let s_arg_a = v8_str(scope, "a");
+            let (s_a, k_a) = classify_tag_name_arg(scope, Some(s_arg_a.into()));
+            assert!(!s_a && k_a == 5); // a tag_id=4 -> kind_tag=5
+            let s_arg_form = v8_str(scope, "form");
+            let (s_form, k_form) = classify_tag_name_arg(scope, Some(s_arg_form.into()));
+            assert!(!s_form && k_form == 12); // form tag_id=11 -> kind_tag=12
+            let s_arg_upper = v8_str(scope, "LI");
+            assert_eq!(
+                classify_tag_name_arg(scope, Some(s_arg_upper.into())),
+                (false, 0)
+            );
+            let s_arg_custom = v8_str(scope, "custom-tag");
+            assert_eq!(
+                classify_tag_name_arg(scope, Some(s_arg_custom.into())),
+                (false, 0)
+            );
+
+            let ul_nid = ul.raw() as i32;
+            let li_key = HcFastEntry::pack_key(ul_nid, k_li);
+            let li_slot = hc_fast_cache_slot(ul_nid, k_li);
+            let inp_key = HcFastEntry::pack_key(ul_nid, k_inp);
+            let inp_slot = hc_fast_cache_slot(ul_nid, k_inp);
+            let a_key = HcFastEntry::pack_key(ul_nid, k_a);
+            let a_slot = hc_fast_cache_slot(ul_nid, k_a);
+            let form_key = HcFastEntry::pack_key(ul_nid, k_form);
+            let form_slot = hc_fast_cache_slot(ul_nid, k_form);
+
+            assert_eq!(hc_simple_len_fast_keyed(scope, li_key, li_slot), Some(1));
+            assert_eq!(hc_simple_len_fast_keyed(scope, inp_key, inp_slot), Some(1));
+            // `getElementsByTagName("a")` matches both HTML <a> and SVG <a>; HTML <a>
+            // wraps on the fast path while SVG <a> returns None -> slow-path SVGAElement.
+            assert_eq!(hc_simple_len_fast_keyed(scope, a_key, a_slot), Some(2));
+            assert!(
+                hc_idx_simple_fast_keyed(scope, a_key, a_slot, 0)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(hc_idx_simple_fast_keyed(scope, a_key, a_slot, 1).is_none());
+            // `form` has special tag_id=0 so length is cached on fast path while wrap falls back.
+            assert_eq!(
+                hc_simple_len_fast_keyed(scope, form_key, form_slot),
+                Some(1)
+            );
+            assert!(hc_idx_simple_fast_keyed(scope, form_key, form_slot, 0).is_none());
+
+            // Attribute writes, js mutation_epoch bumps, and unrelated detached frees
+            // MUST NOT invalidate `HcFastEntry` (`elem_tree_gen` stays unchanged).
+            let (eg_before, _, _) = dom.hc_fast_stamp();
+            let _ = dom.set_attribute_fast(li1, "class", "completed", false, false);
+            let _ = dom.set_attribute_fast(inp1, "checked", "", false, false);
+            let _ = crate::dom_core::with_dom_core_ref(scope, |c| c.bump_mutation_epoch());
+            let detached_stray = mk_el(&dom, "div");
+            assert!(dom.free_detached_subtrees_bulk(&[detached_stray]));
+            assert_eq!(dom.hc_fast_stamp().0, eg_before);
+            assert_eq!(hc_simple_len_fast_keyed(scope, li_key, li_slot), Some(1));
+
+            // Structural element mutation MUST bump `elem_tree_gen` and refresh results.
+            let li2 = mk_el(&dom, "li");
+            dom.append_child(ul, li2);
+            assert!(dom.hc_fast_stamp().0 > eg_before);
+            assert_eq!(hc_simple_len_fast_keyed(scope, li_key, li_slot), Some(2));
+            let w_li2 = hc_idx_simple_fast_keyed(scope, li_key, li_slot, 1)
+                .unwrap()
+                .expect("second li wrapped");
+            let w_li2_again = hc_idx_simple_fast_keyed(scope, li_key, li_slot, 1)
+                .unwrap()
+                .expect("second li cache hit");
+            assert!(w_li2.strict_equals(w_li2_again));
+        });
+    }
+
+    #[test]
+    fn wave25e1_detached_iframe_owner_doc_fast_resolves_without_js_getter() {
+        use super::super::cache::{owner_is_html_doc_fast, owner_is_quirks_fast};
+        use crate::dom_wrapper::{
+            DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT, DOM_BRAND_HTML, DOM_PACKED_FIELD_COUNT,
+            iframe_fast_register_doc, iframe_fast_set_doc_realm, iframe_fast_set_doc_root_nid,
+            realm_all_docs_html_fast, record_node_creation_realm, register_creation_realm,
+            set_cached_foreign_doc_state, set_cached_main_doc_is_html, set_iframe_doc_root_flag,
+            store_cached_main_doc, wrapper_insert_strong, write_dom_fields_unchecked,
+        };
+        use crate::webidl::core::v8_util::owner_doc_set;
+        use crate::webidl::fetch::blob_form::v8_str;
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let doc_nid = dom.document();
+
+        // Live HTML iframe root.
+        let ihtml = mk_el(&dom, "html");
+        // Detached Backbone-style `<li><div></div></li>` created by `iframeDoc.createElement`.
+        let det_li = mk_el(&dom, "li");
+        let det_div = mk_el(&dom, "div");
+        dom.append_child(det_li, det_div);
+        // Detached element tracked ONLY via `node_creation_realm` (no PRIV_OWNER_DOC).
+        let det_rid_only = mk_el(&dom, "span");
+        // Detached element belonging to main doc (`rid == 0`, no PRIV_OWNER_DOC).
+        let det_main_el = mk_el(&dom, "p");
+
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+        vm.with_scope(|scope| {
+            crate::dom_wrapper::sync_isolate_fast_ptrs(scope);
+            let global = scope.get_current_context().global(scope);
+
+            let ot = v8::ObjectTemplate::new(scope);
+            ot.set_internal_field_count(DOM_PACKED_FIELD_COUNT);
+            fn mk_packed<'s>(
+                scope: &mut v8::PinScope<'s, '_>,
+                ot: Local<'_, v8::ObjectTemplate>,
+                nid: i32,
+                brand: i32,
+            ) -> Local<'s, v8::Object> {
+                let o = ot.new_instance(scope).unwrap();
+                write_dom_fields_unchecked(scope, o, nid, brand);
+                o
+            }
+
+            let main_doc = mk_packed(scope, ot, doc_nid.raw() as i32, DOM_BRAND_DOCUMENT);
+            let css1 = v8_str(scope, "CSS1Compat");
+            let back = v8_str(scope, "BackCompat");
+            let cm_key = v8_str(scope, "compatMode");
+            main_doc.set(scope, cm_key.into(), css1.into());
+            store_cached_main_doc(scope, main_doc);
+            set_cached_main_doc_is_html(scope, true);
+            set_cached_foreign_doc_state(scope, 1);
+
+            // Register HTML `_IframeDocument` (`irid`, `is_html = true`).
+            let iwin = v8::Object::new(scope);
+            let ipm = v8::Map::new(scope);
+            let irid = register_creation_realm(scope, iwin, ipm);
+            let iframe_doc = v8::Object::new(scope);
+            let icm_key = v8_str(scope, "_compatMode");
+            iframe_doc.set(scope, icm_key.into(), css1.into());
+            let ihtml_obj = mk_packed(
+                scope,
+                ot,
+                ihtml.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            set_iframe_doc_root_flag(scope, ihtml_obj, true);
+            iframe_fast_register_doc(scope, iframe_doc, None, -1, true, false);
+            iframe_fast_set_doc_realm(scope, iframe_doc, irid);
+            iframe_fast_set_doc_root_nid(scope, iframe_doc, ihtml.raw() as i32);
+
+            // With only HTML main doc + HTML iframe doc, `realm_all_docs_html_fast` MUST
+            // return `Some(true)` even though `foreign_doc_state == 1`!
+            assert_eq!(realm_all_docs_html_fast(scope), Some(true));
+
+            // Stamp `PRIV_OWNER_DOC = iframe_doc` on detached `det_li` (NOT on `det_div`!).
+            let det_li_obj = mk_packed(
+                scope,
+                ot,
+                det_li.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            let det_div_obj = mk_packed(
+                scope,
+                ot,
+                det_div.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            owner_doc_set(scope, global, det_li_obj.into(), iframe_doc.into());
+            wrapper_insert_strong(scope, det_li.raw() as i32, det_li_obj);
+
+            let det_rid_obj = mk_packed(
+                scope,
+                ot,
+                det_rid_only.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+            record_node_creation_realm(scope, det_rid_only.raw() as i32, irid);
+
+            let det_main_obj = mk_packed(
+                scope,
+                ot,
+                det_main_el.raw() as i32,
+                DOM_BRAND_ELEMENT | DOM_BRAND_HTML,
+            );
+
+            // None of these detached objects have JS `ownerDocument` / `nodeType` properties,
+            // so passing proves 100% Rust fast resolution (fallback would read undefined -> false!).
+            assert!(owner_is_html_doc_fast(scope, global, det_li_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_div_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_rid_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_li_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_div_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_rid_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_main_obj));
+
+            // Flip `iframe_doc` to BackCompat: all 3 detached iframe nodes must report quirks=true
+            // while detached main-doc node stays quirks=false!
+            iframe_doc.set(scope, icm_key.into(), back.into());
+            assert!(owner_is_quirks_fast(scope, global, det_li_obj));
+            assert!(owner_is_quirks_fast(scope, global, det_div_obj));
+            assert!(owner_is_quirks_fast(scope, global, det_rid_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_main_obj));
+
+            // Registering an XML doc (`is_html = false`) MUST disable `realm_all_docs_html_fast`
+            // and still resolve detached XML/HTML elements accurately via `PRIV_OWNER_DOC`!
+            let xml_doc = v8::Object::new(scope);
+            xml_doc.set(scope, icm_key.into(), back.into());
+            iframe_fast_register_doc(scope, xml_doc, None, -1, false, false);
+            iframe_fast_set_doc_realm(scope, xml_doc, 2);
+            assert_eq!(realm_all_docs_html_fast(scope), None);
+
+            let det_xml = mk_el(&dom, "item");
+            let det_xml_obj = mk_packed(scope, ot, det_xml.raw() as i32, DOM_BRAND_ELEMENT);
+            owner_doc_set(scope, global, det_xml_obj.into(), xml_doc.into());
+            assert!(!owner_is_html_doc_fast(scope, global, det_xml_obj));
+            assert!(!owner_is_quirks_fast(scope, global, det_xml_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_li_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_div_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_rid_obj));
+            assert!(owner_is_html_doc_fast(scope, global, det_main_obj));
         });
     }
 }

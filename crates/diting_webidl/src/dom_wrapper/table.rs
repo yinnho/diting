@@ -145,7 +145,7 @@ pub(crate) struct DomWrapperTable {
     /// 1-slot cache `(dom_ep, owner_nid, root_nid, root_realm_id)` for live `HTMLCollection` scans.
     pub(crate) last_hc_owner: Cell<(u64, i32, i32, u32)>,
     pub(crate) hc_fast_cache:
-        Option<Box<[crate::webidl::dom::live_collections_native::HcFastEntry; 16]>>,
+        Option<Box<[crate::webidl::dom::live_collections_native::HcFastEntry; 64]>>,
     pub(crate) query_sel_cache:
         Option<Box<RefCell<crate::webidl::dom::domcore_query_fast::QuerySelEpochCache>>>,
     pub(super) upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,

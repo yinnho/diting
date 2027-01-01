@@ -20,8 +20,8 @@ use self::fast_cache::{hc_idx_simple_fast_keyed, hc_simple_len_fast_keyed};
 use v8::Local;
 
 use self::cache::{
-    HcCached, lazy_ab_nid_at, nids_to_array_buffer, read_hc_cached, read_hc_packed_meta,
-    store_hc_cached, try_hc_idx_fast, unwrap_hc_holder_meta, wrap_hc_meta,
+    HcCached, classify_tag_name_arg, lazy_ab_nid_at, nids_to_array_buffer, read_hc_cached,
+    read_hc_packed_meta, store_hc_cached, try_hc_idx_fast, unwrap_hc_holder_meta, wrap_hc_meta,
 };
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::live_collections::{
@@ -82,6 +82,7 @@ pub(super) fn pack_hc_aligned(
     fast_nid: Option<i32>,
     html_doc: bool,
     star_tag: bool,
+    simple_kind_tag: u8,
 ) -> usize {
     let (has_nid, nid_bits) = match fast_nid {
         Some(n) if n >= 0 => (HC_HAS_FAST_NID_BIT, ((n as u32) as usize) << 1),
@@ -89,12 +90,13 @@ pub(super) fn pack_hc_aligned(
     };
     let html_bit = if html_doc { HC_HTML_DOC_BIT } else { 0 };
     let star_bit = if star_tag { HC_STAR_TAG_BIT } else { 0 };
-    let simple_bit =
-        if has_nid != 0 && (kind == HC_KIND_CHILDREN || (kind == HC_KIND_TAG_NAME && star_tag)) {
-            HC_SIMPLE_FAST_BIT
-        } else {
-            0
-        };
+    let simple_bit = if has_nid != 0
+        && (kind == HC_KIND_CHILDREN || (kind == HC_KIND_TAG_NAME && simple_kind_tag != 0))
+    {
+        HC_SIMPLE_FAST_BIT
+    } else {
+        0
+    };
     (HC_PACKED_MAGIC << 45)
         | simple_bit
         | star_bit
@@ -1368,13 +1370,11 @@ pub(crate) fn try_make_native_html_collection<'s>(
         _ => return None,
     };
     let tmpl = get_or_build_live_hc_template(scope, global)?;
-    let star_tag = kind_code == HC_KIND_TAG_NAME
-        && a0
-            .and_then(|v| Local::<v8::String>::try_from(v).ok())
-            .is_some_and(|s| {
-                let mut b = [0u8; 4];
-                v8_str_ascii_fast(scope, s, &mut b) == Some("*")
-            });
+    let (star_tag, simple_kind_tag) = if kind_code == HC_KIND_TAG_NAME {
+        classify_tag_name_arg(scope, a0)
+    } else {
+        (false, 0)
+    };
     let html_doc = if kind_code == HC_KIND_TAG_NAME && !star_tag {
         owner_is_html_doc_fast(scope, global, owner)
     } else {
@@ -1382,8 +1382,8 @@ pub(crate) fn try_make_native_html_collection<'s>(
     };
     let fast_nid = direct_dom_root_nid(scope, owner);
     let hc = tmpl.new_instance(scope)?;
-    let packed = pack_hc_aligned(kind_code, fast_nid, html_doc, star_tag);
-    if !wrap_hc_meta(scope, hc, packed) {
+    let packed = pack_hc_aligned(kind_code, fast_nid, html_doc, star_tag, simple_kind_tag);
+    if !wrap_hc_meta(scope, hc, packed, simple_kind_tag) {
         return None;
     }
     hc.set_internal_field(0, owner.into());

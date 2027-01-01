@@ -224,9 +224,20 @@ pub(crate) struct DomFastAux {
     /// freeing a shadow host or a subtree containing shadow hosts. Ordinary
     /// shadow-free `appendChild` / `removeChild` / text edits leave it unchanged.
     pub(crate) shadow_topology_epoch_gen: u64,
+    /// Monotonic generation bumped ONLY on tree parent/child/sibling structural
+    /// link mutations (attach, detach, replace, splice, import, remove) — NEVER
+    /// by attribute, text, live-control, style, or dead-subtree GC-sweep writes,
+    /// keeping live `.children` / `getElementsByTagName` Rust caches hot across
+    /// attribute/style/GC churn.
+    pub(crate) elem_tree_gen: u64,
 }
 
 impl DomFastAux {
+    #[inline(always)]
+    pub(crate) fn bump_elem_tree(&mut self) {
+        self.elem_tree_gen = self.elem_tree_gen.wrapping_add(1);
+    }
+
     #[inline(always)]
     pub(crate) fn bump_shadow_topology_epoch(&mut self) {
         self.shadow_topology_epoch_gen = self.shadow_topology_epoch_gen.wrapping_add(1);
@@ -234,6 +245,7 @@ impl DomFastAux {
 
     #[inline(always)]
     pub(crate) fn bump_link_topo(&mut self) {
+        self.elem_tree_gen = self.elem_tree_gen.wrapping_add(1);
         self.link_topo_gen.bump(&self.parent_root_cache);
     }
 
@@ -813,6 +825,7 @@ pub(in super::super) fn on_node_attached_with_root(
     connected: bool,
     known_dst_root: Option<NodeId>,
 ) {
+    inner.fast_aux.bump_elem_tree();
     shadow::on_shadow_anc_node_attached(inner, parent_id, child_id);
     let has_realms = !inner.fast_aux.root_default_realms.is_empty();
     let watched_any = inner.fast_aux.watched_roots_any.get();
@@ -1100,13 +1113,14 @@ impl DomReadView<'_> {
 }
 
 impl DomTree {
-    /// Single-borrow stamp `(mutate_gen, realm_gen, has_node_realm_overrides)`
-    /// for live `HTMLCollection` Rust fast-cache validation.
+    /// Single-borrow stamp `(elem_tree_gen, realm_gen, has_node_realm_overrides)`
+    /// for live `HTMLCollection` Rust fast-cache validation (invariant under
+    /// attribute, style, text, live-control, and dead-subtree GC sweeps).
     #[inline(always)]
     pub fn hc_fast_stamp(&self) -> (u64, u64, bool) {
         let inner = self.inner.borrow();
         (
-            inner.mutate_gen,
+            inner.fast_aux.elem_tree_gen,
             inner.fast_aux.realm_gen,
             inner.fast_aux.node_realm_override_count != 0,
         )

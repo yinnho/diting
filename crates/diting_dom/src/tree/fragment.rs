@@ -1187,6 +1187,241 @@ impl DomTree {
         inner.fast_aux.scratch_old_children = old_children;
         true
     }
+
+    /// Unlink a verified subset of direct children `to_unlink` of `target`
+    /// BEFORE parsing replacement `innerHTML` so wrapperless old subtrees can
+    /// be freed straight into `DomTree`'s `free_list` and `DomNodeBufPool`
+    /// before `fast_html_parse` allocates strings and attribute vectors.
+    ///
+    /// Returns `Some(all_removed)` on success, or `None` without mutating any
+    /// DOM state if an edge case is present (shadows, templates, parser form
+    /// owners, non-empty style counts on a partial subset, or mismatched links).
+    pub fn unlink_children_subset_for_replace(
+        &self,
+        target: NodeId,
+        to_unlink: &[NodeId],
+        all_children_unlinked: bool,
+        old_style_summary: Option<(usize, usize, bool)>,
+    ) -> Option<bool> {
+        if to_unlink.is_empty() {
+            return None;
+        }
+        let (old_inline, old_ss, old_has_id) = old_style_summary?;
+        if !all_children_unlinked && (old_inline > 0 || old_ss > 0) {
+            return None;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner.parser_form_owners.is_empty()
+            || !inner.shadow_roots.is_empty()
+            || !inner.shadow_roots_by_host.is_empty()
+            || !inner.template_hosts_by_contents.is_empty()
+            || !super::dirty_bits::is_live_slot(&inner, target)
+        {
+            return None;
+        }
+        let target_child_count = {
+            let p = inner.nodes.get(target.index()).and_then(Option::as_ref)?;
+            match &p.data {
+                NodeData::Element {
+                    name,
+                    template_contents: None,
+                    ..
+                } => {
+                    if matches!(
+                        name.local,
+                        diting_html5ever::local_name!("style")
+                            | diting_html5ever::local_name!("script")
+                            | diting_html5ever::local_name!("slot")
+                            | diting_html5ever::local_name!("html")
+                            | diting_html5ever::local_name!("head")
+                    ) {
+                        return None;
+                    }
+                    p.child_count
+                }
+                NodeData::DocumentFragment => p.child_count,
+                _ => return None,
+            }
+        };
+        if all_children_unlinked && to_unlink.len() != target_child_count as usize {
+            return None;
+        }
+        let anc = super::style_epoch::ancestor_info_inner(&inner, target);
+        if anc.inside_style || anc.crossed_shadow {
+            return None;
+        }
+        // Validate every candidate before mutating any link.
+        for &oid in to_unlink {
+            if !super::dirty_bits::is_live_slot(&inner, oid) {
+                return None;
+            }
+            let on = inner.nodes.get(oid.index()).and_then(Option::as_ref)?;
+            if on.parent != Some(target) {
+                return None;
+            }
+        }
+        let has_match_cache = inner.has_any_match_cache();
+        let mut has_state_anchor = false;
+        if has_match_cache
+            && (inner.hovered_node.is_some()
+                || inner.focused_node.is_some()
+                || inner.active_node.is_some())
+        {
+            for anchor in [inner.hovered_node, inner.focused_node, inner.active_node]
+                .into_iter()
+                .flatten()
+            {
+                if anchor == target {
+                    continue;
+                }
+                let mut cur = inner
+                    .nodes
+                    .get(anchor.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|nd| nd.parent);
+                let mut hops = 0usize;
+                while let Some(p) = cur {
+                    if p == target {
+                        has_state_anchor = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > inner.nodes.len() {
+                        break;
+                    }
+                    cur = inner
+                        .nodes
+                        .get(p.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|nd| nd.parent);
+                }
+                if has_state_anchor {
+                    break;
+                }
+            }
+        }
+        let within_id_state = if !anc.connected && old_has_id {
+            super::id_index::prepare_within_id_cache_for_replace(&mut inner, target, true, false)
+        } else {
+            super::id_index::WithinIdReplaceState::NoOp
+        };
+
+        let detach_dirty = super::DIRTY_STYLE_SELF | super::DIRTY_LAYOUT_SELF;
+        let dirty_len = inner.dirty_bits.len();
+        if all_children_unlinked {
+            let cap = inner.nodes.len();
+            let mut cur = inner.nodes[target.index()]
+                .as_ref()
+                .and_then(|p| p.first_child);
+            let mut steps = 0usize;
+            while let Some(oid) = cur {
+                steps += 1;
+                if steps > cap {
+                    break;
+                }
+                let idx = oid.index();
+                let Some(Some(on)) = inner.nodes.get_mut(idx) else {
+                    break;
+                };
+                let next = on.next_sibling;
+                on.parent = None;
+                on.prev_sibling = None;
+                on.next_sibling = None;
+                if idx < dirty_len {
+                    inner.dirty_bits[idx] |= detach_dirty;
+                }
+                cur = next;
+            }
+            if let Some(Some(p)) = inner.nodes.get_mut(target.index()) {
+                p.first_child = None;
+                p.last_child = None;
+                p.child_count = 0;
+            }
+        } else {
+            let mut removed = 0u32;
+            for &oid in to_unlink {
+                let idx = oid.index();
+                let (prev, next) = match inner.nodes.get_mut(idx).and_then(Option::as_mut) {
+                    Some(on) if on.parent == Some(target) => {
+                        let pair = (on.prev_sibling, on.next_sibling);
+                        on.parent = None;
+                        on.prev_sibling = None;
+                        on.next_sibling = None;
+                        pair
+                    }
+                    _ => continue,
+                };
+                if idx < dirty_len {
+                    inner.dirty_bits[idx] |= detach_dirty;
+                }
+                if let Some(p_id) = prev {
+                    if let Some(Some(pn)) = inner.nodes.get_mut(p_id.index()) {
+                        pn.next_sibling = next;
+                    }
+                } else if let Some(Some(tp)) = inner.nodes.get_mut(target.index()) {
+                    tp.first_child = next;
+                }
+                if let Some(n_id) = next {
+                    if let Some(Some(nn)) = inner.nodes.get_mut(n_id.index()) {
+                        nn.prev_sibling = prev;
+                    }
+                } else if let Some(Some(tp)) = inner.nodes.get_mut(target.index()) {
+                    tp.last_child = prev;
+                }
+                removed = removed.saturating_add(1);
+            }
+            if let Some(Some(tp)) = inner.nodes.get_mut(target.index()) {
+                tp.child_count = tp.child_count.saturating_sub(removed);
+            }
+        }
+
+        let actual_all = inner.nodes[target.index()]
+            .as_ref()
+            .is_some_and(|p| p.first_child.is_none());
+        super::alloc_pool::on_children_replaced_under(&mut inner, target, true);
+        let root_dirty =
+            super::DIRTY_STYLE_SELF | super::DIRTY_STYLE_SUBTREE | super::DIRTY_LAYOUT_SELF;
+        super::dirty_bits::mark_dirty_inner(&mut inner, target, root_dirty);
+        if anc.connected {
+            if actual_all {
+                inner.inline_style_count = inner.inline_style_count.saturating_sub(old_inline);
+                inner.stylesheet_elem_count = inner.stylesheet_elem_count.saturating_sub(old_ss);
+                if old_ss > 0 {
+                    inner.stylesheet_epoch_gen = inner.stylesheet_epoch_gen.wrapping_add(1);
+                }
+            }
+            inner.bump_main_layout_epoch();
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            super::id_index::invalidate_detached_cache_if_connected_light(&mut inner);
+        } else {
+            inner.within_epoch_gen = inner.within_epoch_gen.wrapping_add(1);
+            inner.within_structure_epoch_gen = inner.within_structure_epoch_gen.wrapping_add(1);
+            if old_has_id {
+                super::id_index::finish_within_id_cache_for_replace(
+                    &mut inner,
+                    within_id_state,
+                    &[],
+                    false,
+                );
+            }
+            if actual_all && old_ss > 0 {
+                inner.within_stylesheet_epoch_gen =
+                    inner.within_stylesheet_epoch_gen.wrapping_add(1);
+            }
+        }
+        if has_match_cache {
+            super::dirty_bits::stamp_match_dirty_scoped(&mut inner, anc.connected, |d| {
+                if has_state_anchor {
+                    d.state = true;
+                }
+                d.parent_zone(target);
+                d.detached_slice(to_unlink);
+            });
+        }
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        Some(actual_all)
+    }
 }
 
 #[cfg(test)]

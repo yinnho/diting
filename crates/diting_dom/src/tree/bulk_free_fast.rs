@@ -671,7 +671,7 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
     } else {
         super::super::alloc_pool::DomNodeBufPool::default()
     };
-    let mut recycle_bufs = pool_enabled && !buf_pool.is_primary_full();
+    let mut recycle_bufs = pool_enabled && !buf_pool.is_all_full();
 
     let mut stack_buf = [NodeId::new(0); 32];
     let mut sp = 0usize;
@@ -763,7 +763,9 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                             std::ptr::write(nodes_ptr.add(idx), None);
                             if recycle_bufs && s.capacity() >= 32 {
                                 buf_pool.recycle_string(s);
-                                if buf_pool.is_primary_full() {
+                                if buf_pool.str_32.len() >= super::super::alloc_pool::POOL_STR32_CAP
+                                    && buf_pool.is_all_full()
+                                {
                                     recycle_bufs = false;
                                 }
                             } else {
@@ -805,7 +807,7 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                                     && let Some(node_mut) = (&mut *nodes_ptr.add(idx)).as_mut()
                                 {
                                     buf_pool.recycle_node_data(&mut node_mut.data);
-                                    if buf_pool.is_primary_full() {
+                                    if buf_pool.is_all_full() {
                                         recycle_bufs = false;
                                     }
                                 }
@@ -816,7 +818,10 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                             // skip `drop_in_place::<Option<Node>>` when no owned fields remain.
                             if recycle_bufs && attrs.capacity() != 0 {
                                 buf_pool.recycle_attrs_mut(attrs);
-                                if buf_pool.is_primary_full() {
+                                if buf_pool.attrs_2.len()
+                                    >= super::super::alloc_pool::POOL_ATTRS2_CAP
+                                    && buf_pool.is_all_full()
+                                {
                                     recycle_bufs = false;
                                 }
                             }
@@ -848,7 +853,7 @@ fn free_detached_subtrees_plain_loop<const CHECK_WITHIN: bool, const NO_SPECIAL_
                     other => {
                         if recycle_bufs {
                             buf_pool.recycle_node_data(other);
-                            if buf_pool.is_primary_full() {
+                            if buf_pool.is_all_full() {
                                 recycle_bufs = false;
                             }
                         }

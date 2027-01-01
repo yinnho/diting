@@ -529,8 +529,8 @@ pub(crate) fn set_inner_html_impl(
         safe_fast_ctx,
         has_shadow_before,
         detached,
-        detached_roots,
-        old_style_summary,
+        mut detached_roots,
+        mut old_style_summary,
     ) = {
         let view = dom.read_view();
         let (
@@ -679,6 +679,24 @@ pub(crate) fn set_inner_html_impl(
     } else {
         Vec::new()
     };
+    let mut had_children_for_fast = had_children;
+    if !allow_dsd
+        && !is_contextual
+        && !is_html_elem
+        && !is_xml
+        && safe_fast_ctx
+        && !collect_detached_nids
+        && !core.has_mo.get()
+        && !has_shadow_before
+        && crate::dom_wrapper::try_reclaim_wrapperless_children_before_parse(
+            dom,
+            target,
+            &mut detached_roots,
+            &mut old_style_summary,
+        )
+    {
+        had_children_for_fast = false;
+    }
     let mut need_named_register = true;
     let fast_res = if !allow_dsd && !is_contextual && !is_html_elem && !is_xml && safe_fast_ctx {
         super::fast_html_parse::try_fast_replace_fragment_into_with_old_summary(
@@ -686,7 +704,7 @@ pub(crate) fn set_inner_html_impl(
             dom,
             target,
             html,
-            had_children,
+            had_children_for_fast,
             old_style_summary,
             true,
         )
@@ -715,7 +733,7 @@ pub(crate) fn set_inner_html_impl(
         Some((stats.html_flags, stats.has_is_attr))
     } else {
         core.clear_no_ss_target(tree_id, target);
-        if had_children && dom.replace_children_fast(target, &[]).is_none() {
+        if had_children_for_fast && dom.replace_children_fast(target, &[]).is_none() {
             for &raw in &detached_roots {
                 dom.detach(NodeId::new(raw as u32));
             }
@@ -1226,5 +1244,203 @@ mod tests {
             dom.within_stylesheet_epoch(),
             dom.stylesheet_epoch()
         ));
+    }
+
+    #[test]
+    fn wave25e1_inner_html_pool_recycling_zero_cold_allocs_and_predrain_ordering() {
+        use super::super::fast_html_parse::{cold_alloc_counts, reset_cold_alloc_counts};
+        use crate::dom_wrapper::{ActiveHtmlPoolGuard, PooledV8Str, sync_isolate_fast_ptrs};
+        use diting_runtime::vm::Vm;
+
+        // Build a 100-item TodoMVC-jQuery-like template exercising str_32,
+        // str_64 (36-byte UUID `data-id`), attrs_2, attrs_3 (`checked`), and
+        // whitespace Text children.
+        let mut tpl = String::with_capacity(28_000);
+        for i in 0..100usize {
+            tpl.push_str(&format!(
+                "\n\t\t\t<li class=\"completed\" data-id=\"da727230-2bc8-4f73-b0df-bfe6697a{i:04}\">\
+                <div class=\"view\">\
+                <input class=\"toggle\" type=\"checkbox\" checked>\
+                <label>Something to do {i}</label>\
+                <button class=\"destroy\"></button>\
+                </div>\
+                <input class=\"edit\" value=\"Something to do {i}\">\
+                </li>"
+            ));
+        }
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let ihtml = mk_el(&dom, "html", &[]);
+        let ibody = mk_el(&dom, "body", &[]);
+        let ul = mk_el(&dom, "ul", &[]);
+        dom.append_child(ihtml, ibody);
+        dom.append_child(ibody, ul);
+        dom.set_subdoc_root(ihtml, true);
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+
+        vm.with_scope(|scope| {
+            sync_isolate_fast_ptrs(scope);
+            let core = DomCore::new();
+
+            // Render #1 warms the buffers from cold allocator.
+            let _guard = ActiveHtmlPoolGuard::enter(scope);
+            let hw1 = core.set_inner_html_opts(&dom, None, ul.raw() as i32, &tpl, false, false);
+            assert!(hw1.fast_html_flags.is_some());
+            assert_eq!(dom.children(ul).len(), 200);
+
+            // Steady-state renders #2..#8: wrapperless old children are immediately
+            // recycled straight into `DomNodeBufPool` BEFORE `parse_into_scratch_fast`,
+            // achieving 0 cold string allocations and 0 cold attrs allocations!
+            reset_cold_alloc_counts();
+            for _ in 0..7 {
+                let hw = core.set_inner_html_opts(&dom, None, ul.raw() as i32, &tpl, false, false);
+                assert!(hw.fast_html_flags.is_some());
+                assert!(
+                    hw.detached_roots.is_empty(),
+                    "all wrapperless old children must be reclaimed before parse"
+                );
+            }
+            let (cold_str, cold_attrs) = cold_alloc_counts();
+            assert_eq!(
+                (cold_str, cold_attrs),
+                (0, 0),
+                "steady-state innerHTML must hit 100% ParseBufPool reuse (got cold_str={cold_str}, cold_attrs={cold_attrs})"
+            );
+            drop(_guard);
+
+            // Verify `PooledV8Str::read` pre-drains queued `pending_gc` roots into
+            // `DomNodeBufPool` BEFORE `set_inner_html_opts` parses the replacement.
+            let old_children = dom.children(ul);
+            let old_nids: Vec<i32> = old_children.iter().map(|c| c.raw() as i32).collect();
+            assert!(dom.replace_children_fast(ul, &[]).is_some());
+            crate::dom_wrapper::queue_detached_roots_for_gc(scope, &old_nids);
+            // Clear pool first so only pre-drained buffers can satisfy the next parse.
+            let (mut s32, mut s64, mut a2, mut a3) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            dom.take_node_buf_pool(&mut s32, &mut s64, &mut a2, &mut a3);
+            drop((s32, s64, a2, a3));
+            assert_eq!(dom.node_buf_pool_lens(), (0, 0, 0, 0));
+
+            let v8_html = v8::String::new(scope, &tpl).unwrap();
+            reset_cold_alloc_counts();
+            {
+                let pooled = PooledV8Str::read(scope, v8_html);
+                // Pre-drain inside `PooledV8Str::read` must already have replenished the pool!
+                let lens = dom.node_buf_pool_lens();
+                assert!(
+                    lens.0 >= 800 && lens.1 >= 100 && lens.2 >= 400 && lens.3 >= 100,
+                    "PooledV8Str::read must pre-drain ready pending_gc into DomNodeBufPool before parse (got {lens:?})"
+                );
+                let hw = core.set_inner_html_opts(&dom, None, ul.raw() as i32, &pooled, false, false);
+                assert!(hw.fast_html_flags.is_some());
+            }
+            let (cold_str2, cold_attrs2) = cold_alloc_counts();
+            assert_eq!(
+                (cold_str2, cold_attrs2),
+                (0, 0),
+                "pre-drained pool must satisfy replacement innerHTML with zero cold allocs"
+            );
+        });
+    }
+
+    #[test]
+    fn wave25e1_inner_html_mixed_wrapped_and_unwrapped_identity_and_gc_reclaim() {
+        use crate::dom_wrapper::{
+            ActiveHtmlPoolGuard, drain_pending_gc, sync_isolate_fast_ptrs,
+            wrapper_demote_and_reclaim_subtrees, wrapper_get_fast, wrapper_insert_strong,
+        };
+        use diting_runtime::vm::Vm;
+
+        let mut vm = Vm::new();
+        let dom = DomTree::new();
+        let ihtml = mk_el(&dom, "html", &[]);
+        let ibody = mk_el(&dom, "body", &[]);
+        let ul = mk_el(&dom, "ul", &[]);
+        dom.append_child(ihtml, ibody);
+        dom.append_child(ibody, ul);
+        dom.set_subdoc_root(ihtml, true);
+        crate::realm_state::set_dom_tree(&mut vm, Some(dom.clone()));
+
+        let (li_a, li_c, span_c) = vm.with_scope(|scope| {
+            sync_isolate_fast_ptrs(scope);
+            let core = DomCore::new();
+
+            let html_v1 = " <li class=\"a\"><span class=\"inner\">one</span></li> \
+                <li class=\"b\"><span class=\"inner\">two</span></li> \
+                <li class=\"c\"><span class=\"inner\">three</span></li> ";
+            let _ = core.set_inner_html_opts(&dom, None, ul.raw() as i32, html_v1, false, false);
+            let kids = dom.children(ul);
+            // [txt0, li_a, txt1, li_b, txt2, li_c, txt3]
+            assert_eq!(kids.len(), 7);
+            let (txt0, li_a, txt1, li_b, txt2, li_c, txt3) = (
+                kids[0], kids[1], kids[2], kids[3], kids[4], kids[5], kids[6],
+            );
+            let span_c = dom.children(li_c)[0];
+
+            // Wrap `li_a` directly, leave `li_b` and all whitespace `txt*` completely
+            // unwrapped, and wrap only a DESCENDANT (`span_c`) inside `li_c`.
+            let w_li_a = v8::Object::new(scope);
+            let w_span_c = v8::Object::new(scope);
+            wrapper_insert_strong(scope, li_a.raw() as i32, w_li_a);
+            wrapper_insert_strong(scope, span_c.raw() as i32, w_span_c);
+            let g_li_a = v8::Global::new(scope, w_li_a);
+            let g_span_c = v8::Global::new(scope, w_span_c);
+
+            // Replace innerHTML under ActiveHtmlPoolGuard.
+            let html_v2 = "<li class=\"new\">fresh</li>";
+            let hw = {
+                let _guard = ActiveHtmlPoolGuard::enter(scope);
+                core.set_inner_html_opts(&dom, None, ul.raw() as i32, html_v2, false, false)
+            };
+            assert!(hw.fast_html_flags.is_some());
+
+            // Unwrapped `txt0..txt3` and `li_b` must have been reclaimed immediately before parse!
+            assert_eq!(
+                hw.detached_roots,
+                vec![li_a.raw() as i32, li_c.raw() as i32],
+                "only subtrees containing live JS wrappers may remain in detached_roots"
+            );
+            for freed in [txt0, txt1, txt2, txt3, li_b] {
+                assert!(
+                    dom.with_node(freed, |_| ()).is_none(),
+                    "wrapperless old node {freed:?} must be freed immediately"
+                );
+            }
+            // Both `li_a` and `li_c` (via `span_c`) MUST remain alive with intact JS identity!
+            assert!(dom.with_node(li_a, |_| ()).is_some());
+            assert!(dom.with_node(li_c, |_| ()).is_some());
+            assert!(dom.with_node(span_c, |_| ()).is_some());
+
+            // Demote the remaining detached roots; while JS holds `g_li_a` & `g_span_c`,
+            // GC drain must keep them alive and preserve strict wrapper identity.
+            wrapper_demote_and_reclaim_subtrees(scope, &hw.detached_roots);
+            scope.low_memory_notification();
+            let _ = drain_pending_gc(scope);
+            assert!(dom.with_node(li_a, |_| ()).is_some());
+            assert!(dom.with_node(li_c, |_| ()).is_some());
+            assert!(dom.with_node(span_c, |_| ()).is_some());
+            let hit_a = wrapper_get_fast(scope, li_a.raw() as i32).expect("li_a identity");
+            let hit_sc = wrapper_get_fast(scope, span_c.raw() as i32).expect("span_c identity");
+            assert!(hit_a.strict_equals(v8::Local::new(scope, &g_li_a).into()));
+            assert!(hit_sc.strict_equals(v8::Local::new(scope, &g_span_c).into()));
+
+            // Drop strong JS handles + run GC -> detached subtrees reclaim cleanly!
+            drop(g_li_a);
+            drop(g_span_c);
+            (li_a, li_c, span_c)
+        });
+        // Run GC in a fresh scope so local handles from the prior scope are released.
+        vm.with_scope(|scope| {
+            scope.low_memory_notification();
+            scope.low_memory_notification();
+            let _ = drain_pending_gc(scope);
+        });
+        assert!(
+            dom.with_node(li_a, |_| ()).is_none()
+                && dom.with_node(li_c, |_| ()).is_none()
+                && dom.with_node(span_c, |_| ()).is_none(),
+            "detached wrapped subtrees must reclaim after JS drops them"
+        );
     }
 }

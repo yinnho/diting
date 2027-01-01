@@ -893,6 +893,61 @@ impl PendingGcQueue {
 
 thread_local! {
     static V8_STR_UTF8_POOL: RefCell<String> = const { RefCell::new(String::new()) };
+    static ACTIVE_HTML_POOL_CTX: Cell<(u64, *const crate::realm_state::WebidlRealmState)> =
+        const { Cell::new((0, std::ptr::null())) };
+}
+
+#[inline(always)]
+pub(in super::super) fn active_html_pool_state(
+    tree_id: u64,
+) -> Option<*const crate::realm_state::WebidlRealmState> {
+    ACTIVE_HTML_POOL_CTX
+        .try_with(|c| {
+            let (tid, ptr) = c.get();
+            (tid == tree_id && !ptr.is_null()).then_some(ptr)
+        })
+        .ok()
+        .flatten()
+}
+
+/// RAII guard binding `(tree_id, WebidlRealmState)` on the current thread so
+/// `mutate_html::set_inner_html_impl` can pre-drain ready GC and immediately
+/// recycle wrapperless old children into `DomTree`'s buffer pool before parsing.
+#[cfg(test)]
+pub(crate) struct ActiveHtmlPoolGuard {
+    prev: Option<(u64, *const crate::realm_state::WebidlRealmState)>,
+}
+
+#[cfg(test)]
+impl ActiveHtmlPoolGuard {
+    pub(crate) fn enter(scope: &v8::PinScope<'_, '_>) -> Self {
+        let mut prev = None;
+        if let Some(fp) = super::fast_ptrs_from_iso(scope) {
+            let st_ptr = fp.realm_state.get();
+            if !st_ptr.is_null() && fp.alive.get() {
+                // SAFETY: `fp.alive.get()` and active V8 scope guarantee `st_ptr` is live.
+                let st = unsafe { &*st_ptr };
+                if let Ok(dom_g) = st.dom_tree.try_borrow()
+                    && let Some(dom) = dom_g.as_ref()
+                {
+                    let tree_id = dom.tree_id();
+                    prev = ACTIVE_HTML_POOL_CTX
+                        .try_with(|c| c.replace((tree_id, st_ptr)))
+                        .ok();
+                }
+            }
+        }
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveHtmlPoolGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            let _ = ACTIVE_HTML_POOL_CTX.try_with(|c| c.set(prev));
+        }
+    }
 }
 
 /// Re-entrancy-safe pooled `String` for large V8 strings (e.g. `innerHTML`),
@@ -901,6 +956,7 @@ thread_local! {
 pub(crate) struct PooledV8Str {
     buf: String,
     pool: Option<Rc<super::IsolateFastPtrs>>,
+    prev_ctx: Option<(u64, *const crate::realm_state::WebidlRealmState)>,
 }
 
 impl PooledV8Str {
@@ -933,7 +989,35 @@ impl PooledV8Str {
             )
         };
         s.write_utf8_into(scope, &mut buf);
-        Self { buf, pool }
+        let mut prev_ctx = None;
+        if let Some(ref fp) = pool {
+            let st_ptr = fp.realm_state.get();
+            if !st_ptr.is_null() && fp.alive.get() {
+                // SAFETY: `fp.alive.get()` and active V8 scope guarantee `st_ptr` is live.
+                let st = unsafe { &*st_ptr };
+                let tree_id_opt = st
+                    .dom_tree
+                    .try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|d| d.tree_id()));
+                if let Some(tree_id) = tree_id_opt {
+                    prev_ctx = ACTIVE_HTML_POOL_CTX
+                        .try_with(|c| c.replace((tree_id, st_ptr)))
+                        .ok();
+                }
+                // Pre-drain ready GC roots into `DomTree`'s buffer pool BEFORE HTML
+                // parsing runs so Scavenge/Major-GC-freed `String`/`Vec<Attribute>`
+                // buffers are hot when `parse_into_scratch_fast` takes the pool.
+                if buf.len() >= 4 && buf.as_bytes()[..buf.len().min(256)].contains(&b'<') {
+                    super::super::table_gc::pre_drain_gc_for_html_parse(st);
+                }
+            }
+        }
+        Self {
+            buf,
+            pool,
+            prev_ctx,
+        }
     }
 }
 
@@ -947,6 +1031,9 @@ impl std::ops::Deref for PooledV8Str {
 
 impl Drop for PooledV8Str {
     fn drop(&mut self) {
+        if let Some(prev) = self.prev_ctx.take() {
+            let _ = ACTIVE_HTML_POOL_CTX.try_with(|c| c.set(prev));
+        }
         if self.buf.capacity() <= 262_144 {
             let mut s = std::mem::take(&mut self.buf);
             s.clear();
@@ -966,6 +1053,11 @@ impl Drop for PooledV8Str {
 }
 
 impl super::DomWrapperTable {
+    #[inline(always)]
+    pub(in super::super) fn all_registered_docs_html(&self) -> bool {
+        self.iframe_fast.docs.iter().all(|d| d.is_html)
+    }
+
     #[inline(always)]
     pub(super) fn clear_listener_bit_if_set(&mut self, idx: usize) {
         let w = idx >> 6;

@@ -7,6 +7,9 @@
 mod drain;
 #[path = "table_gc_fast.rs"]
 mod fast;
+pub(crate) use drain::{
+    pre_drain_gc_for_html_parse, try_reclaim_wrapperless_children_before_parse,
+};
 pub(super) use fast::{FxIntMap, HotIframeTmplCache, wrapper_insert_fast_with_root};
 pub(crate) use fast::{FxIntSet, alloc_dom_node_from_template_ptr, resolve_fast_wrap_template};
 
@@ -1274,11 +1277,25 @@ pub(crate) fn alloc_and_store_hc_elem<'s>(
 
 #[inline(always)]
 pub(crate) fn realm_all_docs_html_fast(scope: &v8::PinScope<'_, '_>) -> Option<bool> {
-    with_wrappers_ref(scope, |tbl| {
+    let res = with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
-        (t.foreign_doc_state == 0 && t.main_doc_is_html >= 0).then_some(t.main_doc_is_html != 0)
+        if t.foreign_doc_state == 0 && t.main_doc_is_html >= 0 {
+            return Some((t.main_doc_is_html != 0, false));
+        }
+        if t.main_doc_is_html == 1 && !t.has_non_html_doc && t.all_registered_docs_html() {
+            return Some((true, true));
+        }
+        None
     })
-    .flatten()
+    .flatten()?;
+    if res.1
+        && super::any_detached_xml_on_thread()
+        && with_fast_dom_tree(scope, |h| super::tree_has_detached_xml(h.0.tree_id()))
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    Some(res.0)
 }
 
 #[inline(always)]
@@ -1477,6 +1494,9 @@ pub fn strong_wrapper_count(scope: &v8::PinScope<'_, '_>) -> usize {
     })
     .unwrap_or(0)
 }
+
+#[cfg(test)]
+pub(crate) use super::table::gc_epochs::ActiveHtmlPoolGuard;
 
 #[cfg(test)]
 mod wave7_gc_tests {

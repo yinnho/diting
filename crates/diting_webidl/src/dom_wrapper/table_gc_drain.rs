@@ -499,3 +499,252 @@ pub(super) fn drain_watches_batch(
     }
     watch_requeue.finish();
 }
+
+/// Pre-drain any ready `pending_gc` roots into `DomTree`'s free list and
+/// `DomNodeBufPool` BEFORE `fast_html_parse` runs so recently-GC'd detached
+/// subtrees replenish `str_32`/`str_64`/`attrs_2`/`attrs_3` before allocation.
+#[inline]
+pub(crate) fn pre_drain_gc_for_html_parse(st: &crate::realm_state::WebidlRealmState) {
+    let should_drain = {
+        let Ok(tbl) = st.dom_wrappers.try_borrow() else {
+            return;
+        };
+        if tbl.gc_defer_depth.get() > 0 {
+            return;
+        }
+        tbl.has_pending_gc() || crate::webidl::canvas::canvas2d_raster::has_dead_c2d_ids()
+    };
+    if !should_drain {
+        return;
+    }
+    let dom_ok = {
+        let Ok(dom_g) = st.dom_tree.try_borrow() else {
+            return;
+        };
+        if let Some(dom) = dom_g.as_ref() {
+            dom.enable_node_buf_pool();
+            true
+        } else {
+            false
+        }
+    };
+    if !dom_ok || st.dom_core.try_borrow().is_err() {
+        return;
+    }
+    let _ = super::drain_pending_gc_for_state(st);
+}
+
+#[inline(always)]
+fn bit_is_live(live_bits: &[u64], live_words: usize, raw: i32) -> bool {
+    if raw < 0 {
+        return true;
+    }
+    let idx = (raw as usize) & 0x00FF_FFFF;
+    let w = idx >> 6;
+    w < live_words && (unsafe { *live_bits.get_unchecked(w) } & (1u64 << (idx & 63))) != 0
+}
+
+/// Immediately unlink and recycle direct children of `target` whose entire
+/// subtrees have ZERO live JS wrappers BEFORE `fast_html_parse` runs, feeding
+/// their `NodeId` slots and `String`/`Vec<Attribute>` buffers directly into
+/// `DomTree`'s `DomNodeBufPool` with zero `pending_gc` / `mi_free` / `mi_malloc`
+/// round-trip.
+///
+/// Returns `true` iff ALL direct children of `target` were unlinked and freed
+/// (allowing `try_fast_replace_fragment_into_with_old_summary` to run with
+/// `had_old_children = false`).
+pub(crate) fn try_reclaim_wrapperless_children_before_parse(
+    dom: &diting_dom::DomTree,
+    target: diting_dom::NodeId,
+    detached_roots: &mut Vec<i32>,
+    old_style_summary: &mut Option<(usize, usize, bool)>,
+) -> bool {
+    let Some(st_ptr) = crate::dom_wrapper::table::gc_epochs::active_html_pool_state(dom.tree_id())
+    else {
+        return false;
+    };
+    // SAFETY: `active_html_pool_state` is only installed by an active `PooledV8Str`
+    // (or test guard) whose `IsolateFastPtrs` is alive on the current stack frame.
+    let st = unsafe { &*st_ptr };
+
+    // First, if GC ran between string read and here (or caller bypassed PooledV8Str),
+    // pre-drain ready pending GC roots into DomTree's pool before inspecting children.
+    let need_pre_drain = {
+        let Ok(tbl) = st.dom_wrappers.try_borrow() else {
+            return false;
+        };
+        if tbl.gc_defer_depth.get() > 0 {
+            return false;
+        }
+        tbl.has_pending_gc()
+    };
+    if need_pre_drain {
+        dom.enable_node_buf_pool();
+        let _ = super::drain_pending_gc_for_state(st);
+    }
+
+    if detached_roots.is_empty() {
+        return false;
+    }
+
+    let (wrapperless, kept) = {
+        let Ok(tbl) = st.dom_wrappers.try_borrow() else {
+            return false;
+        };
+        if !tbl.overflow.is_empty() || tbl.creation_realms.has_any_tracked_nodes_or_attrs() {
+            return false;
+        }
+        let view = dom.read_view();
+        if view.has_shadow_roots() || view.has_template_hosts() {
+            return false;
+        }
+        let doc_nid = view.document().raw() as i32;
+        let nodes = view.raw_nodes_slice();
+        let nodes_ptr = nodes.as_ptr();
+        let nodes_len = nodes.len();
+        let live_bits = tbl.live_bits.as_slice();
+        let live_words = live_bits.len();
+        let single_if = tbl.single_iframe_root;
+        let single_doc = tbl.single_doc_root;
+        let has_child_iframes = tbl.has_child_iframes;
+
+        let mut wrapperless: Vec<diting_dom::NodeId> = Vec::with_capacity(detached_roots.len());
+        let mut kept: Vec<i32> = Vec::new();
+        let mut stack_inline = [std::mem::MaybeUninit::<diting_dom::NodeId>::uninit(); 32];
+        let mut stack_overflow: Vec<diting_dom::NodeId> = Vec::new();
+
+        for &raw in detached_roots.iter() {
+            let is_special_root = raw < 0
+                || raw == doc_nid
+                || (single_if >= 0 && raw == single_if)
+                || (single_if == -2 && tbl.iframe_roots.contains(&raw))
+                || (single_doc >= 0 && raw == single_doc)
+                || (single_doc == -2 && tbl.doc_root_nids.contains(&raw));
+            if is_special_root || bit_is_live(live_bits, live_words, raw) {
+                kept.push(raw);
+                continue;
+            }
+            let rid = diting_dom::NodeId::new(raw as u32);
+            let r_idx = rid.index();
+            if r_idx >= nodes_len {
+                kept.push(raw);
+                continue;
+            }
+            // SAFETY: `r_idx < nodes_len == nodes.len()`.
+            let Some(rnode) = (unsafe { &*nodes_ptr.add(r_idx) }).as_ref() else {
+                kept.push(raw);
+                continue;
+            };
+            if has_child_iframes
+                && let diting_dom::NodeData::Element { name, .. } = &rnode.data
+                && name.local == diting_dom::diting_html5ever::local_name!("iframe")
+            {
+                kept.push(raw);
+                continue;
+            }
+            let Some(first_child) = rnode.first_child else {
+                // O(1) leaf fast path (e.g. unwrapped whitespace Text / empty elements).
+                wrapperless.push(rid);
+                continue;
+            };
+            // DFS descendants; abort immediately on first wrapped/special node.
+            let mut has_live = false;
+            let mut sp = 0usize;
+            stack_overflow.clear();
+            let mut cur = first_child;
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                if steps > nodes_len {
+                    has_live = true;
+                    break;
+                }
+                let c_raw = cur.raw() as i32;
+                let c_special = c_raw == doc_nid
+                    || (single_if >= 0 && c_raw == single_if)
+                    || (single_if == -2 && tbl.iframe_roots.contains(&c_raw))
+                    || (single_doc >= 0 && c_raw == single_doc)
+                    || (single_doc == -2 && tbl.doc_root_nids.contains(&c_raw));
+                if c_special || bit_is_live(live_bits, live_words, c_raw) {
+                    has_live = true;
+                    break;
+                }
+                let c_idx = cur.index();
+                if c_idx >= nodes_len {
+                    has_live = true;
+                    break;
+                }
+                // SAFETY: `c_idx < nodes_len == nodes.len()`.
+                let Some(cnode) = (unsafe { &*nodes_ptr.add(c_idx) }).as_ref() else {
+                    has_live = true;
+                    break;
+                };
+                if has_child_iframes
+                    && let diting_dom::NodeData::Element { name, .. } = &cnode.data
+                    && name.local == diting_dom::diting_html5ever::local_name!("iframe")
+                {
+                    has_live = true;
+                    break;
+                }
+                if let Some(gc) = cnode.first_child
+                    && gc != cur
+                {
+                    if let Some(sib) = cnode.next_sibling
+                        && sib != cur
+                    {
+                        if sp < stack_inline.len() {
+                            // SAFETY: `sp < stack_inline.len()`.
+                            unsafe { stack_inline.get_unchecked_mut(sp) }.write(sib);
+                            sp += 1;
+                        } else {
+                            stack_overflow.push(sib);
+                        }
+                    }
+                    cur = gc;
+                    continue;
+                }
+                if let Some(sib) = cnode.next_sibling
+                    && sib != cur
+                {
+                    cur = sib;
+                    continue;
+                }
+                if sp == stack_inline.len() && !stack_overflow.is_empty() {
+                    cur = stack_overflow.pop().unwrap();
+                } else if sp > 0 {
+                    sp -= 1;
+                    // SAFETY: `sp` only increments after `stack_inline[sp].write(sib)`.
+                    cur = unsafe { stack_inline.get_unchecked(sp).assume_init() };
+                } else {
+                    break;
+                }
+            }
+            if has_live {
+                kept.push(raw);
+            } else {
+                wrapperless.push(rid);
+            }
+        }
+        (wrapperless, kept)
+    };
+
+    if wrapperless.is_empty() {
+        return false;
+    }
+    let all_removed = kept.is_empty();
+    let Some(actual_all) = dom.unlink_children_subset_for_replace(
+        target,
+        &wrapperless,
+        all_removed,
+        *old_style_summary,
+    ) else {
+        return false;
+    };
+    dom.enable_node_buf_pool();
+    let _ = super::finish_bulk_free_and_cleanup(st, dom, &wrapperless);
+    *detached_roots = kept;
+    if actual_all {
+        *old_style_summary = Some((0, 0, false));
+    }
+    actual_all
+}

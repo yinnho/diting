@@ -21,12 +21,16 @@ const FLAG_CROSSED_SHADOW: u64 = 1u64 << 63;
 
 const PARENT_CACHE_SLOTS: usize = 16;
 
-/// Bounded per-`DomTree` recycling limits (worst-case ~180 KiB per live tree,
+/// Bounded per-`DomTree` recycling limits (worst-case ~1.15 MiB per active
+/// `innerHTML` tree, zero overhead on trees that never invoke `fast_html_parse`,
 /// cleared on `DomTree` drop and on `compact_trailing_none_slots(_, true)`).
-pub(crate) const POOL_STR32_CAP: usize = 2048;
-pub(crate) const POOL_STR64_CAP: usize = 512;
-pub(crate) const POOL_ATTRS2_CAP: usize = 512;
-pub(crate) const POOL_ATTRS3_CAP: usize = 256;
+/// Sized to span an entire V8 Minor Scavenge interval (~10 full 100-item
+/// TodoMVC renders) so burst GC frees stay pooled across subsequent renders
+/// instead of thrashing `mi_free` -> `mi_malloc`.
+pub const POOL_STR32_CAP: usize = 16_384;
+pub const POOL_STR64_CAP: usize = 2_048;
+pub const POOL_ATTRS2_CAP: usize = 4_096;
+pub const POOL_ATTRS3_CAP: usize = 1_024;
 
 /// Bounded per-`DomTree` buffer pool recycling `String` and `Vec<Attribute>`
 /// allocations between `free_detached_subtrees_bulk_stats` and
@@ -53,8 +57,9 @@ pub(crate) struct DomNodeBufPool {
 
 impl DomNodeBufPool {
     #[inline(always)]
-    pub(crate) fn is_primary_full(&self) -> bool {
+    pub(crate) fn is_all_full(&self) -> bool {
         self.str_32.len() >= POOL_STR32_CAP
+            && self.str_64.len() >= POOL_STR64_CAP
             && self.attrs_2.len() >= POOL_ATTRS2_CAP
             && self.attrs_3.len() >= POOL_ATTRS3_CAP
     }
@@ -81,31 +86,36 @@ impl DomNodeBufPool {
         if cap == 0 {
             return;
         }
-        let keep_vec = (cap == 2 && self.attrs_2.len() < POOL_ATTRS2_CAP)
-            || ((3..=8).contains(&cap) && self.attrs_3.len() < POOL_ATTRS3_CAP);
-        let want_str = self.str_32.len() < POOL_STR32_CAP || self.str_64.len() < POOL_STR64_CAP;
-        if keep_vec {
-            let mut v = std::mem::take(attrs);
-            if want_str {
-                for a in v.drain(..) {
-                    if a.value.capacity() >= 32 {
-                        self.recycle_string(a.value);
+        let want_s32 = self.str_32.len() < POOL_STR32_CAP;
+        let want_s64 = self.str_64.len() < POOL_STR64_CAP;
+        if want_s32 || want_s64 {
+            for a in attrs.iter_mut() {
+                let sc = a.value.capacity();
+                if sc >= 32 {
+                    if sc < 64 {
+                        if self.str_32.len() < POOL_STR32_CAP {
+                            let mut s = std::mem::take(&mut a.value);
+                            s.clear();
+                            self.str_32.push(s);
+                        }
+                    } else if sc <= 128 && self.str_64.len() < POOL_STR64_CAP {
+                        let mut s = std::mem::take(&mut a.value);
+                        s.clear();
+                        self.str_64.push(s);
                     }
                 }
-            } else {
+            }
+        }
+        if cap == 2 {
+            if self.attrs_2.len() < POOL_ATTRS2_CAP {
+                let mut v = std::mem::take(attrs);
                 v.clear();
-            }
-            if cap == 2 {
                 self.attrs_2.push(v);
-            } else {
-                self.attrs_3.push(v);
             }
-        } else if want_str {
-            for a in attrs.iter_mut() {
-                if a.value.capacity() >= 32 {
-                    self.recycle_string(std::mem::take(&mut a.value));
-                }
-            }
+        } else if (3..=8).contains(&cap) && self.attrs_3.len() < POOL_ATTRS3_CAP {
+            let mut v = std::mem::take(attrs);
+            v.clear();
+            self.attrs_3.push(v);
         }
     }
 
@@ -199,6 +209,35 @@ impl DomNodeBufPool {
 }
 
 impl DomTree {
+    /// Enable bounded `String` / `Vec<Attribute>` buffer recycling into this
+    /// tree's pool (used before pre-draining GC prior to `fast_html_parse` so
+    /// even the first pre-drain populates the pool).
+    #[inline]
+    pub fn enable_node_buf_pool(&self) {
+        if let Ok(inner) = self.inner.try_borrow()
+            && let Ok(mut p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow_mut()
+        {
+            p.enabled = true;
+        }
+    }
+
+    /// Snapshot `(str_32, str_64, attrs_2, attrs_3)` counts currently buffered
+    /// in this tree's recycling pool.
+    #[inline]
+    pub fn node_buf_pool_lens(&self) -> (usize, usize, usize, usize) {
+        if let Ok(inner) = self.inner.try_borrow()
+            && let Ok(p) = inner.fast_aux.parent_root_cache.buf_pool.try_borrow()
+        {
+            return (
+                p.str_32.len(),
+                p.str_64.len(),
+                p.attrs_2.len(),
+                p.attrs_3.len(),
+            );
+        }
+        (0, 0, 0, 0)
+    }
+
     /// Move bounded recycled `String` and `Vec<Attribute>` buffers out of this
     /// tree's pool into caller scratch vectors (O(1) swap when scratch is empty).
     #[inline]
@@ -353,6 +392,7 @@ impl ParentRootCache {
 /// `Adding100Items` loops.
 #[inline]
 pub(crate) fn on_detached_child_linked(inner: &mut DomTreeInner, child_id: NodeId) {
+    inner.fast_aux.bump_elem_tree();
     let is_plain_leaf = inner
         .nodes
         .get(child_id.index())
@@ -378,6 +418,7 @@ pub(crate) fn on_detached_child_linked(inner: &mut DomTreeInner, child_id: NodeI
 /// lies inside `child_id`'s subtree), keeping `DeletingAllItems` 100% hot.
 #[inline]
 pub(crate) fn on_child_unlinked(inner: &mut DomTreeInner, parent_id: NodeId, child_id: NodeId) {
+    inner.fast_aux.bump_elem_tree();
     let is_plain_leaf = inner
         .nodes
         .get(child_id.index())
@@ -402,6 +443,7 @@ pub(crate) fn on_children_replaced_under(
     target: NodeId,
     had_old_children: bool,
 ) {
+    inner.fast_aux.bump_elem_tree();
     if !had_old_children {
         return;
     }
@@ -443,6 +485,7 @@ fn bump_topo_preserving_parent(inner: &mut DomTreeInner, parent_id: NodeId) {
 /// parent entries stay hot across GC sweeps.
 #[inline]
 pub(crate) fn on_fragment_spliced(inner: &mut DomTreeInner, frag_id: NodeId) {
+    inner.fast_aux.bump_elem_tree();
     let topo = inner.fast_aux.link_topo_gen.get();
     inner
         .fast_aux
@@ -847,5 +890,59 @@ mod tests {
             assert_eq!(p.attrs_2.capacity(), 0);
             assert_eq!(p.attrs_3.capacity(), 0);
         }
+    }
+
+    #[test]
+    fn wave25e1_elem_tree_gen_and_unlink_children_subset_for_replace() {
+        use super::{NodeData, NodeId};
+        use diting_html5ever::LocalName;
+
+        let tree = DomTree::new();
+        let root = tree.new_plain_html_element(LocalName::from("html"), false);
+        let ul = tree.new_plain_html_element(LocalName::from("ul"), false);
+        tree.append_child(root, ul);
+
+        let mk_txt = |s: &str| {
+            tree.new_node(NodeData::Text {
+                contents: s.to_string(),
+            })
+        };
+        let parent_of = |id: NodeId| tree.with_node(id, |n| n.parent).flatten();
+
+        let t0 = mk_txt(" ");
+        let li0 = tree.new_plain_html_element(LocalName::from("li"), false);
+        let t1 = mk_txt(" ");
+        let li1 = tree.new_plain_html_element(LocalName::from("li"), false);
+        let t2 = mk_txt(" ");
+        for c in [t0, li0, t1, li1, t2] {
+            tree.append_child(ul, c);
+        }
+
+        // Attribute writes and unrelated detached frees must NOT bump `elem_tree_gen`.
+        let (eg0, _, _) = tree.hc_fast_stamp();
+        let _ = tree.set_attribute_fast(li0, "class", "completed", false, false);
+        let stray = tree.new_plain_html_element(LocalName::from("span"), false);
+        assert!(tree.free_detached_subtrees_bulk(&[stray]));
+        assert_eq!(tree.hc_fast_stamp().0, eg0);
+
+        // Partial unlink removes only the wrapperless text nodes, preserving `li0` and `li1`.
+        let actual_all =
+            tree.unlink_children_subset_for_replace(ul, &[t0, t1, t2], false, Some((0, 0, false)));
+        assert_eq!(actual_all, Some(false));
+        assert!(tree.hc_fast_stamp().0 > eg0);
+        assert_eq!(tree.children(ul), vec![li0, li1]);
+        assert!(parent_of(t0).is_none());
+        assert!(parent_of(t1).is_none());
+        assert!(parent_of(t2).is_none());
+
+        // Full unlink removes remaining `[li0, li1]` cleanly and updates child_count to 0.
+        let eg1 = tree.hc_fast_stamp().0;
+        let actual_all2 =
+            tree.unlink_children_subset_for_replace(ul, &[li0, li1], true, Some((0, 0, false)));
+        assert_eq!(actual_all2, Some(true));
+        assert!(tree.hc_fast_stamp().0 > eg1);
+        assert!(tree.children(ul).is_empty());
+        assert!(parent_of(li0).is_none());
+        assert!(parent_of(li1).is_none());
     }
 }

@@ -1001,6 +1001,9 @@ pub(crate) fn try_fast_parse_detached_html(
 }
 
 #[cfg(test)]
+pub(crate) use pool_attrs::{cold_alloc_counts, reset_cold_alloc_counts};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dom_wrapper::{

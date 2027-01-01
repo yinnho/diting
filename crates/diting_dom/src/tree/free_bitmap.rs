@@ -5,9 +5,63 @@
 //! L1/L2-hot low slots across benchmark iterations with zero sorting and
 //! inherent idempotency against duplicate pushes.
 
+use super::{GEN_MASK_U8, GEN_SHIFT, NodeId, SLOT_MASK};
+
 #[cfg(target_arch = "aarch64")]
-use super::{GEN_MASK_U8, GEN_SHIFT};
-use super::{NodeId, SLOT_MASK};
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn fill_32_consecutive_node_ids(base: u32, gens: *const u8, out: *mut NodeId) {
+    use std::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vandq_u8, vdupq_n_u8, vdupq_n_u32, vget_high_u8, vget_high_u16,
+        vget_low_u8, vget_low_u16, vld1q_u8, vld1q_u32, vmovl_u8, vmovl_u16, vorrq_u32,
+        vshlq_n_u32, vst1q_u32,
+    };
+    const OFF0: [u32; 4] = [0, 1, 2, 3];
+    const OFF1: [u32; 4] = [4, 5, 6, 7];
+    const OFF2: [u32; 4] = [8, 9, 10, 11];
+    const OFF3: [u32; 4] = [12, 13, 14, 15];
+    // SAFETY: caller proved `base + 31 <= SLOT_MASK`, `gens` has `>= base + 32`
+    // readable bytes, `out` has `>= 32` writable `NodeId` slots.
+    unsafe {
+        let gen_mask = vdupq_n_u8(GEN_MASK_U8);
+        let o0 = vld1q_u32(OFF0.as_ptr());
+        let o1 = vld1q_u32(OFF1.as_ptr());
+        let o2 = vld1q_u32(OFF2.as_ptr());
+        let o3 = vld1q_u32(OFF3.as_ptr());
+        let out_u32 = out.cast::<u32>();
+        let mut chunk = 0usize;
+        while chunk < 32 {
+            let bvec: uint32x4_t = vdupq_n_u32(base + chunk as u32);
+            let g16 = vandq_u8(vld1q_u8(gens.add(base as usize + chunk)), gen_mask);
+            let lo16 = vmovl_u8(vget_low_u8(g16));
+            let hi16 = vmovl_u8(vget_high_u8(g16));
+            let g0 = vshlq_n_u32::<{ GEN_SHIFT as i32 }>(vmovl_u16(vget_low_u16(lo16)));
+            let g1 = vshlq_n_u32::<{ GEN_SHIFT as i32 }>(vmovl_u16(vget_high_u16(lo16)));
+            let g2 = vshlq_n_u32::<{ GEN_SHIFT as i32 }>(vmovl_u16(vget_low_u16(hi16)));
+            let g3 = vshlq_n_u32::<{ GEN_SHIFT as i32 }>(vmovl_u16(vget_high_u16(hi16)));
+            vst1q_u32(out_u32.add(chunk), vorrq_u32(g0, vaddq_u32(bvec, o0)));
+            vst1q_u32(out_u32.add(chunk + 4), vorrq_u32(g1, vaddq_u32(bvec, o1)));
+            vst1q_u32(out_u32.add(chunk + 8), vorrq_u32(g2, vaddq_u32(bvec, o2)));
+            vst1q_u32(out_u32.add(chunk + 12), vorrq_u32(g3, vaddq_u32(bvec, o3)));
+            chunk += 16;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn fill_32_consecutive_node_ids(base: u32, gens: *const u8, out: *mut NodeId) {
+    // SAFETY: caller proved `base + 31 <= SLOT_MASK`, `gens` has `>= base + 32`
+    // readable bytes, and `out` has `>= 32` writable `NodeId` slots.
+    unsafe {
+        let mut bit = 0u32;
+        while bit < 32 {
+            let slot = base | bit;
+            let g = *gens.add(slot as usize);
+            out.add(bit as usize).write(NodeId::from_slot(slot, g));
+            bit += 1;
+        }
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -250,39 +304,110 @@ impl FreeSlotBitmap {
         }
         let mut written = 0usize;
         let mut w = self.min_word;
-        let words = self.words.as_mut_slice();
-        let wlen = words.len();
+        let words_ptr = self.words.as_mut_ptr();
+        let wlen = self.words.len();
         let gens_ptr = gens.as_ptr();
+        let mut out_ptr = out;
         while written < take && w < wlen {
-            let mut word = words[w];
+            // SAFETY: `w < wlen == self.words.len()`.
+            let mut word = unsafe { *words_ptr.add(w) };
             if word != 0 {
                 let base = (w << 6) as u32;
                 let rem = take - written;
-                if word == u64::MAX && rem >= 64 && base + 63 <= SLOT_MASK {
-                    words[w] = 0;
-                    // SAFETY: all 64 bits in word `w` were set, so `base + 63 < gens.len()`,
-                    // and `written + 64 <= take`.
+                let safe_base = base + 63 <= SLOT_MASK;
+                if word == u64::MAX && rem >= 64 && safe_base {
+                    // SAFETY: `w < wlen` and all 64 bits set => `base + 63 < gens.len()`.
                     unsafe {
-                        fill_64_consecutive_node_ids(base, gens_ptr, out.add(written));
+                        *words_ptr.add(w) = 0;
+                        fill_64_consecutive_node_ids(base, gens_ptr, out_ptr);
+                        out_ptr = out_ptr.add(64);
                     }
                     written += 64;
                     w += 1;
                     continue;
                 }
                 if rem >= 64 {
-                    words[w] = 0;
-                    while word != 0 {
-                        let tz = word.trailing_zeros();
-                        word &= word - 1;
-                        let slot = base | tz;
-                        // SAFETY: set bit `< gens.len()` and `written < take`.
-                        unsafe {
-                            let g = *gens_ptr.add(slot as usize);
-                            out.add(written).write(NodeId::from_slot(slot, g));
+                    // SAFETY: `w < wlen`.
+                    unsafe {
+                        *words_ptr.add(w) = 0;
+                    }
+                    if safe_base {
+                        if (word as u32) == u32::MAX {
+                            // SAFETY: low 32 bits all set => `base + 31 < gens.len()`.
+                            unsafe {
+                                fill_32_consecutive_node_ids(base, gens_ptr, out_ptr);
+                                out_ptr = out_ptr.add(32);
+                            }
+                            written += 32;
+                            word &= !0xFFFF_FFFFu64;
                         }
-                        written += 1;
+                        if (word >> 32) == u32::MAX as u64 {
+                            // SAFETY: high 32 bits all set => `base + 63 < gens.len()`.
+                            unsafe {
+                                fill_32_consecutive_node_ids(base | 32, gens_ptr, out_ptr);
+                                out_ptr = out_ptr.add(32);
+                            }
+                            written += 32;
+                            word &= 0xFFFF_FFFFu64;
+                        }
+                        while word != 0 {
+                            let tz0 = word.trailing_zeros();
+                            let w1 = word & (word - 1);
+                            let slot0 = base | tz0;
+                            if w1 != 0 {
+                                let tz1 = w1.trailing_zeros();
+                                word = w1 & (w1 - 1);
+                                let slot1 = base | tz1;
+                                // SAFETY: both set bits `< gens.len()`, `safe_base` ensures `slot <= SLOT_MASK`.
+                                unsafe {
+                                    let g0 = *gens_ptr.add(slot0 as usize);
+                                    let g1 = *gens_ptr.add(slot1 as usize);
+                                    out_ptr.write(NodeId::new(
+                                        (((g0 & GEN_MASK_U8) as u32) << GEN_SHIFT) | slot0,
+                                    ));
+                                    out_ptr.add(1).write(NodeId::new(
+                                        (((g1 & GEN_MASK_U8) as u32) << GEN_SHIFT) | slot1,
+                                    ));
+                                    out_ptr = out_ptr.add(2);
+                                }
+                                written += 2;
+                            } else {
+                                // SAFETY: set bit `< gens.len()`.
+                                unsafe {
+                                    let g0 = *gens_ptr.add(slot0 as usize);
+                                    out_ptr.write(NodeId::new(
+                                        (((g0 & GEN_MASK_U8) as u32) << GEN_SHIFT) | slot0,
+                                    ));
+                                    out_ptr = out_ptr.add(1);
+                                }
+                                written += 1;
+                                break;
+                            }
+                        }
+                    } else {
+                        while word != 0 {
+                            let tz = word.trailing_zeros();
+                            word &= word - 1;
+                            let slot = base | tz;
+                            // SAFETY: set bit `< gens.len()` and `written < take`.
+                            unsafe {
+                                let g = *gens_ptr.add(slot as usize);
+                                out_ptr.write(NodeId::from_slot(slot, g));
+                                out_ptr = out_ptr.add(1);
+                            }
+                            written += 1;
+                        }
                     }
                 } else {
+                    if safe_base && rem >= 32 && (word as u32) == u32::MAX {
+                        // SAFETY: low 32 bits all set and `rem >= 32`.
+                        unsafe {
+                            fill_32_consecutive_node_ids(base, gens_ptr, out_ptr);
+                            out_ptr = out_ptr.add(32);
+                        }
+                        written += 32;
+                        word &= !0xFFFF_FFFFu64;
+                    }
                     while word != 0 && written < take {
                         let tz = word.trailing_zeros();
                         word &= word - 1;
@@ -290,11 +415,15 @@ impl FreeSlotBitmap {
                         // SAFETY: set bit `< gens.len()` and `written < take`.
                         unsafe {
                             let g = *gens_ptr.add(slot as usize);
-                            out.add(written).write(NodeId::from_slot(slot, g));
+                            out_ptr.write(NodeId::from_slot(slot, g));
+                            out_ptr = out_ptr.add(1);
                         }
                         written += 1;
                     }
-                    words[w] = word;
+                    // SAFETY: `w < wlen`.
+                    unsafe {
+                        *words_ptr.add(w) = word;
+                    }
                     if written == take {
                         self.min_word = if word != 0 { w } else { w + 1 };
                         self.len -= take;
@@ -518,6 +647,57 @@ mod tests {
             expected.push(NodeId::from_slot(s, gens[s as usize]));
         }
         for s in 256..320u32 {
+            expected.push(NodeId::from_slot(s, gens[s as usize]));
+        }
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn wave25e1_pop_n_into_node_ids_half_words_and_2bit_unrolled_exact() {
+        use super::super::NodeId;
+        let mut bm = FreeSlotBitmap::new();
+        // Low 32 bits full + sparse high 32 bits in word 0.
+        for s in 0..32u32 {
+            bm.push(s);
+        }
+        for &s in &[35u32, 40, 41, 63] {
+            bm.push(s);
+        }
+        // Sparse low 32 bits + high 32 bits full in word 1.
+        for &s in &[64u32, 66, 79, 95] {
+            bm.push(s);
+        }
+        for s in 96..128u32 {
+            bm.push(s);
+        }
+        // Odd count of sparse bits in word 2 (tests odd trailing bit after 2-bit unroll).
+        for &s in &[129u32, 130, 145, 170, 191] {
+            bm.push(s);
+        }
+        let gens: Vec<u8> = (0..256u32).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+        let total = bm.len();
+        let mut out: Vec<NodeId> = Vec::with_capacity(total);
+        // Pop in chunks that cross 32-bit half-word and 64-bit word boundaries.
+        for &chunk in &[33usize, 10, 34, total] {
+            let start = out.len();
+            let got = unsafe { bm.pop_n_into_node_ids(chunk, &gens, out.as_mut_ptr().add(start)) };
+            unsafe {
+                out.set_len(start + got);
+            }
+        }
+        assert!(bm.is_empty());
+
+        let mut expected = Vec::new();
+        for s in 0..32u32 {
+            expected.push(NodeId::from_slot(s, gens[s as usize]));
+        }
+        for &s in &[35u32, 40, 41, 63, 64, 66, 79, 95] {
+            expected.push(NodeId::from_slot(s, gens[s as usize]));
+        }
+        for s in 96..128u32 {
+            expected.push(NodeId::from_slot(s, gens[s as usize]));
+        }
+        for &s in &[129u32, 130, 145, 170, 191] {
             expected.push(NodeId::from_slot(s, gens[s as usize]));
         }
         assert_eq!(out, expected);

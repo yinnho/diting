@@ -10,17 +10,18 @@ use v8::Local;
 
 use crate::dom_wrapper::{
     DOM_BRAND_DOCUMENT, FastOwnerDocResult, cached_main_doc_fast, cached_realm_doc_flags,
-    dom_node_nid_and_brand_fast, iframe_fast_doc_is_html_and_rid, iframe_fast_resolve_owner_doc,
-    realm_all_docs_html_fast, v8_str_ascii_fast, with_fast_dom_tree,
+    dom_node_nid_and_brand_fast, iframe_fast_doc_for_rid, iframe_fast_doc_is_html_and_rid,
+    iframe_fast_resolve_owner_doc, known_html_tag_id, node_creation_realm,
+    realm_all_docs_html_fast, v8_str_ascii_fast, with_fast_dom_tree, wrapper_get_fast,
 };
-use crate::webidl::core::v8_util::{as_arr, istr};
+use crate::webidl::core::v8_util::{as_arr, istr, owner_doc_get};
 use crate::webidl::dom::collections_api::{lookup_single, supported_names};
 use crate::webidl::dom::dom_wrap_sel::wrap_nid_fast;
 use crate::webidl::dom::live_collections::{is_html_document, owner_node_doc};
 use crate::webidl::fetch::blob_form::get_prop;
 
 use super::fast_cache::{HcFastEntry, hc_fast_cache_slot};
-use super::{HC_KIND_TAG_NAME, hc_fast_nid, hc_kind, hc_slot_val};
+use super::{hc_fast_nid, hc_slot_val};
 
 /// Unique CppHeap tag for native live `HTMLCollection` metadata (`TAG_EVENT = 1`,
 /// `TAG_EVENT_TARGET_LISTENERS = 2`).
@@ -54,16 +55,43 @@ unsafe impl v8::cppgc::GarbageCollected for HcMetaCppObj {
     }
 }
 
+/// Classify `getElementsByTagName(a0)` into `(star_tag, simple_kind_tag)`:
+/// - `"*"` -> `(true, 1)`
+/// - exact lowercase ASCII known HTML tag (`1..=111`) -> `(false, tag_id + 1)`
+/// - everything else (uppercase, prefixed, unknown/custom) -> `(false, 0)`
+#[inline]
+pub(super) fn classify_tag_name_arg(
+    scope: &mut v8::PinScope<'_, '_>,
+    a0: Option<Local<'_, v8::Value>>,
+) -> (bool, u8) {
+    let Some(s) = a0.and_then(|v| Local::<v8::String>::try_from(v).ok()) else {
+        return (false, 0);
+    };
+    let mut b = [0u8; 32];
+    let Some(ascii) = v8_str_ascii_fast(scope, s, &mut b) else {
+        return (false, 0);
+    };
+    if ascii == "*" {
+        return (true, 1);
+    }
+    let tid = known_html_tag_id(ascii);
+    if tid != 0 {
+        (false, tid + 1)
+    } else {
+        (false, 0)
+    }
+}
+
 #[inline]
 pub(super) fn wrap_hc_meta(
     scope: &mut v8::PinScope<'_, '_>,
     hc: Local<'_, v8::Object>,
     packed: usize,
+    simple_kind_tag: u8,
 ) -> bool {
     let owner_nid = ((packed as u32) >> 1) as i32;
-    let kind_tag = u8::from(hc_kind(packed) == HC_KIND_TAG_NAME);
-    let owner_key = HcFastEntry::pack_key(owner_nid, kind_tag);
-    let fast_slot = hc_fast_cache_slot(owner_nid, kind_tag) as u8;
+    let owner_key = HcFastEntry::pack_key(owner_nid, simple_kind_tag);
+    let fast_slot = hc_fast_cache_slot(owner_nid, simple_kind_tag) as u8;
     let meta = HcMetaCppObj {
         packed,
         owner_key,
@@ -377,6 +405,57 @@ fn iframe_doc_compat_is_quirks(
         .is_some_and(|v| val_is_back_compat(scope, v))
 }
 
+/// Fast zero-`LookupIterator` owner-document resolution for detached packed
+/// DOM nodes (`FastOwnerDocResult::Slow { saw_doc: false, start_is_doc_root: false, .. }`),
+/// such as `iframeDoc.createElement("li")` (Backbone `TodoView.el`) and its
+/// innerHTML descendants.
+///
+/// Returns:
+/// - `Some(Some(doc))` when resolved to a specific document object (iframe or custom),
+/// - `Some(None)` when verified to belong to the main document,
+/// - `None` to fall back to `owner_node_doc`.
+#[inline]
+fn resolve_detached_owner_doc_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    owner: Local<'_, v8::Object>,
+    nid: i32,
+    top_nid: i32,
+) -> Option<Option<Local<'s, v8::Object>>> {
+    if let Some(v) = owner_doc_get(scope, owner.into())
+        && let Ok(doc) = Local::<v8::Object>::try_from(v)
+    {
+        return Some(Some(doc));
+    }
+    let top_obj = if top_nid != nid {
+        wrapper_get_fast(scope, top_nid)
+    } else {
+        None
+    };
+    if let Some(top) = top_obj
+        && let Some(v) = owner_doc_get(scope, top.into())
+        && let Ok(doc) = Local::<v8::Object>::try_from(v)
+    {
+        return Some(Some(doc));
+    }
+    let od_key = istr(scope, b"_ownerDoc");
+    if owner.has_own_property(scope, od_key.into()) != Some(false) {
+        return None;
+    }
+    if let Some(top) = top_obj
+        && top.has_own_property(scope, od_key.into()) != Some(false)
+    {
+        return None;
+    }
+    let rid = node_creation_realm(scope, top_nid);
+    if rid != 0 {
+        return iframe_fast_doc_for_rid(scope, rid).map(Some);
+    }
+    if top_nid == nid || top_obj.is_some() || realm_all_docs_html_fast(scope).is_some() {
+        return Some(None);
+    }
+    None
+}
+
 /// Zero-`LookupIterator` check for whether `owner`'s node document is an HTML
 /// document (`is_html_document(owner_node_doc(owner))`), avoiding
 /// `v8::Object::Get("nodeType")` + `v8::Object::Get("ownerDocument")` on
@@ -420,6 +499,40 @@ pub(crate) fn owner_is_html_doc_fast(
                         return is_html;
                     }
                     return is_html_document(scope, doc);
+                }
+                FastOwnerDocResult::Slow {
+                    top_nid,
+                    saw_doc: false,
+                    start_is_doc_root: false,
+                    ..
+                } => {
+                    if let Some(resolved) =
+                        resolve_detached_owner_doc_fast(scope, owner, nid, top_nid)
+                    {
+                        match resolved {
+                            Some(doc) => {
+                                if let Some((is_html, _)) =
+                                    iframe_fast_doc_is_html_and_rid(scope, doc)
+                                {
+                                    return is_html;
+                                }
+                                if main_html >= 0
+                                    && cached_main_doc_fast(scope).is_some_and(|md| md == doc)
+                                {
+                                    return main_html != 0;
+                                }
+                                return is_html_document(scope, doc);
+                            }
+                            None => {
+                                if main_html >= 0 {
+                                    return main_html != 0;
+                                }
+                                if let Some(md) = cached_main_doc_fast(scope) {
+                                    return is_html_document(scope, md);
+                                }
+                            }
+                        }
+                    }
                 }
                 FastOwnerDocResult::Slow { .. } | FastOwnerDocResult::Unavailable => {}
             }
@@ -497,6 +610,53 @@ pub(crate) fn owner_is_quirks_fast(
                             return false;
                         }
                         return iframe_doc_compat_is_quirks(scope, doc);
+                    }
+                    FastOwnerDocResult::Slow {
+                        top_nid,
+                        saw_doc: false,
+                        start_is_doc_root: false,
+                        ..
+                    } => {
+                        if let Some(resolved) =
+                            resolve_detached_owner_doc_fast(scope, owner, nid, top_nid)
+                        {
+                            match resolved {
+                                Some(doc) => {
+                                    if let Some((is_html, _)) =
+                                        iframe_fast_doc_is_html_and_rid(scope, doc)
+                                    {
+                                        if !is_html {
+                                            return false;
+                                        }
+                                        return iframe_doc_compat_is_quirks(scope, doc);
+                                    }
+                                    if cached_main_doc_fast(scope).is_some_and(|md| md == doc) {
+                                        if main_html == 0
+                                            || with_fast_dom_tree(scope, |h| h.document_is_quirks())
+                                                == Some(false)
+                                        {
+                                            return false;
+                                        }
+                                        return get_prop(scope, doc, "compatMode")
+                                            .is_some_and(|v| val_is_back_compat(scope, v));
+                                    }
+                                    return get_prop(scope, doc, "compatMode")
+                                        .is_some_and(|v| val_is_back_compat(scope, v));
+                                }
+                                None => {
+                                    if main_html == 0
+                                        || with_fast_dom_tree(scope, |h| h.document_is_quirks())
+                                            == Some(false)
+                                    {
+                                        return false;
+                                    }
+                                    if let Some(md) = cached_main_doc_fast(scope) {
+                                        return get_prop(scope, md, "compatMode")
+                                            .is_some_and(|v| val_is_back_compat(scope, v));
+                                    }
+                                }
+                            }
+                        }
                     }
                     FastOwnerDocResult::Slow { .. } | FastOwnerDocResult::Unavailable => {}
                 }

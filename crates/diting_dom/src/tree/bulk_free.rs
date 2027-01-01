@@ -445,7 +445,7 @@ fn free_slot_in_place(
     {
         let pool = inner.fast_aux.parent_root_cache.buf_pool.get_mut();
         if pool.enabled
-            && !pool.is_primary_full()
+            && !pool.is_all_full()
             && let Some(node_mut) = inner.nodes[idx].as_mut()
         {
             pool.recycle_node_data(&mut node_mut.data);
