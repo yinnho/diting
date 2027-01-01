@@ -7,8 +7,8 @@ use crate::dom_wrapper::{
     iframe_fast_record_clean_host_fn,
 };
 use crate::webidl::core::v8_util::{
-    as_map, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_get_obj, priv_key_bytes,
-    priv_set, prop_fn, prop_obj,
+    as_map, as_obj, idx_arr, idx_obj, idx_set, istr, priv_get, priv_get_arr, priv_get_obj,
+    priv_key_bytes, priv_set, prop_bool, prop_fn, prop_obj, prop_str,
 };
 use crate::webidl::fetch::blob_form::get_prop;
 use v8::{Local, PropertyAttribute};
@@ -506,4 +506,67 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         });
         crate::dom_wrapper::prune_dead_doc_root_nids_and_drain(scope, rnid);
     }
+}
+
+/// Returns `true` if `url` is still referenced by an in-flight navigable load,
+/// the replacing frame element itself (e.g. lazy-doc -> real-doc same-URL
+/// transition or reload), or any other live registered iframe. Prevents
+/// `cleanup_iframe_misc_retainers` from evicting `diting#g:iframeRespHeaders` /
+/// `diting#g:pendingIframeCsp` before `_runSrcdocScripts` consumes them.
+pub(super) fn is_iframe_url_still_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    old_doc_opt: Option<Local<'_, v8::Object>>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    url: &str,
+) -> bool {
+    if priv_get(scope, top_global, b"diting#g:inflightIframes")
+        .and_then(|v| v.number_value(scope))
+        .is_some_and(|n| n > 0.0)
+    {
+        return true;
+    }
+    let frame_uses_url = |scope: &mut v8::PinScope<'_, '_>, fe: Local<'_, v8::Object>| -> bool {
+        if prop_str(scope, fe, "_iframeLoadUrl").as_deref() == Some(url) {
+            return true;
+        }
+        prop_obj(scope, fe, "_iframeDoc").is_some_and(|fdoc| {
+            old_doc_opt.is_none_or(|od| !fdoc.strict_equals(od.into()))
+                && prop_str(scope, fdoc, "_url").as_deref() == Some(url)
+        })
+    };
+    let own_fe = old_doc_opt
+        .and_then(|d| {
+            priv_get_obj(scope, d, b"diting#iframeEl").or_else(|| prop_obj(scope, d, "_iframeEl"))
+        })
+        .or_else(|| win_opt.and_then(|w| super::iframe_nav::frame_el_of_win(scope, w)));
+    if let Some(fe) = own_fe {
+        let live_frame = prop_bool(scope, fe, "isConnected")
+            || (prop_obj(scope, fe, "parentNode").is_some()
+                && prop_obj(scope, fe, "_ownerDoc")
+                    .is_some_and(|od| !prop_bool(scope, od, "_unloaded")));
+        if live_frame && frame_uses_url(scope, fe) {
+            return true;
+        }
+    }
+    if let Some(ir_st) = crate::webidl::dom::domcore_node::sr_slot_arr(scope, top_global)
+        .and_then(|a| idx_arr(scope, a, 5))
+        && let Some(fregs) = idx_set(scope, ir_st, 1)
+        && fregs.size() > 0
+    {
+        let regs_arr = fregs.as_array(scope);
+        for ri in 0..regs_arr.length() {
+            let Some(reg) = idx_arr(scope, regs_arr, ri) else {
+                continue;
+            };
+            for fi in 0..reg.length() {
+                if let Some(fe) = idx_obj(scope, reg, fi)
+                    && frame_uses_url(scope, fe)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

@@ -1062,6 +1062,26 @@ pub(crate) fn terminate_window_xhrs(
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) {
+    terminate_window_xhrs_impl(scope, global, win, true);
+}
+
+/// Abort in-flight XHRs when navigating a browsing context (HTML §7.4.6.4):
+/// cancels fetch controllers, timers, and `diting#g:onStop` hooks so the old
+/// realm can be collected, without dispatching `abort`, `error`, or `loadend`.
+pub(crate) fn terminate_window_xhrs_silent(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    terminate_window_xhrs_impl(scope, global, win, false);
+}
+
+fn terminate_window_xhrs_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    fire_events: bool,
+) {
     let win =
         crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     let Some(set) = priv_get_set(scope, win, b"diting#winActiveXhrs") else {
@@ -1086,11 +1106,13 @@ pub(crate) fn terminate_window_xhrs(
         clear_timeout_timer(scope, global, bag);
         xhr_unregister_stop_hook(scope, global, bag);
         super::xhr_gate::abort_xhr_controller(scope, bag);
-        xhr_clear_response_fields(scope, global, xhr, bag);
-        set_ready_state(scope, global, xhr, 4);
-        xhr_finish_upload_events(scope, global, xhr, bag, "error");
-        fire_xhr_event(scope, global, xhr, "error");
-        fire_xhr_event(scope, global, xhr, "loadend");
+        if fire_events {
+            xhr_clear_response_fields(scope, global, xhr, bag);
+            set_ready_state(scope, global, xhr, 4);
+            xhr_finish_upload_events(scope, global, xhr, bag, "error");
+            fire_xhr_event(scope, global, xhr, "error");
+            fire_xhr_event(scope, global, xhr, "loadend");
+        }
     }
 }
 

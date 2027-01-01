@@ -937,7 +937,10 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             }
         };
 
-        if acc.len == 0 && i < len {
+        if acc.len == 0 {
+            if i >= len {
+                return None;
+            }
             let nb = bytes[i];
             if nb == b'>' {
                 return Some((attr_vec_1(attr, pool), i + 1, false));
@@ -962,16 +965,17 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
             {
                 return None;
             }
-            if i < len {
-                let nb = bytes[i];
-                if nb == b'>' {
+            if i >= len {
+                return None;
+            }
+            let nb = bytes[i];
+            if nb == b'>' {
+                return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
+            }
+            if nb == b' ' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
                     return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
-                }
-                if nb == b' ' {
-                    i += 1;
-                    if i < len && bytes[i] == b'>' {
-                        return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
-                    }
                 }
             }
             acc.push_unchecked(attr);
@@ -987,16 +991,17 @@ pub(super) fn parse_tag_attrs_masked<const NO_SPECIAL: bool, const IN_SVG: bool>
                     return None;
                 }
             }
-            if i < len {
-                let nb = bytes[i];
-                if nb == b'>' {
+            if i >= len {
+                return None;
+            }
+            let nb = bytes[i];
+            if nb == b'>' {
+                return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
+            }
+            if nb == b' ' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
                     return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
-                }
-                if nb == b' ' {
-                    i += 1;
-                    if i < len && bytes[i] == b'>' {
-                        return Some((acc.into_vec_with_last(attr, pool), i + 1, false));
-                    }
                 }
             }
             acc.push_unchecked(attr);

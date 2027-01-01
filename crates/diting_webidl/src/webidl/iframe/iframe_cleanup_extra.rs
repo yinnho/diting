@@ -437,11 +437,18 @@ pub(super) fn cleanup_iframe_broadcast_channels(
             let realm_dead =
                 is_val_from_iframe(scope, top_global, ch.into(), win_opt, child_ctx_opt);
             if win_dead || doc_dead || realm_dead {
-                priv_set(scope, ch, b"diting#bc:closed", tv);
+                use crate::webidl::streams::broadcast_channel::PRIV_BC_DETACHED;
+                let already = priv_get(scope, ch, b"diting#bc:closed")
+                    .is_some_and(|v| v.boolean_value(scope))
+                    || priv_get(scope, ch, PRIV_BC_DETACHED)
+                        .is_some_and(|v| v.boolean_value(scope));
+                priv_set(scope, ch, PRIV_BC_DETACHED, tv);
                 priv_set(scope, ch, b"diting#bc:incWin", nl);
                 priv_set(scope, ch, b"diting#bc:incDoc", nl);
                 priv_delete(scope, ch, b"diting#et-listeners");
-                crate::webidl::worker::worker_port_bc::on_bc_close(scope, &bucket_rust);
+                if !already {
+                    crate::webidl::worker::worker_port_bc::on_bc_close(scope, &bucket_rust);
+                }
                 let _ = set.delete(scope, ch.into());
             }
         }
@@ -656,7 +663,15 @@ pub(super) fn cleanup_iframe_misc_retainers(
     let old_url_opt = old_doc_opt
         .and_then(|d| prop_str(scope, d, "_url"))
         .filter(|u| !u.is_empty() && u != "about:blank" && u != "about:srcdoc");
-    if let Some(ref old_url) = old_url_opt {
+    if let Some(ref old_url) = old_url_opt
+        && !super::iframe_proto_scrub::is_iframe_url_still_active(
+            scope,
+            top_global,
+            old_doc_opt,
+            win_opt,
+            old_url,
+        )
+    {
         let uv = v8_str(scope, old_url);
         for slot in [
             b"diting#g:iframeRespHeaders" as &[u8],
@@ -1306,7 +1321,7 @@ pub(crate) fn pre_replace_iframe_win(
                 }
             }
         }
-        crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(inner, global, old_win);
+        crate::webidl::fetch::xhr_helpers::terminate_window_xhrs_silent(inner, global, old_win);
         crate::webidl::perf::dom_ua::revoke_blobs_for_window(inner, global, old_win);
         crate::webidl::perf::navigator_subs::release_locks_for_window(inner, global, old_win);
         crate::webidl::streams::websocket::close_iframe_owned_websockets(inner, old_win);
@@ -3322,12 +3337,12 @@ pub(crate) mod tests {
             .parse()
             .unwrap();
         assert_eq!(
-            err_count, 8,
-            "navigated iframe in-flight XHR must fire error"
+            err_count, 0,
+            "navigated iframe in-flight XHR must NOT fire error (HTML §7.4.6.4)"
         );
         assert_eq!(
-            le_count, 8,
-            "navigated iframe in-flight XHR must fire loadend"
+            le_count, 0,
+            "navigated iframe in-flight XHR must NOT fire loadend (HTML §7.4.6.4)"
         );
 
         for _ in 0..3 {
@@ -3356,5 +3371,157 @@ pub(crate) mod tests {
             "DOM nodes must be reclaimed: baseline={baseline_nodes}, final={}",
             dom.len()
         );
+    }
+
+    #[test]
+    fn detached_iframe_broadcast_channel_post_message_ignores_silently_without_leak() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        let out = vm
+            .eval_string(
+                r#"
+                (() => {
+                    let received = 0;
+                    const parentBc = new BroadcastChannel('detached-test');
+                    parentBc.onmessage = () => { received++; };
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    const fw = f.contentWindow;
+                    const bc1 = new fw.BroadcastChannel('detached-test');
+                    const bc2 = new fw.BroadcastChannel('detached-test');
+                    bc2.onmessage = () => { received++; };
+                    f.remove();
+                    // Detaching makes the channel's document not fully active:
+                    // postMessage must be a silent no-op (NOT throw InvalidStateError).
+                    bc1.postMessage('from-detached');
+                    // Explicit close() must still transition to closed and throw.
+                    bc1.close();
+                    let closedErr = '';
+                    try { bc1.postMessage('after-close'); } catch (e) { closedErr = e.name; }
+                    parentBc.close();
+                    return received + ':' + closedErr;
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out, "0:InvalidStateError");
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            if let Some(bc_reg) = priv_get_map(scope, g, b"diting#s:bc_reg") {
+                assert_eq!(
+                    bc_reg.size(),
+                    0,
+                    "BroadcastChannel registry must stay empty after detach + parent close"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn same_url_iframe_replacement_preserves_csp_resp_headers_until_unload() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        let url = "https://speedometer.test/svg-csp-test/scripted.svg";
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let uv = super::v8_str(scope, url);
+            let rec = v8::Object::new(scope);
+            for slot in [
+                b"diting#g:iframeRespHeaders" as &[u8],
+                b"diting#g:pendingIframeCsp",
+            ] {
+                let m = priv_get_map(scope, g, slot).unwrap_or_else(|| {
+                    let nm = v8::Map::new(scope);
+                    super::priv_set(scope, g, slot, nm.into());
+                    nm
+                });
+                let _ = m.set(scope, uv.into(), rec.into());
+            }
+        });
+        let setup = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const f = document.createElement('iframe');
+                    f.setAttribute('name', 'svg_target');
+                    document.body.appendChild(f);
+                    // Trigger lazy pair creation like named access does.
+                    void f.contentWindow;
+                    globalThis.__svgF = f;
+                    return 'ok';
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(setup, "ok");
+
+        // Simulate same-URL transition (lazy doc -> fetched SVG doc): CSP header map must survive.
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let f = super::prop_obj(scope, g, "__svgF").unwrap();
+            let uv = super::v8_str(scope, url);
+            if let Some(old_doc) = super::prop_obj(scope, f, "_iframeDoc") {
+                super::set_prop(scope, old_doc, "_url", uv.into());
+            }
+            super::set_prop(scope, f, "_iframeLoadUrl", uv.into());
+            crate::webidl::html::htmlelem_iframe::build_iframe_doc_win_ct(
+                scope,
+                g,
+                f,
+                "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+                url,
+                false,
+                "image/svg+xml",
+            );
+            let kept = priv_get_map(scope, g, b"diting#g:iframeRespHeaders")
+                .is_some_and(|m| m.has(scope, uv.into()).unwrap_or(false));
+            assert!(
+                kept,
+                "same-URL lazy->real iframe replacement must preserve diting#g:iframeRespHeaders"
+            );
+        });
+
+        // Removing the iframe must evict the URL from CSP header maps cleanly.
+        assert_eq!(
+            vm.eval_string(
+                "(() => { globalThis.__svgF.remove(); delete globalThis.__svgF; return 'ok'; })()"
+            )
+            .unwrap(),
+            "ok"
+        );
+        vm.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let uv = super::v8_str(scope, url);
+            let still_present = priv_get_map(scope, g, b"diting#g:iframeRespHeaders")
+                .is_some_and(|m| m.has(scope, uv.into()).unwrap_or(false));
+            assert!(
+                !still_present,
+                "detaching the last iframe for a URL must evict diting#g:iframeRespHeaders"
+            );
+        });
+    }
+
+    #[test]
+    fn child_window_named_access_wraps_dialog_with_valid_prototype() {
+        let (mut vm, _dom, _core) = boot_iframe_vm();
+        let out = vm
+            .eval_string(
+                r#"
+                (() => {
+                    const f = document.createElement('iframe');
+                    document.body.appendChild(f);
+                    f.contentDocument.body.innerHTML = '<div id="wrapper"><dialog id="dlg"></dialog></div>';
+                    const fw = f.contentWindow;
+                    // Access via Window named access BEFORE document.getElementById!
+                    const dlg = fw.dlg;
+                    const wrap = fw.wrapper;
+                    const ok = typeof dlg.showModal === 'function'
+                        && dlg instanceof fw.Node
+                        && wrap instanceof fw.Node;
+                    f.remove();
+                    return String(ok);
+                })()
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out, "true");
     }
 }

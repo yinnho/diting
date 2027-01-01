@@ -746,7 +746,10 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
         // `<input class="toggle" type="checkbox" checked>`, `<input class="edit" value="...">`,
         // `<li class="..." data-id="..." data-priority="...">`) without staging the
         // final attribute into `InlineAttrs3` and copying back out.
-        if acc.len == 0 && i < len {
+        if acc.len == 0 {
+            if i >= len {
+                return None;
+            }
             let nb = bytes[i];
             if nb == b'>' {
                 return Some((vec![attr], i + 1, false));
@@ -769,16 +772,17 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
             {
                 return None;
             }
-            if i < len {
-                let nb = bytes[i];
-                if nb == b'>' {
+            if i >= len {
+                return None;
+            }
+            let nb = bytes[i];
+            if nb == b'>' {
+                return Some((vec![acc.take_one(), attr], i + 1, false));
+            }
+            if nb == b' ' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
                     return Some((vec![acc.take_one(), attr], i + 1, false));
-                }
-                if nb == b' ' {
-                    i += 1;
-                    if i < len && bytes[i] == b'>' {
-                        return Some((vec![acc.take_one(), attr], i + 1, false));
-                    }
                 }
             }
             acc.push_unchecked(attr);
@@ -793,18 +797,19 @@ pub(super) fn parse_tag_attrs_fast<const NO_SPECIAL: bool, const IN_SVG: bool>(
             if dup {
                 return None;
             }
-            if i < len {
-                let nb = bytes[i];
-                if nb == b'>' {
+            if i >= len {
+                return None;
+            }
+            let nb = bytes[i];
+            if nb == b'>' {
+                let (a0, a1) = acc.take_two();
+                return Some((vec![a0, a1, attr], i + 1, false));
+            }
+            if nb == b' ' {
+                i += 1;
+                if i < len && bytes[i] == b'>' {
                     let (a0, a1) = acc.take_two();
                     return Some((vec![a0, a1, attr], i + 1, false));
-                }
-                if nb == b' ' {
-                    i += 1;
-                    if i < len && bytes[i] == b'>' {
-                        let (a0, a1) = acc.take_two();
-                        return Some((vec![a0, a1, attr], i + 1, false));
-                    }
                 }
             }
             acc.push_unchecked(attr);

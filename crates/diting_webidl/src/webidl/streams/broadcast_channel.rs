@@ -17,6 +17,12 @@ const PRIV_BC_ORIGIN: &[u8] = b"diting#bc:origin";
 const PRIV_BC_INC_WIN: &[u8] = b"diting#bc:incWin";
 const PRIV_BC_INC_DOC: &[u8] = b"diting#bc:incDoc";
 const PRIV_BC_CLOSED: &[u8] = b"diting#bc:closed";
+pub(crate) const PRIV_BC_DETACHED: &[u8] = b"diting#bc:detached";
+
+#[inline]
+fn bc_flag(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, key: &[u8]) -> bool {
+    priv_get(scope, obj, key).is_some_and(|v| v.boolean_value(scope))
+}
 
 webidl_cb!(pub(crate) fn cb_bc_get_name(scope, args, mut rv) {
     let this = args.this();
@@ -161,10 +167,7 @@ webidl_cb!(pub(crate) fn cb_bc_fire(scope, global, args) {
 webidl_cb!(pub(crate) fn cb_bc_deliver(scope, args) -> Option<()> {
     let pair = as_arr(args.data())?;
     let ch = idx_obj(scope, pair, 0)?;
-    if priv_get(scope, ch, PRIV_BC_CLOSED)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
+    if bc_flag(scope, ch, PRIV_BC_CLOSED) || bc_flag(scope, ch, PRIV_BC_DETACHED) {
         return None;
     }
     let msg = pair
@@ -205,15 +208,17 @@ webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
         illegal_invocation(scope);
         return;
     };
-    if priv_get(scope, this, PRIV_BC_CLOSED)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
+    if bc_flag(scope, this, PRIV_BC_CLOSED) {
         throw_dom_exception(
             scope,
             "Failed to execute 'postMessage' on 'BroadcastChannel': the channel is closed.",
             "InvalidStateError",
         );
+        return;
+    }
+    // HTML §9.5: a channel whose browsing context was detached/unloaded is not
+    // fully active (silently ignore `postMessage` without throwing `InvalidStateError`).
+    if bc_flag(scope, this, PRIV_BC_DETACHED) {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -263,10 +268,7 @@ webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
         if ch.strict_equals(this.into()) {
             continue;
         }
-        if priv_get(scope, ch, PRIV_BC_CLOSED)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if bc_flag(scope, ch, PRIV_BC_CLOSED) || bc_flag(scope, ch, PRIV_BC_DETACHED) {
             continue;
         }
         let payload = if !used_first {
@@ -309,22 +311,22 @@ webidl_cb!(pub(crate) fn cb_bc_close(scope, args) -> Option<()> {
         illegal_invocation(scope);
         return None;
     };
-    if priv_get(scope, this, PRIV_BC_CLOSED)
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(false)
-    {
+    if bc_flag(scope, this, PRIV_BC_CLOSED) {
         return None;
     }
+    let was_detached = bc_flag(scope, this, PRIV_BC_DETACHED);
     let tv = v8::Boolean::new(scope, true);
     priv_set(scope, this, PRIV_BC_CLOSED, tv.into());
     let global = scope.get_current_context().global(scope);
-    let reg = priv_get_map(scope, global, b"diting#s:bc_reg")?;
-    let bucket_rust = bucket_v.to_rust_string_lossy(scope);
-    crate::webidl::worker::worker_port_bc::on_bc_close(scope, &bucket_rust);
-    if let Some(set) = reg.get(scope, bucket_v).and_then(as_set) {
-        let _ = set.delete(scope, this.into());
-        if set.size() == 0 {
-            let _ = reg.delete(scope, bucket_v);
+    if !was_detached {
+        let reg = priv_get_map(scope, global, b"diting#s:bc_reg")?;
+        let bucket_rust = bucket_v.to_rust_string_lossy(scope);
+        crate::webidl::worker::worker_port_bc::on_bc_close(scope, &bucket_rust);
+        if let Some(set) = reg.get(scope, bucket_v).and_then(as_set) {
+            let _ = set.delete(scope, this.into());
+            if set.size() == 0 {
+                let _ = reg.delete(scope, bucket_v);
+            }
         }
     }
     if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastClose").and_then(as_fn) {
@@ -362,10 +364,7 @@ pub(crate) fn deliver_remote_broadcast_error_to_realm<'s>(
         let Some(ch) = idx_obj(scope, arr, i) else {
             continue;
         };
-        if priv_get(scope, ch, PRIV_BC_CLOSED)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if bc_flag(scope, ch, PRIV_BC_CLOSED) || bc_flag(scope, ch, PRIV_BC_DETACHED) {
             continue;
         }
         if let Some(rm) = run_mt {
@@ -415,10 +414,7 @@ pub(crate) fn deliver_remote_broadcast_to_realm<'s>(
         let Some(ch) = idx_obj(scope, arr, i) else {
             continue;
         };
-        if priv_get(scope, ch, PRIV_BC_CLOSED)
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
+        if bc_flag(scope, ch, PRIV_BC_CLOSED) || bc_flag(scope, ch, PRIV_BC_DETACHED) {
             continue;
         }
         let payload = if !used_first {

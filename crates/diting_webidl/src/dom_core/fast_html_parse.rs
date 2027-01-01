@@ -1793,4 +1793,18 @@ mod tests {
             "wave23b pooled 100-item parse+materialize+bulk_free cycle: {per_cycle_us:.1} us/iter"
         );
     }
+
+    #[test]
+    fn fast_html_parse_truncated_attr_at_eof_falls_back_without_panic() {
+        for truncated in [
+            "<a hr",
+            "<p>ab</p><a hr",
+            "<a href=\"x\" b",
+            "<a href=\"x\" id=\"y\" c",
+            "<a href=\"x\" id=\"y\" class=\"z\" d",
+            "<svg><rect x",
+        ] {
+            assert_fragment_parity(truncated, false);
+        }
+    }
 }

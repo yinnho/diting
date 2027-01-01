@@ -788,6 +788,27 @@ pub(super) fn iframe_root_matches_fast(
     m
 }
 
+/// Wrap `nid_i` from either the top context or a child iframe context without
+/// instantiating top-context `DomWrapperTable` templates inside a child context.
+#[inline]
+pub(crate) fn wrap_nid_in_top_ctx<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    nid_i: i32,
+) -> Local<'s, v8::Value> {
+    if let Some(obj) = wrapper_get_fast(scope, nid_i) {
+        return obj.into();
+    }
+    let cur_ctx = scope.get_current_context();
+    let cur_g = cur_ctx.global(scope);
+    let top_g = iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    if let Some(top_ctx) = top_g.get_creation_context(scope).filter(|c| *c != cur_ctx) {
+        let cscope = &mut v8::ContextScope::new(scope, top_ctx);
+        crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(cscope, top_g, nid_i)
+    } else {
+        crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, top_g, nid_i)
+    }
+}
+
 pub(super) fn handle_iframe_doc_get_elem_by_id(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
@@ -816,16 +837,7 @@ pub(super) fn handle_iframe_doc_get_elem_by_id(
         return;
     }
     if let Some(Some(nid)) = super::iframe_doc_get_element_by_id_nid(scope, this, id) {
-        let nid_i = nid.raw() as i32;
-        if let Some(obj) = wrapper_get_fast(scope, nid_i) {
-            rv.set(obj.into());
-            return;
-        }
-        let global = scope.get_current_context().global(scope);
-        let top_g = iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
-        rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-            scope, top_g, nid_i,
-        ));
+        rv.set(wrap_nid_in_top_ctx(scope, nid.raw() as i32));
     }
 }
 

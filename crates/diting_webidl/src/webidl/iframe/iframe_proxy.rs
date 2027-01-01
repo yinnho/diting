@@ -1423,13 +1423,8 @@ webidl_cb!(pub(super) fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
                 super::iframe_doc::iframe_doc_get_element_by_id_nid(scope, doc, &name_s)
             {
                 if let Some(nid) = found {
-                    let cur_g = scope.get_current_context().global(scope);
-                    let top_g =
-                        super::iframe_context::top_global_for_child_global(scope, cur_g)
-                            .unwrap_or(cur_g);
-                    rv.set(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                    rv.set(super::iframe_doc::wrap_nid_in_top_ctx(
                         scope,
-                        top_g,
                         nid.raw() as i32,
                     ));
                     return None;

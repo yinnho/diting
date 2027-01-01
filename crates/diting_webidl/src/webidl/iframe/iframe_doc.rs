@@ -3,6 +3,7 @@
 
 #[path = "iframe_doc_fast.rs"]
 mod iframe_doc_fast;
+pub(super) use iframe_doc_fast::wrap_nid_in_top_ctx;
 
 use super::iframe_html::{
     extract_body_content, extract_head_inner, extract_inter_head_body_ws,
