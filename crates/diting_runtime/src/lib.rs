@@ -52,9 +52,8 @@
 //! - terminate 打断一切 catch——停泊态就是中断现场，cancel 后下一轮
 //!   poll 自动重投，无需特殊处理。
 
-pub mod audio_ring;
+pub use diting_runtime_core::{audio_ring, error, settle, state};
 pub mod driver;
-pub mod error;
 pub mod foreground;
 pub mod hooks;
 pub mod inspector;
@@ -97,9 +96,7 @@ macro_rules! tc_reset_or_terminate {
 }
 pub mod op_glue;
 pub mod op_reg;
-pub mod settle;
 pub mod snapshot;
-pub mod state;
 pub use v8;
 pub mod vm;
 

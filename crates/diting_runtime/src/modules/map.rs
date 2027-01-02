@@ -441,7 +441,7 @@ impl ModuleMap {
                 credentials: "same-origin".to_string(),
                 ..Default::default()
             });
-        let host_opts_v8 = host_opts.to_v8(scope);
+        let host_opts_v8 = super::host_options::to_v8(&host_opts, scope);
         let origin = v8::ScriptOrigin::new(
             scope,
             name_str.into(),

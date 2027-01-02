@@ -1,0 +1,18 @@
+[package]
+name = "diting_runtime_core"
+version = "0.1.0"
+rust-version.workspace = true
+edition.workspace = true
+description = "Engine-agnostic (V8-free) Diting JS runtime substrate: OpState, JsErrorBox, SettleQueue, wake-indexed OpDriver, Web Audio SPSC ring, PSL hooks, and WHATWG module/import-map types shared by V8 (diting_runtime) and Yinglong (diting_runtime_yl)."
+license = "Apache-2.0"
+repository = "https://github.com/yinnho/diting"
+publish = false
+
+[dependencies]
+# WHATWG module specifier (`Url`) + origin serialization.
+url = "2"
+# WHATWG HTML import map JSON parser.
+serde_json = "1"
+
+[lints]
+workspace = true

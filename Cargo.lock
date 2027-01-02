@@ -894,9 +894,18 @@ name = "diting_runtime"
 version = "0.1.0"
 dependencies = [
  "diting_ops",
+ "diting_runtime_core",
  "serde_json",
  "url",
  "v8",
+]
+
+[[package]]
+name = "diting_runtime_core"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
 ]
 
 [[package]]

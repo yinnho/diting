@@ -565,7 +565,7 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
             opaque_base: muted_errors,
             ..Default::default()
         };
-        let host_opts_v8 = host_opts.to_v8(scope);
+        let host_opts_v8 = diting_runtime::modules::host_options::to_v8(&host_opts, scope);
         let origin = v8::ScriptOrigin::new(
             scope,
             res_name.into(),

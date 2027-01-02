@@ -130,7 +130,7 @@ pub(super) fn global_eval_code_opts(
         v8::tc_scope!(let tc, scope);
         if let Some(code_str) = code.to_string(tc) {
             let name_v = v8_str(tc, &origin_name);
-            let opts_v8 = host_opts.to_v8(tc);
+            let opts_v8 = diting_runtime::modules::host_options::to_v8(&host_opts, tc);
             let origin = v8::ScriptOrigin::new(
                 tc,
                 name_v.into(),
@@ -156,7 +156,7 @@ pub(super) fn global_eval_code_opts(
                 let sid = compiled.script_id();
                 crate::document::register_script_id_options(tc, sid, host_opts.clone());
                 crate::document::register_script_source(tc, sid, &src_s);
-                let saved_cped = host_opts.enter_cped(tc);
+                let saved_cped = diting_runtime::modules::host_options::enter_cped(&host_opts, tc);
                 let run_res = compiled.run(tc);
                 if let Some(prev) = saved_cped {
                     tc.set_continuation_preserved_embedder_data(prev);

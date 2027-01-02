@@ -189,7 +189,7 @@ impl ChildModuleGraph {
 
         let name_s = v8_str(scope, final_url);
         let code_s = v8_str(scope, code);
-        let host_opts_v8 = host_opts.map(|o| o.to_v8(scope));
+        let host_opts_v8 = host_opts.map(|o| super::host_options::to_v8(o, scope));
         let origin = v8::ScriptOrigin::new(
             scope,
             name_s.into(),

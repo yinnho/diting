@@ -483,7 +483,7 @@ impl super::JsRuntime {
                     v8::String::new(tc, source),
                     v8::String::new(tc, script_name),
                 ) {
-                    let opts_v8 = host_opts.to_v8(tc);
+                    let opts_v8 = diting_runtime::modules::host_options::to_v8(host_opts, tc);
                     let origin = v8::ScriptOrigin::new(
                         tc,
                         name_v.into(),
@@ -510,7 +510,8 @@ impl super::JsRuntime {
                             host_opts.clone(),
                         );
                         diting_webidl::document::register_script_source(tc, sid, source);
-                        let saved_cped = host_opts.enter_cped(tc);
+                        let saved_cped =
+                            diting_runtime::modules::host_options::enter_cped(host_opts, tc);
                         let _ = compiled.run(tc);
                         if let Some(prev) = saved_cped {
                             tc.set_continuation_preserved_embedder_data(prev);

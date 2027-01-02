@@ -345,15 +345,13 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
     let host_opts = if is_inline_handler {
         None
     } else {
-        diting_runtime::modules::ScriptHostOptions::from_v8(scope, host_defined_options).or_else(
-            || {
-                if res_name_s.is_none() {
-                    crate::document::capture_active_script_options(scope)
-                } else {
-                    None
-                }
-            },
-        )
+        diting_runtime::modules::host_options::from_v8(scope, host_defined_options).or_else(|| {
+            if res_name_s.is_none() {
+                crate::document::capture_active_script_options(scope)
+            } else {
+                None
+            }
+        })
     };
     let cred_inc = host_opts
         .as_ref()

@@ -610,7 +610,7 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
     let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
         if let Some(ref opts) = host_opts_opt {
             let name_s = v8_str(s, &opts.base_url);
-            let opts_v8 = opts.to_v8(s);
+            let opts_v8 = diting_runtime::modules::host_options::to_v8(opts, s);
             let origin = v8::ScriptOrigin::new(
                 s,
                 name_s.into(),
@@ -633,7 +633,7 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
         if let Some(ref opts) = host_opts_opt {
             crate::document::register_script_id_options(scope, script.script_id(), opts.clone());
             crate::document::push_script_ctx(scope, &opts.base_url, &opts.nonce);
-            let saved_cped = opts.enter_cped(scope);
+            let saved_cped = diting_runtime::modules::host_options::enter_cped(opts, scope);
             let _ = script.run(scope);
             if let Some(prev) = saved_cped {
                 scope.set_continuation_preserved_embedder_data(prev);

@@ -16,6 +16,7 @@ publish = false
 # v8's build script shares one gn_out/obj path per target dir, and two
 # variants would clobber each other on every alternation.
 [dependencies]
+diting_runtime_core = { path = "../diting_runtime_core" }
 v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
 # The module machinery's specifier type — deno_core aliases it the same way
 # (`pub type ModuleSpecifier = Url`); after the retirement url remains ours.

@@ -184,7 +184,7 @@ pub(crate) fn eval_script_in_worker_context<'s>(
             opaque_base: !rethrow_on_scope,
             ..Default::default()
         };
-        let host_opts_v8 = host_opts.to_v8(wscope);
+        let host_opts_v8 = diting_runtime::modules::host_options::to_v8(&host_opts, wscope);
         let origin = v8::ScriptOrigin::new(
             wscope,
             url_s.into(),

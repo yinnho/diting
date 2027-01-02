@@ -421,7 +421,7 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
                         v8::String::new(tc, &wrapped),
                         v8::String::new(tc, &opts.base_url),
                     ) {
-                        let opts_v8 = opts.to_v8(tc);
+                        let opts_v8 = diting_runtime::modules::host_options::to_v8(opts, tc);
                         let origin = v8::ScriptOrigin::new(
                             tc,
                             name_v.into(),

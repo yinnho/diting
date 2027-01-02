@@ -1,13 +1,14 @@
-//! Native JS error classification for `#[diting_op]` return values.
+//! Native JS error classification for `#[diting_op]` / `#[diting_op_yl]` return values.
 //!
-//! Replaces the external error-box / proc-macro crates with a
-//! minimal zero-dependency error box matching `op_glue::to_v8_error`.
+//! Engine-agnostic error box shared by V8 (`diting_runtime`) and Yinglong
+//! (`diting_runtime_yl`).
 
 use std::borrow::Cow;
 use std::fmt;
 
-/// Error value that can be mapped onto a native V8 `Error` subclass by
-/// [`crate::op_glue::to_v8_error`].
+/// Error value that can be mapped onto a native JS `Error` subclass by the
+/// active runtime (`diting_runtime::op_glue::to_v8_error` or
+/// `diting_runtime_yl::op_glue::to_yl_error`).
 pub trait JsErrorClass: std::error::Error + Send + Sync + 'static {
     fn get_class(&self) -> Cow<'static, str>;
     fn get_message(&self) -> Cow<'static, str>;

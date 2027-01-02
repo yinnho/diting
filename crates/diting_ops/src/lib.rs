@@ -58,7 +58,36 @@ pub fn diting_op(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
     let func = parse_macro_input!(item as ItemFn);
-    expand(func).unwrap_or_else(|e| e.to_compile_error()).into()
+    expand(func, TargetBackend::V8)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Yinglong counterpart to [`macro@diting_op`]: parses the exact same op
+/// signature and attributes (`#[string]`, `#[buffer]`, `#[smi]`, `#[from_v8]`
+/// / `#[from_js]`, `#[object]`, `&OpState`, `&mut OpState`, `Result<_, JsErrorBox>`)
+/// and emits safe (`#![forbid(unsafe_code)]`) `diting_runtime_yl::op_reg::YlOpDecl`
+/// glue backed by `diting_runtime_core::OpState`.
+#[proc_macro_attribute]
+pub fn diting_op_yl(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "diting_op_yl: bare #[diting_op_yl] only",
+        )
+        .to_compile_error()
+        .into();
+    }
+    let func = parse_macro_input!(item as ItemFn);
+    expand(func, TargetBackend::Yinglong)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetBackend {
+    V8,
+    Yinglong,
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +142,7 @@ fn at(item: &Ident, msg: &str) -> syn::Error {
     syn::Error::new(item.span(), format!("diting_op: {msg}"))
 }
 
-fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(func: ItemFn, backend: TargetBackend) -> syn::Result<proc_macro2::TokenStream> {
     let name = func.sig.ident.clone();
     let name_str = name.to_string();
 
@@ -155,7 +184,7 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 &name,
                 "remove the #[op2] attribute — diting_op replaces it",
             ));
-        } else if path.is_ident("diting_op") {
+        } else if path.is_ident("diting_op") || path.is_ident("diting_op_yl") {
             // already consumed; harmless if it shows up in the item attrs
         } else {
             passthrough.push(attr.clone());
@@ -202,12 +231,12 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 is_buffer = true;
             } else if p.is_ident("smi") {
                 is_smi = true;
-            } else if p.is_ident("from_v8") {
+            } else if p.is_ident("from_v8") || p.is_ident("from_js") {
                 is_from_v8 = true;
             } else {
                 return Err(at(
                     &name,
-                    "arg attributes in the matrix: #[string], #[buffer], #[smi], #[from_v8]",
+                    "arg attributes in the matrix: #[string], #[buffer], #[smi], #[from_v8], #[from_js]",
                 ));
             }
         }
@@ -226,7 +255,21 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         kinds.push(kind);
     }
 
-    // ---- glue assembly ---------------------------------------------------
+    if backend == TargetBackend::Yinglong {
+        return Ok(expand_yinglong(
+            &name,
+            &name_str,
+            &func.vis,
+            &passthrough,
+            &kinds,
+            ret_kind,
+            &call_inputs,
+            &func.sig.output,
+            &func.block,
+        ));
+    }
+
+    // ---- glue assembly (V8) ----------------------------------------------
     // A CallbackScope is opened exactly when something needs it: string
     // args (to_str/to_string borrow it) or a return path that allocates or
     // throws (String, Vec<u8>, every Result — the Err arm throws through
@@ -768,7 +811,8 @@ fn classify_return(
     None
 }
 
-/// The error type spelled `diting_runtime::JsErrorBox` or imported bare.
+/// The error type spelled `diting_runtime::JsErrorBox`,
+/// `diting_runtime_core::JsErrorBox`, or imported bare.
 fn js_error_box(ty: &Type) -> bool {
     let Type::Path(p) = ty else { return false };
     p.path
@@ -776,4 +820,192 @@ fn js_error_box(ty: &Type) -> bool {
         .last()
         .map(|s| s.ident == "JsErrorBox")
         .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_yinglong(
+    name: &Ident,
+    name_str: &str,
+    vis: &syn::Visibility,
+    passthrough: &[syn::Attribute],
+    kinds: &[ArgKind],
+    ret_kind: RetKind,
+    call_inputs: &[proc_macro2::TokenStream],
+    output: &ReturnType,
+    body: &syn::Block,
+) -> proc_macro2::TokenStream {
+    let mut js_idx = 0usize;
+    let mut js_decode: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut state_decode: Vec<proc_macro2::TokenStream> = Vec::new();
+    for (pos, kind) in kinds.iter().enumerate() {
+        let ident = Ident::new(&format!("arg{}", pos + 1), name.span());
+        match kind {
+            ArgKind::StateRef => state_decode.push(quote! {
+                let #ident = &::std::cell::RefCell::borrow(opstate);
+            }),
+            ArgKind::StateMut => state_decode.push(quote! {
+                let #ident = &mut ::std::cell::RefCell::borrow_mut(opstate);
+            }),
+            _ => {
+                let idx = Literal::usize_unsuffixed(js_idx);
+                js_decode.push(decode_yl_arg(&ident, kind, idx));
+                js_idx += 1;
+            }
+        }
+    }
+
+    let call_args = (1..=kinds.len()).map(|pos| {
+        let ident = Ident::new(&format!("arg{pos}"), name.span());
+        quote! { #ident }
+    });
+    let call_expr = quote! { Self::call(#(#call_args,)*) };
+    let result_binding = match ret_kind {
+        RetKind::Unit => quote! {
+            #(#js_decode)*
+            #(#state_decode)*
+            #call_expr;
+        },
+        _ => quote! {
+            #(#js_decode)*
+            #(#state_decode)*
+            let result = #call_expr;
+        },
+    };
+    let ret_encode = return_encode_yl(ret_kind);
+    let arg_count = Literal::usize_unsuffixed(js_idx);
+    let ret_ty = output.to_token_stream();
+
+    quote! {
+        #(#passthrough)*
+        #[allow(non_camel_case_types)]
+        #vis fn #name() -> ::diting_runtime_yl::op_reg::YlOpDecl {
+            struct #name {
+                _unconstructable: ::core::marker::PhantomData<()>,
+            }
+            impl #name {
+                const DECL: ::diting_runtime_yl::op_reg::YlOpDecl =
+                    ::diting_runtime_yl::op_reg::YlOpDecl::new(
+                        #name_str,
+                        #arg_count as u8,
+                        Self::yl_fn,
+                    );
+                #[allow(unused_variables)]
+                fn yl_fn(
+                    vm: &mut ::diting_runtime_yl::yl_vm::Vm,
+                    args: ::diting_runtime_yl::yl_vm::CallArgs,
+                    opstate: &::std::rc::Rc<::std::cell::RefCell<::diting_runtime_core::OpState>>,
+                ) -> ::core::result::Result<
+                    ::diting_runtime_yl::yl_core::JsValue,
+                    ::diting_runtime_yl::yl_vm::VmError,
+                > {
+                    let _reentrancy_check_guard =
+                        ::diting_runtime_yl::op_reg::reentrancy_check(&Self::DECL);
+                    #result_binding
+                    #ret_encode
+                }
+                #[allow(clippy::too_many_arguments)]
+                fn call(#(#call_inputs,)*) #ret_ty {
+                    #body
+                }
+            }
+            #name::DECL
+        }
+    }
+}
+
+fn decode_yl_arg(ident: &Ident, kind: &ArgKind, idx: Literal) -> proc_macro2::TokenStream {
+    match kind {
+        ArgKind::Str => {
+            let owned = Ident::new(&format!("{ident}_owned"), ident.span());
+            quote! {
+                let #owned = ::diting_runtime_yl::op_glue::to_string(vm, args.arg(vm, #idx))?;
+                let #ident = #owned.as_str();
+            }
+        }
+        ArgKind::StrOwn => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::to_string(vm, args.arg(vm, #idx))?;
+        },
+        ArgKind::Buffer => {
+            let buf = Ident::new(&format!("{ident}_buf"), ident.span());
+            quote! {
+                let #buf = ::diting_runtime_yl::op_glue::to_bytes(vm, args.arg(vm, #idx))?;
+                let #ident = #buf.as_slice();
+            }
+        }
+        ArgKind::Bool => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::to_bool(vm, args.arg(vm, #idx));
+        },
+        ArgKind::U32 | ArgKind::U16 => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::to_u32(vm, args.arg(vm, #idx))? as _;
+        },
+        ArgKind::SmiU32 | ArgKind::I32 => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::to_i32(vm, args.arg(vm, #idx))? as _;
+        },
+        ArgKind::F64 => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::to_f64(vm, args.arg(vm, #idx))?;
+        },
+        ArgKind::FromV8 => quote! {
+            let #ident = ::diting_runtime_yl::op_glue::FromYlArg::from_yl_arg(
+                vm,
+                args.arg(vm, #idx),
+            )?;
+        },
+        ArgKind::StateRef | ArgKind::StateMut => quote! {},
+    }
+}
+
+fn return_encode_yl(kind: RetKind) -> proc_macro2::TokenStream {
+    match kind {
+        RetKind::Unit => quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::UNDEFINED)
+        },
+        RetKind::Bool => quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::from_bool(result))
+        },
+        RetKind::F64 => quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::from_number(result))
+        },
+        RetKind::I32 => quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::from_number(
+                result as f64,
+            ))
+        },
+        RetKind::Str => quote! {
+            ::diting_runtime_yl::op_glue::to_yl_string(vm, result)
+        },
+        RetKind::BufferVec => quote! {
+            ::diting_runtime_yl::op_glue::to_yl_uint8array(vm, result)
+        },
+        RetKind::Object => quote! {
+            ::diting_runtime_yl::op_glue::ToYlObject::to_yl_object(result, vm)
+        },
+        RetKind::ResultStr => result_match_yl(quote! {
+            ::diting_runtime_yl::op_glue::to_yl_string(vm, result)
+        }),
+        RetKind::ResultBuffer => result_match_yl(quote! {
+            ::diting_runtime_yl::op_glue::to_yl_uint8array(vm, result)
+        }),
+        RetKind::ResultBool => result_match_yl(quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::from_bool(result))
+        }),
+        RetKind::ResultI32 => result_match_yl(quote! {
+            ::core::result::Result::Ok(::diting_runtime_yl::yl_core::JsValue::from_number(
+                result as f64,
+            ))
+        }),
+        RetKind::ResultObject => result_match_yl(quote! {
+            ::diting_runtime_yl::op_glue::ToYlObject::to_yl_object(result, vm)
+        }),
+    }
+}
+
+fn result_match_yl(ok_arm: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {
+        match result {
+            ::core::result::Result::Ok(result) => { #ok_arm }
+            ::core::result::Result::Err(err) => ::core::result::Result::Err(
+                ::diting_runtime_yl::op_glue::to_yl_error(vm, &err),
+            ),
+        }
+    }
 }

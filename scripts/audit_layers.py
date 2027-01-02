@@ -47,7 +47,7 @@ ENGINE_CRATES = [ENGINE] + [
     ROOT / "crates" / c
     for c in ("diting_env", "diting_dom", "diting_css", "diting_imgcodec", "diting_html2md",
               "diting_layout", "diting_gpu", "diting_net", "diting_js", "diting_page", "diting_ops",
-              "diting_runtime", "diting_webidl_tables", "diting_webidl")
+              "diting_runtime_core", "diting_runtime", "diting_webidl_tables", "diting_webidl")
 ]
 PRODUCT = ROOT / "crates/diting-browser/src"
 AUTHORING_CRATE = ROOT / "crates/diting_authoring"

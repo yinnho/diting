@@ -1021,7 +1021,7 @@ pub(crate) fn exec_script_in_child_with_options<'s>(
     run_in_child_ctx(scope, parent_global, win, |tc, _child_proxy, win, is_xo| {
         let src = super::iframe_html::v8_str_fast_utf8(tc, code_str)?;
         let name = v8_str(tc, &origin_str);
-        let opts_v8 = eff_opts.to_v8(tc);
+        let opts_v8 = diting_runtime::modules::host_options::to_v8(&eff_opts, tc);
         let origin = v8::ScriptOrigin::new(
             tc,
             name.into(),

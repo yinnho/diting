@@ -409,8 +409,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
     let promise = resolver.get_promise(scope);
 
     let spec_s = specifier.to_rust_string_lossy(scope);
-    let host_opts =
-        diting_runtime::modules::ScriptHostOptions::from_v8(scope, host_defined_options);
+    let host_opts = diting_runtime::modules::host_options::from_v8(scope, host_defined_options);
     let res_name_s = resource_name
         .is_string()
         .then(|| resource_name.to_rust_string_lossy(scope))

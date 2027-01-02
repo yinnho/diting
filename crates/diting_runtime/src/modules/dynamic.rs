@@ -99,7 +99,7 @@ fn import_module_dynamically_inner<'s, 'i>(
     let host_opts = if referrer == "<inline-handler>" {
         None
     } else {
-        super::ScriptHostOptions::from_v8(scope, host_defined_options).or_else(|| {
+        super::host_options::from_v8(scope, host_defined_options).or_else(|| {
             if !referrer.is_empty() && referrer != "undefined" && referrer != "<anonymous>" {
                 return None;
             }
@@ -126,7 +126,7 @@ fn import_module_dynamically_inner<'s, 'i>(
                     return Some(found);
                 }
             }
-            super::ScriptHostOptions::from_cped_v8(scope)
+            super::host_options::from_cped_v8(scope)
         })
     };
 

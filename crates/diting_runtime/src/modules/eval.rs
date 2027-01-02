@@ -345,7 +345,7 @@ impl ModuleMap {
                 credentials: "same-origin".to_string(),
                 ..Default::default()
             });
-        let saved_cped = eval_host_opts.enter_cped(tc);
+        let saved_cped = super::host_options::enter_cped(&eval_host_opts, tc);
         let eval_res = module.evaluate(tc);
         if let Some(prev) = saved_cped {
             tc.set_continuation_preserved_embedder_data(prev);
