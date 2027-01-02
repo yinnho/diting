@@ -21,7 +21,9 @@ pub use diting_env::{
 pub use diting_gpu;
 pub use diting_js;
 pub use diting_js::{
-    SharedIsolateScope, SharedOriginContext, whatwg_url_origin, whatwg_url_origin_str,
+    EngineCapabilities, EngineKind, SharedIsolateScope, SharedOriginContext, TerminationHandle,
+    active_engine, engine_capabilities, js_engine_name, js_engine_version, whatwg_url_origin,
+    whatwg_url_origin_str,
 };
 #[cfg(feature = "screenshot")]
 pub use diting_layout;

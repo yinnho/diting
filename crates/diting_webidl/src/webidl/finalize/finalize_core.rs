@@ -14,66 +14,10 @@ use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, istr, priv_set, webidl
 use std::collections::HashSet;
 use v8::{Local, Name};
 
-#[derive(Clone, Copy)]
-pub enum SymAddVal {
-    Str(&'static str),
-    ArrayValues,
-    ProtoMethod(&'static str),
-    Unscopables(&'static [&'static str]),
-}
-
-#[derive(Clone, Copy)]
-pub struct SymAddSpec {
-    pub sym: WellKnownSymbol,
-    pub val: SymAddVal,
-    pub flags: u8,
-}
-
-#[derive(Clone, Copy)]
-pub struct SymIfaceSpec {
-    pub name: &'static str,
-    pub remove_to_string_tag: bool,
-    pub add: &'static [SymAddSpec],
-    pub order: &'static [WellKnownSymbol],
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ShapeKind {
-    Acc,
-    Fn,
-    Number,
-    String,
-}
-
-#[derive(Clone, Copy)]
-pub struct ShapeMemberSpec {
-    pub name: &'static str,
-    pub kind: ShapeKind,
-    /// Expected `fn.length` when `kind == ShapeKind::Fn`, else `-1`.
-    pub arity: i16,
-    /// Bitmask of `attr_flags` (`DONT_ENUM`, `DONT_DELETE`, `READ_ONLY`).
-    pub flags: u8,
-}
-
-#[derive(Clone, Copy)]
-pub struct ShapeIfaceSpec {
-    pub name: &'static str,
-    pub ctor_len: i16,
-    pub proto_order: &'static [&'static str],
-    pub static_order: &'static [&'static str],
-    pub proto_members: &'static [ShapeMemberSpec],
-    pub static_members: &'static [ShapeMemberSpec],
-}
-
-pub struct SurfaceFinalize {
-    pub syms: &'static [SymIfaceSpec],
-    pub shapes: &'static [ShapeIfaceSpec],
-    pub window_order: &'static [&'static str],
-    pub internal_names: &'static [&'static str],
-    pub hide_priv: &'static [super::finalize_patches::PropListSpec],
-    pub lift_rw: &'static [super::finalize_patches::PropListSpec],
-    pub lift_ro: &'static [super::finalize_patches::PropListSpec],
-}
+pub use diting_webidl_tables::finalize::{
+    ShapeIfaceSpec, ShapeKind, ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal,
+    SymIfaceSpec,
+};
 
 pub(crate) struct ObjHelpers<'s> {
     pub(crate) object: Local<'s, v8::Object>,

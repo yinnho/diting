@@ -13,7 +13,9 @@ publish = false
 # diting_layout / diting_net / diting_js / diting_page，这里只 re-export 原
 # 路径（diting::diting_dom 等）+ 烙 BUILD_COMMIT。feature 在这层一次打开全链。
 [features]
-default = []
+default = ["engine-v8"]
+engine-v8 = ["diting_js/engine-v8", "diting_page/engine-v8"]
+engine-yinglong = ["diting_js/engine-yinglong", "diting_page/engine-yinglong"]
 # No-op: the wire/BoringSSL stack is always built. Kept so `--features stealth` in
 # CI, deploy and release commands keeps resolving.
 stealth = []

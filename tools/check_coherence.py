@@ -61,6 +61,7 @@ files = subprocess.run(["git", "ls-files",
                         "crates/diting_ops/src",
                         "crates/diting_page/src",
                         "crates/diting_runtime/src",
+                        "crates/diting_webidl_tables/src",
                         "crates/diting_webidl/src"], cwd=ROOT,
                        capture_output=True, text=True).stdout.split()
 for f in files:

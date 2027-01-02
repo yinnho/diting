@@ -14,30 +14,7 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::fetch::blob_form::get_prop;
 use v8::{Local, Name, PropertyAttribute};
 
-#[derive(Clone, Copy)]
-pub struct ThrowCtorSpec {
-    pub name: &'static str,
-    pub len: u8,
-    pub msg: &'static str,
-}
-
-#[derive(Clone, Copy)]
-pub struct NamedLenSpec {
-    pub name: &'static str,
-    pub len: u8,
-}
-
-pub struct GlobalSurfaceSpec {
-    pub throw_ctors: &'static [ThrowCtorSpec],
-    pub ok_ctors: &'static [NamedLenSpec],
-    pub methods: &'static [NamedLenSpec],
-    pub const_tables: &'static [&'static str],
-    pub obj_getters: &'static [(&'static str, &'static str)],
-    pub et_chain: &'static [(&'static str, &'static str)],
-    pub audit_chain: &'static [(&'static str, &'static str)],
-    pub et_alias: &'static [(&'static str, &'static str)],
-    pub et_singleton: &'static [(&'static str, &'static str)],
-}
+pub use diting_webidl_tables::finalize::{GlobalSurfaceSpec, NamedLenSpec, ThrowCtorSpec};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_throw_ctor, cb_ok_ctor, cb_css_math_ctor, cb_client_info_get, cb_window_event_get,

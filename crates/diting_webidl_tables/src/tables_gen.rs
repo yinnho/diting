@@ -3,7 +3,7 @@
 // Mode: hybrid | Interfaces: 483 (native=2, patch=481) | Proto: 2429 | Statics: 157 | Promise stubs: 206 | Defaults: 24
 
 #[allow(unused_imports)]
-use crate::webidl::{
+use crate::{
     CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,
     WebIdlRegistry, WellKnownSymbol, WindowEntry, attr_flags,
 };

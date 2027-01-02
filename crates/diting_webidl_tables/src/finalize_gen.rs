@@ -4,7 +4,7 @@
 // Syms: 962 | Shapes: 962 | Window keys: 1239 | Surface ctors: 631
 
 #[allow(unused_imports)]
-use crate::webidl::{
+use crate::{
     GlobalSurfaceSpec, NamedLenSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K, ShapeMemberSpec,
     SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec, ThrowCtorSpec, WellKnownSymbol as W,
     attr_flags as F,

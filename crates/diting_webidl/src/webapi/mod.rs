@@ -1,9 +1,8 @@
-//! Generated Chrome 157 WebIDL static truth tables (Phase B1).
+//! Re-exported Chrome 157 static WebIDL truth tables from `diting_webidl_tables`.
 //!
-//! All four files are emitted directly by `tools/webplatform/gen/gen_webidl_rust.py`
-//! and freshness-gated byte-for-byte by `tools/webplatform/check_fresh.sh`.
+//! The pure-data `.rodata` tables now live in the V8-free
+//! `diting_webidl_tables` crate so both the V8 binding kernel (`diting_webidl`)
+//! and the Yinglong binding kernel (`diting_webidl_yl`) consume the exact same
+//! Chrome 157 ground truth without pulling in `v8`.
 
-pub mod extras_gen;
-pub mod finalize_gen;
-pub mod reflect_gen;
-pub mod tables_gen;
+pub use diting_webidl_tables::{extras_gen, finalize_gen, reflect_gen, tables_gen};

@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use diting_env::env_knobs;
 
-/// Re-exported so other crates (obscura-browser, obscura-cdp) can name the V8
-/// isolate handle without taking a direct dependency on diting_runtime.
-pub use v8::IsolateHandle;
+/// Engine-agnostic thread-safe termination handle exported to upper layers
+/// (`diting_page`, `diting`, `diting-browser`) without leaking `v8::*` types.
+pub use crate::engine::TerminationHandle;
+use v8::IsolateHandle;
 
 /// Watchdog-fired bit shared with the sync-XHR op. The op is parked in a
 /// channel wait, so it cannot see `is_execution_terminating()` (that flag
@@ -1122,11 +1123,12 @@ impl JsRuntime {
     pub fn isolate_interrupt_state(
         &mut self,
     ) -> (
-        v8::IsolateHandle,
+        TerminationHandle,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        self.runtime.isolate_interrupt_state()
+        let (handle, active, cdp_terminated) = self.runtime.isolate_interrupt_state();
+        (TerminationHandle::from_v8(handle), active, cdp_terminated)
     }
 }
 

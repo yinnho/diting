@@ -10,11 +10,7 @@ use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_LIFT_RW: &[u8] = b"diting#liftRw";
 
-#[derive(Clone, Copy)]
-pub struct PropListSpec {
-    pub iface: &'static str,
-    pub props: &'static [&'static str],
-}
+pub use diting_webidl_tables::finalize::PropListSpec;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_hide_priv_set, cb_lift_rw_get, cb_lift_rw_set, cb_lift_ro_get, cb_demote_own,

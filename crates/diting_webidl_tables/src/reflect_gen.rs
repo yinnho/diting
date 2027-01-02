@@ -2,9 +2,7 @@
 // `tools/webplatform/chrome/htmlreflect-truth-157.json` + `reflect_classify.py` — DO NOT EDIT.
 
 #[allow(unused_imports)]
-use crate::webidl::{
-    ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
-};
+use crate::{ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv};
 
 #[rustfmt::skip]
 pub static SPECS: &[ReflectSpec] = &[

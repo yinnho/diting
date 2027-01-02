@@ -7,14 +7,14 @@
 //! realm from the exact same static table.
 
 use super::desc::{
-    CtorKind, IfaceFlags, MemberDesc, MemberHandler, MemberKey, WebIdlRegistry, WellKnownSymbol,
-    WindowEntry, attr_flags,
+    CtorKind, IfaceFlags, MemberDesc, MemberHandler, MemberKey, WellKnownSymbol, WindowEntry,
+    attr_flags,
 };
 use super::dispatch::{
     cb_ctor, cb_getter, cb_illegal_ctor, cb_method, cb_setter, cb_static_get, cb_static_method,
     cb_static_set, cb_stub_promise, cb_stub_sync,
 };
-use super::registry::{encode_ref, iter_segments};
+use super::registry::{SegmentReg, encode_ref, iter_segments};
 use super::v8_util::{as_fn, as_obj, istr};
 use std::collections::HashMap;
 use v8::{FunctionCallbackInfo, FunctionTemplate, Local, Name, PropertyAttribute};
@@ -282,19 +282,25 @@ pub(crate) fn safe_non_packed_field_count(requested: usize) -> usize {
     safe
 }
 
-/// Install a single [`WebIdlRegistry`] segment onto `global` in the current context.
+/// Install a single registry segment onto `global` in the current context.
 pub fn install_segment(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     segment: u8,
-    reg: &'static WebIdlRegistry,
+    reg: impl Into<SegmentReg>,
 ) {
+    let reg = reg.into();
     let tag_key = v8::Symbol::get_to_string_tag(scope);
-    let mut templates: Vec<Option<Local<FunctionTemplate>>> = Vec::with_capacity(reg.ifaces.len());
+    let iface_len = reg.ifaces_len();
+    let mut templates: Vec<Option<Local<FunctionTemplate>>> = Vec::with_capacity(iface_len);
     let mut fn_cache: HashMap<u32, Local<FunctionTemplate>> = HashMap::new();
 
     // Pass 1: build templates & attach members in exact declared order.
-    for (ii, it) in reg.ifaces.iter().enumerate() {
+    for ii in 0..iface_len {
+        let Some(it) = reg.iface_at(ii) else {
+            templates.push(None);
+            continue;
+        };
         if it.flags.contains(IfaceFlags::PATCH_MISSING_ONLY) {
             templates.push(None);
             continue;
@@ -329,14 +335,9 @@ pub fn install_segment(
         let (p_start, p_len) = it.proto_members;
         for offset in 0..p_len {
             let midx = p_start + offset;
-            install_proto_member(
-                scope,
-                proto,
-                segment,
-                midx,
-                &reg.members[midx as usize],
-                &mut fn_cache,
-            );
+            if let Some(m) = reg.member_at(midx as usize) {
+                install_proto_member(scope, proto, segment, midx, &m, &mut fn_cache);
+            }
         }
         if !it.flags.contains(IfaceFlags::NO_DEFAULT_TO_STRING_TAG) {
             proto.set_with_attr(
@@ -349,17 +350,23 @@ pub fn install_segment(
         let (s_start, s_len) = it.static_members;
         for offset in 0..s_len {
             let midx = s_start + offset;
-            install_static_member(scope, t, segment, midx, &reg.members[midx as usize]);
+            if let Some(m) = reg.member_at(midx as usize) {
+                install_static_member(scope, t, segment, midx, &m);
+            }
         }
 
         templates.push(Some(t));
     }
 
     // Pass 2: materialize constructor functions, chain inheritance, wire aliases.
-    let mut fns: Vec<Option<Local<v8::Function>>> = Vec::with_capacity(reg.ifaces.len());
+    let mut fns: Vec<Option<Local<v8::Function>>> = Vec::with_capacity(iface_len);
     let proto_key = istr(scope, b"prototype");
-    for (ii, it) in reg.ifaces.iter().enumerate() {
-        let Some(tmpl) = templates[ii] else {
+    for (ii, tmpl_opt) in templates.into_iter().enumerate() {
+        let Some(it) = reg.iface_at(ii) else {
+            fns.push(None);
+            continue;
+        };
+        let Some(tmpl) = tmpl_opt else {
             fns.push(None);
             continue;
         };
@@ -383,9 +390,13 @@ pub fn install_segment(
             // Wire prototype aliases so alias === target (exact same Function object).
             let (p_start, p_len) = it.proto_members;
             for offset in 0..p_len {
-                let m = &reg.members[(p_start + offset) as usize];
-                if let MemberHandler::Alias(target_idx) = m.handler {
-                    let target_key = key_name(scope, reg.members[target_idx as usize].key);
+                let Some(m) = reg.member_at((p_start + offset) as usize) else {
+                    continue;
+                };
+                if let MemberHandler::Alias(target_idx) = m.handler
+                    && let Some(tm) = reg.member_at(target_idx as usize)
+                {
+                    let target_key = key_name(scope, tm.key);
                     if let Some(target_val) = proto_obj.get(scope, target_key.into()) {
                         let alias_key = key_name(scope, m.key);
                         proto_obj.define_own_property(
@@ -402,14 +413,17 @@ pub fn install_segment(
     }
 
     // Pass 3: expose on globalThis in window_order (if provided) or declaration order.
-    if !reg.window_order.is_empty() {
-        for entry in reg.window_order {
+    let window_order = reg.window_order();
+    if !window_order.is_empty() {
+        for entry in window_order {
             match *entry {
                 WindowEntry::Interface(ii) => {
                     let Some(f) = fns[ii as usize] else {
                         continue;
                     };
-                    let it = &reg.ifaces[ii as usize];
+                    let Some(it) = reg.iface_at(ii as usize) else {
+                        continue;
+                    };
                     let k = v8::String::new(scope, it.name).unwrap();
                     global.define_own_property(
                         scope,
@@ -433,8 +447,11 @@ pub fn install_segment(
             }
         }
     } else {
-        for (it, f_opt) in reg.ifaces.iter().zip(fns) {
+        for (ii, f_opt) in fns.into_iter().enumerate() {
             let Some(f) = f_opt else {
+                continue;
+            };
+            let Some(it) = reg.iface_at(ii) else {
                 continue;
             };
             if !it.flags.contains(IfaceFlags::WINDOW_EXPOSED) {
@@ -464,8 +481,9 @@ pub fn patch_missing_segment(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     segment: u8,
-    reg: &'static WebIdlRegistry,
+    reg: impl Into<SegmentReg>,
 ) {
+    let reg = reg.into();
     let obj_k = istr(scope, b"Object");
     let dp_k = istr(scope, b"defineProperty");
     let Some(define_prop) = global
@@ -652,7 +670,10 @@ pub fn patch_missing_segment(
         let _ = define_prop.call(scope, global.into(), &argv);
     };
 
-    for it in reg.ifaces {
+    for ii in 0..reg.ifaces_len() {
+        let Some(it) = reg.iface_at(ii) else {
+            continue;
+        };
         if !it.flags.contains(IfaceFlags::PATCH_MISSING_ONLY) {
             continue;
         }
@@ -668,27 +689,17 @@ pub fn patch_missing_segment(
             let (p_start, p_len) = it.proto_members;
             for offset in 0..p_len {
                 let midx = p_start + offset;
-                patch_one(
-                    scope,
-                    proto_obj,
-                    it.name,
-                    midx,
-                    &reg.members[midx as usize],
-                    false,
-                );
+                if let Some(m) = reg.member_at(midx as usize) {
+                    patch_one(scope, proto_obj, it.name, midx, &m, false);
+                }
             }
         }
         let (s_start, s_len) = it.static_members;
         for offset in 0..s_len {
             let midx = s_start + offset;
-            patch_one(
-                scope,
-                ctor_obj,
-                it.name,
-                midx,
-                &reg.members[midx as usize],
-                true,
-            );
+            if let Some(m) = reg.member_at(midx as usize) {
+                patch_one(scope, ctor_obj, it.name, midx, &m, true);
+            }
         }
     }
 }

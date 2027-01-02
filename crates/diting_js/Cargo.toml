@@ -9,7 +9,11 @@ repository = "https://github.com/yinnho/diting"
 publish = false
 
 [features]
-default = []
+default = ["engine-v8"]
+# Active JS engine backend (Phase 0 decoupling seam): V8 is default throughout
+# Phases 0-4; `engine-yinglong` reserves the opt-in seam for Phases 3-6.
+engine-v8 = []
+engine-yinglong = []
 # Layout/paint-backed ops (layout_rect, paint_order, computed_style, canvas
 # raster, screenshot) — without it they take the cfg(not) arms.
 screenshot = ["dep:diting_layout"]

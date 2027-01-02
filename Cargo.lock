@@ -960,6 +960,7 @@ dependencies = [
  "diting_dom",
  "diting_runtime",
  "diting_urlpattern",
+ "diting_webidl_tables",
  "encoding_rs",
  "getrandom",
  "regex",
@@ -967,6 +968,10 @@ dependencies = [
  "url",
  "v8",
 ]
+
+[[package]]
+name = "diting_webidl_tables"
+version = "0.23.0"
 
 [[package]]
 name = "diting_wire"

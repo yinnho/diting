@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use diting::diting_js::runtime::{
-    EvalOutcome, ExceptionInfo, InspectorInterruptHandle, IsolateHandle, RemoteObjectInfo,
+    EvalOutcome, ExceptionInfo, InspectorInterruptHandle, RemoteObjectInfo, TerminationHandle,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -47,7 +47,7 @@ type WorkerActiveSession = Arc<Mutex<Option<String>>>;
 struct IsolateInterruptEntry {
     actor_gen: u64,
     realm_id: i64,
-    isolate_handle: IsolateHandle,
+    isolate_handle: TerminationHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
@@ -143,7 +143,7 @@ pub(crate) fn register_isolate_handle_gen(
     engine_session: &str,
     actor_gen: u64,
     realm_id: i64,
-    isolate_handle: IsolateHandle,
+    isolate_handle: TerminationHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
@@ -169,7 +169,7 @@ pub(crate) fn register_isolate_handle_gen(
 pub(crate) fn register_isolate_handle(
     engine_session: &str,
     realm_id: i64,
-    isolate_handle: IsolateHandle,
+    isolate_handle: TerminationHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
@@ -190,7 +190,7 @@ pub(crate) fn register_isolate_handle_scoped_gen(
     engine_session: &str,
     actor_gen: u64,
     realm_id: i64,
-    isolate_handle: IsolateHandle,
+    isolate_handle: TerminationHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
@@ -224,7 +224,7 @@ pub(crate) fn register_isolate_handle_scoped_gen(
 pub(crate) fn register_isolate_handle_scoped(
     engine_session: &str,
     realm_id: i64,
-    isolate_handle: IsolateHandle,
+    isolate_handle: TerminationHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,

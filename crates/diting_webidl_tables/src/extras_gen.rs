@@ -3,7 +3,7 @@
 // `svg-filters-truth-157.json` — DO NOT EDIT.
 
 #[allow(unused_imports)]
-use crate::webidl::{
+use crate::{
     CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
     WebGlExtMember, WebGlExtSpec,
 };

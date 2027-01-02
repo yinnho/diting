@@ -50,7 +50,7 @@ pub use core::desc::{
 };
 pub use core::dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
 pub use core::install::{install_all, install_segment, patch_missing_segment};
-pub use core::registry::{SEG_BUILTIN, SEG_EMBEDDER, register_segment};
+pub use core::registry::{SEG_BUILTIN, SEG_EMBEDDER, SegmentReg, register_segment};
 pub use cssom::computed_style::cs_cache_has_elem_nid;
 pub use cssom::css_rules_parse::split_css_decls;
 pub use cssom::cssom_sheets::clear_cascade_cache;

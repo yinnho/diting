@@ -127,8 +127,17 @@ fn send_bootstrap_error(
 /// Hook invoked on Worker Isolate startup (`Some((handle, active_js, cdp_terminated))`)
 /// and teardown (`None`) so `diting-browser` can register `<session>#worker:<wid>`
 /// in `pause_eval` for CDP `Runtime.terminateExecution`.
-pub type WorkerIsolateHook =
-    Arc<dyn Fn(&str, Option<(IsolateHandle, Arc<AtomicBool>, Arc<AtomicBool>)>) + Send + Sync>;
+pub type WorkerIsolateHook = Arc<
+    dyn Fn(
+            &str,
+            Option<(
+                crate::engine::TerminationHandle,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+            )>,
+        ) + Send
+        + Sync,
+>;
 
 #[derive(Clone, Default)]
 pub(crate) struct ParentEnvSnapshot {
@@ -285,7 +294,10 @@ impl JsWorkerSupervisor {
     ) {
         let hook = self.isolate_hook.read().ok().and_then(|g| g.clone());
         if let Some(h) = hook {
-            h(wid, state);
+            h(
+                wid,
+                state.map(|(ih, a, c)| (crate::engine::TerminationHandle::from_v8(ih), a, c)),
+            );
         }
     }
 

@@ -47,7 +47,7 @@ ENGINE_CRATES = [ENGINE] + [
     ROOT / "crates" / c
     for c in ("diting_env", "diting_dom", "diting_css", "diting_imgcodec", "diting_html2md",
               "diting_layout", "diting_gpu", "diting_net", "diting_js", "diting_page", "diting_ops",
-              "diting_runtime", "diting_webidl")
+              "diting_runtime", "diting_webidl_tables", "diting_webidl")
 ]
 PRODUCT = ROOT / "crates/diting-browser/src"
 AUTHORING_CRATE = ROOT / "crates/diting_authoring"
@@ -160,10 +160,10 @@ GOD_FILE_GRANDFATHER = {
 # Generated Chrome 157 WebIDL Rust truth tables, freshness-gated byte-for-byte
 # by tools/webplatform/check_fresh.sh against tools/webplatform/gen/gen_webidl_rust.py.
 GOD_FILE_GENERATED = {
-    "crates/diting_webidl/src/webapi/tables_gen.rs",
-    "crates/diting_webidl/src/webapi/finalize_gen.rs",
-    "crates/diting_webidl/src/webapi/reflect_gen.rs",
-    "crates/diting_webidl/src/webapi/extras_gen.rs",
+    "crates/diting_webidl_tables/src/tables_gen.rs",
+    "crates/diting_webidl_tables/src/finalize_gen.rs",
+    "crates/diting_webidl_tables/src/reflect_gen.rs",
+    "crates/diting_webidl_tables/src/extras_gen.rs",
 }
 
 _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)

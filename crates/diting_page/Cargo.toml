@@ -9,7 +9,9 @@ repository = "https://github.com/yinnho/diting"
 publish = false
 
 [features]
-default = []
+default = ["engine-v8"]
+engine-v8 = ["diting_js/engine-v8"]
+engine-yinglong = ["diting_js/engine-yinglong"]
 screenshot = ["diting_js/screenshot"]
 gpu = ["screenshot", "diting_js/gpu"]
 # No-op: the wire/BoringSSL stack is always built. Kept so `--features stealth` in

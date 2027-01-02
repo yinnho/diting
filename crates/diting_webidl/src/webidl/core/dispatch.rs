@@ -11,9 +11,9 @@ use super::convert::{
 };
 use super::desc::{
     CtorKind, IfaceDesc, MemberDesc, MemberHandler, MemberKey, SlotDefault, SlotDesc, SlotVal,
-    StubReturn, WebIdlRegistry,
+    StubReturn,
 };
-use super::registry::{resolve_iface, resolve_member};
+use super::registry::{SegmentReg, resolve_iface, resolve_member};
 use super::v8_util::{as_fn, as_obj, istr, webidl_cb};
 use v8::{FunctionCallbackInfo, Local, ReturnValue};
 
@@ -517,14 +517,16 @@ pub fn read_handle(
     val.uint32_value(scope)
 }
 
-fn root_of(reg: &'static WebIdlRegistry, mut iface_idx: usize) -> &'static IfaceDesc {
-    while let Some(p) = reg.ifaces[iface_idx].parent {
+fn root_of(reg: SegmentReg, mut iface_idx: usize) -> Option<IfaceDesc> {
+    let mut cur = reg.iface_at(iface_idx)?;
+    while let Some(p) = cur.parent {
         iface_idx = p as usize;
+        cur = reg.iface_at(iface_idx)?;
     }
-    &reg.ifaces[iface_idx]
+    Some(cur)
 }
 
-fn value_slots_of(iface: &'static IfaceDesc) -> Option<&'static [SlotDesc]> {
+fn value_slots_of(iface: &IfaceDesc) -> Option<&'static [SlotDesc]> {
     match iface.ctor {
         CtorKind::ValueSlots { slots, .. } => Some(slots),
         _ => None,
@@ -706,7 +708,7 @@ fn emit_stub_promise(
 
 webidl_cb!(pub(crate) fn cb_ctor(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, _idx)) = resolve_iface(raw) else {
+    let Some((reg, iface, idx)) = resolve_iface(raw) else {
         illegal_constructor(scope);
         return;
     };
@@ -720,7 +722,7 @@ webidl_cb!(pub(crate) fn cb_ctor(scope, args, mut rv) {
         );
         return;
     }
-match iface.ctor {
+    match iface.ctor {
         CtorKind::Illegal => illegal_constructor(scope),
         CtorKind::ValueSlots { slots, .. } => {
             let prefix = format!("Failed to construct '{}'", iface.name);
@@ -734,7 +736,11 @@ match iface.ctor {
             write_slots(scope, args.this(), iface.brand_id, &vals);
         }
         CtorKind::Custom { func, .. } => {
-            func(scope, &args, iface, &mut rv);
+            if let Some(ni) = reg.native_iface_at(idx as usize) {
+                func(scope, &args, ni, &mut rv);
+            } else {
+                illegal_constructor(scope);
+            }
         }
     }
 });
@@ -745,26 +751,34 @@ webidl_cb!(pub(crate) fn cb_illegal_ctor(scope) {
 
 webidl_cb!(pub(crate) fn cb_getter(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-match member.handler {
+    match member.handler {
         MemberHandler::NativeGet(get_fn) | MemberHandler::NativeGetSet(get_fn, _) => {
-            if !is_iface_instance(scope, this, iface) {
+            if !is_iface_instance(scope, this, &iface) {
                 illegal_invocation(scope);
                 return;
             }
-            get_fn(scope, this, iface, member, &mut rv);
+            if let (Some(ni), Some(nm)) = (
+                reg.native_iface_at(member.iface_id as usize),
+                reg.native_member_at(midx as usize),
+            ) {
+                get_fn(scope, this, ni, nm, &mut rv);
+            }
         }
         MemberHandler::ValueSlot { slot_idx, .. } => {
-            let root = root_of(reg, member.iface_id as usize);
-            let Some(slots) = value_slots_of(root) else {
+            let Some(root) = root_of(reg, member.iface_id as usize) else {
                 illegal_invocation(scope);
                 return;
             };
-            let Some(vals) = read_slots(scope, this, iface, slots) else {
+            let Some(slots) = value_slots_of(&root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, &iface, slots) else {
                 illegal_invocation(scope);
                 return;
             };
@@ -772,12 +786,15 @@ match member.handler {
             rv.set(js);
         }
         MemberHandler::DerivedSlot(f) => {
-            let root = root_of(reg, member.iface_id as usize);
-            let Some(slots) = value_slots_of(root) else {
+            let Some(root) = root_of(reg, member.iface_id as usize) else {
                 illegal_invocation(scope);
                 return;
             };
-            let Some(vals) = read_slots(scope, this, iface, slots) else {
+            let Some(slots) = value_slots_of(&root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, &iface, slots) else {
                 illegal_invocation(scope);
                 return;
             };
@@ -785,11 +802,11 @@ match member.handler {
             rv.set(js);
         }
         MemberHandler::StubGetter(ret) | MemberHandler::StubGetSet(ret) => {
-            if !is_iface_instance(scope, this, iface) {
+            if !is_iface_instance(scope, this, &iface) {
                 illegal_invocation(scope);
                 return;
             }
-            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(&member)) {
                 rv.set(v);
             }
         }
@@ -799,25 +816,33 @@ match member.handler {
 
 webidl_cb!(pub(crate) fn cb_setter(scope, args) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
     match member.handler {
         MemberHandler::NativeGetSet(_, set_fn) => {
-            if !is_iface_instance(scope, this, iface) {
+            if !is_iface_instance(scope, this, &iface) {
                 illegal_invocation(scope);
                 return;
             }
-            set_fn(scope, this, args.get(0), iface, member);
+            if let (Some(ni), Some(nm)) = (
+                reg.native_iface_at(member.iface_id as usize),
+                reg.native_member_at(midx as usize),
+            ) {
+                set_fn(scope, this, args.get(0), ni, nm);
+            }
         }
         MemberHandler::ValueSlot {
             slot_idx,
             writable: true,
         } => {
-            let root = root_of(reg, member.iface_id as usize);
-            let Some(slots) = value_slots_of(root) else {
+            let Some(root) = root_of(reg, member.iface_id as usize) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(slots) = value_slots_of(&root) else {
                 illegal_invocation(scope);
                 return;
             };
@@ -825,13 +850,13 @@ webidl_cb!(pub(crate) fn cb_setter(scope, args) {
                 illegal_invocation(scope);
                 return;
             };
-            let Some(mut vals) = read_slots(scope, target, iface, slots) else {
+            let Some(mut vals) = read_slots(scope, target, &iface, slots) else {
                 illegal_invocation(scope);
                 return;
             };
             let prefix = format!(
                 "Failed to set the '{}' property on '{}'",
-                member_name_str(member),
+                member_name_str(&member),
                 iface.name
             );
             let Some(n) = conv_slot(
@@ -853,7 +878,7 @@ webidl_cb!(pub(crate) fn cb_setter(scope, args) {
             write_slots(scope, target, current_brand, &vals);
         }
         MemberHandler::StubGetSet(_) => {
-            if !is_iface_instance(scope, this, iface) {
+            if !is_iface_instance(scope, this, &iface) {
                 illegal_invocation(scope);
             }
         }
@@ -863,33 +888,43 @@ webidl_cb!(pub(crate) fn cb_setter(scope, args) {
 
 webidl_cb!(pub(crate) fn cb_method(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
     let this = args.this();
-match member.handler {
+    match member.handler {
         MemberHandler::NativeMethod(method_fn) => {
-            if !is_iface_instance(scope, this, iface) {
+            if !is_iface_instance(scope, this, &iface) {
                 illegal_invocation(scope);
                 return;
             }
-            method_fn(scope, &args, iface, member, &mut rv);
+            if let (Some(ni), Some(nm)) = (
+                reg.native_iface_at(member.iface_id as usize),
+                reg.native_member_at(midx as usize),
+            ) {
+                method_fn(scope, &args, ni, nm, &mut rv);
+            }
         }
         MemberHandler::ToJson => {
-            let root = root_of(reg, member.iface_id as usize);
-            let Some(slots) = value_slots_of(root) else {
+            let Some(root) = root_of(reg, member.iface_id as usize) else {
                 illegal_invocation(scope);
                 return;
             };
-            let Some(vals) = read_slots(scope, this, root, slots) else {
+            let Some(slots) = value_slots_of(&root) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(vals) = read_slots(scope, this, &root, slots) else {
                 illegal_invocation(scope);
                 return;
             };
             let obj = v8::Object::new(scope);
             let (start, len) = root.proto_members;
-            let end = (start + len) as usize;
-            for m in &reg.members[start as usize..end] {
+            for offset in 0..len {
+                let Some(m) = reg.member_at((start + offset) as usize) else {
+                    continue;
+                };
                 let MemberKey::Str(name) = m.key else {
                     continue;
                 };
@@ -910,16 +945,21 @@ match member.handler {
 
 webidl_cb!(pub(crate) fn cb_static_get(scope, args, mut rv) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
-match member.handler {
+    match member.handler {
         MemberHandler::StaticGet(get_fn) | MemberHandler::StaticGetSet(get_fn, _) => {
-            get_fn(scope, args.this(), iface, member, &mut rv);
+            if let (Some(ni), Some(nm)) = (
+                reg.native_iface_at(member.iface_id as usize),
+                reg.native_member_at(midx as usize),
+            ) {
+                get_fn(scope, args.this(), ni, nm, &mut rv);
+            }
         }
         MemberHandler::StaticStubGetter(ret) => {
-            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(&member)) {
                 rv.set(v);
             }
         }
@@ -929,30 +969,40 @@ match member.handler {
 
 webidl_cb!(pub(crate) fn cb_static_set(scope, args) {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, _iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return;
     };
-    if let MemberHandler::StaticGetSet(_, set_fn) = member.handler {
-        set_fn(scope, args.this(), args.get(0), iface, member);
+    if let MemberHandler::StaticGetSet(_, set_fn) = member.handler
+        && let (Some(ni), Some(nm)) = (
+            reg.native_iface_at(member.iface_id as usize),
+            reg.native_member_at(midx as usize),
+        )
+    {
+        set_fn(scope, args.this(), args.get(0), ni, nm);
     }
 });
 
 webidl_cb!(pub(crate) fn cb_static_method(scope, args, mut rv) -> Option<()> {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, member)) = resolve_member(raw) else {
+    let Some((reg, iface, member, midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return None;
     };
-match member.handler {
+    match member.handler {
         MemberHandler::StaticMethod(method_fn) => {
-            method_fn(scope, &args, iface, member, &mut rv);
+            if let (Some(ni), Some(nm)) = (
+                reg.native_iface_at(member.iface_id as usize),
+                reg.native_member_at(midx as usize),
+            ) {
+                method_fn(scope, &args, ni, nm, &mut rv);
+            }
         }
         MemberHandler::StaticFactory {
             dict_name,
             dict_slots,
         } => {
-            let fname = member_name_str(member);
+            let fname = member_name_str(&member);
             let prefix = format!("Failed to execute '{fname}' on '{}'", iface.name);
             let mut vals: Vec<SlotVal> = dict_slots
                 .iter()
@@ -991,12 +1041,12 @@ match member.handler {
             }
         }
         MemberHandler::StaticStubSync(ret) => {
-            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(member)) {
+            if let Some(v) = stub_value(scope, ret, iface.name, member_name_str(&member)) {
                 rv.set(v);
             }
         }
         MemberHandler::StaticStubPromise(ret) => {
-            emit_stub_promise(scope, ret, iface.name, member_name_str(member), &mut rv);
+            emit_stub_promise(scope, ret, iface.name, member_name_str(&member), &mut rv);
         }
         _ => illegal_invocation(scope),
     }
@@ -1024,13 +1074,13 @@ fn resolve_stub_member<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: &v8::FunctionCallbackArguments<'s>,
     rv: &mut ReturnValue<'s, v8::Value>,
-) -> Option<(&'static IfaceDesc, &'static MemberDesc, &'static str)> {
+) -> Option<(IfaceDesc, MemberDesc, &'static str)> {
     let raw = args.data().int32_value(scope).unwrap_or(0);
-    let Some((_reg, iface, member)) = resolve_member(raw) else {
+    let Some((_reg, iface, member, _midx)) = resolve_member(raw) else {
         illegal_invocation(scope);
         return None;
     };
-    let mname = member_name_str(member);
+    let mname = member_name_str(&member);
     if let Some((min_args, is_promise)) = stub_ladder_spec(iface.name, mname) {
         let ok = if is_promise {
             crate::webidl::finalize::finalize_ladders::check_min_args_promise(
@@ -1054,7 +1104,7 @@ fn resolve_stub_member<'s>(
             return None;
         }
     }
-    if !is_iface_instance(scope, args.this(), iface) {
+    if !is_iface_instance(scope, args.this(), &iface) {
         illegal_invocation(scope);
         return None;
     }

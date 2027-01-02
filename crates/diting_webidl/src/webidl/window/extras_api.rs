@@ -15,93 +15,10 @@ use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 
-/// One Chrome-captured blank canvas data URL entry.
-#[derive(Clone, Copy)]
-pub struct CanvasBlankConst {
-    pub fmt: &'static str,
-    pub dims: &'static str,
-    pub data_url: &'static str,
-}
-
-/// One member (constant or method) on a WebGL extension prototype.
-#[derive(Clone, Copy)]
-pub struct WebGlExtMember {
-    pub name: &'static str,
-    pub is_method: bool,
-    pub val: i32,
-    pub nreq: i32,
-}
-
-/// One WebGL extension specification.
-#[derive(Clone, Copy)]
-pub struct WebGlExtSpec {
-    pub ext_name: &'static str,
-    pub iface_tag: &'static str,
-    pub members: &'static [WebGlExtMember],
-}
-
-/// Reflector kind for an SVG filter/mask/script/view attribute.
-#[derive(Clone, Copy)]
-pub enum SvgFilterKind {
-    Enum {
-        def: i32,
-        max: i32,
-        kw: &'static [(&'static str, i32)],
-    },
-    Str,
-    Num {
-        def: f64,
-        pair_idx: Option<u8>,
-    },
-    Int {
-        def: i32,
-        pair_idx: Option<u8>,
-    },
-    Bool {
-        def: bool,
-    },
-    NumList,
-    Par,
-    Rect,
-    StrList,
-    Len {
-        def_val: f64,
-        def_unit: i32,
-        pct_flag: bool,
-    },
-    PlainStr {
-        def: &'static str,
-    },
-    PlainBool {
-        def: bool,
-    },
-    PlainNum {
-        def: f64,
-    },
-}
-
-/// One reflected member on an SVG interface.
-#[derive(Clone, Copy)]
-pub struct SvgFilterMember {
-    pub name: &'static str,
-    pub attr: &'static str,
-    pub kind: SvgFilterKind,
-}
-
-/// One SVG interface reflector plan.
-#[derive(Clone, Copy)]
-pub struct SvgFilterIfaceSpec {
-    pub iface: &'static str,
-    pub members: &'static [SvgFilterMember],
-}
-
-/// Process-static table host holding Chrome-captured canvas/WebGL/SVG filter tables.
-#[derive(Clone, Copy)]
-pub struct ExtrasHost {
-    pub canvas_blanks: &'static [CanvasBlankConst],
-    pub webgl_exts: &'static [WebGlExtSpec],
-    pub svg_filters: &'static [SvgFilterIfaceSpec],
-}
+pub use diting_webidl_tables::extras::{
+    CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,
+    WebGlExtMember, WebGlExtSpec,
+};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_canvas_to_data_url, cb_canvas_to_blob, cb_gl_ext_method, cb_gl_ext_get,

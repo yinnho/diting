@@ -1,4 +1,5 @@
 pub mod async_glue;
+pub mod engine;
 mod layout_policy;
 pub mod module_loader;
 pub mod ops;
@@ -24,6 +25,10 @@ pub use diting_webidl::{
     BlobCspSnapshot, Document, NavActivation, NavigationNetworkTiming, lookup_blob_csp_snapshot,
     parse_meta_refresh_seconds, tao_header_allows,
 };
+pub use engine::{
+    EngineCapabilities, EngineKind, TerminationHandle, active_engine, engine_capabilities,
+    js_engine_name, js_engine_version,
+};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use ops::ed25519::verify_ed25519;
@@ -44,11 +49,11 @@ mod import_map;
 pub(crate) mod storage_disk;
 mod write_stream;
 
-/// The V8 version the kernel actually executes scripts on (#102) — the
-/// engine truth behind the UA string a site sees. Safe to call before any
+/// The active JS engine version the kernel actually executes scripts on (#102)
+/// — the engine truth behind the UA string a site sees. Safe to call before any
 /// isolate exists (a static string in the binary).
 pub fn v8_version() -> &'static str {
-    v8::V8::get_version()
+    engine::js_engine_version()
 }
 
 static THREAD_RELEASE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();

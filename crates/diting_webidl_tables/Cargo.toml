@@ -1,0 +1,17 @@
+[package]
+name = "diting_webidl_tables"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+description = "Diting engine: V8-free Chrome 157 static WebIDL metadata, HTML reflect, finalize, and extras truth tables."
+license = "Apache-2.0"
+repository = "https://github.com/yinnho/diting"
+publish = false
+
+# Pure-Rust, zero-dependency, engine-agnostic static `.rodata` truth tables
+# shared across JS engine backends (V8 `diting_webidl` and Yinglong
+# `diting_webidl_yl`). Deliberately carries ZERO `v8` or external dependencies.
+[dependencies]
+
+[lints]
+workspace = true

@@ -578,16 +578,17 @@ mod tests {
             "DOMMatrix NFIELDS ({}) must not collide with reserved packed field counts",
             crate::native::matrix_conv::NFIELDS
         );
-        for iface in IFACES
-            .iter()
-            .chain(crate::webapi::tables_gen::REGISTRY.ifaces.iter())
-        {
-            let count = usize::from(iface.internal_fields.max(1));
+        for (name, internal_fields) in IFACES.iter().map(|i| (i.name, i.internal_fields)).chain(
+            crate::webapi::tables_gen::REGISTRY
+                .ifaces
+                .iter()
+                .map(|i| (i.name, i.internal_fields)),
+        ) {
+            let count = usize::from(internal_fields.max(1));
             for &(reserved_name, reserved_count) in &RESERVED_PACKED_FIELD_COUNTS {
                 assert_ne!(
                     count, reserved_count,
-                    "interface '{}' must not use {reserved_name} ({reserved_count})",
-                    iface.name
+                    "interface '{name}' must not use {reserved_name} ({reserved_count})"
                 );
             }
         }

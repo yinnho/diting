@@ -26,7 +26,9 @@ pkg-url = "{ repo }/releases/download/v{ version }/diting-{ version }-{ target }
 bin-dir = "diting-{ version }-{ target }/{ bin }{ binary-ext }"
 
 [features]
-default = ["authoring"]
+default = ["authoring", "engine-v8"]
+engine-v8 = ["diting/engine-v8"]
+engine-yinglong = ["diting/engine-yinglong"]
 # No-op: the wire/BoringSSL stack is always built. Kept so `--features stealth` in
 # CI, deploy and release commands keeps resolving.
 stealth = []

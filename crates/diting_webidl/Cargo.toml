@@ -14,6 +14,7 @@ publish = false
 # depend on it in `[build-dependencies]` cleanly across all 5 release targets.
 [dependencies]
 diting_runtime = { path = "../diting_runtime" }
+diting_webidl_tables = { path = "../diting_webidl_tables" }
 diting_dom = { path = "../diting_dom" }
 diting_css = { path = "../diting_css" }
 diting_urlpattern = { path = "../diting_urlpattern" }

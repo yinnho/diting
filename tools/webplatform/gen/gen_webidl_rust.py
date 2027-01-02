@@ -8,10 +8,10 @@ Inputs:
   - tools/webplatform/chrome/shape-audit-truth-157.json (exact Chrome 157
     inheritance, member order, kinds, arities, flags, constants, symbols)
   - tools/webplatform/chrome/winorder-truth-157.json (exact Window key order)
-  - crates/diting_webidl/src/webapi/bindings.toml (scope + native Rust bindings)
+  - crates/diting_webidl_tables/src/bindings.toml (scope + native Rust bindings)
 
 Outputs:
-  - crates/diting_webidl/src/webapi/tables_gen.rs (compact static Rust tables,
+  - crates/diting_webidl_tables/src/tables_gen.rs (compact static Rust tables,
     verified by tools/webplatform/check_fresh.sh)
 
 Usage:
@@ -32,11 +32,11 @@ ROOT = os.path.abspath(os.path.join(WP, "..", ".."))
 SHAPE_157 = os.path.join(WP, "chrome", "shape-audit-truth-157.json")
 WINORDER_157 = os.path.join(WP, "chrome", "winorder-truth-157.json")
 JS_DIR = os.path.join(ROOT, "crates", "diting_js", "js")
-BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_webidl", "src", "webapi", "bindings.toml")
-DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_webidl", "src", "webapi", "tables_gen.rs")
-DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_webidl", "src", "webapi", "finalize_gen.rs")
-DEFAULT_REFLECT_OUT = os.path.join(ROOT, "crates", "diting_webidl", "src", "webapi", "reflect_gen.rs")
-DEFAULT_EXTRAS_OUT = os.path.join(ROOT, "crates", "diting_webidl", "src", "webapi", "extras_gen.rs")
+BINDINGS_TOML = os.path.join(ROOT, "crates", "diting_webidl_tables", "src", "bindings.toml")
+DEFAULT_OUT = os.path.join(ROOT, "crates", "diting_webidl_tables", "src", "tables_gen.rs")
+DEFAULT_FINALIZE_OUT = os.path.join(ROOT, "crates", "diting_webidl_tables", "src", "finalize_gen.rs")
+DEFAULT_REFLECT_OUT = os.path.join(ROOT, "crates", "diting_webidl_tables", "src", "reflect_gen.rs")
+DEFAULT_EXTRAS_OUT = os.path.join(ROOT, "crates", "diting_webidl_tables", "src", "extras_gen.rs")
 HTMLREFLECT_TRUTH_157 = os.path.join(WP, "chrome", "htmlreflect-truth-157.json")
 CANVAS_BLANK_CONSTS = os.path.join(WP, "chrome", "xhs-chrome-blank-consts.json")
 WEBGL_EXT_157 = os.path.join(WP, "chrome", "webgl-ext-truth-157.json")
@@ -655,7 +655,7 @@ def generate(mode_override: str | None = None):
         f"Proto: {stats['proto_members']} | Statics: {stats['static_members']} | Promise stubs: {stats['promise_stubs']} | Defaults: {stats['stub_defaults']}",
         "",
         "#[allow(unused_imports)]",
-        "use crate::webidl::{",
+        "use crate::{",
         "    CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,",
         "    WebIdlRegistry, WellKnownSymbol, WindowEntry, attr_flags,",
         "};",
@@ -1065,7 +1065,7 @@ def generate_finalize():
         f"// Syms: {len(sym_lines)} | Shapes: {len(shape_lines)} | Window keys: {len(win_keys)} | Surface ctors: {len(throw_lines) + len(ok_lines)}",
         "",
         "#[allow(unused_imports)]",
-        "use crate::webidl::{",
+        "use crate::{",
         "    GlobalSurfaceSpec, NamedLenSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K, ShapeMemberSpec,",
         "    SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec, ThrowCtorSpec, WellKnownSymbol as W,",
         "    attr_flags as F,",
@@ -1564,9 +1564,7 @@ def generate_reflect():
         "// `tools/webplatform/chrome/htmlreflect-truth-157.json` + `reflect_classify.py` — DO NOT EDIT.",
         "",
         "#[allow(unused_imports)]",
-        "use crate::webidl::{",
-        "    ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,",
-        "};",
+        "use crate::{ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv};",
         "",
         "#[rustfmt::skip]",
         "pub static SPECS: &[ReflectSpec] = &[",
@@ -1720,7 +1718,7 @@ def generate_extras():
         "// `svg-filters-truth-157.json` — DO NOT EDIT.",
         "",
         "#[allow(unused_imports)]",
-        "use crate::webidl::{",
+        "use crate::{",
         "    CanvasBlankConst, ExtrasHost, SvgFilterIfaceSpec, SvgFilterKind, SvgFilterMember,",
         "    WebGlExtMember, WebGlExtSpec,",
         "};",

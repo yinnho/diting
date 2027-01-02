@@ -1,108 +1,17 @@
-//! Compact static metadata descriptors for the native WebIDL binding kernel.
+//! V8-bound WebIDL descriptor types over engine-agnostic
+//! [`diting_webidl_tables::desc`].
 //!
-//! Every interface, prototype member, static member, constant, symbol, alias,
-//! and stub in the browser platform is described as pure `'static` data here.
-//! A fixed set of generic `extern "C"` callbacks in [`super::dispatch`] serves
-//! the entire table, so adding 1,000 interfaces adds zero `external_refs` and
-//! zero proc-macro codegen bloat.
+//! Pure-data descriptors and all four Chrome 157 static truth tables live in
+//! the zero-dependency `diting_webidl_tables` crate; this module adds the four
+//! V8 callback function-pointer types (`CtorFn`, `GetterFn`, `SetterFn`,
+//! `MethodFn`) and zero-cost `from_table` lifting from `Table*` descriptors.
 
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
-/// Value slot default — fixes both the default for `undefined` and the slot's
-/// WebIDL conversion type for declarative value objects (`DOMRect`,
-/// `DOMPoint`, `DOMException`, etc.).
-#[derive(Clone, Copy, Debug)]
-pub enum SlotDefault {
-    Num(f64),
-    Str(&'static str),
-}
-
-/// Runtime value read from / written to a declarative value-object internal slot.
-#[derive(Clone, Debug)]
-pub enum SlotVal {
-    Num(f64),
-    Str(String),
-}
-
-impl SlotVal {
-    pub fn num(&self) -> f64 {
-        match self {
-            SlotVal::Num(n) => *n,
-            SlotVal::Str(_) => f64::NAN,
-        }
-    }
-
-    pub fn str(&self) -> &str {
-        match self {
-            SlotVal::Str(s) => s,
-            SlotVal::Num(_) => "",
-        }
-    }
-}
-
-/// One declarative state slot on a value object (also serves as constructor
-/// argument & dictionary member of the same name).
-#[derive(Clone, Copy, Debug)]
-pub struct SlotDesc {
-    pub name: &'static str,
-    pub default: SlotDefault,
-}
-
-/// Property key on a prototype or constructor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemberKey {
-    Str(&'static str),
-    Symbol(WellKnownSymbol),
-}
-
-/// Well-known ECMAScript symbols used on WebIDL prototypes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WellKnownSymbol {
-    Iterator,
-    AsyncIterator,
-    ToStringTag,
-    ToPrimitive,
-    Unscopables,
-    Match,
-    HasInstance,
-}
-
-/// V8 PropertyAttribute bitmask mirror (const-constructible without v8 calls).
-pub mod attr_flags {
-    /// Enumerable, configurable, writable.
-    pub const NONE: u8 = 0;
-    pub const READ_ONLY: u8 = 1 << 0;
-    pub const DONT_ENUM: u8 = 1 << 1;
-    pub const DONT_DELETE: u8 = 1 << 2;
-    /// Legacy WebIDL constant: `{ writable: false, enumerable: true, configurable: false }`.
-    pub const CONST: u8 = READ_ONLY | DONT_DELETE;
-}
-
-/// Interface-level boolean flags.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IfaceFlags(pub u16);
-
-impl IfaceFlags {
-    pub const NONE: Self = Self(0);
-    /// Expose constructor on `globalThis` (with `DONT_ENUM`).
-    pub const WINDOW_EXPOSED: Self = Self(1 << 0);
-    /// Prototype chains to `Error.prototype` (e.g. `DOMException`).
-    pub const ERROR_LIKE: Self = Self(1 << 1);
-    /// Suppress default `@@toStringTag` installation (e.g. when declared explicitly in `proto_members`).
-    pub const NO_DEFAULT_TO_STRING_TAG: Self = Self(1 << 2);
-    /// Transitional Phase B flag: skip constructor creation in `install_segment`,
-    /// and instead fill missing prototype/static members onto the already-defined
-    /// JS interface via `patch_missing_segment`.
-    pub const PATCH_MISSING_ONLY: Self = Self(1 << 4);
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-}
+pub use diting_webidl_tables::desc::{
+    IfaceFlags, MemberKey, SlotDefault, SlotDesc, SlotVal, StubReturn, TableIfaceDesc,
+    TableMemberDesc, TableWebIdlRegistry, WellKnownSymbol, WindowEntry, attr_flags,
+};
 
 /// How an interface constructor behaves when invoked with `new`.
 #[derive(Clone, Copy)]
@@ -117,26 +26,6 @@ pub enum CtorKind {
     },
     /// Custom Rust constructor callback receiving `(scope, args, iface)`.
     Custom { arity: u8, func: CtorFn },
-}
-
-/// Spec-safe return value for native Stub members (both sync and Promise-returning).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StubReturn {
-    Undefined,
-    Null,
-    False,
-    True,
-    Zero,
-    EmptyStr,
-    Str(&'static str),
-    EmptyArray,
-    EmptyObject,
-    /// `{ supported: false }` — WebCodecs / MediaCapabilities `isConfigSupported` / `decodingInfo`.
-    SupportedFalse,
-    /// Rejects (for Promise stubs) or throws (for sync stubs) `DOMException("...", "NotSupportedError")`.
-    NotSupportedError,
-    /// Rejects/throws `DOMException("...", "NotAllowedError")`.
-    NotAllowedError,
 }
 
 /// Custom Rust callback signatures — all receive `&mut v8::PinScope` and can
@@ -262,22 +151,81 @@ pub struct IfaceDesc {
     pub aliases: &'static [&'static str],
 }
 
-/// Entry in `Window` global installation order.
-#[derive(Clone, Copy, Debug)]
-pub enum WindowEntry {
-    /// Expose `ifaces[iface_id]` onto `globalThis`.
-    Interface(u16),
-    /// Expose `ifaces[iface_id]` under alias `name`.
-    Alias { name: &'static str, iface_id: u16 },
-}
-
-/// A self-contained, process-static WebIDL table segment.
-///
-/// Built-in core interfaces (`diting_runtime`) and embedder interfaces
-/// (`diting_js::webapi`) each provide a `&'static WebIdlRegistry` without
-/// violating the crate dependency DAG.
+/// A self-contained, process-static V8-bound WebIDL table segment.
 pub struct WebIdlRegistry {
     pub ifaces: &'static [IfaceDesc],
     pub members: &'static [MemberDesc],
     pub window_order: &'static [WindowEntry],
+}
+
+impl IfaceDesc {
+    /// Lift an engine-agnostic [`TableIfaceDesc`] from `diting_webidl_tables`
+    /// into a V8-bound [`IfaceDesc`].
+    #[inline]
+    pub const fn from_table(t: &TableIfaceDesc) -> Self {
+        let ctor = match t.ctor {
+            diting_webidl_tables::CtorKind::Illegal
+            | diting_webidl_tables::CtorKind::Custom { .. } => CtorKind::Illegal,
+            diting_webidl_tables::CtorKind::ValueSlots { arity, slots } => {
+                CtorKind::ValueSlots { arity, slots }
+            }
+        };
+        Self {
+            name: t.name,
+            brand_id: t.brand_id,
+            subtree_end: t.subtree_end,
+            parent: t.parent,
+            ctor,
+            internal_fields: t.internal_fields,
+            flags: t.flags,
+            proto_members: t.proto_members,
+            static_members: t.static_members,
+            aliases: t.aliases,
+        }
+    }
+}
+
+impl MemberDesc {
+    /// Lift an engine-agnostic [`TableMemberDesc`] from `diting_webidl_tables`
+    /// into a V8-bound [`MemberDesc`].
+    #[inline]
+    pub const fn from_table(t: &TableMemberDesc) -> Self {
+        use diting_webidl_tables::MemberHandler as TH;
+        let handler = match t.handler {
+            TH::ValueSlot { slot_idx, writable } => MemberHandler::ValueSlot { slot_idx, writable },
+            TH::DerivedSlot(f) => MemberHandler::DerivedSlot(f),
+            TH::ToJson => MemberHandler::ToJson,
+            TH::StaticFactory {
+                dict_name,
+                dict_slots,
+            } => MemberHandler::StaticFactory {
+                dict_name,
+                dict_slots,
+            },
+            TH::ConstI32(v) => MemberHandler::ConstI32(v),
+            TH::ConstF64(v) => MemberHandler::ConstF64(v),
+            TH::ConstStr(v) => MemberHandler::ConstStr(v),
+            TH::StubGetter(r) => MemberHandler::StubGetter(r),
+            TH::StubGetSet(r) => MemberHandler::StubGetSet(r),
+            TH::StubSync(r) => MemberHandler::StubSync(r),
+            TH::StubPromise(r) => MemberHandler::StubPromise(r),
+            TH::StaticStubGetter(r) => MemberHandler::StaticStubGetter(r),
+            TH::StaticStubSync(r) => MemberHandler::StaticStubSync(r),
+            TH::StaticStubPromise(r) => MemberHandler::StaticStubPromise(r),
+            TH::Alias(idx) => MemberHandler::Alias(idx),
+            TH::NativeGet(_)
+            | TH::NativeGetSet(_, _)
+            | TH::NativeMethod(_)
+            | TH::StaticGet(_)
+            | TH::StaticGetSet(_, _)
+            | TH::StaticMethod(_) => MemberHandler::StubSync(StubReturn::Undefined),
+        };
+        Self {
+            iface_id: t.iface_id,
+            key: t.key,
+            attrs: t.attrs,
+            arity: t.arity,
+            handler,
+        }
+    }
 }
